@@ -100,56 +100,110 @@ priv fn table(p: Page, s: Rect, tsv: bool) -> std.bytes.Bytes {
     out
 }
 
-priv fn clipboard(mut b: Book, msg: Msg) needs { ui.WindowHost } {
+priv fn paste_text(mut b: Book, text: str, msg: Msg) {
     let i = b.tab
-    let s = selection(b.pages[i])
-    if msg is .Paste {
-        let .Some(text) = ui.engine.host_clipboard_read(b.host) else { return }
-        let normalized = text.replace("\r\n","\n")
-        let internal = normalized == b.clipboard_text
-        let rows = normalized.split("\n")
-        if b.pages[i].merges.len()>0 || b.pages[i].lists.len()>0 {
-            for y in 0..rows.len() {
-                if y+s.t>=1048576 || (y+1==rows.len() && rows[y].is_empty()) { break }
-                let fields = rows[y].split("\t")
-                let end = std.num.min(16384,s.l+fields.len())
-                for x in s.l..end {
-                    let k = (s.t+y)*16384+x
-                    let list = choices_at(b.pages[i],k)
-                    if !list.is_empty() && !fields[x-s.l].is_empty() && !list.split(",").contains(fields[x-s.l]) {
-                        b.info = "Paste contains an invalid list choice"
-                        return
-                    }
-                    if merge_at(b.pages[i],k) is .Some(m) && k!=m.t*16384+m.l {
-                        b.info = "Unmerge the destination before pasting"
-                        return
-                    }
-                }
+    let normalized = text.replace("\r\n","\n")
+    let internal = normalized==b.clipboard_text && !b.clipboard_text.is_empty()
+    let rows = normalized.split("\n")
+    let height = rows.len()
+    if !internal && height>1 && rows[height-1].is_empty() { height -= 1 }
+    if height==0 || height>200000 { b.info = "Paste too large"
+        return }
+    let cells: Vec<Vec<str>> = []
+    let width: u64 = 0
+    for y in 0..height {
+        let fields = rows[y].split("\t")
+        width = std.num.max(width,fields.len())
+        cells.push(move fields)
+    }
+    let transposed = msg is .TransposeValues
+    let values = transposed || msg is .PasteValues
+    let w = if transposed { height } else { width }
+    let h = if transposed { width } else { height }
+    if w==0 || h==0 || w*h>200000 { b.info = "Paste too large"
+        return }
+    let areas = b.pages[i].extra_ranges.clone()
+    areas.push(selection(b.pages[i]))
+    let edits: Vec<Edit> = []
+    let seen: std.Set<u64> = std.Set.new()
+    let count: u64 = 0
+    // Validate every destination before changing the first cell.
+    for area in areas {
+        let cols = area.r-area.l+1
+        let lines = area.b-area.t+1
+        if cols!=1 || lines!=1 {
+            if cols%w!=0 || lines%h!=0 {
+                b.info = "Select one cell or a multiple of the copied range"
+                return
             }
         }
-        for y in 0..rows.len() {
-            if y+s.t >= 1048576 || (y+1 == rows.len() && rows[y].is_empty()) { break }
-            let fields = rows[y].split("\t")
-            for x in 0..fields.len() {
-                if x+s.l >= 16384 { break }
-                let k = (s.t+y)*16384+s.l+x
-                let old = b.pages[i].data.raw.get(k) ?? ""
-                let value = fields[x].clone()
-                if internal {
+        cols = std.num.max(cols,w)
+        lines = std.num.max(lines,h)
+        count += cols*lines
+        if count>200000 { b.info = "Paste too large"
+            return }
+        if area.l+cols>16384 || area.t+lines>1048576 {
+            b.info = "Paste would extend beyond the worksheet"
+            return
+        }
+        for dy in 0..lines {
+            for dx in 0..cols {
+                let x = if transposed { dy%h } else { dx%w }
+                let y = if transposed { dx%w } else { dy%h }
+                if x>=cells[y].len() { continue }
+                let k = (area.t+dy)*16384+area.l+dx
+                if !seen.insert(k) { b.info = "Paste destinations overlap"
+                    return }
+                let value = cells[y][x].clone()
+                if internal && !values {
                     let src = b.copy_origin+y*16384+x
                     if b.copied_formulas.lookup(src) is .Some(f) {
                         value = if b.cutting { f.clone() } else { translate_formula(f,src,k) }
                     }
                 }
-                b.pages[i].undo.push(Edit { id: k, before: old, after: value.clone() })
-                put(mut b.pages[i], k, value)
-                grow_ranges(mut b.pages,i,k)
+                if value.is_empty() && msg is .SkipBlanks { continue }
+                if values && value.starts_with("=") {
+                    b.info = "Copy calculated values before pasting formula text as values"
+                    return
+                }
+                if !b.pages[i].lists.is_empty() {
+                    let list = choices_at(b.pages[i],k)
+                    if !list.is_empty() && !value.is_empty() && !list.split(",").contains(value) {
+                        b.info = "Paste contains an invalid list choice"
+                        return
+                    }
+                }
+                if !b.pages[i].merges.is_empty() && merge_at(b.pages[i],k) is .Some(m) && k!=m.t*16384+m.l {
+                    b.info = "Unmerge the destination before pasting"
+                    return
+                }
+                let old = b.pages[i].data.raw.get(k) ?? ""
+                if old!=value { edits.push(Edit { id: k, before: old, after: value }) }
             }
         }
-        b.pages[i].redo.clear()
-        recalc(mut b.pages[i])
-        b.dirty = true
+    }
+    if edits.is_empty() { return }
+    for change in edits {
+        put(mut b.pages[i],change.id,change.after)
+        b.pages[i].undo.push(change.clone())
+        grow_ranges(mut b.pages,i,change.id)
+    }
+    b.pages[i].redo.clear()
+    recalc(mut b.pages[i])
+    b.dirty = true
+    b.info = "Pasted"
+}
+
+priv fn clipboard(mut b: Book, msg: Msg) needs { ui.WindowHost } {
+    let i = b.tab
+    let s = selection(b.pages[i])
+    if msg is .Paste | .PasteValues | .TransposeValues | .SkipBlanks {
+        let .Some(text) = ui.engine.host_clipboard_read(b.host) else { return }
+        paste_text(mut b,text,msg)
+        b.ribbon = "Home"
     } else {
+        if !b.pages[i].extra_ranges.is_empty() { b.info = "Copy or cut one rectangle at a time"
+            return }
         if (s.r-s.l+1)*(s.b-s.t+1)>200000 { b.info = "Selection too large"
             return }
         let text = table(b.pages[i], s, true).to_str() ?? ""
@@ -180,4 +234,41 @@ test "shift down extends and reverses" {
     assert (table(p, selection(p), true).to_str() ?? "") == "Studio budget\tPlanned\r\nEquipment\t2400"
     extend(mut p, .Up, false)
     assert selection(p).b == 0
+}
+
+priv fn check_paste() -> bool {
+    let b = Book { pages: [page("Paste")] }
+    b.clipboard_text = "3\t5"
+    b.copied_formulas.insert(0,"=A2+1")
+    b.pages[0].selected = 2
+    b.pages[0].anchor = .Some(5)
+    b.pages[0].extra_ranges.push(rect(16386,16387))
+    paste_text(mut b,"3\t5",.Paste)
+    if (b.pages[0].data.raw.get(2) ?? "")!="=C2+1" || (b.pages[0].data.raw.get(4) ?? "")!="=E2+1" { return false }
+    if (b.pages[0].data.raw.get(16386) ?? "")!="=C3+1" || shown(b.pages[0],16387)!="5" { return false }
+    paste_text(mut b,"3\t5",.PasteValues)
+    if (b.pages[0].data.raw.get(2) ?? "")!="3" || (b.pages[0].data.raw.get(16386) ?? "")!="3" { return false }
+    b.pages[0].extra_ranges.clear()
+    b.pages[0].anchor = .None
+    b.pages[0].selected = 0
+    paste_text(mut b,"1\t2\t3\r\n4\t5\t6\r\n",.TransposeValues)
+    if shown(b.pages[0],1)!="4" || shown(b.pages[0],32769)!="6" { return false }
+    paste_text(mut b,"\t9",.SkipBlanks)
+    if shown(b.pages[0],0)!="1" || shown(b.pages[0],1)!="9" { return false }
+    let n = b.pages[0].undo.len()
+    b.pages[0].extra_ranges.push(rect(0,0))
+    b.pages[0].selected = 16383
+    paste_text(mut b,"7\t8",.Paste)
+    if b.pages[0].undo.len()!=n || shown(b.pages[0],0)!="1" { return false }
+    b.pages[0].selected = 1
+    paste_text(mut b,"7\t8",.Paste)
+    b.pages[0].extra_ranges.clear()
+    paste_text(mut b,"7\t=1+2",.PasteValues)
+    b.pages[0].anchor = .Some(3)
+    paste_text(mut b,"7\t8",.Paste)
+    b.pages[0].undo.len()==n && shown(b.pages[0],1)=="9"
+}
+
+test "paste special tiles formulas, transposes values and checks all destinations first" {
+    assert check_paste()
 }
