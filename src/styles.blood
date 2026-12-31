@@ -1,0 +1,143 @@
+namespace sheets
+
+priv struct Styles {
+    xml: str,
+    fonts: Vec<str>,
+    xfs: Vec<str>,
+    fills: u64,
+    new_fonts: Vec<str> = [],
+    new_xfs: Vec<str> = [],
+    add_fill: bool = false,
+    variants: Map<u64,u64> = Map.new(),
+    font_ids: Map<u64,u64> = Map.new(),
+}
+
+priv fn records(source: str, group: str, item: str) -> Vec<str> fails { Invalid } {
+    let block = element(source,group)?
+    let text = source[block.tag.start..block.end].clone()
+    let entries: Vec<str> = []
+    for e in elements(text,item)? { entries.push(text[e.tag.start..e.end].clone()) }
+    entries
+}
+
+priv fn read_styles(source: str) -> Styles fails { Invalid } {
+    let fonts = records(source,"fonts","font")?
+    let xfs = records(source,"cellXfs","xf")?
+    let fills = records(source,"fills","fill")?.len()
+    Styles { xml: source.clone(), fonts, xfs, fills }
+}
+
+priv fn style_index(xf: str, name: str) -> u64 fails { Invalid } {
+    let tag = element(xf,"xf")?.tag
+    std.num.parse_u64(attr(tag,xf,name)) ?? 0
+}
+
+priv fn is_bold(font: str) -> bool fails { Invalid } {
+    for b in elements(font,"b")? {
+        let value = attr(b.tag,font,"val")
+        return value!="0" && value!="false" && value!="off"
+    }
+    false
+}
+
+priv fn font_variant(mut styles: Styles, id: u64, bold: bool) -> u64 fails { Invalid } {
+    if id >= styles.fonts.len() { fail .File }
+    let key = id*2 + if bold { 1 } else { 0 }
+    if styles.font_ids.lookup(key) is .Some(found) { return found }
+    let font = styles.fonts[id].clone()
+    if is_bold(font)? == bold { return id }
+    let flags = elements(font,"b")?
+    if flags.len()>0 {
+        font = splice(font,flags[0].tag.start,flags[0].end,if bold { "<b/>" } else { "" })
+    } else {
+        font = append_xml(font,"font","<b/>")?
+    }
+    let index = styles.fonts.len()+styles.new_fonts.len()
+    styles.new_fonts.push(move font)
+    styles.font_ids.insert(key,index)
+    index
+}
+
+// Each original cell format remains intact. A variant changes only the
+// properties the user toggled and is shared across all matching cells.
+priv fn variant(mut styles: Styles, base: u64, bold: u64, fill: u64) -> u64 fails { Invalid } {
+    if base >= styles.xfs.len() { fail .File }
+    let key = base*9+bold*3+fill
+    if styles.variants.lookup(key) is .Some(found) { return found }
+    let xf = styles.xfs[base].clone()
+    if bold!=0 {
+        let id = font_variant(mut styles,style_index(xf,"fontId")?,bold==2)?
+        xf = set_attr(xf,element(xf,"xf")?.tag,"fontId",id)
+        xf = set_attr(xf,element(xf,"xf")?.tag,"applyFont",1)
+    }
+    if fill!=0 {
+        if fill==2 { styles.add_fill = true }
+        xf = set_attr(xf,element(xf,"xf")?.tag,"fillId",if fill==2 { styles.fills } else { 0 })
+        xf = set_attr(xf,element(xf,"xf")?.tag,"applyFill",1)
+    }
+    let index = styles.xfs.len()+styles.new_xfs.len()
+    styles.new_xfs.push(move xf)
+    styles.variants.insert(key,index)
+    index
+}
+
+priv fn extend_table(source: str, name: str, extra: str, count: u64) -> str fails { Invalid } {
+    if extra.is_empty() { return source.clone() }
+    let expanded = append_xml(source,name,extra)?
+    set_attr(expanded,element(expanded,name)?.tag,"count",count)
+}
+
+priv fn style_xml(styles: Styles) -> str fails { Invalid } {
+    let text = extend_table(styles.xml,"fonts",std.text.join(styles.new_fonts,""),styles.fonts.len()+styles.new_fonts.len())?
+    if styles.add_fill {
+        let fill = "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFFEDCB\"/></patternFill></fill>"
+        text = extend_table(text,"fills",fill,styles.fills+1)?
+    }
+    extend_table(text,"cellXfs",std.text.join(styles.new_xfs,""),styles.xfs.len()+styles.new_xfs.len())?
+}
+
+priv fn style_flags(z: zip.Archive) -> Vec<u64> fails { Invalid } {
+    let path = style_path(z)?
+    if path.is_empty() { return [] }
+    let styles = read_styles(xml_part(z,path)?)?
+    let flags: Vec<u64> = []
+    for xf in styles.xfs {
+        let font = style_index(xf,"fontId")?
+        let flag: u64 = if font<styles.fonts.len() && is_bold(styles.fonts[font])? { 1 } else { 0 }
+        if style_index(xf,"fillId")?>1 { flag += 2 }
+        flags.push(flag)
+    }
+    flags
+}
+
+priv fn page_styles(mut styles: Styles, p: Page) -> Map<u64,u64> fails { Invalid } {
+    let fresh = p.worksheet_path.is_empty()
+    let ids = p.bold_edits.clone()
+    for id in p.fill_edits.items_view() { let _ = ids.insert(id) }
+    if fresh {
+        for id in p.bold.items_view() { let _ = ids.insert(id) }
+        for id in p.fill.items_view() { let _ = ids.insert(id) }
+    }
+    let result: Map<u64,u64> = Map.new()
+    for id in ids.items_view() {
+        let bold: u64 = if !fresh && !p.bold_edits.contains(id) { 0 } else if p.bold.contains(id) { 2 } else { 1 }
+        let fill: u64 = if !fresh && !p.fill_edits.contains(id) { 0 } else if p.fill.contains(id) { 2 } else { 1 }
+        let index = variant(mut styles,p.style_ids.get(id) ?? 0,bold,fill)?
+        result.insert(id,index)
+    }
+    result
+}
+
+// Style parts need not use Excel's usual filename. Follow the relationship
+// rather than overwriting an unrelated ZIP entry or adding a second table.
+priv fn style_path(z: zip.Archive) -> str fails { Invalid } {
+    let rels = xml_part(z,"xl/_rels/workbook.xml.rels")?
+    for e in elements(rels,"Relationship")? {
+        if !attr(e.tag,rels,"Type").ends_with("/styles") { continue }
+        if attr(e.tag,rels,"TargetMode")=="External" { fail .File }
+        let target = attr(e.tag,rels,"Target")
+        if target.starts_with("/") { return target[1..target.len()].clone() }
+        return "xl/$target"
+    }
+    ""
+}

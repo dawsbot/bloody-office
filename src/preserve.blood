@@ -1,20 +1,54 @@
 namespace sheets
 
-// Replace only changed worksheet entries. zip.Archive retains the compressed
-// payloads of unrelated files, including drawings, themes and relationships.
+// Always start with the imported package. Apply cumulative cell/style edits
+// and new tabs once, retaining unrelated ZIP entries across successive saves.
 priv fn patch_workbook(b: Book) -> Vec<u8> fails { Invalid } {
     let .Ok(z) = try zip.Archive.from_bytes(b.original_xlsx) else { fail .File }
+    let formatting = false
+    let adding = false
     for p in b.pages {
-        if p.changed_cells.len() == 0 { continue }
-        let data = part(z,p.worksheet_path)?
-        let xml = patch_sheet(data,p)?
-        if (try z.put(p.worksheet_path,xml.view_of(),.Deflated)).is_err() { fail .File }
+        if p.bold_edits.len()>0 || p.fill_edits.len()>0 { formatting = true }
+        if p.worksheet_path.is_empty() {
+            adding = true
+            if p.bold.len()>0 || p.fill.len()>0 { formatting = true }
+        }
+    }
+    let style_file = if formatting { style_path(z)? } else { "" }
+    let new_styles = formatting && style_file.is_empty()
+    if new_styles {
+        if z.find("xl/styles.xml").is_some() { fail .File }
+        style_file = "xl/styles.xml"
+    }
+    let changes: Option<Additions> = if adding || new_styles { .Some(additions(z)?) } else { .None }
+    let styles = if formatting {
+        read_styles(if new_styles { default_styles() } else { xml_part(z,style_file)? })?
+    } else { Styles { xml: "", fonts: [], xfs: [], fills: 0 } }
+    for p in b.pages {
+        let ids = page_styles(mut styles,p)?
+        if p.worksheet_path.is_empty() {
+            let .Some(a) = changes else { fail .File }
+            let path = add_sheet(mut a,z,p.name)
+            changes = .Some(move a)
+            let blank_xml = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData/></worksheet>"
+            let sheet = patch_formatted(blank_xml,p,move ids)?
+            store_part(mut z,path,sheet.view_of())?
+        } else if p.changed_cells.len()>0 || ids.len()>0 {
+            let data = part(z,p.worksheet_path)?
+            let sheet = patch_formatted(data,p,move ids)?
+            store_part(mut z,p.worksheet_path,sheet.view_of())?
+        }
+    }
+    if formatting { store_part(mut z,style_file,style_xml(styles)?)? }
+    if changes is .Some(a) {
+        if new_styles { let _ = register_part(mut a,"styles.xml","styles") }
+        save_additions(mut z,a)?
     }
     z.to_bytes()
 }
 
 priv struct Changes {
     ids: Vec<u64>,
+    styles: Map<u64,u64>,
     next: u64 = 0,
     out: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
@@ -27,7 +61,7 @@ priv fn insert_before(mut changes: Changes, p: Page, limit: u64, between_rows: b
         let id = changes.ids[changes.next]
         if id >= limit { break }
         changes.next += 1
-        if !p.data.raw.contains(id) { continue }
+        if !p.data.raw.contains(id) && !changes.styles.contains(id) { continue }
         let row = id/16384+1
         if between_rows && row != open {
             if open != 0 { changes.out.push_str("</row>") }
@@ -35,13 +69,23 @@ priv fn insert_before(mut changes: Changes, p: Page, limit: u64, between_rows: b
             open = row
         }
         changes.out.push_str("<c r=\"${label(id)}\"")
+        if changes.styles.lookup(id) is .Some(index) { changes.out.push_str(" s=\"$index\"") }
         cell_content(mut changes.out,p,id)
     }
     if open != 0 { changes.out.push_str("</row>") }
 }
 
 priv fn patch_sheet(data: [u8], p: Page) -> std.bytes.Bytes fails { Invalid } {
-    let edits = Changes { ids: p.changed_cells.items_view().to_vec() }
+    patch_formatted(data,p,Map.new())?
+}
+
+priv fn patch_formatted(data: [u8], p: Page, move styles: Map<u64,u64>) -> std.bytes.Bytes fails { Invalid } {
+    let ids = p.changed_cells.clone()
+    for id in styles.keys_view() { let _ = ids.insert(id) }
+    if p.worksheet_path.is_empty() {
+        for id in p.data.raw.keys_view() { let _ = ids.insert(id) }
+    }
+    let edits = Changes { ids: ids.items_view().to_vec(), styles }
     edits.ids.sort()
     let sc = xml.Scanner.new()
     sc.push(data)
@@ -52,6 +96,7 @@ priv fn patch_sheet(data: [u8], p: Page) -> std.bytes.Bytes fails { Invalid } {
     let replacing = false
     let cell_tag: Option<xml.Token> = .None
     let cell_id: u64 = 0
+    let opening_pos: u64 = 0
     loop {
         let .Ok(step) = try sc.next() else { fail .File }
         let .Token { token: t } = step else { break }
@@ -124,11 +169,13 @@ priv fn patch_sheet(data: [u8], p: Page) -> std.bytes.Bytes fails { Invalid } {
         }
         // A change to an input can change an unedited formula's cached
         // result. Retain shared, array and unsupported formulas verbatim.
-        if tag == "f" && t.kind is .StartTag && t.attr_count == 0 &&
+        if p.changed_cells.len()>0 && tag == "f" && t.kind is .StartTag && t.attr_count == 0 &&
             cell_tag is .Some(start) && p.data.cache.contains(cell_id) &&
             !p.data.shapes.contains(cell_id) {
-            edits.out.push_bytes(data[pos..start.start])
-            replace_cell(mut edits.out,p,cell_id,start,buf)
+            if pos > start.start {
+                edits.out.truncate(opening_pos)
+            } else { edits.out.push_bytes(data[pos..start.start]) }
+            replace_cell(mut edits.out,p,cell_id,start,buf,edits.styles.lookup(cell_id))
             replacing = true
             continue
         }
@@ -144,8 +191,25 @@ priv fn patch_sheet(data: [u8], p: Page) -> std.bytes.Bytes fails { Invalid } {
         pos = t.start
         insert_before(mut edits,p,id,false)
         if edits.next >= edits.ids.len() || edits.ids[edits.next] != id { continue }
-        replace_cell(mut edits.out,p,id,t,buf)
         edits.next += 1
+        let style = edits.styles.lookup(id)
+        if !p.changed_cells.contains(id) && style is .Some(index) {
+            // A format-only change must leave the original payload intact,
+            // including rich text, shared formulas and cached errors.
+            opening_pos = edits.out.len()
+            if t.attr_qualified(buf,"s") is .Some(a) {
+                edits.out.push_bytes(buf[t.start..a.value_start])
+                edits.out.push_str("$index")
+                edits.out.push_bytes(buf[a.value_end..t.end])
+            } else {
+                edits.out.push_bytes(buf[t.start..t.name_end])
+                edits.out.push_str(" s=\"$index\"")
+                edits.out.push_bytes(buf[t.name_end..t.end])
+            }
+            pos = t.end
+            continue
+        }
+        replace_cell(mut edits.out,p,id,t,buf,style)
         pos = t.end
         replacing = t.kind is .StartTag
     }
@@ -156,14 +220,17 @@ priv fn patch_sheet(data: [u8], p: Page) -> std.bytes.Bytes fails { Invalid } {
 
 // Keep style and metadata attributes. The previous type may no longer
 // describe the value (for instance, when replacing shared text with a number).
-priv fn replace_cell(mut out: std.bytes.Bytes, p: Page, id: u64, t: xml.Token, data: [u8]) {
+priv fn replace_cell(mut out: std.bytes.Bytes, p: Page, id: u64, t: xml.Token, data: [u8], style: Option<u64>) {
     let end = if t.kind is .EmptyTag { t.end-2 } else { t.end-1 }
     let pos = t.start
-    if t.attr_qualified(data,"t") is .Some(a) {
+    let attrs = t.attrs(data)
+    while attrs.next(data) is .Some(a) {
+        if !a.named(data,"t") && !(style.is_some() && a.named(data,"s")) { continue }
         out.push_bytes(data[pos..a.name_start])
         pos = a.value_end+1
     }
     out.push_bytes(data[pos..end])
+    if style is .Some(index) { out.push_str(" s=\"$index\"") }
     cell_content(mut out,p,id)
 }
 
@@ -208,4 +275,117 @@ test "insert into empty worksheet data" {
     put(mut p,16385,"42")
     let saved = patch_sheet("<worksheet><sheetData/></worksheet>",p)?
     assert (saved.to_str() ?? "") == "<worksheet><sheetData><row r=\"2\"><c r=\"B2\"><v>42</v></c></row></sheetData></worksheet>"
+}
+
+test "style edits and added tabs keep original parts across repeated saves" {
+    let z = zip.Archive.from_bytes(pack([sample(),page("Empty")])?)?
+    z.put("customXml/item1.xml","<opaque/>",.Deflated)?
+    let bytes = z.to_bytes()
+    let b = Book { pages: unpack(bytes)?, original_xlsx: bytes.clone() }
+    assert b.pages[0].bold.contains(0)
+    assert format_range(mut b.pages[0],.Bold)
+    b.pages[0].selected = 16385
+    assert format_range(mut b.pages[0],.Fill)
+    edit(mut b.pages[0],"72")
+    b.pages[0].selected = 42
+    assert format_range(mut b.pages[0],.Bold)
+    let extra = page("R&D")
+    put(mut extra,0,"Added")
+    assert format_range(mut extra,.Bold)
+    b.pages.push(move extra)
+    let saved = workbook_bytes(b)?
+    let pages = unpack(saved)?
+    assert pages.len()==3
+    assert !pages[0].bold.contains(0)
+    assert pages[0].fill.contains(0)
+    assert pages[0].bold.contains(1)
+    assert pages[0].fill.contains(16385)
+    assert shown(pages[0],16385)=="72"
+    assert pages[0].bold.contains(42)
+    assert pages[2].name=="R&D"
+    assert shown(pages[2],0)=="Added"
+    assert pages[2].bold.contains(0)
+    b.pages.push(page("More"))
+    edit(mut b.pages[2],"Changed")
+    let again = workbook_bytes(b)?
+    let after = unpack(again)?
+    assert after.len()==4
+    assert shown(after[2],0)=="Changed"
+    let archive = zip.Archive.from_bytes(again)?
+    assert part(archive,"customXml/item1.xml")? == part(z,"customXml/item1.xml")?
+    assert part(archive,"xl/worksheets/sheet2.xml")? == part(z,"xl/worksheets/sheet2.xml")?
+    assert part(archive,"xl/styles.xml")? == part(zip.Archive.from_bytes(saved)?,"xl/styles.xml")?
+}
+
+test "formatting a formula keeps its cache current when its input changes" {
+    let p = page("Formula")
+    put(mut p,0,"2")
+    put(mut p,1,"=A1+1")
+    recalc(mut p)
+    let data = pack([p])?
+    let b = Book { pages: unpack(data)?, original_xlsx: data.clone() }
+    edit(mut b.pages[0],"6")
+    b.pages[0].selected = 1
+    assert format_range(mut b.pages[0],.Bold)
+    let z = zip.Archive.from_bytes(workbook_bytes(b)?)?
+    assert xml_part(z,"xl/worksheets/sheet1.xml")?.contains("<f>A1+1</f><v>7</v>")
+}
+
+test "formatting honors nonstandard style targets and keeps rich text" {
+    let z = zip.Archive.from_bytes(pack([page("Data")])?)?
+    let rel = "xl/_rels/workbook.xml.rels"
+    let links = xml_part(z,rel)?.replace("Target=\"styles.xml\"","Target=\"/xl/custom.xml\"")
+    store_part(mut z,rel,links)?
+    store_part(mut z,"xl/custom.xml",default_styles())?
+    store_part(mut z,"xl/styles.xml","<other/>")?
+    let rich = "<is><r><rPr><i/></rPr><t>A</t></r><r><t>B</t></r></is>"
+    store_part(mut z,"xl/worksheets/sheet1.xml","<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\" s=\"1\">$rich</c></row></sheetData></worksheet>")?
+    let data = z.to_bytes()
+    let b = Book { pages: unpack(data)?, original_xlsx: data.clone() }
+    assert format_range(mut b.pages[0],.Fill)
+    let saved = workbook_bytes(b)?
+    let archive = zip.Archive.from_bytes(saved)?
+    assert xml_part(archive,"xl/styles.xml")?=="<other/>"
+    assert xml_part(archive,"xl/worksheets/sheet1.xml")?.contains(rich)
+    let pages = unpack(saved)?
+    assert pages[0].bold.contains(0)
+    assert pages[0].fill.contains(0)
+}
+
+test "new worksheet registration avoids occupied paths and relationship IDs" {
+    let z = zip.Archive.from_bytes(pack([page("Original")])?)?
+    store_part(mut z,"xl/worksheets/sheet2.xml","<reserved/>")?
+    let path = "xl/_rels/workbook.xml.rels"
+    let links = append_xml(xml_part(z,path)?,"Relationships","<Relationship Id=\"rId2\" Type=\"urn:opaque\" Target=\"opaque.xml\"/>")?
+    store_part(mut z,path,links)?
+    let data = z.to_bytes()
+    let b = Book { pages: unpack(data)?, original_xlsx: data.clone() }
+    b.pages.push(page("Second"))
+    let saved = workbook_bytes(b)?
+    let archive = zip.Archive.from_bytes(saved)?
+    assert xml_part(archive,"xl/worksheets/sheet2.xml")?=="<reserved/>"
+    assert xml_part(archive,path)?.contains("Id=\"rId3\"")
+    assert part(z,"xl/styles.xml")?==part(archive,"xl/styles.xml")?
+    assert unpack(saved)?[1].worksheet_path=="xl/worksheets/sheet3.xml"
+}
+
+test "first formatting edit adds a missing style table" {
+    let z = zip.Archive.from_bytes(pack([page("Plain")])?)?
+    assert z.remove("xl/styles.xml")
+    let path = "xl/_rels/workbook.xml.rels"
+    let rels = xml_part(z,path)?
+    let rel = elements(rels,"Relationship")?[0]
+    store_part(mut z,path,splice(rels,rel.tag.start,rel.end,""))?
+    let types = xml_part(z,"[Content_Types].xml")?
+    for e in elements(types,"Override")? {
+        if attr(e.tag,types,"PartName")=="/xl/styles.xml" {
+            store_part(mut z,"[Content_Types].xml",splice(types,e.tag.start,e.end,""))?
+        }
+    }
+    let data = z.to_bytes()
+    let b = Book { pages: unpack(data)?, original_xlsx: data.clone() }
+    assert format_range(mut b.pages[0],.Fill)
+    let saved = workbook_bytes(b)?
+    assert style_path(zip.Archive.from_bytes(saved)?)?=="xl/styles.xml"
+    assert unpack(saved)?[0].fill.contains(0)
 }

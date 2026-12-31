@@ -53,7 +53,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 
 ### ⚠️ Keep your originals
 
-An unchanged XLSX saves byte for byte. Before overwriting an XLSX, Sheets keeps a numbered copy beside it, such as `Budget.xlsx.backup-1.xlsx`. When you edit values or formulas, Sheets updates the affected worksheets in the original XLSX archive. **Changing formatting or adding a sheet still rebuilds the workbook** and can drop charts, styles and other unsupported content. Keep your originals.
+An unchanged XLSX saves byte for byte. Before overwriting an XLSX, Sheets keeps a numbered copy beside it, such as `Budget.xlsx.backup-1.xlsx`. Editing cells, changing bold or fill, and adding tabs now update the original XLSX archive. Sheets keeps unrelated parts, including embedded charts. Some XML layouts are unsupported. If Sheets cannot safely apply an edit, the save can fail. Keep your originals.
 
 Lookups use exact matches. Cross-sheet references and macro execution are still unsupported.
 
@@ -61,7 +61,7 @@ Lookups use exact matches. Cross-sheet references and macro execution are still 
 
 In implementation order. Each box covers the full item.
 
-- [ ] Preserve workbook features on save, including formatting, relationships and embedded content.
+- [x] Preserve workbook features on save, including formatting, relationships and embedded content, for supported XLSX edits.
 - [ ] Support advanced references and formula-aware copy/paste, including mixed, cross-sheet, named and structured references.
 - [ ] Expand formula coverage, spill dynamic arrays and recalculate only affected formulas.
 - [ ] Expand formatting, sorting, filtering and Excel tables.
@@ -70,7 +70,9 @@ In implementation order. Each box covers the full item.
 
 ### Working so far
 
-- XLSX import follows worksheet relationships, including reordered sheets. Cell edits preserve existing styles, merged ranges, validation rules, drawings and untouched workbook parts. Sheets refreshes cached results for supported scalar formulas on edited sheets. Other formulas may need recalculation in Excel.
+- XLSX import follows worksheet relationships, including reordered sheets. New tabs get their own worksheet files and relationships.
+- Bold and fill edits keep the cell’s number format, border and alignment. Other cells sharing its original style stay unchanged. Merged ranges, validation rules and drawings survive these edits.
+- Sheets refreshes cached results for supported scalar formulas on edited sheets. Other formulas may need recalculation in Excel.
 - Copying formulas within Sheets adjusts relative references and honors `$A1`, `A$1` and `$A$1`. Whole rows and columns work within calculation limits.
 - Arrays spill into empty cells. Try `=SEQUENCE(3,2)` in A1 and `=SUM(A1#)` in D1. A blocked spill returns `#SPILL!`.
 - Single-cell edits recalculate dependent formulas. Bulk edits, spilling sheets and large dependency chains can trigger a full recalculation.
