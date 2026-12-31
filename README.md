@@ -18,7 +18,14 @@ Choose **File** in the upper left of the Sheets window, then **Print preview** o
 
 Open CSV, TSV or simple XLSX workbooks. On Linux enter the full file path in the toolbar. Save XLSX to keep sheets and formulas. CSV exports active-sheet values. Save before closing. Keep originals since complex workbook features, formatting and sheet relationships may be lost. No macros or cross-sheet references.
 
-Formulas support arithmetic, percentages, parentheses, SUM, MIN, MAX, COUNT, AVERAGE, and basic SUMIFS and SUMPRODUCT with aligned ranges and equality tests. Editing currently recalculates all formulas.
+Formulas support arithmetic, percentages, comparisons, text concatenation, and array constants. Editing recalculates all formulas.
+
+- Use SUM, COUNT, AVERAGE, MIN, MAX, MEDIAN, LARGE and ROUND for calculations.
+- Use SUMPRODUCT with array masks, or SUMIF, SUMIFS, COUNTIFS, AVERAGEIFS and MAXIFS with comparisons, cell references and wildcards.
+- Combine IF, IFERROR, AND, OR and LET with INDEX and exact lookups. Specify 0 for MATCH and FALSE for VLOOKUP. XLOOKUP accepts an optional fallback.
+- Use SEQUENCE, FILTER, UNIQUE and SORT inside formulas that return one value, such as `=ROWS(UNIQUE(A1:A5))`. Filtering, deduplication and sorting operate on rows. Multi-cell results show `#SPILL!` because the grid does not yet populate adjacent cells.
+
+See the [Excel compatibility tests](tests/README.md) for the formulas and reference values.
 
 ## Profiling
 

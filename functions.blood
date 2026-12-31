@@ -1,0 +1,125 @@
+namespace sheets
+
+// Evaluate control flow before ordinary arguments so unused branches cannot
+// introduce errors or circular references.
+priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec<Binding>) -> Grid fails { Fault } {
+    if name == "IF" {
+        if parts.len() < 2 || parts.len() > 3 { fail .Syntax }
+        let condition = numeric(expr(mut sh,parts[0],depth,mut env)?)?
+        if condition != 0.0 { return expr(mut sh,parts[1],depth,mut env)? }
+        if parts.len()==2 { return scalar(.Bool(false)) }
+        return expr(mut sh,parts[2],depth,mut env)?
+    }
+    if name == "IFERROR" {
+        if parts.len()!=2 { fail .Syntax }
+        return match (try expr(mut sh,parts[0],depth,mut env)) {
+            .Ok(v) => v.clone(),
+            .Err(.Limit) => fail .Limit,
+            .Err(.Cycle) => fail .Cycle,
+            .Err(_) => expr(mut sh,parts[1],depth,mut env)?,
+        }
+    }
+    if name == "LET" {
+        if parts.len()<3 || parts.len()%2==0 { fail .Syntax }
+        let base = env.len()
+        defer {
+            while env.len()>base {
+                if (try env.pop()) is .Err(_) { break }
+            }
+        }
+        for i in 0..parts.len()/2 {
+            let key = std.text.ascii_upper_str(parts[2*i]).replace("_XLPM.","")
+            if key.is_empty() || (try address(key)) is .Ok(_) { fail .Syntax }
+            let data = expr(mut sh,parts[2*i+1],depth,mut env)?
+            env.push(Binding { name: key, data })
+        }
+        return expr(mut sh,parts[parts.len()-1],depth,mut env)?
+    }
+    if parts.is_empty() { fail .Syntax }
+    let args: Vec<Grid> = []
+    for part in parts {
+        if name == "SEQUENCE" && part.is_empty() { args.push(scalar(.Num(1.0))) }
+        else { args.push(expr(mut sh,part,depth,mut env)?) }
+    }
+    match name {
+        "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "MEDIAN" | "LARGE" => aggregate(name,args)?,
+        "SUMIFS" | "SUMIF" | "COUNTIFS" | "AVERAGEIFS" | "MAXIFS" => conditional(mut sh,name,args)?,
+        "SUMPRODUCT" => {
+            for g in args { if !aligned(g,args[0]) { fail .Value } }
+            let sum: f64 = 0.0
+            for i in 0..args[0].items.len() {
+                let product: f64 = 1.0
+                for g in args {
+                    if g.items[i] is .Num(n) { product *= n }
+                    else { product = 0.0
+                        break }
+                }
+                sum += product
+            }
+            scalar(.Num(sum))
+        },
+        "ROUND" => {
+            if args.len()!=2 { fail .Syntax }
+            let n = numeric(args[0])?
+            let digits = std.f64.trunc(numeric(args[1])?)
+            if digits < -308.0 || digits > 308.0 { fail .Num }
+            let scale = std.f64.pow(10.0,digits)
+            scalar(.Num(std.f64.round(n*scale)/scale))
+        },
+        "AND" | "OR" => {
+            let all = name == "AND"
+            for g in args {
+                for a in g.items {
+                    if a is .Blank { continue }
+                    if (number(a)? != 0.0) != all { return scalar(.Bool(!all)) }
+                }
+            }
+            scalar(.Bool(all))
+        },
+        "INDEX" | "MATCH" | "VLOOKUP" | "XLOOKUP" => lookup(name,args)?,
+        "ROWS" | "SEQUENCE" | "SORT" | "FILTER" | "UNIQUE" => array_call(mut sh,name,args)?,
+        _ => fail .Syntax,
+    }
+}
+
+priv fn aggregate(name: str, args: Vec<Grid>) -> Grid fails { Fault } {
+    let large = name == "LARGE"
+    if large && args.len()!=2 { fail .Syntax }
+    let values: Vec<f64> = []
+    let count: f64 = 0.0
+    let sum: f64 = 0.0
+    let low: f64 = 0.0
+    let high: f64 = 0.0
+    for g in args {
+        for a in g.items {
+            if a is .Num(n) {
+                if count == 0.0 || n < low { low = n }
+                if count == 0.0 || n > high { high = n }
+                sum += n
+                count += 1.0
+                if large || name == "MEDIAN" { values.push(n) }
+            }
+        }
+        if large { break }
+    }
+    if large || name == "MEDIAN" {
+        if values.is_empty() { fail .Num }
+        values.sort_by { a,b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let n = values.len()
+        if !large { return scalar(.Num((values[(n-1)/2]+values[n/2])/2.0)) }
+        let items: Vec<Atom> = []
+        for rank in args[1].items {
+            let k = number(rank)?
+            if k < 1.0 || k > count || std.f64.trunc(k)!=k { fail .Num }
+            items.push(.Num(values[n-k.to_u64()]))
+        }
+        return Grid { width: args[1].width, items }
+    }
+    scalar(.Num(match name {
+        "COUNT" => count,
+        "AVERAGE" => if count==0.0 { fail .DivZero } else { sum/count },
+        "MIN" => low,
+        "MAX" => high,
+        _ => sum,
+    }))
+}

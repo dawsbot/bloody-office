@@ -1,111 +1,184 @@
 namespace sheets
 
-// Aligned rectangular operands for SUMIFS and products of ranges or equality masks.
-priv struct Operand {
-    start: u64,
-    width: u64,
-    height: u64,
-    criterion: Option<str>,
-}
-
-priv fn operand(input: str, criterion: Option<str>) -> Operand fails { Fault } {
-    let ends = input.split(":")
-    if ends.len() != 2 { fail .Syntax }
-    let a = address(ends[0].trim())?
-    let b = address(ends[1].trim())?
-    if a%16384 > b%16384 || a/16384 > b/16384 { fail .Value }
-    Operand { start: a, width: b%16384-a%16384+1, height: b/16384-a/16384+1, criterion: criterion.clone() }
-}
-
-priv fn literal(input: str) -> str fails { Fault } {
-    let s = input.trim()
-    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
-        let text = s[1..s.len()-1].clone()
-        if text.contains("\"") { fail .Syntax }
-        if text.contains("*") || text.contains("?") || text.starts_with(">") || text.starts_with("<") { fail .Syntax }
-        return text.replace("\"\"", "\"")
+priv fn compare(a: Atom, b: Atom) -> Ordering {
+    if a is .Text(x) {
+        if b is .Text(y) { return std.text.cmp(std.text.upper(x),std.text.upper(y)) }
+        if b is .Blank && x.is_empty() { return .Equal }
+        return .Greater
     }
-    if (try std.num.parse_f64(s)).is_ok() { return s }
-    fail .Syntax
-}
-
-priv fn product_operand(input: str) -> Operand fails { Fault } {
-    let s = input.trim()
-    if s.starts_with("(") && s.ends_with(")") { s = s[1..s.len()-1].trim() }
-    if (try s.find("=")) is .Ok(i) {
-        return operand(s[0..i], .Some(literal(s[i+1..s.len()])?))?
+    if b is .Text(y) {
+        if a is .Blank && y.is_empty() { return .Equal }
+        return .Less
     }
-    operand(s, .None)?
+    let x = number(a) ?? 0.0
+    let y = number(b) ?? 0.0
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
 }
 
-priv fn conditional(mut sh: Sheet, name: str, args: str, depth: u64) -> f64 fails { Fault } {
-    let terms: Vec<Operand> = []
+priv fn relation(order: Ordering, op: str) -> bool fails { Fault } {
+    match op {
+        "=" => order == .Equal,
+        "<>" => order != .Equal,
+        ">" => order == .Greater,
+        ">=" => order != .Less,
+        "<" => order == .Less,
+        "<=" => order != .Greater,
+        _ => fail .Syntax,
+    }
+}
+
+priv fn binary(a: Atom, b: Atom, op: str) -> Atom fails { Fault } {
+    if op == "&" {
+        let left = if a is .Blank { "" } else { display(a) }
+        let right = if b is .Blank { "" } else { display(b) }
+        if left.len()+right.len()>32767 { fail .Value }
+        return .Text("$left$right")
+    }
+    if op.starts_with("<") || op.starts_with(">") || op == "=" {
+        return .Bool(relation(compare(a,b),op)?)
+    }
+    let x = number(a)?
+    let y = number(b)?
+    let n = match op {
+        "+" => x+y,
+        "-" => x-y,
+        "*" => x*y,
+        "/" => if y == 0.0 { fail .DivZero } else { x/y },
+        "^" => std.f64.pow(x,y),
+        _ => fail .Syntax,
+    }
+    if !n.is_finite() { fail .Num }
+    .Num(n)
+}
+
+priv fn aligned(a: Grid,b: Grid) -> bool {
+    a.width == b.width && a.items.len() == b.items.len()
+}
+
+priv fn combine(mut sh: Sheet, a: Grid, b: Grid, op: str) -> Grid fails { Fault } {
+    let n = std.num.max(a.items.len(),b.items.len())
+    if a.items.len() != 1 && b.items.len() != 1 && !aligned(a,b) { fail .Value }
+    charge(mut sh,n)?
+    let items: Vec<Atom> = []
+    for i in 0..n {
+        items.push(binary(a.items[i%a.items.len()],b.items[i%b.items.len()],op)?)
+    }
+    Grid { width: std.num.max(a.width,b.width), items }
+}
+
+// Excel criteria allow * and ? with ~ as an escape. Keep literal Unicode
+// scalars distinct from the two wildcard instructions.
+priv const STAR: u32 = 1114112
+priv const SINGLE: u32 = 1114113
+priv struct Criterion { op: str, value: Atom, pattern: Vec<u32> = [] }
+
+priv fn criterion(a: Atom) -> Criterion {
+    let .Text(t) = a else { return Criterion { op: "=", value: a.clone() } }
+    let operators: Vec<str> = ["<>","<=",">=","<",">","="]
+    let op = "="
+    let start: u64 = 0
+    for sign in operators {
+        if t.starts_with(sign) {
+            op = sign.clone()
+            start = sign.len()
+            break
+        }
+    }
+    let value = t[start..t.len()].clone()
+    if (try std.num.parse_f64(value)) is .Ok(n) { return Criterion { op, value: .Num(n) } }
+    let pattern: Vec<u32> = []
+    if (op == "=" || op == "<>") && (value.contains("*") || value.contains("?") || value.contains("~")) {
+        let escaped = false
+        let upper = std.text.upper(value)
+        for c in upper.chars() {
+            let code: u32 = c
+            if escaped {
+                if code != 42 && code != 63 && code != 126 { pattern.push(126) }
+                pattern.push(code)
+                escaped = false
+            } else if code == 126 { escaped = true }
+            else if code == 42 { pattern.push(STAR) }
+            else if code == 63 { pattern.push(SINGLE) }
+            else { pattern.push(code) }
+        }
+        if escaped { pattern.push(126) }
+    }
+    Criterion { op, value: .Text(value), pattern }
+}
+
+priv fn wildcard(mut sh: Sheet, pattern: Vec<u32>, value: str) -> bool fails { Fault } {
+    let text = std.text.upper(value)
+    let i: u64 = 0
+    let j: u64 = 0
+    let retry: u64 = 0
+    let saved: u64 = 0
+    while i < text.len() {
+        charge(mut sh,1)?
+        let ch = std.text.decode_char(text,i)
+        if j < pattern.len() && pattern[j] == STAR {
+            j += 1
+            retry = j
+            saved = i
+        } else if j < pattern.len() && (pattern[j] == SINGLE || pattern[j] == ch.c) {
+            i += ch.len
+            j += 1
+        } else if retry > 0 && saved < text.len() {
+            saved += std.text.decode_char(text,saved).len
+            i = saved
+            j = retry
+        } else { return false }
+    }
+    while j < pattern.len() && pattern[j] == STAR { j += 1 }
+    j == pattern.len()
+}
+
+priv fn satisfies(mut sh: Sheet, rule: Criterion, a: Atom) -> bool fails { Fault } {
+    if !rule.pattern.is_empty() {
+        let found = if a is .Text(t) { wildcard(mut sh,rule.pattern,t)? } else { false }
+        return if rule.op == "<>" { !found } else { found }
+    }
+    if rule.value is .Num(_) && a is .Text(_) { return rule.op == "<>" }
+    relation(compare(a,rule.value),rule.op)?
+}
+
+priv fn conditional(mut sh: Sheet, name: str, args: Vec<Grid>) -> Grid fails { Fault } {
+    let first: u64 = if name == "COUNTIFS" || name == "SUMIF" { 0 } else { 1 }
     if name == "SUMIF" {
-        let parts = args.split(",")
-        if parts.len() != 3 { fail .Syntax }
-        terms.push(operand(parts[2], .None)?)
-        terms.push(operand(parts[0], .Some(literal(parts[1])?))?)
-    } else if name == "COUNTIFS" {
-        let parts = args.split(",")
-        if parts.len() < 2 || parts.len()%2 != 0 { fail .Syntax }
-        for i in 0..parts.len()/2 { terms.push(operand(parts[2*i], .Some(literal(parts[2*i+1])?))?) }
-    } else if name != "SUMPRODUCT" {
-        let parts = args.split(",")
-        if parts.len() < 3 || parts.len()%2 == 0 { fail .Syntax }
-        terms.push(operand(parts[0], .None)?)
-        for i in 0..parts.len()/2 {
-            terms.push(operand(parts[1+2*i], .Some(literal(parts[2+2*i])?))?)
-        }
-    } else {
-        for arg in args.split(",") {
-            for part in arg.split("*") { terms.push(product_operand(part)?) }
-        }
-    }
-    if terms.is_empty() { fail .Syntax }
-    let w = terms[0].width
-    let h = terms[0].height
-    for t in terms {
-        if t.width != w || t.height != h { fail .Value }
+        if args.len() != 2 && args.len() != 3 { fail .Syntax }
+    } else if args.len() < first+2 || (args.len()-first)%2 != 0 { fail .Syntax }
+    let target: u64 = if name == "SUMIF" && args.len()==3 { 2 } else { 0 }
+    let tests = if name == "SUMIF" { 1 } else { (args.len()-first)/2 }
+    let rules: Vec<Criterion> = []
+    for j in 0..tests {
+        let k = first+j*2
+        if !aligned(args[k],args[target]) { fail .Value }
+        rules.push(criterion(one(args[k+1])?))
     }
     let total: f64 = 0.0
     let count: f64 = 0.0
     let high: f64 = 0.0
-    for y in 0..h {
-        for x in 0..w {
-            let product: f64 = 1.0
-            let matched = true
-            for t in terms {
-                if sh.fuel == 0 { fail .Limit }
-                sh.fuel -= 1
-                let k = t.start + y*16384 + x
-                let raw = sh.raw.get(k) ?? ""
-                if t.criterion is .Some(expected) {
-                    let actual = if raw.starts_with("=") { std.text.show(cell(mut sh,k,depth)?) } else { raw.clone() }
-                    let equal = if (try std.num.parse_f64(expected)) is .Ok(n) {
-                        if (try std.num.parse_f64(actual)) is .Ok(m) { n == m } else { false }
-                    } else { std.text.eq_ignore_ascii_case(actual,expected) }
-                    if !equal { product = 0.0
-                        matched = false
-                        break }
-                } else if raw.starts_with("=") {
-                    product *= cell(mut sh,k,depth)?
-                } else if (try std.num.parse_f64(raw)) is .Ok(n) { product *= n }
-                else { matched = false
-                    product = 0.0 }
-            }
-            if matched {
-                if count == 0.0 || product > high { high = product }
-                count += 1.0
-            }
-            total += product
+    for i in 0..args[target].items.len() {
+        let ok = for j in 0..tests {
+            if !satisfies(mut sh,rules[j],args[first+2*j].items[i])? { break false }
+        } else { true }
+        if !ok { continue }
+        if name == "COUNTIFS" {
+            count += 1.0
+            continue
+        }
+        if args[target].items[i] is .Num(n) {
+            if count == 0.0 || n > high { high = n }
+            total += n
+            count += 1.0
         }
     }
-    if name == "MAXIFS" { return high }
+    if name == "COUNTIFS" { return scalar(.Num(count)) }
+    if name == "MAXIFS" { return scalar(.Num(high)) }
     if name == "AVERAGEIFS" {
         if count == 0.0 { fail .DivZero }
-        return total/count
+        total /= count
     }
-    total
+    scalar(.Num(total))
 }
 
 test "conditional totals use matched rows and enforce equal dimensions" {

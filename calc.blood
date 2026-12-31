@@ -1,11 +1,11 @@
 namespace sheets
 
 @derive(Copy)
-priv enum Fault { Syntax, DivZero, Cycle, Value, Limit }
+priv enum Fault { Syntax, DivZero, Cycle, Value, Limit, Missing, Ref, Num, Empty, Spill }
 
 priv struct Sheet {
     raw: Map<u64, str>,
-    cache: Map<u64, f64>,
+    cache: Map<u64, Atom>,
     active: std.Set<u64>,
     fuel: u64,
 }
@@ -24,142 +24,90 @@ priv fn address(s: str) -> u64 fails { Fault } {
     (row - 1) * 16384 + col - 1
 }
 
-priv fn cell(mut sh: Sheet, id: u64, depth: u64) -> f64 fails { Fault } {
+// A scalar is a 1x1 array. Preserve blanks and text until a function decides
+// whether to count, compare, ignore or coerce them.
+priv enum Atom { Blank, Num(f64), Text(str), Bool(bool) }
+priv struct Grid { width: u64, items: Vec<Atom> }
+priv struct Binding { name: str, data: Grid }
+
+priv fn scalar(move a: Atom) -> Grid {
+    let items: Vec<Atom> = []
+    items.push(move a)
+    Grid { width: 1, items }
+}
+
+priv fn one(g: Grid) -> Atom fails { Fault } {
+    if g.items.len() != 1 { fail .Spill }
+    g.items[0].clone()
+}
+
+priv fn number(a: Atom) -> f64 fails { Fault } {
+    match a {
+        .Blank => 0.0,
+        .Bool(v) => if v { 1.0 } else { 0.0 },
+        .Num(n) => n,
+        .Text(t) => {
+            let .Ok(n) = try std.num.parse_f64(t.trim()) else { fail .Value }
+            n
+        },
+    }
+}
+
+priv fn numeric(g: Grid) -> f64 fails { Fault } { number(one(g)?)? }
+
+priv fn display(a: Atom) -> str {
+    match a {
+        .Blank => "0",
+        .Bool(v) => if v { "TRUE" } else { "FALSE" },
+        .Text(t) => t.clone(),
+        .Num(n) => {
+            let s = std.text.show(n)
+            if s.ends_with(".0") { s[0..s.len()-2].clone() } else { s }
+        },
+    }
+}
+
+priv fn charge(mut sh: Sheet, amount: u64) fails { Fault } {
+    if amount > sh.fuel { fail .Limit }
+    sh.fuel -= amount
+}
+
+priv fn cell(mut sh: Sheet, id: u64, depth: u64) -> Atom fails { Fault } {
     if sh.cache.lookup(id) is .Some(v) { return v }
+    let .Some(raw) = sh.raw.lookup(id) else { return .Blank }
+    if !raw.starts_with("=") {
+        if raw.is_empty() { return .Blank }
+        if (try std.num.parse_f64(raw.trim())) is .Ok(n) && n.is_finite() { return .Num(n) }
+        return .Text(raw)
+    }
+    if raw.len() > 4096 { fail .Limit }
     if !sh.active.insert(id) { fail .Cycle }
     defer { let _ = sh.active.remove(id) }
-    let raw = sh.raw.get(id) ?? ""
-    let n = if raw.starts_with("=") {
-        if raw.len() > 4096 { fail .Limit }
-        let formula = std.text.ascii_upper_str(raw[1..raw.len()].clone()).replace("$", "")
-        expr(mut sh, formula, depth + 1)?
-    } else if raw.is_empty() {
-        0.0
-    } else {
-        let .Ok(x) = try std.num.parse_f64(raw.trim()) else { fail .Value }
-        x
-    }
-    if !n.is_finite() { fail .Value }
-    sh.cache.insert(id, n)
-    n
+    let env: Vec<Binding> = []
+    let v = one(expr(mut sh, raw[1..raw.len()], depth+1, mut env)?)?
+    if v is .Num(n) && !n.is_finite() { fail .Num }
+    sh.cache.insert(id, v.clone())
+    v
 }
 
-priv fn expr(mut sh: Sheet, input: str, depth: u64) -> f64 fails { Fault } {
-    if depth > 80 || sh.fuel == 0 { fail .Limit }
-    sh.fuel -= 1
-    let s = input.trim()
-    if s.is_empty() { fail .Syntax }
-    if (try std.num.parse_f64(s)) is .Ok(v) { return v }
-    let level: u64 = 0
-    let cut: u64 = 0
-    let rank: u64 = 4
-    let prev: u8 = 0
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if c == 32 { continue }
-        if c == 40 { level += 1 }
-        if c == 41 {
-            if level == 0 { fail .Syntax }
-            level -= 1
-        }
-        if level == 0 && prev != 0 && prev != 43 && prev != 45 && prev != 42 && prev != 47 && prev != 94 {
-            let p: u64 = match c {
-                43 | 45 => 1,
-                42 | 47 => 2,
-                94 => 3,
-                _ => 5,
-            }
-            if p <= rank {
-                rank = p
-                cut = i
-            }
-        }
-        prev = c
-    }
-    if level != 0 { fail .Syntax }
-    if cut > 0 {
-        let a = expr(mut sh, s[0..cut], depth + 1)?
-        let b = expr(mut sh, s[cut + 1..s.len()], depth + 1)?
-        return match s.byte(cut) {
-            43 => a + b,
-            45 => a - b,
-            42 => a * b,
-            94 => std.f64.pow(a, b),
-            _ => if b == 0.0 { fail .DivZero } else { a / b },
-        }
-    }
-    if s.starts_with("-") { return -expr(mut sh, s[1..s.len()], depth + 1)? }
-    if s.ends_with("%") { return expr(mut sh, s[0..s.len() - 1], depth + 1)? / 100.0 }
-    if s.ends_with(")") {
-        let start = s.find("(") ?? 0
-        let args = s[start + 1..s.len() - 1].trim()
-        if start == 0 { return expr(mut sh, args, depth + 1)? }
-        return aggregate(mut sh, s[0..start].trim(), args, depth + 1)?
-    }
-    cell(mut sh, address(s)?, depth)?
-}
-
-priv fn aggregate(mut sh: Sheet, name: str, args: str, depth: u64) -> f64 fails { Fault } {
-    if name == "SUMPRODUCT" || name == "SUMIFS" || name == "SUMIF" || name == "COUNTIFS" || name == "AVERAGEIFS" || name == "MAXIFS" { return conditional(mut sh, name, args, depth)? }
-    let count: f64 = 0.0
-    let sum: f64 = 0.0
-    let low: f64 = 0.0
-    let high: f64 = 0.0
-    let parts = arguments(args)?
-    if name == "IFERROR" && parts.len() == 2 {
-        if (try expr(mut sh,parts[0],depth)) is .Ok(v) { return v }
-        return expr(mut sh,parts[1],depth)?
-    }
-    for part in parts {
-        let ends: Vec<str> = if part.contains("(") { [] } else { part.split(":") }
-        if ends.len() > 2 { fail .Syntax }
-        let range = ends.len() == 2
-        let a = if range { address(ends[0].trim())? } else { 0 }
-        let b = if range { address(ends[1].trim())? } else { 0 }
-        if a / 16384 > b / 16384 || a % 16384 > b % 16384 { fail .Syntax }
-        for row in (a / 16384)..=(b / 16384) {
-            for col in (a % 16384)..=(b % 16384) {
-                if sh.fuel == 0 { fail .Limit }
-                sh.fuel -= 1
-                let id = row * 16384 + col
-                let n = if range {
-                    let .Some(raw) = sh.raw.lookup(id) else { continue }
-                    if !raw.starts_with("=") && (try std.num.parse_f64(raw.trim())).is_err() { continue }
-                    cell(mut sh, id, depth)?
-                } else { expr(mut sh, part, depth)? }
-                if count == 0.0 || n < low { low = n }
-                if count == 0.0 || n > high { high = n }
-                sum += n
-                count += 1.0
-            }
-        }
-    }
-    match name {
-        "SUM" => sum,
-        "AVERAGE" => if count == 0.0 { fail .DivZero } else { sum / count },
-        "MIN" => low,
-        "MAX" => high,
-        "COUNT" => count,
-        _ => fail .Syntax,
+priv fn result(mut sh: Sheet, id: u64) -> str {
+    match (try cell(mut sh,id,0)) {
+        .Ok(a) => display(a),
+        .Err(.DivZero) => "#DIV/0!",
+        .Err(.Cycle) => "#CYCLE!",
+        .Err(.Limit) => "#LIMIT!",
+        .Err(.Value) => "#VALUE!",
+        .Err(.Missing) => "#N/A",
+        .Err(.Ref) => "#REF!",
+        .Err(.Num) => "#NUM!",
+        .Err(.Empty) => "#CALC!",
+        .Err(.Spill) => "#SPILL!",
+        .Err(.Syntax) => "#ERROR!",
     }
 }
 
 priv fn blank() -> Sheet {
     Sheet { raw: Map.new(), active: std.Set.new(), cache: Map.new(), fuel: 2000000 }
-}
-
-priv fn result(mut sh: Sheet, id: u64) -> str {
-    match (try cell(mut sh, id, 0)) {
-        .Ok(n) => {
-            let s = std.text.show(n)
-            if s.ends_with(".0") { s[0..s.len()-2].clone() } else { s }
-        },
-        .Err(.DivZero) => "#DIV/0!",
-        .Err(.Cycle) => "#CYCLE!",
-        .Err(.Limit) => "#LIMIT!",
-        .Err(.Value) => "#VALUE!",
-        .Err(.Syntax) => "#ERROR!",
-    }
 }
 
 priv fn column(i: u64) -> str {
@@ -184,28 +132,4 @@ test "calculation and cycles" {
     assert result(mut sh, 2) == "19"
     assert result(mut sh, 3) == "#CYCLE!"
     assert result(mut sh, 4) == "#DIV/0!"
-}
-
-priv fn arguments(args: str) -> Vec<str> fails { Fault } {
-    let parts: Vec<str> = []
-    let start: u64 = 0
-    let level: u64 = 0
-    let quoted = false
-    for i in 0..args.len() {
-        let c = args.byte(i)
-        if c == 34 { quoted = !quoted }
-        if quoted { continue }
-        if c == 40 { level += 1 }
-        if c == 41 {
-            if level == 0 { fail .Syntax }
-            level -= 1
-        }
-        if c == 44 && level == 0 {
-            parts.push(args[start..i].clone())
-            start = i+1
-        }
-    }
-    if quoted || level != 0 { fail .Syntax }
-    parts.push(args[start..args.len()].clone())
-    parts
 }

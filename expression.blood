@@ -1,0 +1,133 @@
+namespace sheets
+
+// Split only at the outer level. Commas in array literals and punctuation in
+// quoted text must reach the inner expression unchanged.
+priv fn split_args(s: str, delimiter: u8) -> Vec<str> fails { Fault } {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let level: u64 = 0
+    let quoted = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34 { quoted = !quoted }
+        if quoted { continue }
+        if c == 40 || c == 123 { level += 1 }
+        if c == 41 || c == 125 {
+            if level == 0 { fail .Syntax }
+            level -= 1
+        }
+        if c == delimiter && level == 0 {
+            parts.push(s[start..i].trim())
+            start = i+1
+        }
+    }
+    if quoted || level != 0 { fail .Syntax }
+    if start > 0 || !s.is_empty() { parts.push(s[start..s.len()].trim()) }
+    parts
+}
+
+priv fn infix(s: str) -> (u64,u64) fails { Fault } {
+    let level: u64 = 0
+    let quoted = false
+    let cut: u64 = 0
+    let size: u64 = 0
+    let rank: u64 = 9
+    let prev: u8 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34 { quoted = !quoted }
+        if quoted || c == 32 { continue }
+        if c == 40 || c == 123 { level += 1 }
+        if c == 41 || c == 125 {
+            if level == 0 { fail .Syntax }
+            level -= 1
+        }
+        if level == 0 && i > 0 {
+            let p: u64 = match c {
+                60 | 61 | 62 => 1,
+                38 => 2,
+                43 | 45 => 3,
+                42 | 47 => 4,
+                94 => 5,
+                _ => 10,
+            }
+            let prefix = prev == 43 || prev == 45 || prev == 42 || prev == 47 || prev == 94 || prev == 38 || prev == 60 || prev == 61 || prev == 62
+            let exponent = (c == 43 || c == 45) && (prev == 69 || prev == 101) && i>=2 && std.text.is_ascii_digit(s.byte(i-2))
+            if !prefix && !exponent && p <= rank {
+                rank = p
+                cut = i
+                size = 1
+                if (c == 60 || c == 62) && i+1 < s.len() && (s.byte(i+1)==61 || (c==60 && s.byte(i+1)==62)) { size = 2 }
+            }
+        }
+        prev = c
+    }
+    if quoted || level != 0 { fail .Syntax }
+    (cut,size)
+}
+
+priv fn expr(mut sh: Sheet, input: str, depth: u64, mut env: Vec<Binding>) -> Grid fails { Fault } {
+    if depth > 80 { fail .Limit }
+    charge(mut sh,1)?
+    let s = input.trim()
+    if s.is_empty() { fail .Syntax }
+    if (try std.num.parse_f64(s)) is .Ok(n) && n.is_finite() { return scalar(.Num(n)) }
+    let (cut,size) = infix(s)?
+    if cut > 0 {
+        let a = expr(mut sh,s[0..cut],depth+1,mut env)?
+        let b = expr(mut sh,s[cut+size..s.len()],depth+1,mut env)?
+        return combine(mut sh,a,b,s[cut..cut+size])?
+    }
+    if s.starts_with("\"") && s.ends_with("\"") && s.len()>=2 {
+        return scalar(.Text(s[1..s.len()-1].clone().replace("\"\"","\"")))
+    }
+    if s.starts_with("-") || s.starts_with("+") || s.ends_with("%") {
+        let percent = s.ends_with("%")
+        let arg = if percent { s[0..s.len()-1].clone() } else { s[1..s.len()].clone() }
+        let a = expr(mut sh,arg,depth+1,mut env)?
+        let factor: f64 = if percent { 0.01 } else if s.starts_with("-") { -1.0 } else { 1.0 }
+        return combine(mut sh,a,scalar(.Num(factor)),"*")?
+    }
+    if s.starts_with("{") && s.ends_with("}") {
+        let rows = split_args(s[1..s.len()-1],59)?
+        let items: Vec<Atom> = []
+        let width: u64 = 0
+        for row in rows {
+            let fields = split_args(row,44)?
+            if fields.is_empty() || (width != 0 && width != fields.len()) { fail .Syntax }
+            width = fields.len()
+            for f in fields { items.push(one(expr(mut sh,f,depth+1,mut env)?)?) }
+        }
+        if width == 0 { fail .Syntax }
+        return Grid { width, items }
+    }
+    if s.ends_with(")") {
+        let start = s.find("(") ?? 0
+        let args = s[start+1..s.len()-1].trim()
+        if start == 0 { return expr(mut sh,args,depth+1,mut env)? }
+        let name = std.text.ascii_upper_str(s[0..start].trim()).replace("_XLFN.","").replace("_XLWS.","")
+        return call(mut sh,name,split_args(args,44)?,depth+1,mut env)?
+    }
+    let token = std.text.ascii_upper_str(s).replace("$","").replace("_XLPM.","")
+    if token == "TRUE" || token == "FALSE" { return scalar(.Bool(token == "TRUE")) }
+    for j in 0..env.len() {
+        let binding = env[env.len()-j-1]
+        if binding.name == token {
+            charge(mut sh,binding.data.items.len())?
+            return binding.data.clone()
+        }
+    }
+    if !token.contains(":") { return scalar(cell(mut sh,address(token)?,depth)?) }
+    let ends = token.split(":")
+    if ends.len() != 2 { fail .Syntax }
+    let a = address(ends[0].trim())?
+    let b = address(ends[1].trim())?
+    let area = rect(a,b)
+    let width = area.r-area.l+1
+    charge(mut sh,width*(area.b-area.t+1))?
+    let items: Vec<Atom> = []
+    for y in area.t..=area.b {
+        for x in area.l..=area.r { items.push(cell(mut sh,y*16384+x,depth)?) }
+    }
+    Grid { width, items }
+}

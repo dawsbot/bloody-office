@@ -1,0 +1,110 @@
+namespace sheets
+
+priv fn offset(g: Grid, bound: u64) -> u64 fails { Fault } {
+    let n = numeric(g)?
+    if !n.is_finite() || n<1.0 || n>bound.to_f64() { fail .Ref }
+    n.to_u64()-1
+}
+
+priv fn lookup(name: str, args: Vec<Grid>) -> Grid fails { Fault } {
+    if name == "INDEX" {
+        if args.len()<2 || args.len()>3 { fail .Syntax }
+        let w = args[0].width
+        let rows = args[0].items.len()/w
+        if rows==1 && args.len()==2 { return scalar(args[0].items[offset(args[1],w)?].clone()) }
+        let y = offset(args[1],rows)?
+        let x = if args.len()==3 { offset(args[2],w)? } else { 0 }
+        return scalar(args[0].items[y*w+x].clone())
+    }
+    // Restrict searches to exact mode. An approximate lookup must not
+    // silently return an exact result on an unsorted table.
+    if name=="MATCH" && (args.len()!=3 || numeric(args[2])? != 0.0) { fail .Syntax }
+    if name=="VLOOKUP" && (args.len()!=4 || numeric(args[3])? != 0.0) { fail .Syntax }
+    if name=="XLOOKUP" && (args.len()<3 || args.len()>4) { fail .Syntax }
+    let key = one(args[0])?
+    let w = args[1].width
+    let n = args[1].items.len()
+    if name!="VLOOKUP" && w!=1 && w!=n { fail .Value }
+    if name=="XLOOKUP" && !aligned(args[1],args[2]) { fail .Value }
+    let stride = if name=="VLOOKUP" { w } else { 1 }
+    let col = if name=="VLOOKUP" { offset(args[2],w)? } else { 0 }
+    for i in 0..n/stride {
+        if compare(key,args[1].items[i*stride]) == .Equal {
+            if name=="MATCH" { return scalar(.Num((i+1).to_f64())) }
+            if name=="VLOOKUP" { return scalar(args[1].items[i*w+col].clone()) }
+            return scalar(args[2].items[i].clone())
+        }
+    }
+    if name=="XLOOKUP" && args.len()==4 { return args[3].clone() }
+    fail .Missing
+}
+
+priv fn sequence(mut sh: Sheet, args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()>4 { fail .Syntax }
+    let rows = offset(args[0],1048576)?+1
+    let width = if args.len()>1 { offset(args[1],16384)?+1 } else { 1 }
+    let start = if args.len()>2 { numeric(args[2])? } else { 1.0 }
+    let step = if args.len()>3 { numeric(args[3])? } else { 1.0 }
+    charge(mut sh,rows*width)?
+    let items: Vec<Atom> = []
+    for i in 0..rows*width { items.push(.Num(start+i.to_f64()*step)) }
+    Grid { width, items }
+}
+
+// Type tags and lengths keep distinct rows separate even when text contains
+// punctuation or looks like a number.
+priv fn row_key(g: Grid, y: u64) -> str {
+    let fields: Vec<str> = []
+    for x in 0..g.width {
+        let a = g.items[y*g.width+x]
+        let tag = match a { .Blank => "b", .Num(_) => "n", .Text(_) => "t", .Bool(_) => "l" }
+        let s = std.text.upper(display(a))
+        fields.push("${tag}${s.len()}:$s")
+    }
+    std.text.join(fields,"")
+}
+
+priv fn array_call(mut sh: Sheet,name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+    if name=="SEQUENCE" { return sequence(mut sh,args)? }
+    let g = args[0]
+    let width = g.width
+    let rows = g.items.len()/width
+    if name=="ROWS" {
+        if args.len()!=1 { fail .Syntax }
+        return scalar(.Num(rows.to_f64()))
+    }
+    charge(mut sh,g.items.len())?
+    let order: Vec<u64> = []
+    if name=="SORT" {
+        if args.len()>3 { fail .Syntax }
+        let col = if args.len()>1 { offset(args[1],width)? } else { 0 }
+        let dir = if args.len()>2 { numeric(args[2])? } else { 1.0 }
+        if dir!=1.0 && dir!= -1.0 { fail .Value }
+        for y in 0..rows { order.push(y) }
+        order.sort_by { a,b =>
+            let cmp = compare(g.items[a*width+col],g.items[b*width+col])
+            if dir<0.0 { cmp.reverse() } else { cmp }
+        }
+    } else if name=="UNIQUE" {
+        if args.len()!=1 { fail .Syntax }
+        let seen: std.Set<str> = std.Set.new()
+        for y in 0..rows {
+            if seen.insert(row_key(g,y)) { order.push(y) }
+        }
+    } else {
+        if args.len()<2 || args.len()>3 { fail .Syntax }
+        if args[1].width!=1 || args[1].items.len()!=rows { fail .Value }
+        for y in 0..rows {
+            if number(args[1].items[y])? != 0.0 { order.push(y) }
+        }
+        if order.is_empty() {
+            if args.len()==3 { return args[2].clone() }
+            fail .Empty
+        }
+    }
+    let items: Vec<Atom> = []
+    for y in order {
+        for x in 0..width { items.push(g.items[y*width+x].clone()) }
+    }
+    Grid { width, items }
+}
