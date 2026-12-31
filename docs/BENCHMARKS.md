@@ -21,7 +21,7 @@ Apple M5 Max, macOS 27.3.1. Native Sheets 0.2.3 ([61a02e8](https://github.com/da
 
 ### What the clock measures
 
-Sheets runs [the native profiler](src/profile.blood) in a live window and times each operation internally. AppleScript controls Numbers. The timer uses system uptime around each open, export or batch of edits. Numbers imports and converts Excel workbooks and pays for Apple events. Each edit is a separate Apple event. Sheets edits and recalculates in a loop. **These numbers compare the two automated workflows.** They do not measure launch, time to first paint, typing latency or memory.
+Sheets runs [the native profiler](../src/profile.blood) in a live window and times each operation internally. AppleScript controls Numbers. The timer uses system uptime around each open, export or batch of edits. Numbers imports and converts Excel workbooks and pays for Apple events. Each edit is a separate Apple event. Sheets edits and recalculates in a loop. **These numbers compare the two automated workflows.** They do not measure launch, time to first paint, typing latency or memory.
 
 ### Workloads and checks
 

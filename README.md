@@ -32,7 +32,7 @@ Same Mac. Same files. Median of five runs on an **Apple M5 Max** with macOS 27.3
 
 Both apps exported **all 10,000 rows with matching values**. Both reopened their workbooks with the correct total.
 
-These timings cover file operations and edits. Sheets times its own code. Numbers includes AppleScript overhead, especially for edits. Screen redraw and launch time are outside the test. [Raw runs, methodology and Windows caveats →](BENCHMARKS.md)
+These timings cover file operations and edits. Sheets times its own code. Numbers includes AppleScript overhead, especially for edits. Screen redraw and launch time are outside the test. [Raw runs, methodology and Windows caveats →](docs/BENCHMARKS.md)
 
 ## 🧮 Give it a workout
 
@@ -80,10 +80,10 @@ In implementation order. Each box covers the full item.
 On Apple Silicon, install Blood 0.0.26, Xcode Command Line Tools, `fd` and `ripgrep`.
 
 ```sh
-./build.sh macos
+./scripts/build.sh macos
 open dist/Sheets.app
 ```
 
-Run `./build.sh` for all three targets. Windows uses `uv` to install Zig 0.15.2. Linux needs Docker with amd64 support. Both x64 builds require x86-64-v3.
+Run `./scripts/build.sh` for all three targets. Windows uses `uv` to install Zig 0.15.2. Linux needs Docker with amd64 support. Both x64 builds require x86-64-v3.
 
 On Ubuntu 24.04, keep `libwgpu_native.so` beside `Sheets`. You’ll need Vulkan and the desktop libraries. Enter full file paths in the File tab.
