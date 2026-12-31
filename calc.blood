@@ -8,6 +8,14 @@ priv struct Sheet {
     cache: Map<u64, Atom>,
     active: std.Set<u64>,
     fuel: u64,
+    evaluating: Option<u64> = .None,
+    inputs: Map<u64,Vec<Rect>> = Map.new(),
+    spills: Map<u64,Atom> = Map.new(),
+    shapes: Map<u64,Rect> = Map.new(),
+    unstable: std.Set<u64> = std.Set.new(),
+    previous: Map<u64,Atom> = Map.new(),
+    array_formula: bool = false,
+    exhausted: bool = false,
 }
 
 // Excel addresses packed into a row-major key.
@@ -26,6 +34,7 @@ priv fn address(s: str) -> u64 fails { Fault } {
 
 // A scalar is a 1x1 array. Preserve blanks and text until a function decides
 // whether to count, compare, ignore or coerce them.
+@derive(Eq)
 priv enum Atom { Blank, Num(f64), Text(str), Bool(bool) }
 priv struct Grid { width: u64, items: Vec<Atom> }
 priv struct Binding { name: str, data: Grid }
@@ -68,13 +77,20 @@ priv fn display(a: Atom) -> str {
 }
 
 priv fn charge(mut sh: Sheet, amount: u64) fails { Fault } {
-    if amount > sh.fuel { fail .Limit }
+    if amount > sh.fuel {
+        sh.exhausted = true
+        fail .Limit
+    }
     sh.fuel -= amount
 }
 
 priv fn cell(mut sh: Sheet, id: u64, depth: u64) -> Atom fails { Fault } {
+    if sh.unstable.contains(id) { fail .Cycle }
     if sh.cache.lookup(id) is .Some(v) { return v }
-    let .Some(raw) = sh.raw.lookup(id) else { return .Blank }
+    let .Some(raw) = sh.raw.lookup(id) else {
+        if sh.spills.lookup(id) is .Some(value) { return value }
+        return sh.previous.lookup(id) ?? .Blank
+    }
     if !raw.starts_with("=") {
         if raw.is_empty() { return .Blank }
         if (try std.num.parse_f64(raw.trim())) is .Ok(n) && n.is_finite() { return .Num(n) }
@@ -84,7 +100,17 @@ priv fn cell(mut sh: Sheet, id: u64, depth: u64) -> Atom fails { Fault } {
     if !sh.active.insert(id) { fail .Cycle }
     defer { let _ = sh.active.remove(id) }
     let env: Vec<Binding> = []
-    let v = one(expr(mut sh, raw[1..raw.len()], depth+1, mut env)?)?
+    let parent = sh.evaluating
+    sh.evaluating = .Some(id)
+    defer { sh.evaluating = parent }
+    let _ = sh.inputs.remove(id)
+    let grid = expr(mut sh, raw[1..raw.len()], depth+1, mut env)?
+    if grid.items.is_empty() { fail .Empty }
+    if grid.items.len() > 1 {
+        sh.array_formula = true
+        spill(mut sh,id,grid)?
+    }
+    let v = grid.items[0].clone()
     if v is .Num(n) && !n.is_finite() { fail .Num }
     sh.cache.insert(id, v.clone())
     v

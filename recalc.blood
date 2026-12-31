@@ -1,0 +1,189 @@
+namespace sheets
+
+// Check every destination before publishing any result. Children never become
+// raw cells, so clearing or resizing the anchor removes them automatically.
+priv fn spill(mut sh: Sheet, id: u64, grid: Grid) fails { Fault } {
+    if id%16384+grid.width > 16384 || id/16384+grid.items.len()/grid.width > 1048576 { fail .Spill }
+    for i in 1..grid.items.len() {
+        let k = id+i/grid.width*16384+i%grid.width
+        if sh.raw.contains(k) || sh.spills.contains(k) { fail .Spill }
+    }
+    let end = id+(grid.items.len()/grid.width-1)*16384+grid.width-1
+    sh.shapes.insert(id,rect(id,end))
+    for i in 1..grid.items.len() {
+        let k = id+i/grid.width*16384+i%grid.width
+        sh.spills.insert(k,grid.items[i].clone())
+    }
+}
+
+priv fn calculate(mut p: Page, ids: Vec<u64>) {
+    p.data.fuel = 5000000
+    p.data.exhausted = false
+    for id in ids {
+        let value = result(mut p.data,id)
+        p.answers.insert(id,value)
+    }
+}
+
+priv fn recalc(mut p: Page) {
+    let ids: Vec<u64> = []
+    p.data.raw.for_each { k, s => if s.starts_with("=") { ids.push(k) } }
+    ids.sort()
+    p.data.previous.clear()
+    p.data.spills.clear()
+    p.data.array_formula = false
+    // A formula may read a child before its anchor has been evaluated.
+    p.data.unstable.clear()
+    for pass in 0..9 {
+        p.data.shapes.clear()
+        p.data.cache.clear()
+        p.data.inputs.clear()
+        p.answers.clear()
+        calculate(mut p,ids)
+        if pass == 8 { break }
+        let stable = p.data.previous.len() == p.data.spills.len()
+        for k in p.data.spills.keys_view() {
+            let a = p.data.spills.lookup(k) ?? .Blank
+            if p.data.previous.lookup(k) is .Some(b) && a == b { continue }
+            stable = false
+            break
+        }
+        if stable { break }
+        if pass == 7 {
+            // Isolate nonconverging spill references from unrelated cells.
+            for k in p.data.spills.keys_view() {
+                if p.data.spills.lookup(k) != p.data.previous.lookup(k) {
+                    let _ = p.data.unstable.insert(k)
+                }
+            }
+            for k in p.data.previous.keys_view() {
+                if !p.data.spills.contains(k) { let _ = p.data.unstable.insert(k) }
+            }
+        }
+        p.data.previous = std.mem.take(mut p.data.spills)
+    }
+    p.data.previous.clear()
+    for k in p.data.spills.keys_view() {
+        p.answers.insert(k,display(p.data.spills.lookup(k) ?? .Blank))
+    }
+}
+
+// Store a range as one dependency, even for an entire column. Re-evaluate
+// only the transitive readers of an edit. Bulk edits rebuild the graph.
+priv fn recalc_edit(mut p: Page, id: u64) {
+    if p.data.array_formula || p.data.exhausted { recalc(mut p)
+        return }
+    let dirty: Vec<u64> = [id]
+    let seen = std.Set.new()
+    let _ = seen.insert(id)
+    let i: u64 = 0
+    while i < dirty.len() {
+        if i > 0 && dirty.len()*p.data.inputs.len() > 1000000 {
+            recalc(mut p)
+            return
+        }
+        let x = dirty[i]%16384
+        let y = dirty[i]/16384
+        p.data.inputs.for_each { owner, areas =>
+            if !seen.contains(owner) {
+                for r in areas {
+                    if x>=r.l && x<=r.r && y>=r.t && y<=r.b {
+                        let _ = seen.insert(owner)
+                        dirty.push(owner)
+                        break
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    for k in dirty {
+        let _ = p.data.cache.remove(k)
+        let _ = p.data.inputs.remove(k)
+        let _ = p.answers.remove(k)
+    }
+    let ids: Vec<u64> = []
+    for k in dirty {
+        if p.data.raw.lookup(k) is .Some(s) && s.starts_with("=") { ids.push(k) }
+    }
+    calculate(mut p,ids)
+    if p.data.array_formula { recalc(mut p) }
+}
+
+test "spills resize, resolve earlier readers and recover from obstruction" {
+    let p = page("Arrays")
+    put(mut p,0,"=C2+1")
+    put(mut p,1,"=SEQUENCE(2,2)")
+    recalc(mut p)
+    assert shown(p,0)=="5"
+    assert shown(p,1)=="1"
+    assert shown(p,16386)=="4"
+    assert last(p)==16386
+    p.selected = 16386
+    edit(mut p,"blocked")
+    assert shown(p,1)=="#SPILL!"
+    assert shown(p,2)==""
+    assert shown(p,16386)=="blocked"
+    edit(mut p,"")
+    assert shown(p,0)=="5"
+    p.selected = 1
+    edit(mut p,"=SEQUENCE(2)")
+    assert shown(p,0)=="1"
+    assert shown(p,16386)==""
+    p.selected = 16383
+    edit(mut p,"=SEQUENCE(1,2)")
+    assert shown(p,16383)=="#SPILL!"
+}
+
+test "incremental recalculation tracks ranges, chains, blanks and branch changes" {
+    let p = page("Inputs")
+    put(mut p,0,"1")
+    put(mut p,1,"=SUM(A1:A2)")
+    put(mut p,2,"=IF(B1>1,B1,9)")
+    put(mut p,3,"=SQRT(ABS(-16))+SIGN(-1)+INT(-1.2)")
+    recalc(mut p)
+    assert shown(p,2)=="9"
+    assert shown(p,3)=="1"
+    let full_cost = 5000000-p.data.fuel
+    p.selected = 16384
+    edit(mut p,"3")
+    assert shown(p,2)=="4"
+    assert 5000000-p.data.fuel < full_cost
+    edit(mut p,"")
+    assert shown(p,2)=="9"
+    p.selected = 1
+    edit(mut p,"=C1")
+    assert shown(p,2)=="#CYCLE!"
+    edit(mut p,"3")
+    assert shown(p,2)=="3"
+}
+
+test "whole rows and columns include boundary cells" {
+    let col = page("Column")
+    put(mut col,1048575*16384,"7")
+    put(mut col,1,"=SUM(A:A)")
+    recalc(mut col)
+    assert shown(col,1)=="7"
+    let p = page("Range")
+    put(mut p,16383,"5")
+    put(mut p,16384,"=SUM(1:1)")
+    put(mut p,16385,"=COLUMNS(1:1)")
+    recalc(mut p)
+    assert shown(p,16384)=="5"
+    assert shown(p,16385)=="16384"
+}
+
+test "spill references resize and cycles leave independent cells intact" {
+    let p = page("Spills")
+    put(mut p,0,"=SUM(B1#)")
+    put(mut p,1,"=SEQUENCE(3)")
+    put(mut p,2,"=SEQUENCE(2,1,C2+1)")
+    recalc(mut p)
+    assert shown(p,0)=="6"
+    assert shown(p,2)=="#CYCLE!"
+    p.selected = 1
+    edit(mut p,"=SEQUENCE(2)")
+    assert shown(p,0)=="3"
+    edit(mut p,"1")
+    assert shown(p,0)=="#REF!"
+}
