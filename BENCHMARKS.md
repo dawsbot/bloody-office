@@ -1,5 +1,7 @@
 # Windows profiling notes
 
+**Correction.** The Windows SSH session could not create a Sheets window. A follow-up build checked the window handle and exited with code 2. The old event loop continued running file operations without rendering. These observations cannot establish desktop performance or memory savings. Repeat on an interactive desktop before comparing applications.
+
 Initial automation smoke test on Windows build 26300, Intel Core i7-8559U. These are single observations from a noninteractive session, unsuitable for release claims. Excel 16.0.20729.20116 used COM. LibreOffice 26.8.4.1 used UNO. Native Sheets used its own event loop. External automation overhead differs, especially during edits.
 
 | Task, milliseconds | Sheets | Excel | Calc |
@@ -15,13 +17,8 @@ The headerless CRLF CSV has 100,000 rows with n, 2n, 3n starting at one. The wor
 
 Sheets lagged during edits. Profile invalidation before optimizing. Validate full exported contents and measure startup, idle and peak memory, CPU and visible latency separately before publishing any comparison.
 
-## Follow-up memory sample
+## Withdrawn idle-memory comparison
 
-One additional run in the same noninteractive Windows session. Main process working set in MiB, sampled roughly 500 ms after the blank workbook became available, then after import. Peak is the OS-reported process high-water mark. Excludes helper processes and GPU allocations. Startup endpoints differed, so no launch-time ranking is warranted.
+The 47.1 MiB figure was total working set in the failed-window session. Three follow-up runs at three seconds showed a median 46.8 MiB working set and 27.7 MiB private working set. Neither measures memory with the spreadsheet visible. The remainder includes shareable pages. Private working set is different from total committed memory.
 
-| Working set | Sheets | Excel | Calc |
-|---|---:|---:|---:|
-| Blank | 47.1 | 175.8 | 144.4 |
-| After CSV | 67.1 | 215.1 | 174.6 |
-| After XLSX | 53.0 | 226.6 | 179.3 |
-| Peak | 70.4 | 236.5 | 195.2 |
+The profiler now checks for a live window before emitting readiness. On the lab PC the corrected build returned exit code 2 without touching the ready marker. Use a fresh scratch directory for every run.

@@ -14,6 +14,8 @@ Run `./build.sh` for all targets or specify `macos`, `windows` or `linux`. The s
 
 Click Example to add a budget. Select a cell and use the formula bar or F2. Shift + arrows extends a range. Use Command on Mac or Ctrl elsewhere with A, C, X, V, B, Z, Y, O or S. Shortcuts in the formula editor may act on text. Page Up and Page Down move 20 rows.
 
+Choose **File** in the upper left of the Sheets window, then **Print preview** or **Print selection**. Command-P or Ctrl-P previews the active sheet. The default browser opens a local page with a **Print or save PDF** button. A temporary HTML copy is kept in the user cache until normal app exit. The preview limit is 200,000 cells and 64 columns.
+
 Open CSV, TSV or simple XLSX workbooks. On Linux enter the full file path in the toolbar. Save XLSX to keep sheets and formulas. CSV exports active-sheet values. Save before closing. Keep originals since complex workbook features, formatting and sheet relationships may be lost. No macros or cross-sheet references.
 
 Formulas support arithmetic, percentages, parentheses, SUM, MIN, MAX, COUNT and AVERAGE. Editing currently recalculates all formulas.
