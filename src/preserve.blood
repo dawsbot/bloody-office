@@ -1,0 +1,211 @@
+namespace sheets
+
+// Replace only changed worksheet entries. zip.Archive retains the compressed
+// payloads of unrelated files, including drawings, themes and relationships.
+priv fn patch_workbook(b: Book) -> Vec<u8> fails { Invalid } {
+    let .Ok(z) = try zip.Archive.from_bytes(b.original_xlsx) else { fail .File }
+    for p in b.pages {
+        if p.changed_cells.len() == 0 { continue }
+        let data = part(z,p.worksheet_path)?
+        let xml = patch_sheet(data,p)?
+        if (try z.put(p.worksheet_path,xml.view_of(),.Deflated)).is_err() { fail .File }
+    }
+    z.to_bytes()
+}
+
+priv struct Changes {
+    ids: Vec<u64>,
+    next: u64 = 0,
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+// Merge the sorted edits with the existing XML in row-major order. Between
+// rows, supply row tags too. Within a row, retain the original row metadata.
+priv fn insert_before(mut changes: Changes, p: Page, limit: u64, between_rows: bool) {
+    let open: u64 = 0
+    while changes.next < changes.ids.len() {
+        let id = changes.ids[changes.next]
+        if id >= limit { break }
+        changes.next += 1
+        if !p.data.raw.contains(id) { continue }
+        let row = id/16384+1
+        if between_rows && row != open {
+            if open != 0 { changes.out.push_str("</row>") }
+            changes.out.push_str("<row r=\"$row\">")
+            open = row
+        }
+        changes.out.push_str("<c r=\"${label(id)}\"")
+        cell_content(mut changes.out,p,id)
+    }
+    if open != 0 { changes.out.push_str("</row>") }
+}
+
+priv fn patch_sheet(data: [u8], p: Page) -> std.bytes.Bytes fails { Invalid } {
+    let edits = Changes { ids: p.changed_cells.items_view().to_vec() }
+    edits.ids.sort()
+    let sc = xml.Scanner.new()
+    sc.push(data)
+    sc.finish()
+    let pos: u64 = 0
+    let row: u64 = 0
+    let inside = false
+    let replacing = false
+    let cell_tag: Option<xml.Token> = .None
+    let cell_id: u64 = 0
+    loop {
+        let .Ok(step) = try sc.next() else { fail .File }
+        let .Token { token: t } = step else { break }
+        if !(t.kind is .StartTag | .EmptyTag | .EndTag) { continue }
+        let buf = sc.buffer()
+        let tag = std.text.from_utf8_slice(t.local(buf)) ?? ""
+        if replacing {
+            if tag == "c" && t.kind is .EndTag {
+                pos = t.end
+                replacing = false
+            }
+            continue
+        }
+        if tag == "dimension" && t.kind is .EmptyTag && !inside {
+            // Retain the original extent, expanding for new cells so readers
+            // using the cached bounds can see edits outside the old range.
+            if t.attr_qualified(buf,"ref") is .Some(a) {
+                let ends = a.value(buf).split(":")
+                if ends.len() == 0 || ends.len() > 2 { fail .File }
+                let .Ok(first) = try address(ends[0]) else { fail .File }
+                let .Ok(last_id) = try address(ends[ends.len()-1]) else { fail .File }
+                let area = rect(first,last_id)
+                for id in edits.ids {
+                    area.l = std.num.min(area.l,id%16384)
+                    area.r = std.num.max(area.r,id%16384)
+                    area.t = std.num.min(area.t,id/16384)
+                    area.b = std.num.max(area.b,id/16384)
+                }
+                let lo = area.t*16384+area.l
+                let hi = area.b*16384+area.r
+                if lo != first || hi != last_id {
+                    edits.out.push_bytes(data[pos..a.value_start])
+                    edits.out.push_str("${label(lo)}:${label(hi)}")
+                    pos = a.value_end
+                }
+            }
+            continue
+        }
+        if tag == "sheetData" {
+            if t.local_start != t.name_start { fail .File }
+            if t.kind is .StartTag { inside = true
+                continue }
+            edits.out.push_bytes(data[pos..t.start])
+            if t.kind is .EmptyTag { edits.out.push_str("<sheetData>") }
+            insert_before(mut edits,p,1048576*16384,true)
+            edits.out.push_str("</sheetData>")
+            pos = t.end
+            inside = false
+            break
+        }
+        if !inside { continue }
+        if tag == "row" {
+            edits.out.push_bytes(data[pos..t.start])
+            pos = t.start
+            if t.kind is .EndTag {
+                insert_before(mut edits,p,row*16384,false)
+                continue
+            }
+            let n = std.num.parse_u64(attr(t,buf,"r")) ?? (row+1)
+            if n <= row || n > 1048576 { fail .File }
+            row = n
+            insert_before(mut edits,p,(row-1)*16384,true)
+            if t.kind is .EmptyTag && edits.next < edits.ids.len() && edits.ids[edits.next] < row*16384 {
+                edits.out.push_bytes(data[pos..t.end-2])
+                edits.out.push_str(">")
+                insert_before(mut edits,p,row*16384,false)
+                edits.out.push_str("</row>")
+                pos = t.end
+            }
+        }
+        // A change to an input can change an unedited formula's cached
+        // result. Retain shared, array and unsupported formulas verbatim.
+        if tag == "f" && t.kind is .StartTag && t.attr_count == 0 &&
+            cell_tag is .Some(start) && p.data.cache.contains(cell_id) &&
+            !p.data.shapes.contains(cell_id) {
+            edits.out.push_bytes(data[pos..start.start])
+            replace_cell(mut edits.out,p,cell_id,start,buf)
+            replacing = true
+            continue
+        }
+        if tag != "c" { continue }
+        cell_tag = .None
+        if t.kind is .EndTag { continue }
+        let .Ok(id) = try address(attr(t,buf,"r")) else { fail .File }
+        if id/16384+1 != row || t.local_start != t.name_start { fail .File }
+        cell_id = id
+        if t.kind is .StartTag { cell_tag = .Some(t) }
+        if edits.next >= edits.ids.len() || edits.ids[edits.next] > id { continue }
+        edits.out.push_bytes(data[pos..t.start])
+        pos = t.start
+        insert_before(mut edits,p,id,false)
+        if edits.next >= edits.ids.len() || edits.ids[edits.next] != id { continue }
+        replace_cell(mut edits.out,p,id,t,buf)
+        edits.next += 1
+        pos = t.end
+        replacing = t.kind is .StartTag
+    }
+    if inside || replacing || edits.next != edits.ids.len() { fail .File }
+    edits.out.push_bytes(data[pos..data.len()])
+    move edits.out
+}
+
+// Keep style and metadata attributes. The previous type may no longer
+// describe the value (for instance, when replacing shared text with a number).
+priv fn replace_cell(mut out: std.bytes.Bytes, p: Page, id: u64, t: xml.Token, data: [u8]) {
+    let end = if t.kind is .EmptyTag { t.end-2 } else { t.end-1 }
+    let pos = t.start
+    if t.attr_qualified(data,"t") is .Some(a) {
+        out.push_bytes(data[pos..a.name_start])
+        pos = a.value_end+1
+    }
+    out.push_bytes(data[pos..end])
+    cell_content(mut out,p,id)
+}
+
+test "save merges new rows, edits and clears without removing worksheet features" {
+    let data = "<worksheet><dimension ref=\"A2:D6\"/><sheetData><row r=\"2\" ht=\"22\"><c r=\"A2\" s=\"9\" t=\"inlineStr\"><is><t>old</t></is></c><c r=\"C2\"><f>B2+1</f><v>1</v></c><c r=\"D2\" s=\"4\"><v>75</v></c></row><row r=\"4\" hidden=\"1\"/><row r=\"6\"><c r=\"D6\"><f t=\"shared\" si=\"1\">B2</f><v>0</v></c></row></sheetData><mergeCells><mergeCell ref=\"A5:B5\"/></mergeCells><drawing r:id=\"chart1\"/></worksheet>"
+    let p = page("Data")
+    let strings: Vec<str> = []
+    scan(data,mut p,mut strings,"external")?
+    p.worksheet_path = "xl/worksheets/sheet1.xml"
+    put(mut p,0,"before")
+    put(mut p,16384,"A & B")
+    put(mut p,16385,"29")
+    p.selected = 16387
+    assert format_range(mut p,.Clear)
+    put(mut p,49153,"middle")
+    put(mut p,98304,"after")
+    recalc(mut p)
+    let saved = patch_sheet(data,p)?
+    let text = saved.to_str() ?? ""
+    assert text.contains("<dimension ref=\"A1:D7\"/>")
+    assert text.contains("<row r=\"2\" ht=\"22\">")
+    assert text.contains("<c r=\"A2\" s=\"9\"")
+    assert text.contains("A &amp; B")
+    assert text.contains("<f>B2+1</f><v>30</v>")
+    assert text.contains("<c r=\"D2\" s=\"4\"/>")
+    assert text.contains("<row r=\"4\" hidden=\"1\"><c r=\"B4\"")
+    assert text.contains("<f t=\"shared\" si=\"1\">B2</f>")
+    assert text.contains("<mergeCell ref=\"A5:B5\"/>")
+    assert text.contains("<drawing r:id=\"chart1\"/>")
+    let loaded = page("Reloaded")
+    scan(saved.view_of(),mut loaded,mut strings,"external")?
+    assert shown(loaded,0)=="before"
+    assert shown(loaded,16384)=="A & B"
+    assert shown(loaded,16387)==""
+    assert shown(loaded,49153)=="middle"
+    assert shown(loaded,98304)=="after"
+}
+
+test "insert into empty worksheet data" {
+    let p = page("Empty")
+    p.worksheet_path = "xl/worksheets/sheet1.xml"
+    put(mut p,16385,"42")
+    let saved = patch_sheet("<worksheet><sheetData/></worksheet>",p)?
+    assert (saved.to_str() ?? "") == "<worksheet><sheetData><row r=\"2\"><c r=\"B2\"><v>42</v></c></row></sheetData></worksheet>"
+}
