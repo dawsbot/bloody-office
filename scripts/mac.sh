@@ -1,12 +1,14 @@
 #!/bin/sh
 set -eu
 bundle="dist/Sheets.app/Contents"
-mkdir -p "$bundle/MacOS"
+mkdir -p "$bundle/MacOS" "$bundle/Resources"
+cp assets/Sheets.icns "$bundle/Resources/"
 cat > "$bundle/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>BloodySheets</string>
 <key>CFBundleName</key><string>Sheets</string>
+<key>CFBundleIconFile</key><string>Sheets.icns</string>
 <key>CFBundleIdentifier</key><string>com.bloodyoffice.sheets.desktop</string>
 <key>CFBundleVersion</key><string>5</string>
 <key>CFBundleShortVersionString</key><string>0.2.3</string>
