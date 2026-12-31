@@ -1,0 +1,193 @@
+namespace sheets
+
+// Each tab has 2^20 rows and 2^14 columns. The high bits identify the tab
+// while evaluating a workbook, including during nested references and cycles.
+priv const TAB_SIZE: u64 = 17179869184
+
+priv fn defined_ranges(workbook: str) -> Map<str,str> fails { Invalid } {
+    let names: Map<str,str> = Map.new()
+    for e in elements(workbook,"definedName")? {
+        if e.tag.kind is .EmptyTag { continue }
+        let name = std.text.upper(attr(e.tag,workbook,"name"))
+        if name.starts_with("_XLNM.") { continue }
+        let scope = attr(e.tag,workbook,"localSheetId")
+        let target = xml.decode(workbook[e.tag.end..e.close])
+        // Only import static, sheet-qualified ranges. Keep other definitions
+        // in the workbook XML without executing named expressions.
+        if target.contains("!") {
+            names.insert("$scope:$name",target)
+        }
+    }
+    names
+}
+
+priv fn resolve_reference(sh: Sheet, text: str) -> (u64,str) fails { Fault } {
+    let current = (sh.evaluating ?? 0)/TAB_SIZE
+    let target = text.clone()
+    if sh.names.len()>0 && !text.contains("!") {
+        let key = std.text.upper(text)
+        if sh.names.lookup("$current:$key") is .Some(local) { target = local }
+        else if sh.names.lookup(":$key") is .Some(global) { target = global }
+    }
+    let .Ok(i) = try std.text.rfind(target,"!") else { return (current*TAB_SIZE,target) }
+    let name = target[0..i].trim()
+    if name.starts_with("'") && name.ends_with("'") && name.len()>=2 {
+        name = name[1..name.len()-1].clone().replace("''","'")
+    }
+    let .Some(tab) = sh.tabs.lookup(std.text.upper(name)) else { fail .Ref }
+    (tab*TAB_SIZE,target[i+1..target.len()].trim())
+}
+
+// Move the raw maps into a temporary evaluator rather than copying every
+// imported cell. Only formula and spill results need to be distributed back.
+priv fn recalc_links(mut pages: Vec<Page>, opening: bool) {
+    if pages.is_empty() { return }
+    let linked = pages[0].data.names.len()>0 || pages[0].data.tables.len()>0
+    for p in pages { if p.links.len()>0 { linked = true } }
+    if !linked {
+        for i in 0..pages.len() {
+            if pages[i].linked {
+                pages[i].linked = false
+                recalc(mut pages[i])
+            }
+        }
+        return
+    }
+    let all = page("")
+    all.data.tables = std.mem.take(mut pages[0].data.tables)
+    all.data.names = std.mem.take(mut pages[0].data.names)
+    let ids: Vec<u64> = []
+    for i in 0..pages.len() {
+        all.data.tabs.insert(std.text.upper(pages[i].name),i)
+        for k in pages[i].formulas.items_view() { ids.push(i*TAB_SIZE+k) }
+        all.data.sources.push(std.mem.take(mut pages[i].data.raw))
+    }
+    recalc_ids(mut all,move ids)
+    pages[0].data.tables = std.mem.take(mut all.data.tables)
+    pages[0].data.names = std.mem.take(mut all.data.names)
+    for i in 0..pages.len() {
+        pages[i].linked = true
+        pages[i].data.raw = std.mem.take(mut all.data.sources[i])
+        pages[i].data.cache.clear()
+        pages[i].data.spills.clear()
+        pages[i].data.shapes.clear()
+        pages[i].data.inputs.clear()
+    }
+    for key in all.answers.keys_view() {
+        let i = key/TAB_SIZE
+        let id = key%TAB_SIZE
+        if !opening && pages[i].answers.lookup(id) != all.answers.lookup(key) {
+            pages[i].refresh_cache = true
+        }
+        if all.data.cache.lookup(key) is .Some(value) { pages[i].data.cache.insert(id,value) }
+        if all.data.spills.lookup(key) is .Some(value) { pages[i].data.spills.insert(id,value) }
+        if all.data.shapes.lookup(key) is .Some(bounds) {
+            let area = bounds
+            area.t -= i*1048576
+            area.b -= i*1048576
+            pages[i].data.shapes.insert(id,area)
+        }
+    }
+    for i in 0..pages.len() { pages[i].answers.clear() }
+    for key in all.answers.keys_view() {
+        pages[key/TAB_SIZE].answers.insert(key%TAB_SIZE,all.answers.get(key) ?? "")
+    }
+}
+
+test "qualified references handle quoted tab names, ranges, local cells and cycles" {
+    let report = page("Report")
+    let source = page("Q1, Bob's (US) - Sales!")
+    put(mut report,0,"=SUM('Q1, Bob''s (US) - Sales!'!$$A$$1:A2)+B1")
+    put(mut report,1,"10")
+    put(mut report,2,"=Missing!A1")
+    put(mut report,3,"='Q1, Bob''s (US) - Sales!'!C1")
+    put(mut source,0,"3")
+    put(mut source,16384,"=A1*2")
+    put(mut source,1,"=report!A1+1")
+    put(mut source,2,"=Report!D1")
+    let pages = unpack(pack([report,source])?)?
+    assert shown(pages[0],0)=="19"
+    assert shown(pages[0],2)=="#REF!"
+    assert shown(pages[1],1)=="20"
+    assert shown(pages[0],3)=="#CYCLE!"
+    assert shown(pages[1],2)=="#CYCLE!"
+    edit(mut pages[1],"5")
+    recalc_links(mut pages,false)
+    assert shown(pages[0],0)=="25"
+    assert shown(pages[1],1)=="26"
+    pages[1].selected = 2
+    edit(mut pages[1],"7")
+    recalc_links(mut pages,false)
+    assert shown(pages[0],3)=="7"
+}
+
+test "linked spills and cached values survive editing a source worksheet" {
+    let a = page("Data")
+    let b = page("Totals")
+    put(mut a,0,"=SUM(Totals!B1#)")
+    put(mut a,1,"3")
+    put(mut b,1,"=SEQUENCE(Data!B1)")
+    put(mut b,2,"=Data!B1*2")
+    let data = pack([a,b])?
+    let book = Book { pages: unpack(data)?, original_xlsx: data.clone() }
+    assert shown(book.pages[0],0)=="6"
+    assert shown(book.pages[1],32769)=="3"
+    book.pages[0].selected = 1
+    edit(mut book.pages[0],"2")
+    recalc_links(mut book.pages,false)
+    assert shown(book.pages[0],0)=="3"
+    assert shown(book.pages[1],32769)==""
+    let saved = workbook_bytes(book)?
+    let z = zip.Archive.from_bytes(saved)?
+    assert xml_part(z,"xl/worksheets/sheet2.xml")?.contains("<f>Data!B1*2</f><v>4</v>")
+    assert shown(unpack(saved)?[0],0)=="3"
+}
+
+test "XLSX defined ranges use local scope before workbook scope" {
+    let a = page("Data")
+    let b = page("Report")
+    put(mut a,0,"5")
+    put(mut a,16384,"6")
+    put(mut a,1,"=SUM(orders)")
+    put(mut b,1,"=SUM(Orders)")
+    let z = zip.Archive.from_bytes(pack([a,b])?)?
+    let defs = "<definedNames><definedName name=\"Orders\">Data!$$A$$1:$$A$$2</definedName><definedName name=\"Orders\" localSheetId=\"1\">Data!$$A$$2</definedName></definedNames>"
+    store_part(mut z,"xl/workbook.xml",append_xml(xml_part(z,"xl/workbook.xml")?,"workbook",defs)?)?
+    let pages = unpack(z.to_bytes())?
+    assert shown(pages[0],1)=="11"
+    assert shown(pages[1],1)=="6"
+}
+
+test "removing the final link restores local incremental calculation" {
+    let pages: Vec<Page> = [page("Data"),page("Report")]
+    edit(mut pages[0],"4")
+    edit(mut pages[1],"=Data!A1+1")
+    recalc_links(mut pages,false)
+    assert shown(pages[1],0)=="5"
+    pages[1].selected = 1
+    edit(mut pages[1],"=A1*2")
+    recalc_links(mut pages,false)
+    assert shown(pages[1],1)=="10"
+    pages[1].selected = 0
+    edit(mut pages[1],"3")
+    recalc_links(mut pages,false)
+    assert !pages[1].linked
+    assert shown(pages[1],1)=="6"
+    edit(mut pages[1],"7")
+    assert shown(pages[1],1)=="14"
+}
+
+test "copy keeps tab names and fixed axes while shifting relative references" {
+    let f = "=SUM('Q1, Bob''s'!$$B2:C$$4)+Q2!D2"
+    let copied = translate_formula(f,0,16385)
+    assert copied=="=SUM('Q1, Bob''s'!$$B3:D$$4)+Q2!E3"
+    let src = page("Q1, Bob's")
+    let other = page("Q2")
+    let report = page("Report")
+    put(mut src,32769,"2")
+    put(mut src,49155,"3")
+    put(mut other,32772,"5")
+    put(mut report,16385,copied)
+    let pages = unpack(pack([src,other,report])?)?
+    assert shown(pages[2],16385)=="10"
+}

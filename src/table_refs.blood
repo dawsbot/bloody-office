@@ -1,0 +1,145 @@
+namespace sheets
+
+priv struct TableRef {
+    name: str,
+    area: Rect,
+    headers: u64,
+    totals: u64,
+    columns: Map<str,u64>,
+}
+
+priv fn table_definition(text: str, tab: u64) -> TableRef fails { Invalid } {
+    let t = element(text,"table")?.tag
+    let name = std.text.upper(attr(t,text,"displayName"))
+    let ends = attr(t,text,"ref").split(":")
+    if name.is_empty() || ends.len()!=2 { fail .File }
+    let .Ok(first) = try address(ends[0]) else { fail .File }
+    let .Ok(last_id) = try address(ends[1]) else { fail .File }
+    let area = rect(first+tab*TAB_SIZE,last_id+tab*TAB_SIZE)
+    let headers = std.num.parse_u64(attr(t,text,"headerRowCount")) ?? 1
+    let totals = std.num.parse_u64(attr(t,text,"totalsRowCount")) ?? 0
+    if headers>1 || totals>1 || headers+totals>area.b-area.t+1 { fail .File }
+    let columns: Map<str,u64> = Map.new()
+    for e in elements(text,"tableColumn")? {
+        let col = std.text.upper(attr(e.tag,text,"name"))
+        let x = area.l+columns.len()
+        columns.insert(col,x)
+    }
+    if columns.len()!=area.r-area.l+1 { fail .File }
+    TableRef { name, area, headers, totals, columns }
+}
+
+priv fn import_tables(z: zip.Archive, path: str, tab: u64, mut tables: Vec<TableRef>) fails { Invalid } {
+    let folder = std.path.parent_in(.Posix,path) ?? ""
+    let file = std.path.file_name_in(.Posix,path) ?? ""
+    let links = "$folder/_rels/$file.rels"
+    if z.find(links).is_none() { return }
+    let rels = xml_part(z,links)?
+    for e in elements(rels,"Relationship")? {
+        if !attr(e.tag,rels,"Type").ends_with("/table") || attr(e.tag,rels,"TargetMode")=="External" { continue }
+        let target = attr(e.tag,rels,"Target")
+        let part_name = if target.starts_with("/") { target[1..target.len()].clone() }
+            else { std.path.normalize_in(.Posix,"$folder/$target") }
+        let .Ok(text) = try xml_part(z,part_name) else { continue }
+        if (try table_definition(text,tab)) is .Ok(def) { tables.push(def.clone()) }
+    }
+}
+
+priv fn table_area(sh: Sheet, text: str) -> Rect fails { Fault } {
+    let owner = sh.evaluating ?? 0
+    let y = owner/16384
+    let x = owner%16384
+    let open = text.find("[") ?? text.len()
+    let name = std.text.upper(text[0..open])
+    for def in sh.tables {
+        let a = def.area
+        if name.is_empty() {
+            if x<a.l || x>a.r || y<a.t || y>a.b { continue }
+        } else if name!=def.name { continue }
+        let selector = std.text.upper(text[open..text.len()])
+        let field = ""
+        if !selector.is_empty() {
+            if !selector.ends_with("]") { fail .Ref }
+            field = selector[1..selector.len()-1].clone()
+        }
+        let mode = "#DATA"
+        if field.starts_with("@") {
+            mode = "#THIS ROW"
+            field = field[1..field.len()].clone()
+        } else if field.starts_with("[#") {
+            let cut = field.find("],") ?? 0
+            if cut==0 { fail .Ref }
+            mode = field[1..cut].clone()
+            field = field[cut+2..field.len()].trim()
+        } else if field.starts_with("#") {
+            mode = field
+            field = ""
+        }
+        if !field.is_empty() {
+            if field.starts_with("[") && field.ends_with("]") { field = field[1..field.len()-1].clone() }
+            let cols = field.split("]:[")
+            if cols.len()>2 { fail .Ref }
+            let .Some(left) = def.columns.lookup(cols[0]) else { fail .Ref }
+            let .Some(right) = def.columns.lookup(cols[cols.len()-1]) else { fail .Ref }
+            a.l = std.num.min(left,right)
+            a.r = std.num.max(left,right)
+        }
+        if mode=="#ALL" { return a }
+        if mode=="#HEADERS" {
+            if def.headers==0 { fail .Ref }
+            a.b = a.t
+            return a
+        }
+        if mode=="#TOTALS" {
+            if def.totals==0 { fail .Ref }
+            a.t = a.b
+            return a
+        }
+        if def.headers+def.totals>=a.b-a.t+1 { fail .Empty }
+        a.t += def.headers
+        a.b -= def.totals
+        if mode=="#THIS ROW" {
+            let row = a.t/1048576*1048576+y%1048576
+            if row<a.t || row>a.b { fail .Value }
+            a.t = row
+            a.b = row
+        } else if mode!="#DATA" { fail .Ref }
+        return a
+    }
+    fail .Ref
+}
+
+test "structured table references respect row context, columns and headers" {
+    let data = page("Data")
+    put(mut data,0,"Units")
+    put(mut data,1,"Unit-price")
+    put(mut data,2,"Amount")
+    put(mut data,16384,"3")
+    put(mut data,16385,"5")
+    put(mut data,16386,"=[@Units]*[@[Unit-price]]")
+    put(mut data,32768,"2")
+    put(mut data,32769,"4")
+    put(mut data,32770,"=Orders[[#This Row],[Units]]*[@[Unit-price]]")
+    let report = page("Report")
+    put(mut report,0,"=SUM(orders[amount])")
+    put(mut report,1,"=SUM(Orders[[#Data],[Units]:[Unit-price]])")
+    put(mut report,2,"=Orders[[#Headers],[Amount]]")
+    put(mut report,3,"=ROWS(Orders)")
+    put(mut report,4,"=SUM(Orders[Missing])")
+    let z = zip.Archive.from_bytes(pack([data,report])?)?
+    store_part(mut z,"xl/worksheets/_rels/sheet1.xml.rels","<Relationships><Relationship Id=\"rId1\" Type=\"urn:example/table\" Target=\"../tables/table1.xml\"/></Relationships>")?
+    let xml = "<table displayName=\"Orders\" ref=\"A1:C3\"><tableColumns><tableColumn name=\"Units\"/><tableColumn name=\"Unit-price\"/><tableColumn name=\"Amount\"/></tableColumns></table>"
+    store_part(mut z,"xl/tables/table1.xml",xml)?
+    let pages = unpack(z.to_bytes())?
+    assert shown(pages[0],16386)=="15"
+    assert shown(pages[0],32770)=="8"
+    assert shown(pages[1],0)=="23"
+    assert shown(pages[1],1)=="14"
+    assert shown(pages[1],2)=="Amount"
+    assert shown(pages[1],3)=="2"
+    assert shown(pages[1],4)=="#REF!"
+    pages[0].selected = 16384
+    edit(mut pages[0],"1")
+    recalc_links(mut pages,false)
+    assert shown(pages[1],0)=="13"
+}

@@ -55,7 +55,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 
 An unchanged XLSX saves byte for byte. Before overwriting an XLSX, Sheets keeps a numbered copy beside it, such as `Budget.xlsx.backup-1.xlsx`. Editing cells, changing bold or fill, and adding tabs now update the original XLSX archive. Sheets keeps unrelated parts, including embedded charts. Some XML layouts are unsupported. If Sheets cannot safely apply an edit, the save can fail. Keep your originals.
 
-Lookups use exact matches. Cross-sheet references and macro execution are still unsupported.
+Lookups use exact matches. Sheets does not run macros or follow links to other workbooks.
 
 ## Excel compatibility roadmap
 
@@ -73,9 +73,11 @@ In implementation order. Each box covers the full item.
 - XLSX import follows worksheet relationships, including reordered sheets. New tabs get their own worksheet files and relationships.
 - Bold and fill edits keep the cell’s number format, border and alignment. Other cells sharing its original style stay unchanged. Merged ranges, validation rules and drawings survive these edits.
 - Sheets refreshes cached results for supported scalar formulas on edited sheets. Other formulas may need recalculation in Excel.
+- Reference another tab with `=SUM('Q1 Sales'!B2:B10)`. Changes to source cells update linked tabs and their saved formula results.
+- Use imported workbook and worksheet names for static ranges, such as `=SUM(OrdersTotal)`. Imported Excel tables support column and current-row references like `=SUM(Orders[Amount])` and `=[@Units]*[@Price]`. Creating names and tables, dynamic named formulas and 3D sheet ranges remain unsupported.
 - Copying formulas within Sheets adjusts relative references and honors `$A1`, `A$1` and `$A$1`. Whole rows and columns work within calculation limits.
 - Arrays spill into empty cells. Try `=SEQUENCE(3,2)` in A1 and `=SUM(A1#)` in D1. A blocked spill returns `#SPILL!`.
-- Single-cell edits recalculate dependent formulas. Bulk edits, spilling sheets and large dependency chains can trigger a full recalculation.
+- Single-cell edits recalculate dependent formulas on independent sheets. Workbooks with cross-sheet links, imported ranges or tables recalculate across tabs. Bulk edits, spilling sheets and large dependency chains can also trigger a full recalculation.
 
 ## 🛠 Build it
 
