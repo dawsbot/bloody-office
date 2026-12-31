@@ -32,16 +32,43 @@ priv fn load(mut b: Book, path: str) needs { std.sys.Fs } {
         let .Ok(sheets) = try unpack(data) else { b.info = "Invalid XLSX"
             return }
         pages = move sheets
+        b.original_xlsx = move data
     } else {
         let .Ok(p) = try delimited(data, lower.ends_with(".tsv")) else { b.info = "Invalid CSV"
             return }
         pages.push(move p)
+        b.original_xlsx.clear()
     }
+    b.copied_formulas.clear()
     b.pages = move pages
     b.tab = 0
     b.dirty = false
     b.path = path.clone()
     b.info = std.path.file_name(path) ?? "Opened"
+}
+
+// Rebuilding the package can discard parts we do not understand. Never
+// replace an existing workbook unless its original bytes are recoverable.
+priv fn backup_workbook(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    if (try std.sys.Fs.lstat(path)) is .Err(e) {
+        if e.kind is .NotFound { return "" }
+        fail .File
+    }
+    let opts = std.sys.CopyOptions { overwrite: .FailIfExists }
+    for i in 1..=10000 {
+        let name = "$path.backup-$i.xlsx"
+        if (try std.sys.Fs.copy_file_with(path,name,opts)) is .Err(e) {
+            if e.kind is .Exists { continue }
+            fail .File
+        }
+        return name
+    }
+    fail .File
+}
+
+priv fn workbook_bytes(b: Book) -> Vec<u8> fails { zip.Error } {
+    if !b.dirty && !b.original_xlsx.is_empty() { return b.original_xlsx.clone() }
+    pack(b.pages)?
 }
 
 priv fn files(mut b: Book, msg: Msg) needs { std.sys.Fs, ui.desktop.Host } {
@@ -73,18 +100,45 @@ priv fn files(mut b: Book, msg: Msg) needs { std.sys.Fs, ui.desktop.Host } {
         let bytes = table(p,s,false)
         std.bytes.Bytes.into_vec(move bytes)
     } else {
-        let .Ok(bytes) = try pack(b.pages) else { b.info = "Cannot encode XLSX"
+        let .Ok(bytes) = try workbook_bytes(b) else { b.info = "Cannot encode XLSX"
             return }
         bytes
     }
+    let backup = if msg is .Save {
+        let .Ok(name) = try backup_workbook(path) else {
+            b.info = "Backup failed. Save to a new file."
+            return
+        }
+        name
+    } else { "" }
     if (try std.sys.Fs.write_atomic(path, data)).is_err() { b.info = "Save failed"
         return }
-    if msg is .Save { b.dirty = false }
-    b.info = "Saved $ext"
+    if msg is .Save {
+        if b.dirty { b.original_xlsx.clear() }
+        b.dirty = false
+    }
+    b.info = if backup.is_empty() { "Saved $ext" } else { "Saved. Original: $backup" }
 }
 
 test "csv round trip" {
     let p = delimited("\"x,y\",2,=B1*4",false)?
     assert shown(p,2) == "8"
     assert (table(p,rect(0,2),false).to_str() ?? "") == "\"x,y\",2,8"
+}
+
+test "workbook backups never replace earlier originals" {
+    provide { std.sys.Host } {
+        let (pid,nonce) = std.sys.Fs.temp_seed("backup")
+        let path = std.path.join(std.sys.temp_dir(),"sheets-$pid-$nonce.xlsx")
+        assert backup_workbook(path)? == ""
+        std.sys.Fs.write_atomic(path,"first")?
+        defer { let _ = try std.sys.Fs.remove(path) }
+        let a = backup_workbook(path)?
+        defer { let _ = try std.sys.Fs.remove(a) }
+        std.sys.Fs.write_atomic(path,"second")?
+        let b = backup_workbook(path)?
+        defer { let _ = try std.sys.Fs.remove(b) }
+        assert std.sys.Fs.read_text(a)? == "first"
+        assert std.sys.Fs.read_text(b)? == "second"
+    }
 }

@@ -103,7 +103,18 @@ priv fn scan(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str) fails { 
         }
         let tag = std.text.from_utf8_slice(t.local(buf)) ?? ""
         if t.kind is .StartTag | .EmptyTag {
-            if tag == "sheet" && mode == "names" { strings.push(attr(t,buf,"name")) }
+            if mode == "names" || mode == "rels" {
+                if tag == "sheet" && mode == "names" {
+                    strings.push(attr(t,buf,"name"))
+                    strings.push(attr(t,buf,"id"))
+                }
+                if tag == "Relationship" && mode == "rels" &&
+                    attr(t,buf,"Type").ends_with("/worksheet") && attr(t,buf,"TargetMode") != "External" {
+                    strings.push(attr(t,buf,"Id"))
+                    strings.push(attr(t,buf,"Target"))
+                }
+                continue
+            }
             if tag == "si" { text = "" }
             if tag == "c" {
                 let .Ok(k) = try address(attr(t,buf,"r")) else { fail .File }
@@ -147,14 +158,24 @@ priv fn unpack(data: [u8]) -> Vec<Page> fails { Invalid } {
     let pages: Vec<Page> = []
     let temp = page("")
     scan(part(z,"xl/workbook.xml")?,mut temp,mut names,"names")?
-    if names.is_empty() || names.len() > 256 { fail .File }
+    if names.is_empty() || names.len() > 512 { fail .File }
     if z.find("xl/sharedStrings.xml").is_some() {
         scan(part(z,"xl/sharedStrings.xml")?,mut temp,mut strings,"strings")?
     }
-    let own = (std.text.from_utf8(part(z,"xl/_rels/workbook.xml.rels")?) ?? "").contains("Id=\"styles\"")
-    for i in 0..names.len() {
-        let p = page(names[i])
-        let bytes = part(z, "xl/worksheets/sheet${i+1}.xml")?
+    let rels = part(z,"xl/_rels/workbook.xml.rels")?
+    let links: Vec<str> = []
+    scan(rels,mut temp,mut links,"rels")?
+    let paths: Map<str,str> = Map.new()
+    for i in 0..links.len()/2 {
+        let target = links[2*i+1]
+        let path = if target.starts_with("/") { target[1..target.len()].clone() } else { "xl/$target" }
+        paths.insert(links[2*i].clone(),path)
+    }
+    let own = (std.text.from_utf8(rels) ?? "").contains("Id=\"styles\"")
+    for i in 0..names.len()/2 {
+        let p = page(names[2*i])
+        let .Some(path) = paths.lookup(names[2*i+1]) else { fail .File }
+        let bytes = part(z,path)?
         scan(bytes, mut p, mut strings, if own { "own" } else { "external" })?
         recalc(mut p)
         pages.push(move p)
@@ -181,4 +202,22 @@ test "workbook round trip" {
     assert shown(pages[0],33) == "R&D"
     assert shown(pages[0],34) == "TRUE"
     assert pages[0].bold.contains(0)
+}
+
+test "relationship targets determine sheet order and unedited saves keep unknown parts" {
+    let z = zip.Archive.new()
+    z.put("xl/workbook.xml","<workbook xmlns:r=\"urn:r\"><sheets><sheet name=\"First\" r:id=\"b\"/><sheet name=\"Next\" r:id=\"a\"/></sheets></workbook>",.Deflated)?
+    z.put("xl/_rels/workbook.xml.rels","<Relationships><Relationship Id=\"a\" Type=\"urn:x/worksheet\" Target=\"worksheets/one.xml\"/><Relationship Id=\"b\" Type=\"urn:x/worksheet\" Target=\"/xl/worksheets/two.xml\"/></Relationships>",.Deflated)?
+    z.put("xl/worksheets/one.xml","<worksheet><sheetData/></worksheet>",.Deflated)?
+    z.put("xl/worksheets/two.xml","<worksheet><sheetData><row><c r=\"A1\"><v>23</v></c></row></sheetData></worksheet>",.Deflated)?
+    z.put("customXml/item1.xml","<extra/>",.Deflated)?
+    let data = z.to_bytes()
+    let b = Book { pages: unpack(data)?, original_xlsx: data.clone() }
+    assert shown(b.pages[0],0)=="23"
+    assert shown(b.pages[1],0)==""
+    assert workbook_bytes(b)? == data
+    edit(mut b.pages[0],"42")
+    b.dirty = true
+    let pages = unpack(workbook_bytes(b)?)?
+    assert shown(pages[0],0)=="42"
 }

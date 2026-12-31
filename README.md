@@ -52,7 +52,27 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 
 ### ⚠️ Keep your originals
 
-Complex formatting and sheet relationships can get lost. No macros, cross-sheet references or automatic array spilling yet. Lookups use exact matches. Edits recalculate every formula.
+An unchanged XLSX saves byte for byte. Before overwriting an XLSX, Sheets keeps a numbered copy beside it, such as `Budget.xlsx.backup-1.xlsx`. **Saving edits rebuilds the workbook** and can drop complex formatting, charts, macros and other unsupported parts. Keep your originals.
+
+Lookups use exact matches. Cross-sheet references and macro execution are still unsupported.
+
+## Excel compatibility roadmap
+
+In implementation order. Each box covers the full item.
+
+- [ ] Preserve workbook features on save, including formatting, relationships and embedded content.
+- [ ] Support advanced references and formula-aware copy/paste, including mixed, cross-sheet, named and structured references.
+- [ ] Expand formula coverage, spill dynamic arrays and recalculate only affected formulas.
+- [ ] Expand formatting, sorting, filtering and Excel tables.
+- [ ] Add PivotTables and charts.
+- [ ] Support VBA and Power Query.
+
+### Working so far
+
+- XLSX import follows worksheet relationships, including reordered sheets.
+- Copying formulas within Sheets adjusts relative references and honors `$A1`, `A$1` and `$A$1`. Whole rows and columns work within calculation limits.
+- Arrays spill into empty cells. Try `=SEQUENCE(3,2)` in A1 and `=SUM(A1#)` in D1. A blocked spill returns `#SPILL!`.
+- Single-cell edits recalculate dependent formulas. Bulk edits, spilling sheets and large dependency chains can trigger a full recalculation.
 
 ## 🛠 Build it
 
