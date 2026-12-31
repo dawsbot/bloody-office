@@ -20,19 +20,29 @@ priv fn draw(b: Book, mut v: ui.View<Msg>) {
     let p = b.pages[b.tab]
     let id = p.selected
     let area = selection(p)
+    let show_formula = p.editing && (p.data.raw.get(id) ?? "").starts_with("=")
+    let tints: Vec<u32> = [0xffffff,0xdbeafe,0xffedd5,0xdcfce7,0xede9fe,0xfce7f3]
+    let outlines: Vec<u32> = [0x465466,0x2563eb,0xea580c,0x15803d,0x7c3aed,0xbe185d]
     let x = id % 16384
     let y = id / 16384
     let chart_rows = if p.report is .Some(spec) && spec.chart {
         std.num.min(spec.range.b-spec.range.t,12)
     } else { 0 }
-    let chart_height: f32 = if chart_rows>0 { 40.0+chart_rows.to_f32()*22.0 } else { 0.0 }
+    let chart_height: f32 = if p.report is .Some(spec) && spec.chart && spec.mode!=0 { 204.0 } else if chart_rows>0 { 40.0+chart_rows.to_f32()*22.0 } else { 0.0 }
     let room = std.num.max(30.0,v.width()-48.0)
-    let height = std.num.max(24.0,v.height()-200.0-chart_height)
+    let height = std.num.max(24.0,v.height()-200.0-chart_height-(if show_formula { 24.0 } else { 0.0 }))
     let cols = std.num.clamp(room/110.0,1.0,64.0).to_u64()
     let rows = std.num.clamp(height/27.0,1.0,100.0).to_u64()
     let left = x / cols * cols
-    let top = y / rows * rows
+    let top = p.scroll_row ?? (y / rows * rows)
     let used: f32 = 0.0
+    let pinned: Vec<u64> = []
+    for col in 0..std.num.min(left,p.frozen%16384) {
+        let width = (p.widths.get(col) ?? 109.0)+1.0
+        if used+width+(p.widths.get(x) ?? 109.0)+1.0>room { break }
+        pinned.push(col)
+        used += width
+    }
     for col in left..=x { used += (p.widths.get(col) ?? 109.0)+1.0 }
     while used>room && left<x {
         used -= (p.widths.get(left) ?? 109.0)+1.0
@@ -43,25 +53,45 @@ priv fn draw(b: Book, mut v: ui.View<Msg>) {
         used += (p.widths.get(right) ?? 109.0)+1.0
         right += 1
     }
-    used = 0.0
-    for row in top..=y {
-        if !p.hidden.contains(row) || row==y { used += (p.heights.get(row) ?? 26.0)+1.0 }
-    }
-    while used>height && top<y {
-        if !p.hidden.contains(top) { used -= (p.heights.get(top) ?? 26.0)+1.0 }
-        top += 1
-    }
+    for col in left..right { pinned.push(col) }
     let visible: Vec<u64> = []
-    let line = top
     used = 0.0
+    for row in 0..std.num.min(top,p.frozen/16384) {
+        if p.hidden.contains(row) { continue }
+        let h = (p.heights.get(row) ?? 26.0)+1.0
+        if used+h+(p.heights.get(y) ?? 26.0)+1.0>height || visible.len()>=99 { break }
+        visible.push(row)
+        used += h
+    }
+    let pinned_height = used
+    if p.scroll_row.is_none() {
+        for row in top..=y {
+            if !p.hidden.contains(row) || row==y { used += (p.heights.get(row) ?? 26.0)+1.0 }
+        }
+        while used>height && top<y {
+            if !p.hidden.contains(top) { used -= (p.heights.get(top) ?? 26.0)+1.0 }
+            top += 1
+        }
+    }
+    let line = top
+    used = pinned_height
     while line<1048576 && visible.len()<100 {
         if !p.hidden.contains(line) || line==y {
-            used += (p.heights.get(line) ?? 26.0)+1.0
-            if used>height && line>y { break }
+            used += row_height(p,line)+1.0
+            if used>height && (p.scroll_row.is_some() || line>y) { break }
             visible.push(line)
         }
         line += 1
     }
+    let xs: Vec<Edge> = []
+    let ys: Vec<Edge> = []
+    let dx: f32 = 47.0
+    let dy: f32 = 27.0
+    for col in pinned { dx += (p.widths.get(col) ?? 109.0)+1.0
+        xs.push(Edge { end: dx, index: col }) }
+    for row in visible { dy += row_height(p,row)+1.0
+        ys.push(Edge { end: dy, index: row }) }
+    let visual = visible_rules(p,visible,pinned)
     let base = ui.Style { bg: color(0xffffff), color: color(0x232433) }
     let root = v.style(base)
     let light = v.style(ui.Style { bg: color(0xf6f6f9), ..base })
@@ -84,6 +114,7 @@ priv fn draw(b: Book, mut v: ui.View<Msg>) {
     v.key(.Down, ui.Mods {}, .Down)
     v.key(.PageUp, ui.Mods {}, .Prev)
     v.key(.PageDown, ui.Mods {}, .Next)
+    v.key(.F(4), ui.Mods {}, .Cycle)
     v.key(.F(2), ui.Mods {}, .Focus)
     // Blood maps the platform primary modifier (Command or Ctrl) to cmd.
     let mod = ui.Mods { cmd: true }
@@ -109,14 +140,14 @@ priv fn draw(b: Book, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
         let inset = ui.Insets { left: if std.os.macos() { 88.0 } else { 16.0 }, right: 16.0, top: 0.0, bottom: 0.0, specified: true }
         v.row("top", ui.Box { h: .Fixed(52.0), style: root, pad: inset, ..bar }) { mut v =>
-            if v.width() > 1080.0 { v.text("name", "Sheets", title) }
-            let tabs: Vec<str> = ["Home","Format","Data","Layout","Insert"]
+            if v.width() > 1350.0 { v.text("name", "Sheets", title) }
+            let tabs: Vec<str> = ["Home","Format","Data","Layout","Insert","Ranges","Style","Rules","Tools"]
             for name in tabs {
                 v.button_styled(name,name,if b.ribbon==name { marked } else { normal },.Ribbon { name: name.clone() })
             }
             v.spacer("gap", .Fill, .Fixed(1.0))
             if b.dirty { v.text("dirty", "Unsaved", root) }
-            if v.width() > 700.0 { v.button_styled("sample", "Example", normal, .Demo) }
+            if v.width() > 1260.0 { v.button_styled("sample", "Example", normal, .Demo) }
             if std.os.macos() {
                 v.button_styled("open", "Open", normal, .Open)
                 v.button_styled("csv", "Export CSV", normal, .Csv)
@@ -130,7 +161,74 @@ priv fn draw(b: Book, mut v: ui.View<Msg>) {
                 let tab = v.style(ui.Style { bg: color(0x107c41), hover_bg: color(0x075832), color: color(0xffffff), radius: 2.0, ..btn })
                 v.button_box("file","File",.Fixed(64.0),.Fixed(30.0),tab,.FileMenu)
             }
-            if b.ribbon=="Format" {
+            if !b.picker.is_empty() {
+                let choices = choice_items(b)
+                if b.picker!="list" { v.button_styled("all","All",accent,.Pick { value: "" }) }
+                let start = b.choice_page*5
+                if start<choices.len() {
+                    for j in start..std.num.min(choices.len(),start+5) {
+                        v.button_box("pick$j",choices[j],.Fixed(120.0),.Fixed(30.0),normal,.Pick { value: choices[j].clone() })
+                    }
+                }
+                if choices.len()>start+5 { v.button_styled("more","More",normal,.MoreChoices) }
+                v.button_styled("close","Close",normal,.Collapse)
+            } else if b.context_menu {
+                v.button_styled("copy","Copy",normal,.Copy)
+                v.button_styled("cut","Cut",normal,.Cut)
+                v.button_styled("paste","Paste",normal,.Paste)
+                v.button_styled("clear","Clear",normal,.Clear)
+                v.button_styled("row","Insert row",normal,.Action { tool: .InsertRow })
+                v.button_styled("close","Close",normal,.Collapse)
+            } else if b.ribbon=="Tools" {
+                v.field("list","Comma-separated choices",b.options,ui.FieldSpec { style: input, h: .Fixed(30.0) }) { move text => .Setting { key: "list", text } }
+                v.button_styled("listSet","Add dropdown",normal,.Run { op: "list" })
+                v.button_styled("lock",if p.locked { "Unprotect" } else { "Protect sheet" },normal,.Run { op: "protect" })
+                v.button_styled("solve","Goal Seek / Solver",accent,.Ribbon { name: "Solver" })
+            } else if b.ribbon=="Solver" {
+                v.text("inputs","Change",light)
+                v.field("inputsBox","A1,B1",b.variables,ui.FieldSpec { style: input, h: .Fixed(30.0) }) { move text => .Setting { key: "variables", text } }
+                v.text("bounds","Bounds",light)
+                v.field("lower","Min",b.lower,ui.FieldSpec { style: input, h: .Fixed(30.0) }) { move text => .Setting { key: "lower", text } }
+                v.field("upper","Max",b.upper,ui.FieldSpec { style: input, h: .Fixed(30.0) }) { move text => .Setting { key: "upper", text } }
+                v.text("target","Target",light)
+                v.field("goal","Value",b.goal,ui.FieldSpec { style: input, h: .Fixed(30.0) }) { move text => .Setting { key: "goal", text } }
+                v.button_styled("seek","Goal Seek",accent,.Run { op: "goal" })
+                v.button_styled("min","Minimize",normal,.Run { op: "min" })
+                v.button_styled("max","Maximize",normal,.Run { op: "max" })
+            } else if b.ribbon=="Pivot" || b.ribbon=="Charts" {
+                let chart = b.ribbon=="Charts"
+                let labels: Vec<str> = if chart { ["Bar","Line","Pie","Scatter","Combo"] } else { ["Sum","Count","Average","Min","Max"] }
+                for n in 0..labels.len() { v.button_styled("mode$n",labels[n],normal,.ReportView { chart, mode: n }) }
+                if !chart {
+                    v.button_styled("slicer",if p.slicer { "Remove slicer" } else { "Add slicer" },normal,.Run { op: "slicer" })
+                    v.button_styled("slice","Slice by value",normal,.Picker { kind: "slice" }) }
+                v.button_styled("refresh","Refresh",normal,.Action { tool: .Refresh })
+            } else if b.ribbon=="Ranges" {
+                v.field("definition","Table or range name",b.range_name,ui.FieldSpec { style: input, h: .Fixed(30.0) }) { move text => .RangeName { text } }
+                v.button_styled("table","Set table",accent,.Define { table: true })
+                v.button_styled("name","Set name",normal,.Define { table: false })
+                v.button_styled("calc","Calculated column",normal,.Run { op: "calculate" })
+                v.button_styled("totals","Totals row",normal,.Run { op: "total" })
+                v.button_styled("style","Table style",normal,.Run { op: "style" })
+                v.button_styled("locate","Go to",normal,.Locate)
+            } else if b.ribbon=="Style" {
+                v.button_styled("left","Left",normal,.Decorate { op: "left" })
+                v.button_styled("center","Center",normal,.Decorate { op: "center" })
+                v.button_styled("right","Right",normal,.Decorate { op: "right" })
+                v.button_styled("border","Borders",if p.bordered.contains(id) { marked } else { normal },.Decorate { op: "border" })
+                v.button_styled("merge",if merge_at(p,id).is_some() { "Unmerge" } else { "Merge" },normal,.Decorate { op: "merge" })
+                v.button_styled("freeze",if p.frozen!=0 { "Unfreeze" } else { "Freeze panes" },normal,.Decorate { op: if p.frozen!=0 { "unfreeze" } else { "freeze" } })
+            } else if b.ribbon=="Rules" {
+                v.field("threshold","Number or =formula",b.threshold,ui.FieldSpec { style: input, h: .Fixed(30.0) }) { move text => .Threshold { text } }
+                v.button_styled("scale","Color scale",normal,.Decorate { op: "colorScale" })
+                v.button_styled("bars","Data bars",normal,.Decorate { op: "dataBar" })
+                v.button_styled("icons","Icons",normal,.Decorate { op: "iconSet" })
+                v.button_styled("formula","Formula",normal,.Decorate { op: "expression" })
+                v.button_styled("gt",">",normal,.Decorate { op: "greaterThan" })
+                v.button_styled("lt","<",normal,.Decorate { op: "lessThan" })
+                v.button_styled("eq","=",normal,.Decorate { op: "equal" })
+                v.button_styled("clear","Clear rules",normal,.Decorate { op: "clearRules" })
+            } else if b.ribbon=="Format" {
                 let labels: Vec<str> = ["General","Number","Currency","Percent","Date"]
                 let masks: Vec<str> = ["General","#,##0.00","$#,##0.00","0.00%","yyyy-mm-dd"]
                 for n in 0..labels.len() {
@@ -155,8 +253,8 @@ priv fn draw(b: Book, mut v: ui.View<Msg>) {
             } else if b.ribbon=="Insert" {
                 v.button_styled("addrow","Row above",normal,.Action { tool: .InsertRow })
                 v.button_styled("addcol","Column left",normal,.Action { tool: .InsertCol })
-                v.button_styled("pivot","PivotTable",normal,.Action { tool: .Pivot })
-                v.button_styled("chart","Bar chart",normal,.Action { tool: .Chart })
+                v.button_styled("pivot","PivotTable",normal,.Ribbon { name: "Pivot" })
+                v.button_styled("chart","Charts",normal,.Ribbon { name: "Charts" })
                 v.button_styled("refresh","Refresh",normal,.Action { tool: .Refresh })
             } else {
             v.button_styled("undo", "Undo", normal, .Undo)
@@ -175,7 +273,32 @@ priv fn draw(b: Book, mut v: ui.View<Msg>) {
         v.row("formula", ui.Box { style: root, ..bar }) { mut v =>
             v.button_box("id", label(id), .Fixed(64.0), .Fixed(28.0), marked, .Focus)
             v.text("fx", " fx ", title)
+            let raw = p.data.raw.get(id) ?? ""
             v.field("input", "Value or formula", p.data.raw.get(id) ?? "", ui.FieldSpec { style: input, h: .Fixed(30.0) }) { move text => .Type { text } }
+            if !choices_at(p,id).is_empty() { v.button_styled("dropdown","Choose ▾",accent,.Picker { kind: "list" }) }
+            if choice_area(b).is_some() { v.button_styled("filters","Filter ▾",normal,.Picker { kind: "filter" }) }
+            if p.editing && raw.starts_with("=") {
+                let tip = formula_tip(raw)
+                if !tip.is_empty() { v.button_styled("complete","$tip(",marked,.Complete) }
+                else { v.text("hint",function_hint(raw),light) }
+            }
+        }
+        if show_formula {
+            let text = p.data.raw.get(id) ?? ""
+            let spans: Vec<ReferenceSpan> = []
+            let _ = scan_draft(text,p.name,mut spans)
+            v.row("preview",ui.Box { h: .Fixed(24.0), pad: ui.Insets.xy(12.0,0.0), style: light }) { mut v =>
+                let pos: u64 = 0
+                for n in 0..std.num.min(40,spans.len()) {
+                    let span = spans[n]
+                    if span.start>pos { v.text("op$n",text[pos..span.start],light) }
+                    let index = n%5+1
+                    let badge = v.style(ui.Style { bg: color(tints[index]), color: color(outlines[index]), ..base })
+                    v.text("ref$n",text[span.start..span.end],badge)
+                    pos = span.end
+                }
+                if pos<text.len() { v.text("end",text[pos..text.len()],light) }
+            }
         }
         if p.report is .Some(spec) && spec.chart {
             let count = spec.range.b-spec.range.t
@@ -189,6 +312,10 @@ priv fn draw(b: Book, mut v: ui.View<Msg>) {
                 v.text("measure",shown(p,1),title)
                 if count>limit { v.text("note","First 12 categories",light) }
             }
+            if spec.mode!=0 {
+                let w = std.num.max(64.0,v.width()-24.0)
+                v.canvas_static("plot",ui.Size { w, h: 164.0 }) { mut ctx => chart_plot(mut ctx,p,spec.mode,limit,w) }
+            } else {
             for j in 1..=limit {
                 let n = std.num.parse_f64(shown(p,j*16384+1)) ?? 0.0
                 let fraction = (n.abs()/peak).to_f32()
@@ -199,39 +326,74 @@ priv fn draw(b: Book, mut v: ui.View<Msg>) {
                     v.text_box("value",formatted(p,j*16384+1),.Fixed(110.0),.Fill,root)
                 }
             }
+            }
         }
         v.col("grid", ui.Box { h: .Fill, gap: 1.0, style: divider }) { mut v =>
             v.row("headers", ui.Box { gap: 1.0, h: .Fixed(26.0) }) { mut v =>
                 v.text_box("corner", "", .Fixed(46.0), .Fill, header)
-                for i in left..right {
+                for i in pinned {
                     v.text_box("h$i", column(i), .Fixed(p.widths.get(i) ?? 109.0), .Fill, if i == x { active } else { header })
                 }
             }
             for j in visible {
-                v.row("r$j", ui.Box { gap: 1.0, h: .Fixed(p.heights.get(j) ?? 26.0) }) { mut v =>
+                v.row("r$j", ui.Box { gap: 1.0, h: .Fixed(row_height(p,j)) }) { mut v =>
                     v.text_box("index", "${j+1}", .Fixed(46.0), .Fill, if j == y { active } else { header })
-                    for i in left..right {
+                    for i in pinned {
                         let k = j*16384+i
-                        let s = formatted(p, k)
+                        let width = p.widths.get(i) ?? 109.0
+                        let s = formatted(p,k)
+                        if merge_at(p,k) is .Some(m) {
+                            if i>m.l && pinned.contains(i-1) { continue }
+                            k = m.t*16384+m.l
+                            s = if j==m.t { formatted(p,k) } else { "" }
+                            for col in pinned {
+                                if col>i && col<=m.r { width += (p.widths.get(col) ?? 109.0)+1.0 }
+                            }
+                        }
+                        let effect = visual.get(k) ?? Visual {}
+                        if effect.icon>0 {
+                            let arrow = if effect.icon==1 { "↓" } else if effect.icon==2 { "→" } else { "↑" }
+                            s = "$arrow  $s"
+                        }
+                        let header_cell = false
+                        let warm = false
+                        for def in b.pages[0].data.tables {
+                            if def.headers==1 && def.area.t==b.tab*1048576+j && i>=def.area.l && i<=def.area.r { header_cell = true
+                                warm = def.style=="TableStyleMedium4" }
+                        }
+                        let alignment = p.alignments.get(k) ?? 0
                         let selected = id == k
+                        let hint = highlight_index(p.highlights,k)
                         let inside = i >= area.l && i <= area.r && j >= area.t && j <= area.b
+                        for other in p.extra_ranges { if contains_cell(other,k) { inside = true } }
                         let right = !s.is_empty() && (try std.num.parse_f64(shown(p,k))).is_ok()
                         let style = v.style(ui.Style {
                             pad: ui.Insets.xy(8.0, 0.0), clip_children: true,
-                            bg: if inside && p.anchor.is_some() { color(0xf6d5e0) } else if p.fill.contains(k) { color(0xffedcb) } else { color(0xffffff) },
-                            hover_bg: color(0xfff6f9), color: color(0x282833),
-                            border: color(0xa31a43), border_w: if selected { 2.0 } else { 0.0 },
-                            font: ui.Font { face: if p.bold.contains(k) { ui.FACE_BOLD } else { ui.FACE_REGULAR }, align: if right { .Right } else { .Left } },
+                            bg: if hint>0 { color(tints[hint]) } else if inside && (p.anchor.is_some() || p.extra_ranges.len()>0) { color(0xf6d5e0) } else if effect.tint!=0 { color(effect.tint) } else if passes_rule(p,k) { color(0xffc7ce) } else if p.fill.contains(k) { color(0xffedcb) } else if header_cell { color(if warm { 0xffddb8 } else { 0xd8e9f8 }) } else { color(0xffffff) },
+                            hover_bg: if hint>0 { color(tints[hint]) } else { color(0xfff6f9) }, color: color(0x282833),
+                            border: if selected { color(0xa31a43) } else { color(outlines[hint]) }, border_w: if selected { 2.0 } else if hint>0 || p.bordered.contains(k) { 1.0 } else { 0.0 },
+                            font: ui.Font { face: if p.bold.contains(k) { ui.FACE_BOLD } else { ui.FACE_REGULAR }, align: if alignment==2 { .Center } else if alignment==3 || alignment==0 && right { .Right } else { .Left } },
                         })
-                        v.button_box("c$i", s, .Fixed(p.widths.get(i) ?? 109.0), .Fill, style, .Choose { id: k })
+                        let handle = i==area.r && j==area.b
+                        if handle || effect.bar>0.0 {
+                            v.stack("c$i",ui.Box { w: .Fixed(width), h: .Fill, style }) { mut v =>
+                                if effect.bar>0.0 {
+                                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 1.0, y: 3.0, w: width*effect.bar, h: (p.heights.get(j) ?? 26.0)-6.0 }, fill: ui.Color.from_rgb(0x609fe9,0.45) })
+                                }
+                                if handle { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: -2.0, y: -2.0, w: 7.0, h: 7.0 }, pin_x: .End, pin_y: .End, fill: ui.Color.from_rgb(0xa31a43,1.0) }) }
+                                v.text_box("value",s,.Fill,.Fill,v.style(ui.Style { font: ui.Font { face: if p.bold.contains(k) { ui.FACE_BOLD } else { ui.FACE_REGULAR }, align: if alignment==2 { .Center } else if alignment==3 || alignment==0 && right { .Right } else { .Left } } }))
+                            }
+                        } else { v.text_box("c$i",s,.Fixed(width),.Fill,style) }
                     }
                 }
             }
         }
-        v.on_input_masked(ui.InputMask.keys().with(.Wheel)) { move e =>
+        v.on_input_masked(ui.InputMask.keys().with(.Wheel).union(ui.InputMask.pointer())) { move e =>
+            if e.kind is .Move && b.gesture.is_none() { return .Pass }
+            if e.kind is .Down { .. } | .Move | .Up { .. } | .Cancel { return grid_hit(xs,ys,e) }
             match move e.kind {
                 .Text { text } => .Send(.Start { text }),
-                .Wheel { dy, .. } => if dy > 0.0 { .Send(.Down) } else if dy < 0.0 { .Send(.Up) } else { .Pass },
+                .Wheel { dy, .. } => .Send(.Wheel { dy, top }),
                 _ => .Pass,
             }
         }
@@ -241,7 +403,7 @@ priv fn draw(b: Book, mut v: ui.View<Msg>) {
                 v.button_styled("t$i", b.pages[i].name, if b.tab == i { marked } else { normal }, .Tab { i })
             }
             v.spacer("gap", .Fill, .Fixed(1.0))
-            if p.anchor is .Some(start) && b.ribbon!="Insert" {
+            if p.anchor is .Some(start) && b.ribbon!="Insert" && b.ribbon!="Ranges" && b.ribbon!="Style" && b.ribbon!="Rules" {
                 v.text("status", "${label(start)}:${label(id)}   ${(area.r-area.l+1)*(area.b-area.t+1)} cells", light)
             } else { v.text("status", b.info, light) }
             v.button_styled("prev", "Page up", normal, .Prev)

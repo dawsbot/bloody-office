@@ -1,0 +1,317 @@
+namespace sheets
+
+priv fn intersects(a: Rect, b: Rect) -> bool {
+    a.l<=b.r && a.r>=b.l && a.t<=b.b && a.b>=b.t
+}
+
+priv fn area_text(a: Rect) -> str {
+    "${label(a.t*16384+a.l)}:${label(a.b*16384+a.r)}"
+}
+
+priv fn absolute_cell(x: u64,y: u64) -> str {
+    "$$${column(x)}$$${y+1}"
+}
+
+priv fn definition_target(title: str, r: Rect) -> str {
+    "${sheet_title(title)}!${absolute_cell(r.l,r.t)}:${absolute_cell(r.r,r.b)}"
+}
+
+priv fn allowed_identifier(name: str) -> bool {
+    if name.is_empty() || name.len()>255 || name=="C" || name=="R" || (try address(name)).is_ok() { return false }
+    if name.starts_with("_XLNM.") || name=="TRUE" || name=="FALSE" { return false }
+    if name.starts_with("R") {
+        let parts = name[1..name.len()].clone().split("C")
+        if parts.len()==2 && (parts[0].is_empty() || (std.num.parse_u64(parts[0]) ?? 0)>0) &&
+            (parts[1].is_empty() || (std.num.parse_u64(parts[1]) ?? 0)>0) { return false }
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if std.text.is_ascii_alpha(c) || c==95 { continue }
+        if i==0 || !(std.text.is_ascii_digit(c) || c==46) { return false }
+    }
+    true
+}
+
+priv fn table_columns(p: Page, r: Rect) -> Map<str,u64> fails { Invalid } {
+    let columns: Map<str,u64> = Map.new()
+    for x in r.l..=r.r {
+        let title = std.text.upper(shown(p,r.t*16384+x))
+        if title.trim().is_empty() || title.len()>255 || columns.contains(title) || title.contains("[") || title.contains("]") { fail .File }
+        columns.insert(title,x)
+    }
+    columns
+}
+
+priv fn local_area(r: Rect) -> Rect {
+    Rect { l: r.l, r: r.r, t: r.t%1048576, b: r.b%1048576 }
+}
+
+priv fn table_bounds(tab: u64, r: Rect) -> Rect {
+    Rect { l: r.l, r: r.r, t: r.t+tab*1048576, b: r.b+tab*1048576 }
+}
+
+priv fn define_selection(mut b: Book, table: bool) -> bool {
+    let title = b.range_name.trim()
+    let name = std.text.upper(title)
+    if !allowed_identifier(name) { b.info = "Enter a name such as Orders or NetSales"
+        return false }
+    let r = selection(b.pages[b.tab])
+    let area = table_bounds(b.tab,r)
+    let key = ":$name"
+    let tables = b.pages[0].data.tables.len()
+    let index = tables
+    for i in 0..tables {
+        let def = b.pages[0].data.tables[i]
+        if def.name==name {
+            if !table || def.area.t/1048576!=b.tab { b.info = "Table name already in use"
+                return false }
+            index = i
+        } else if table && intersects(def.area,area) { b.info = "Tables cannot overlap"
+            return false }
+    }
+    if table {
+        if b.pages[0].data.names.contains(key) || r.t==r.b { b.info = "Use a unique name and select headers plus data"
+            return false }
+        for m in b.pages[b.tab].merges {
+            if intersects(m,r) { b.info = "Unmerge table cells first"
+                return false }
+        }
+        let .Ok(columns) = try table_columns(b.pages[b.tab],r) else {
+            b.info = "Headers must be unique and nonempty"
+            return false
+        }
+        if index==tables {
+            let def = TableRef { name, title: title.clone(), area, headers: 1, totals: 0, columns, edited: true }
+            b.pages[0].data.tables.push(move def)
+        } else {
+            if b.pages[0].data.tables[index].totals>0 || b.pages[0].data.tables[index].headers!=1 {
+                b.info = "Resize requires a header and no totals row"
+                return false
+            }
+            b.pages[0].data.tables[index].area = area
+            b.pages[0].data.tables[index].columns = columns
+            b.pages[0].data.tables[index].edited = true
+        }
+    } else {
+        let target = definition_target(b.pages[b.tab].name,r)
+        b.pages[0].data.names.insert(key.clone(),target)
+        b.pages[0].edited_names.insert(key,title.clone())
+    }
+    b.dirty = true
+    b.info = "$title  ${area_text(r)}"
+    recalc_links(mut b.pages,false)
+    true
+}
+
+priv fn named_area(target: str, sheet: str) -> Rect fails { Invalid } {
+    let .Ok(cut) = try std.text.rfind(target,"!") else { fail .File }
+    let prefix = std.text.upper(target[0..cut])
+    if prefix!=std.text.upper(sheet_title(sheet)) && prefix!=std.text.upper(sheet) { fail .File }
+    let parts = target[cut+1..target.len()].clone().replace("$","").split(":")
+    if parts.len()<1 || parts.len()>2 { fail .File }
+    let .Ok(a) = try address(parts[0]) else { fail .File }
+    let .Ok(b) = try address(parts[parts.len()-1]) else { fail .File }
+    rect(a,b)
+}
+
+// Only grow at an edited boundary. Existing neighboring data is never
+// swept into a table just because the workbook was opened.
+priv fn grow_ranges(mut pages: Vec<Page>, tab: u64, id: u64) {
+    let x = id%16384
+    let y = id/16384
+    let input = pages[tab].data.raw.get(id) ?? ""
+    let populated = !input.is_empty() && !input.starts_with("=")
+    for i in 0..pages[0].data.tables.len() {
+        let def = pages[0].data.tables[i].clone()
+        if def.area.t/1048576!=tab || def.totals!=0 || def.headers!=1 { continue }
+        let r = local_area(def.area)
+        if populated && y==r.b+1 && x>=r.l && x<=r.r { r.b = y }
+        else if populated && y==r.t && x==r.r+1 { r.r = x }
+        else if y!=r.t || x<r.l || x>r.r { continue }
+        let bounds = table_bounds(tab,r)
+        let overlap = false
+        for j in 0..pages[0].data.tables.len() {
+            if i!=j && intersects(bounds,pages[0].data.tables[j].area) { overlap = true }
+        }
+        for m in pages[tab].merges { if intersects(r,m) { overlap = true } }
+        if overlap { continue }
+        let .Ok(cols) = try table_columns(pages[tab],r) else { continue }
+        if y==r.t && x<=def.area.r {
+            let title = shown(pages[tab],id)
+            let old = for key in def.columns.keys_view() {
+                if def.columns.lookup(key)==.Some(x) { break key.clone() }
+            } else { "" }
+            if !old.is_empty() && old!=std.text.upper(title) {
+                let name = def.name.clone()
+                update_column(mut pages,bounds,name,old,title)
+            }
+        }
+        if y>def.area.b%1048576 && def.calculated.len()>0 {
+            let calc = def.calculated.clone()
+            for col in calc.keys_view() {
+                let dst = y*16384+col
+                if !pages[tab].data.raw.contains(dst) {
+                    put(mut pages[tab],dst,translate_formula(calc.get(col) ?? "",(r.t+1)*16384+col,dst))
+                }
+            }
+            recalc(mut pages[tab])
+        }
+        pages[0].data.tables[i].area = bounds
+        pages[0].data.tables[i].columns = cols
+        pages[0].data.tables[i].edited = true
+    }
+    if !populated { return }
+    let keys = pages[0].data.names.keys_view().to_vec()
+    for key in keys {
+        if !key.starts_with(":") { continue }
+        let target = pages[0].data.names.get(key) ?? ""
+        let .Ok(bounds) = try named_area(target,pages[tab].name) else { continue }
+        let r = bounds
+        if y!=r.b+1 || x<r.l || x>r.r { continue }
+        r.b = y
+        let label_text = pages[0].edited_names.get(key) ?? key[1..key.len()].clone()
+        pages[0].data.names.insert(key.clone(),definition_target(pages[tab].name,r))
+        pages[0].edited_names.insert(key.clone(),label_text)
+    }
+}
+
+priv fn definitions_changed(p: Page) -> bool {
+    if p.edited_names.len()>0 { return true }
+    for def in p.data.tables { if def.edited { return true } }
+    false
+}
+
+test "create, extend, edit and reopen tables and names" {
+    let p = page("Input")
+    put(mut p,0,"Region")
+    put(mut p,1,"Sales")
+    put(mut p,16384,"West")
+    put(mut p,16385,"10")
+    put(mut p,3,"=SUM(Orders[Sales])")
+    put(mut p,4,"=SUM(Revenue)")
+    recalc(mut p)
+    let b = Book { pages: [p], range_name: "Orders" }
+    b.pages[0].anchor = .Some(0)
+    b.pages[0].selected = 16385
+    assert define_selection(mut b,true)
+    b.range_name = "Revenue"
+    b.pages[0].anchor = .None
+    assert define_selection(mut b,false)
+    assert shown(b.pages[0],3)=="10"
+    assert shown(b.pages[0],4)=="10"
+    let data = workbook_bytes(b)?
+    b.pages = unpack(data)?
+    b.original_xlsx = data.clone()
+    b.pages[0].selected = 32769
+    edit(mut b.pages[0],"20")
+    grow_ranges(mut b.pages,0,32769)
+    recalc_links(mut b.pages,false)
+    assert shown(b.pages[0],3)=="30"
+    assert shown(b.pages[0],4)=="30"
+    let loaded = unpack(workbook_bytes(b)?)?
+    assert shown(loaded[0],3)=="30"
+    assert shown(loaded[0],4)=="30"
+    b.pages[0].anchor = .Some(0)
+    b.pages[0].selected = 16385
+    b.range_name = "Orders"
+    assert define_selection(mut b,true)
+    assert shown(b.pages[0],3)=="10"
+    b.pages[0].anchor = .None
+    b.range_name = "Revenue"
+    assert define_selection(mut b,false)
+    let resized = unpack(workbook_bytes(b)?)?
+    assert shown(resized[0],4)=="10"
+}
+
+priv fn locate_range(mut b: Book) {
+    let name = std.text.upper(b.range_name.trim())
+    for def in b.pages[0].data.tables {
+        if def.name!=name { continue }
+        let r = local_area(def.area)
+        b.tab = def.area.t/1048576
+        b.pages[b.tab].anchor = .Some(r.t*16384+r.l)
+        b.pages[b.tab].selected = r.b*16384+r.r
+        b.info = "${def.title}  ${area_text(r)}"
+        return
+    }
+    let target = b.pages[0].data.names.get(":$name") ?? ""
+    for i in 0..b.pages.len() {
+        let .Ok(r) = try named_area(target,b.pages[i].name) else { continue }
+        b.tab = i
+        b.pages[i].anchor = .Some(r.t*16384+r.l)
+        b.pages[i].selected = r.b*16384+r.r
+        b.info = target.clone()
+        return
+    }
+    b.info = "No matching table or workbook range"
+}
+
+// Rename simple column selectors without changing literals or other tables.
+priv fn rename_column(text: str, table_name: str, local: bool, old: str, title: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i<text.len() {
+        let c = text.byte(i)
+        i += 1
+        if c==34 || c==39 {
+            while i<text.len() && text.byte(i)!=c { i += 1 }
+            if i<text.len() { i += 1 }
+            continue
+        }
+        if c!=91 { continue }
+        let left = i-1
+        while left>0 && reference_char(text.byte(left-1)) { left -= 1 }
+        let owner = std.text.upper(text[left..i-1])
+        let field = i
+        if field<text.len() && text.byte(field)==64 { field += 1 }
+        while i<text.len() && text.byte(i)!=93 { i += 1 }
+        if i==text.len() || std.text.upper(text[field..i])!=old { continue }
+        if owner!=table_name && !(owner.is_empty() && local) { continue }
+        out.push(text[start..field])
+        out.push(title)
+        start = i
+    }
+    out.push(text[start..text.len()])
+    out
+}
+
+priv fn update_column(mut pages: Vec<Page>, area: Rect, name: str, old: str, title: str) {
+    for i in 0..pages.len() {
+        let keys = pages[i].formulas.items_view().to_vec()
+        for k in keys {
+            let raw = pages[i].data.raw.get(k) ?? ""
+            if !raw.contains("[") { continue }
+            let after = rename_column(raw,name,contains_cell(area,k+i*TAB_SIZE),old,title)
+            if raw!=after { put(mut pages[i],k,after) }
+        }
+    }
+}
+
+test "table boundaries, selectors and protected merges" {
+    let b = probe_book()
+    b.range_name = "orders"
+    locate_range(mut b)
+    assert area_text(selection(b.pages[0]))=="A1:B4"
+    assert !decorate(mut b,"merge")
+    b.range_name = "Other"
+    assert !define_selection(mut b,true)
+    b.pages[0].selected = 2
+    edit(mut b.pages[0],"Count")
+    grow_ranges(mut b.pages,0,2)
+    assert b.pages[0].data.tables[0].area.r==2
+    b.pages[0].selected = 1
+    edit(mut b.pages[0],"Net Sales")
+    grow_ranges(mut b.pages,0,1)
+    recalc_links(mut b.pages,false)
+    assert shown(b.pages[0],3)=="37"
+    assert b.pages[0].data.raw.get(3)?=="=SUM(Orders[Net Sales])"
+    let loaded = unpack(workbook_bytes(b)?)?
+    assert loaded[0].data.tables[0].columns.contains("NET SALES")
+    assert shown(loaded[0],3)=="37"
+    b.pages[0].anchor = .Some(3)
+    b.pages[0].selected = 16387
+    assert !decorate(mut b,"merge")
+    assert !allowed_identifier("R1C1")
+    assert !allowed_identifier("XFD100")
+}

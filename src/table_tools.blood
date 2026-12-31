@@ -1,0 +1,111 @@
+namespace sheets
+
+priv fn table_tool(mut b: Book, op: str) {
+    let tab = b.tab
+    let k = b.pages[tab].selected
+    let index = for i in 0..b.pages[0].data.tables.len() {
+        if contains_cell(b.pages[0].data.tables[i].area,tab*TAB_SIZE+k) { break i }
+    } else { b.info = "Select a table cell"
+        return }
+    let def = b.pages[0].data.tables[index].clone()
+    let r = local_area(def.area)
+    let x = k%16384
+    if op=="style" {
+        b.pages[0].data.tables[index].style = if def.style=="TableStyleMedium4" { "TableStyleMedium2" } else { "TableStyleMedium4" }
+    } else if op=="total" {
+        if def.totals>0 || r.b==1048575 || r.l==r.r { b.info = "Need a spare row and two columns"
+            return }
+        let start = (r.b+1)*16384
+        for j in r.l..=r.r {
+            if b.pages[tab].data.raw.contains(start+j) || b.pages[tab].data.spills.contains(start+j) || merge_at(b.pages[tab],start+j).is_some() {
+                b.info = "Clear the row below the table first"
+                return
+            }
+            for other in b.pages[0].data.tables { if contains_cell(other.area,start+j+tab*TAB_SIZE) { return } }
+        }
+        b.pages[0].data.tables[index].totals = 1
+        b.pages[0].data.tables[index].area.b += 1
+        b.pages[0].data.tables[index].added_total = true
+        put(mut b.pages[tab],start+r.l,"Total")
+        for j in r.l+1..=r.r {
+            let col = column(j)
+            put(mut b.pages[tab],start+j,"=SUBTOTAL(109,$col${r.t+2}:$col${r.b+1})")
+        }
+    } else if op=="calculate" {
+        let formula = b.pages[tab].data.raw.get(k) ?? ""
+        if !formula.starts_with("=") || k/16384<=r.t || k/16384>r.b-def.totals { b.info = "Select a formula in the data column"
+            return }
+        let base = (r.t+1)*16384+x
+        for row in r.t+1..=r.b-def.totals {
+            let dst = row*16384+x
+            let old = b.pages[tab].data.raw.get(dst) ?? ""
+            if !old.is_empty() && old!=translate_formula(formula,k,dst) { b.info = "Column contains other data"
+                return }
+        }
+        b.pages[0].data.tables[index].calculated.insert(x,translate_formula(formula,k,base))
+        for row in r.t+1..=r.b-def.totals {
+            let dst = row*16384+x
+            put(mut b.pages[tab],dst,translate_formula(formula,k,dst))
+        }
+    } else { return }
+    b.pages[0].data.tables[index].edited = true
+    recalc(mut b.pages[tab])
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    b.info = "Table updated"
+}
+
+priv fn filter_area(mut p: Page, area: Rect, col: u64, text: str) {
+    for row in area.t+1..=area.b {
+        if !text.is_empty() && shown(p,row*16384+col)!=text { let _ = p.hidden.insert(row) }
+        else { let _ = p.hidden.remove(row) }
+    }
+}
+
+priv fn table_column_xml(original: str, def: TableRef, x: u64) -> str fails { Invalid } {
+    let text = original.clone()
+    if def.added_total {
+        let first = x==def.area.l
+        text = set_text_attr(text,element(text,"tableColumn")?.tag,if first { "totalsRowLabel" } else { "totalsRowFunction" },if first { "Total" } else { "sum" })
+    }
+    if def.calculated.lookup(x) is .Some(formula) && formula.len()>1 {
+        let node = "<calculatedColumnFormula>${escaped_attr(formula[1..formula.len()])}</calculatedColumnFormula>"
+        if elements(text,"calculatedColumnFormula")?.is_empty() {
+            if element(text,"tableColumn")?.tag.kind is .EmptyTag { text = append_xml(text,"tableColumn",node)? }
+            else { text = insert_xml(text,"tableColumn",["totalsRowFormula","xmlColumnPr","extLst"],node)? }
+        } else { text = replace_element(text,element(text,"calculatedColumnFormula")?,node) }
+    }
+    text
+}
+
+priv fn choice_area(b: Book) -> Option<Rect> {
+    let p = b.pages[b.tab]
+    if p.report is .Some(spec) && !spec.chart {
+        let r = rect(0,last(p))
+        if r.b<2 || !contains_cell(r,p.selected) { return .None }
+        r.b -= 1
+        return .Some(r)
+    }
+    for def in b.pages[0].data.tables {
+        if contains_cell(def.area,b.tab*TAB_SIZE+p.selected) {
+            let r = local_area(def.area)
+            r.b -= def.totals
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+priv fn choice_items(b: Book) -> Vec<str> {
+    let p = b.pages[b.tab]
+    if b.picker=="list" { return choices_at(p,p.selected).split(",") }
+    let .Some(r) = choice_area(b) else { return [] }
+    let seen = std.Set.new()
+    let items: Vec<str> = []
+    for y in r.t+1..=r.b {
+        let value = shown(p,y*16384+p.selected%16384)
+        if !value.is_empty() && !seen.contains(value) { let _ = seen.insert(value.clone())
+            items.push(value) }
+    }
+    items
+}

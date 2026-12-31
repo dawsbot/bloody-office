@@ -1,0 +1,145 @@
+namespace sheets
+
+priv fn replace_element(text: str, e: Element, node: str) -> str {
+    splice(text,e.tag.start,e.end,node)
+}
+
+// Insert before the first following sibling in the OOXML sequence.
+priv fn insert_xml(text: str, parent: str, following: Vec<str>, node: str) -> str fails { Invalid } {
+    let root = element(text,parent)?
+    if root.tag.kind is .EmptyTag { return append_xml(text,parent,node)? }
+    let sc = xml.Scanner.new()
+    sc.push(text)
+    sc.finish()
+    let depth: u64 = 0
+    loop {
+        let .Ok(step) = try sc.next() else { fail .File }
+        let .Token { token: t } = step else { break }
+        if t.start>=root.close { break }
+        if t.start<root.tag.end { continue }
+        if t.kind is .StartTag | .EmptyTag {
+            if depth==0 && following.contains(std.text.from_utf8_slice(t.local(sc.buffer())) ?? "") {
+                return splice(text,t.start,t.start,node)
+            }
+            if t.kind is .StartTag { depth += 1 }
+        } else if t.kind is .EndTag {
+            if depth==0 { fail .File }
+            depth -= 1
+        }
+    }
+    splice(text,root.close,root.close,node)
+}
+
+priv fn save_names(mut z: zip.Archive, p: Page) fails { Invalid } {
+    if p.edited_names.len()==0 { return }
+    let path = "xl/workbook.xml"
+    let wb = xml_part(z,path)?
+    let extra = ""
+    for key in p.edited_names.keys_view() {
+        let name = p.edited_names.get(key) ?? ""
+        let target = escaped_attr(p.data.names.get(key) ?? "")
+        let updated = for e in elements(wb,"definedName")? {
+            if !attr(e.tag,wb,"localSheetId").is_empty() || std.text.upper(attr(e.tag,wb,"name"))!=std.text.upper(name) { continue }
+            if e.tag.kind is .EmptyTag { fail .File }
+            wb = splice(wb,e.tag.end,e.close,target)
+            break true
+        } else { false }
+        if !updated { extra.push("<definedName name=\"$name\">$target</definedName>") }
+    }
+    if elements(wb,"definedNames")?.is_empty() {
+        wb = insert_xml(wb,"workbook",["calcPr","oleSize","customWorkbookViews","pivotCaches","smartTagPr","extLst"],"<definedNames>$extra</definedNames>")?
+    } else { wb = append_xml(wb,"definedNames",extra)? }
+    store_part(mut z,path,wb)?
+}
+
+priv fn table_xml(z: zip.Archive, p: Page, def: TableRef, n: u64) -> str fails { Invalid } {
+    let r = local_area(def.area)
+    let _ = table_columns(p,r)?
+    let range = area_text(r)
+    let count = r.r-r.l+1
+    let fresh = def.path.is_empty()
+    let text = if fresh {
+        "<table xmlns='$MAIN_XML' id='$n' name='${def.title}' displayName='${def.title}' ref='$range' totalsRowShown='0'><autoFilter ref='$range'/><tableColumns count='0'/><tableStyleInfo name='TableStyleMedium2' showFirstColumn='0' showLastColumn='0' showRowStripes='1' showColumnStripes='0'/></table>"
+    } else { xml_part(z,def.path)? }
+    text = set_text_attr(text,element(text,"table")?.tag,"ref",range)
+    if def.added_total {
+        text = set_attr(text,element(text,"table")?.tag,"totalsRowCount",1)
+        text = set_attr(text,element(text,"table")?.tag,"totalsRowShown",1)
+    }
+    if !def.style.is_empty() {
+        if elements(text,"tableStyleInfo")?.is_empty() { text = insert_xml(text,"table",["extLst"],"<tableStyleInfo name='${escaped_attr(def.style)}' showRowStripes='1'/>")? }
+        else { text = set_text_attr(text,element(text,"tableStyleInfo")?.tag,"name",escaped_attr(def.style)) }
+    }
+    if !elements(text,"autoFilter")?.is_empty() {
+        let filter = r
+        filter.b -= def.totals
+        text = set_text_attr(text,element(text,"autoFilter")?.tag,"ref",area_text(filter))
+    }
+    let block = element(text,"tableColumns")?
+    let old = elements(text,"tableColumn")?
+    let columns = "<tableColumns count='$count'>"
+    let max_id: u64 = 0
+    for e in old { max_id = std.num.max(max_id,std.num.parse_u64(attr(e.tag,text,"id")) ?? 0) }
+    for j in 0..count {
+        let name = escaped_attr(shown(p,r.t*16384+r.l+j))
+        if name.is_empty() { fail .File }
+        if j<old.len() {
+            let node = text[old[j].tag.start..old[j].end].clone()
+            columns.push(table_column_xml(set_text_attr(node,element(node,"tableColumn")?.tag,"name",name),def,r.l+j)?)
+        } else {
+            max_id += 1
+            columns.push(table_column_xml("<tableColumn id='$max_id' name=\"$name\"/>",def,r.l+j)?)
+        }
+    }
+    columns.push("</tableColumns>")
+    replace_element(text,block,columns)
+}
+
+priv fn register_table(mut z: zip.Archive, sheet: str, target: str) fails { Invalid } {
+    let dir = std.path.parent_in(.Posix,sheet) ?? ""
+    let file = std.path.file_name_in(.Posix,sheet) ?? ""
+    let path = "$dir/_rels/$file.rels"
+    let rels = if z.find(path).is_some() { xml_part(z,path)? } else { "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'/>" }
+    let used = std.Set.new()
+    for e in elements(rels,"Relationship")? { let _ = used.insert(attr(e.tag,rels,"Id")) }
+    let n: u64 = 1
+    while used.contains("rId$n") { n += 1 }
+    let rel = "<Relationship Id='rId$n' Type='$DOC_REL/table' Target='/$target'/>"
+    store_part(mut z,path,append_xml(rels,"Relationships",rel)?)?
+    let xml = xml_part(z,sheet)?
+    let part = "<tablePart xmlns:r='$DOC_REL' r:id='rId$n'/>"
+    if elements(xml,"tableParts")?.is_empty() {
+        xml = insert_xml(xml,"worksheet",["extLst"],"<tableParts count='1'>$part</tableParts>")?
+    } else {
+        let size = elements(xml,"tablePart")?.len()+1
+        xml = extend_table(xml,"tableParts",part,size)?
+    }
+    store_part(mut z,sheet,xml)?
+    let types = xml_part(z,"[Content_Types].xml")?
+    store_part(mut z,"[Content_Types].xml",append_xml(types,"Types","<Override PartName='/$target' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml'/>")?)?
+}
+
+priv fn save_definitions(mut z: zip.Archive, pages: Vec<Page>, paths: Vec<str>) fails { Invalid } {
+    if pages.is_empty() || !definitions_changed(pages[0]) { return }
+    save_names(mut z,pages[0])?
+    let n: u64 = 1
+    for def in pages[0].data.tables {
+        if def.path.is_empty() { continue }
+        let old = xml_part(z,def.path)?
+        let id = std.num.parse_u64(attr(element(old,"table")?.tag,old,"id")) ?? 0
+        n = std.num.max(n,id+1)
+    }
+    for def in pages[0].data.tables {
+        if !def.edited { continue }
+        let tab = def.area.t/1048576
+        let path = def.path.clone()
+        if path.is_empty() {
+            while z.find("xl/tables/table$n.xml").is_some() { n += 1 }
+            path = "xl/tables/table$n.xml"
+            register_table(mut z,paths[tab],path)?
+        }
+        let content = table_xml(z,pages[tab],def,n)?
+        store_part(mut z,path,content)?
+        n += 1
+    }
+}

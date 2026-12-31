@@ -44,9 +44,10 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[768/768 formula checks matched Microsoft Excel for Windows](tests/README.md)**, including [50 original cases](tests/excel.tsv) and [718 independently generated cases](tests/independent.tsv).
+**[5,268 formula results matched Microsoft Excel for Windows](tests/README.md)** across three fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
 
-- **Edit** with F2. Hold Shift and tap the arrows to extend a selection.
+- **Edit** with F2. Type `=SU` and click the SUM suggestion. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. The formula preview and grid use matching colors. F4 cycles the trailing cell address through absolute and mixed references.
+- **Select** by dragging. Shift extends a selection. Command-click or Ctrl-click adds another rectangle for Bold, Highlight or Clear. Right-click shows cell actions in the toolbar. Drag the lower-right handle down or right to fill. Scrolling moves the viewport independently of the selection.
 - **File** lives in the macOS menu bar. On Windows and Linux, click the **File** tab or press Alt+F. Press Escape to return to the grid.
 - **Print** with ⌘P or Ctrl+P. Choose **Print Selection** for just the highlighted cells. The final preview opens in your browser.
 - **Save** as XLSX to keep formulas and sheets. CSV exports the active sheet’s values.
@@ -64,10 +65,23 @@ Sheets does not run macros or follow links to other workbooks.
 | Format | Select cells and choose Number, Currency, Percent or Date. Apply a custom mask like `000000`, `#,##0.00`, `0.0%` or `dd/mm/yyyy`. Formulas still use the numeric value. |
 | Data | Select whole records without the header. Sort uses the active cell’s column. Filter by value keeps row 1 and matching rows visible for the current session. Show all clears it. |
 | Data | Select a source and destination together. Fill down or right copies formulas with adjusted references or extends a series from two numbers. |
+| Ranges | Select a rectangle, enter a name and choose **Set table** or **Set name**. Repeat with the same name to resize. **Go to** selects the named rectangle. |
+| Style | Toggle thin cell borders, align left, center or right, or merge and unmerge. Merging requires all cells except the upper left to be empty. |
+| Style | Select B2 and choose **Freeze panes** to keep row 1 and column A visible. A2 freezes just row 1. B1 freezes just column A. Choose **Unfreeze** to reset. |
+| Rules | Choose **Color scale**, **Data bars** or **Icons**, enter a numeric threshold for `>`, `<` or `=`, or enter a formula like `=$B2>15` and click **Formula**. **Clear rules** removes whole supported rules intersecting the selection. |
+| Tools | Enter `Open,Closed` and click **Add dropdown**. Select a validated cell and use **Choose**. **Protect sheet** applies a sheet-wide edit lock without a password. It does not encrypt the file. |
 | Layout | Resize the active column or row, or delete it. XLSX saves the dimensions. |
 | Insert | Add a row above or a column to the left. Structural edits adjust ordinary references on that sheet. References from other sheets, named ranges, tables and anchored objects can need manual updates. |
 
-For a **PivotTable or bar chart**, select two columns with distinct headers, category labels on the left and numeric values on the right. Choose **Insert → PivotTable** to sum by category or **Insert → Bar chart** for a linked view. Each creates a new tab and a native XLSX object. Choose **Insert → Refresh** on a pivot tab after changing the source. The source range is fixed and supports up to 10,000 data rows. The chart preview shows the first 12 rows. Multi-field pivots, slicers and general chart editing are still pending.
+For an **Excel table**, include one row of unique text headers and at least one data row. Type or paste values immediately below the table to extend it, or add a header immediately to its right to include another column. Editing a header updates simple column references such as `Orders[Sales]`. Use **Calculated column** on a formula to fill an otherwise empty column. **Totals row** adds filtered sums, **Table style** switches between two styles, and **Filter** selects a value for the current session. Tables with totals rows or hidden headers cannot be resized here.
+
+For a **workbook name**, select the data cells, for example B2:B4, and name them `Revenue`. Entering a value in B5 extends the range used by `=SUM(Revenue)`. This expansion happens in Sheets for static workbook ranges. Formula entries alone do not trigger expansion. Excel receives the resulting absolute reference.
+
+For a **PivotTable**, select a category column and up to 12 numeric columns with unique headers. Choose **Insert → PivotTable**, then Sum, Count, Average, Min or Max. Matching category labels are grouped. **Refresh** updates the report after source edits. **Slice by value** filters visible rows locally. **Add slicer** on a new pivot creates a native Excel slicer for its category field. Local filter selections do not set the exported slicer state.
+
+For a **chart**, select labels and a numeric series, then choose **Insert → Charts**. Scatter needs numeric X values. Combo needs two numeric series after the labels. Change a new single-series chart's type on its chart tab. Charts and pivots use fixed ranges of up to 10,000 data rows. The preview shows up to 12 points.
+
+For **Goal Seek**, select a formula cell, open **Tools → Goal Seek / Solver**, enter the address of one numeric input, set lower and upper bounds and enter a target. A failed search leaves the inputs untouched. **Minimize** and **Maximize** accept up to eight comma-separated input cells with shared bounds. They use a local coordinate search and can miss a global optimum.
 
 ## Excel compatibility roadmap
 
@@ -76,8 +90,21 @@ In implementation order. Each box covers the full item.
 - [x] Preserve workbook features on save, including formatting, relationships and embedded content, for supported XLSX edits.
 - [ ] Support advanced references and formula-aware copy/paste, including mixed, cross-sheet, named and structured references.
 - [ ] Expand formula coverage, spill dynamic arrays and recalculate only affected formulas.
-- [ ] Expand formatting, sorting, filtering and Excel tables.
-- [ ] Expand PivotTables and charts beyond two-column sums and bar charts.
+- [x] Create, resize and expand single-header Excel tables and static workbook ranges.
+- [x] Add numeric conditional rules, thin borders, horizontal alignment, merged cells and freeze panes.
+- [x] Verify an exported workbook in desktop Excel before and after saving and reopening.
+- [x] Add reference picking, a color-coded formula preview, completion suggestions, common argument hints and F4.
+- [x] Add pointer selection, fill handle, vertical trackpad scrolling, multi-range formatting and context actions.
+- [x] Compare over 5,000 formula results with Excel and publish a function inventory.
+- [x] Add calculated columns, totals, table styles and value filters.
+- [x] Add color scales, data bars, arrow icons and formula rules.
+- [x] Add multiple value fields, category grouping, aggregation choices and native category slicers.
+- [x] Export line, pie, scatter and combo charts and change new single-series chart types.
+- [x] Exercise exported workbooks in Excel and check preservation against public sample workbooks.
+- [x] Add list validation, dropdowns, bounded Goal Seek, local optimization and basic sheet protection.
+- [ ] Support arbitrary formula cursor insertion, inline syntax coloring, more argument hints and full multi-area clipboard operations.
+- [ ] Add nested row and column fields, date grouping, slicer synchronization and editing arbitrary imported charts.
+- [ ] Add custom conditional palettes, rule priority editing, additional validation types, individual cell permissions and general Solver constraints.
 - [ ] Support VBA and Power Query.
 
 ### Working so far
@@ -88,10 +115,14 @@ In implementation order. Each box covers the full item.
 - Bold and fill edits keep the cell’s number format, border and alignment. Other cells sharing its original style stay unchanged. Merged ranges, validation rules and drawings survive these edits.
 - Sheets refreshes cached results for supported scalar formulas on edited sheets. Other formulas may need recalculation in Excel.
 - Reference another tab with `=SUM('Q1 Sales'!B2:B10)`. Changes to source cells update linked tabs and their saved formula results.
-- Use imported workbook and worksheet names for static ranges, such as `=SUM(OrdersTotal)`. Imported Excel tables support column and current-row references like `=SUM(Orders[Amount])` and `=[@Units]*[@Price]`. Creating names and tables, dynamic named formulas and 3D sheet ranges remain unsupported.
+- Use imported workbook and worksheet names for static ranges, such as `=SUM(OrdersTotal)`. Excel tables support column and current-row references like `=SUM(Orders[Amount])` and `=[@Units]*[@Price]`. Dynamic named formulas and 3D sheet ranges remain unsupported.
 - Copying formulas within Sheets adjusts relative references and honors `$A1`, `A$1` and `$A$1`. Whole rows and columns work within calculation limits.
 - Arrays spill into empty cells. Try `=SEQUENCE(3,2)` in A1 and `=SUM(A1#)` in D1. A blocked spill returns `#SPILL!`.
 - Single-cell edits recalculate dependent formulas on independent sheets. Workbooks with cross-sheet links, imported ranges or tables recalculate across tabs. Bulk edits, spilling sheets and large dependency chains can also trigger a full recalculation.
+
+### Check against desktop Excel
+
+Run `./scripts/verify-excel.sh` for the 5,268 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 

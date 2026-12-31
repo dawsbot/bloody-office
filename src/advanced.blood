@@ -1,0 +1,223 @@
+namespace sheets
+
+priv struct Rule {
+    area: Rect,
+    op: str,
+    threshold: f64 = 0.0,
+    formula: str = "",
+    fresh: bool = true,
+}
+
+priv fn contains_cell(r: Rect, id: u64) -> bool {
+    id%16384>=r.l && id%16384<=r.r && id/16384>=r.t && id/16384<=r.b
+}
+
+priv fn merge_at(p: Page, id: u64) -> Option<Rect> {
+    for r in p.merges { if contains_cell(r,id) { return .Some(r) } }
+    .None
+}
+
+priv fn passes_rule(p: Page, id: u64) -> bool {
+    for rule in p.rules {
+        if !contains_cell(rule.area,id) { continue }
+        let .Num(n) = value_at(p,id) else { continue }
+        if rule.op=="greaterThan" && n>rule.threshold || rule.op=="lessThan" && n<rule.threshold ||
+            rule.op=="equal" && n==rule.threshold { return true }
+    }
+    false
+}
+
+priv fn decoration(p: Page, k: u64) -> u64 {
+    let align = if p.align_edits.contains(k) { p.alignments.get(k) ?? 0 } else { 0 }
+    let border: u64 = if !p.border_edits.contains(k) { 0 } else if p.bordered.contains(k) { 2 } else { 1 }
+    border*4+align
+}
+
+priv fn has_features(p: Page) -> bool {
+    p.lists_changed || p.lock_changed || p.merge_changed || p.freeze_changed || p.rules_changed || p.align_edits.len()>0 || p.border_edits.len()>0
+}
+
+priv fn decorate(mut b: Book, op: str) -> bool {
+    let i = b.tab
+    let r = selection(b.pages[i])
+    let selected = b.pages[i].selected
+    if op=="freeze" || op=="unfreeze" {
+        b.pages[i].frozen = if op=="freeze" { selected } else { 0 }
+        b.pages[i].freeze_changed = true
+        return true
+    }
+    if op=="merge" {
+        if merge_at(b.pages[i],selected) is .Some(existing) {
+            let keep: Vec<Rect> = []
+            for m in b.pages[i].merges { if !intersects(m,existing) { keep.push(m) } }
+            b.pages[i].merges = move keep
+        } else {
+            if r.l==r.r && r.t==r.b { b.info = "Select multiple cells"
+                return false }
+            for def in b.pages[0].data.tables {
+                if intersects(def.area,table_bounds(i,r)) { b.info = "Cannot merge inside a table"
+                    return false }
+            }
+            for m in b.pages[i].merges {
+                if intersects(m,r) { b.info = "Selection overlaps a merge"
+                    return false }
+            }
+            for k in b.pages[i].data.raw.keys_view() {
+                if contains_cell(r,k) && k!=r.t*16384+r.l { b.info = "Keep data only in the upper left cell"
+                    return false }
+            }
+            for k in b.pages[i].data.spills.keys_view() {
+                if contains_cell(r,k) { b.info = "Cannot merge spilled results"
+                    return false }
+            }
+            b.pages[i].merges.push(r)
+            b.pages[i].selected = r.t*16384+r.l
+            b.pages[i].anchor = .None
+        }
+        b.pages[i].merge_changed = true
+        return true
+    }
+    if op=="clearRules" {
+        let keep: Vec<Rule> = []
+        for rule in b.pages[i].rules {
+            if !intersects(rule.area,r) { keep.push(rule.clone()) }
+            else if !rule.fresh { let _ = b.pages[i].removed_rules.insert(area_text(rule.area)) }
+        }
+        b.pages[i].rules = move keep
+        b.pages[i].rules_changed = true
+        return true
+    }
+    if op=="expression" || op=="colorScale" || op=="dataBar" || op=="iconSet" {
+        let formula = ""
+        if op=="expression" {
+            if !b.threshold.starts_with("=") || b.threshold.len()<2 { b.info = "Enter a formula beginning with ="
+                return false }
+            formula = b.threshold[1..b.threshold.len()].clone()
+        }
+        b.pages[i].rules.push(Rule { area: r, op: op.clone(), formula })
+        b.pages[i].rules_changed = true
+        return true
+    }
+    if op=="greaterThan" || op=="lessThan" || op=="equal" {
+        let .Ok(n) = try std.num.parse_f64(b.threshold) else { b.info = "Enter a numeric threshold"
+            return false }
+        if !n.is_finite() { return false }
+        b.pages[i].rules.push(Rule { area: r, op: op.clone(), threshold: n })
+        b.pages[i].rules_changed = true
+        return true
+    }
+    if (r.r-r.l+1)*(r.b-r.t+1)>200000 { return false }
+    let border = !b.pages[i].bordered.contains(selected)
+    let align: u64 = if op=="left" { 1 } else if op=="center" { 2 } else { 3 }
+    for y in r.t..=r.b {
+        for x in r.l..=r.r {
+            let k = y*16384+x
+            if op=="border" {
+                let _ = b.pages[i].border_edits.insert(k)
+                let _ = if border { b.pages[i].bordered.insert(k) } else { b.pages[i].bordered.remove(k) }
+            } else {
+                let _ = b.pages[i].align_edits.insert(k)
+                b.pages[i].alignments.insert(k,align)
+            }
+        }
+    }
+    true
+}
+
+priv fn apply_decoration(mut styles: Styles, xf: str, flags: u64) -> str fails { Invalid } {
+    let text = xf.clone()
+    if flags/4!=0 {
+        let id = if flags/4==2 { styles.add_border = true
+            records(styles.xml,"borders","border")?.len() } else { 0 }
+        text = set_attr(text,element(text,"xf")?.tag,"borderId",id)
+        text = set_attr(text,element(text,"xf")?.tag,"applyBorder",1)
+    }
+    if flags%4!=0 {
+        let align = if flags%4==1 { "left" } else if flags%4==2 { "center" } else { "right" }
+        text = set_attr(text,element(text,"xf")?.tag,"applyAlignment",1)
+        if elements(text,"alignment")?.is_empty() {
+            let node = "<alignment horizontal='$align'/>"
+            let e = element(text,"xf")?
+            if e.tag.kind is .EmptyTag { text = append_xml(text,"xf",node)? }
+            else { text = splice(text,e.tag.end,e.tag.end,node) }
+        } else { text = set_text_attr(text,element(text,"alignment")?.tag,"horizontal",align) }
+    }
+    text
+}
+
+priv fn advanced_flags(z: zip.Archive) -> Vec<u64> fails { Invalid } {
+    let path = style_path(z)?
+    if path.is_empty() { return [] }
+    let source = xml_part(z,path)?
+    let result: Vec<u64> = []
+    for xf in records(source,"cellXfs","xf")? {
+        let code: u64 = if style_index(xf,"borderId")?>0 { 4 } else { 0 }
+        for a in elements(xf,"alignment")? {
+            let h = attr(a.tag,xf,"horizontal")
+            code += if h=="left" { 1 } else if h=="center" { 2 } else if h=="right" { 3 } else { 0 }
+        }
+        result.push(code)
+    }
+    result
+}
+
+priv fn visual_xml(rule: Rule, priority: u64, dxf: u64) -> str {
+    let op = rule.op
+    let content = match op {
+        "colorScale" => "<colorScale><cfvo type='min'/><cfvo type='max'/><color rgb='FFFFD5D5'/><color rgb='FF8BDBB0'/></colorScale>",
+        "dataBar" => "<dataBar><cfvo type='min'/><cfvo type='max'/><color rgb='FF609FE9'/></dataBar>",
+        "iconSet" => "<iconSet iconSet='3Arrows'><cfvo type='percent' val='0'/><cfvo type='percent' val='33'/><cfvo type='percent' val='67'/></iconSet>",
+        _ => "",
+    }
+    let body = if op=="expression" { "<cfRule type='expression' dxfId='$dxf' priority='$priority'><formula>${escaped_attr(rule.formula)}</formula></cfRule>" }
+        else if content.is_empty() { "<cfRule type='cellIs' dxfId='$dxf' priority='$priority' operator='$op'><formula>${rule.threshold}</formula></cfRule>" }
+        else { "<cfRule type='$op' priority='$priority'>$content</cfRule>" }
+    "<conditionalFormatting sqref='${area_text(rule.area)}'>$body</conditionalFormatting>"
+}
+
+@derive(Copy)
+priv struct Visual { tint: u32 = 0, bar: f32 = 0.0, icon: u64 = 0 }
+
+priv fn visible_rules(p: Page, rows: Vec<u64>, cols: Vec<u64>) -> Map<u64,Visual> {
+    let result: Map<u64,Visual> = Map.new()
+    for rule in p.rules {
+        let op = rule.op
+        if op!="expression" && op!="colorScale" && op!="dataBar" && op!="iconSet" { continue }
+        let low: f64 = 0.0
+        let high: f64 = 0.0
+        let first = true
+        let sh = blank()
+        if op=="expression" { sh = p.data.clone()
+            sh.fuel = 2000000 }
+        else {
+            for k in p.data.raw.keys_view() {
+                if !contains_cell(rule.area,k) { continue }
+                let .Num(n) = value_at(p,k) else { continue }
+                if first || low>n { low = n }
+                if first || high<n { high = n }
+                first = false
+            }
+        }
+        for y in rows {
+            for x in cols {
+                let k = y*16384+x
+                if !contains_cell(rule.area,k) { continue }
+                let v = result.get(k) ?? Visual {}
+                if op=="expression" {
+                    let s = translate_formula("=${rule.formula}",rule.area.t*16384+rule.area.l,k)
+                    let env: Vec<Binding> = []
+                    let .Ok(g) = try expr(mut sh,s[1..s.len()],0,mut env) else { continue }
+                    if (numeric(g) ?? 0.0)!=0.0 { v.tint = 0xffc7ce }
+                } else {
+                    let .Num(n) = value_at(p,k) else { continue }
+                    let ratio = if high>low { std.num.clamp((n-low)/(high-low),0.0,1.0) } else { 1.0 }
+                    if op=="dataBar" { v.bar = 0.1+0.8*ratio.to_f32() }
+                    if op=="iconSet" { v.icon = if ratio<0.33 { 1 } else if ratio<0.67 { 2 } else { 3 } }
+                    if op=="colorScale" { v.tint = 0xffd5d5-(116.0*ratio).to_u32()*65536+(6.0*ratio).to_u32()*256-(37.0*ratio).to_u32() }
+                }
+                result.insert(k,v)
+            }
+        }
+    }
+    result
+}

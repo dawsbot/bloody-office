@@ -1,0 +1,164 @@
+namespace sheets
+
+priv struct Validation { area: Rect, choices: str, fresh: bool = true }
+
+priv fn choices_at(p: Page, id: u64) -> str {
+    for rule in p.lists { if contains_cell(rule.area,id) { return rule.choices.clone() } }
+    ""
+}
+
+priv fn set_list(mut b: Book) {
+    let i = b.tab
+    let area = selection(b.pages[i])
+    let items = b.options.split(",")
+    if b.options.len()>253 || items.len()>12 || b.options.contains("\"") || b.options.contains("\n") {
+        b.info = "Use up to 12 comma-separated choices"
+        return
+    }
+    let clean: Vec<str> = []
+    for item in items {
+        if item.trim().is_empty() { b.info = "Enter nonempty choices"
+            return }
+        clean.push(item.trim())
+    }
+    for v in b.pages[i].lists {
+        if intersects(v.area,area) { b.info = "A list already covers this range"
+            return }
+    }
+    b.pages[i].lists.push(Validation { area, choices: std.text.join(clean,",") })
+    b.pages[i].lists_changed = true
+    b.dirty = true
+    b.info = "Dropdown added"
+}
+
+priv fn read_controls(mut p: Page, text: str) fails { Invalid } {
+    if text.contains("<sheetProtection") {
+        for e in elements(text,"sheetProtection")? {
+            let state = attr(e.tag,text,"sheet")
+            p.locked = state=="1" || state=="true"
+            p.lock_imported = e.tag.attr_qualified(text,"password").is_some() || e.tag.attr_qualified(text,"hashValue").is_some() ||
+                e.tag.attr_qualified(text,"algorithmName").is_some() || !p.locked
+        }
+    }
+    if !text.contains("<dataValidation") { return }
+    for e in elements(text,"dataValidation")? {
+        if attr(e.tag,text,"type")!="list" { continue }
+        let .Ok(area) = try simple_area(attr(e.tag,text,"sqref")) else { continue }
+        let node = text[e.tag.start..e.end].clone()
+        let .Ok(f) = try element(node,"formula1") else { continue }
+        if f.tag.kind is .EmptyTag { continue }
+        let value = xml.decode(node[f.tag.end..f.close])
+        if value.len()<3 || !value.starts_with("\"") || !value.ends_with("\"") { continue }
+        p.lists.push(Validation { area, choices: value[1..value.len()-1].clone(), fresh: false })
+    }
+}
+
+priv fn write_controls(source: str, p: Page) -> str fails { Invalid } {
+    let text = source.clone()
+    if p.lock_changed && !p.locked && !p.lock_imported && !elements(text,"sheetProtection")?.is_empty() {
+        text = replace_element(text,element(text,"sheetProtection")?,"")
+    }
+    if p.lock_changed && p.locked && elements(text,"sheetProtection")?.is_empty() {
+        let data = element(text,"sheetData")?
+        let at = data.end
+        for e in elements(text,"sheetCalcPr")? { at = e.end }
+        text = splice(text,at,at,"<sheetProtection sheet='1' objects='1' scenarios='1'/>")
+    }
+    if !p.lists_changed { return text }
+    let extra = ""
+    let count: u64 = 0
+    for list in p.lists {
+        if !list.fresh { continue }
+        count += 1
+        extra.push("<dataValidation type='list' allowBlank='1' showErrorMessage='1' sqref='${area_text(list.area)}'><formula1>&quot;${escaped_attr(list.choices)}&quot;</formula1></dataValidation>")
+    }
+    if elements(text,"dataValidations")?.is_empty() {
+        return insert_xml(text,"worksheet",["hyperlinks","printOptions","pageMargins","pageSetup","headerFooter","rowBreaks","colBreaks","ignoredErrors","drawing","legacyDrawing","picture","oleObjects","controls","tableParts","extLst"],"<dataValidations count='$count'>$extra</dataValidations>")?
+    }
+    extend_table(text,"dataValidations",extra,count+elements(text,"dataValidation")?.len())?
+}
+
+// Evaluate trial points on a private workbook. Only a successful solve edits
+// the source. Bounds apply to every changing cell.
+priv fn score(mut pages: Vec<Page>, tab: u64, ids: Vec<u64>, values: Vec<f64>, objective: u64, target: f64, mode: str) -> f64 fails { Invalid } {
+    for j in 0..ids.len() { put(mut pages[tab],ids[j],display(.Num(values[j]))) }
+    recalc(mut pages[tab])
+    recalc_links(mut pages,false)
+    let .Num(v) = value_at(pages[tab],objective) else { fail .File }
+    if !v.is_finite() { fail .File }
+    if mode=="min" { v } else if mode=="max" { -v } else { (v-target).abs() }
+}
+
+priv fn optimize(mut b: Book, mode: str) fails { Invalid } {
+    let tab = b.tab
+    let goal = b.pages[tab].selected
+    if !b.pages[tab].formulas.contains(goal) { fail .File }
+    let ids: Vec<u64> = []
+    let values: Vec<f64> = []
+    let .Ok(lo) = try std.num.parse_f64(b.lower) else { fail .File }
+    let .Ok(hi) = try std.num.parse_f64(b.upper) else { fail .File }
+    if !lo.is_finite() || !hi.is_finite() || lo>=hi || hi-lo>1.0e12 { fail .File }
+    for part in b.variables.split(",") {
+        let .Ok(id) = try address(std.text.upper(part.trim())) else { fail .File }
+        if ids.contains(id) || ids.len()>=8 || b.pages[tab].formulas.contains(id) ||
+            b.pages[tab].data.spills.contains(id) || !choices_at(b.pages[tab],id).is_empty() { fail .File }
+        let .Num(v) = value_at(b.pages[tab],id) else { fail .File }
+        ids.push(id)
+        values.push(std.num.clamp(v,lo,hi))
+    }
+    let .Ok(target) = try std.num.parse_f64(b.goal) else { fail .File }
+    if !target.is_finite() || ids.is_empty() || mode=="goal" && ids.len()!=1 { fail .File }
+    let pages = b.pages.clone()
+    let best = score(mut pages,tab,ids,values,goal,target,mode)?
+    let step = (hi-lo)/2.0
+    for round in 0..90 {
+        if mode=="goal" && best<0.00000001 { break }
+        let improved = false
+        for j in 0..ids.len() {
+            let base = values[j]
+            let winner = base
+            for sign in [-1.0f64,1.0] {
+                values[j] = std.num.clamp(base+sign*step,lo,hi)
+                let .Ok(trial) = try score(mut pages,tab,ids,values,goal,target,mode) else { continue }
+                if trial<best { best = trial
+                    winner = values[j]
+                    improved = true }
+            }
+            values[j] = winner
+        }
+        if !improved { step *= 0.5 }
+        if step<0.0000000001 { break }
+    }
+    if mode=="goal" && best>=0.00000001 { fail .File }
+    b.pages[tab].batch += 1
+    for j in 0..ids.len() { record_edit(mut b.pages[tab],ids[j],display(.Num(values[j]))) }
+    b.pages[tab].redo.clear()
+    recalc(mut b.pages[tab])
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    b.info = "Result  ${shown(b.pages[tab],goal)}"
+}
+
+test "goal seek and bounded solver only commit successful changes" {
+    let p = page("Model")
+    put(mut p,0,"1")
+    put(mut p,1,"5")
+    put(mut p,2,"=A1*3+2")
+    put(mut p,3,"=(A1-3)^2+(B1-2)^2")
+    put(mut p,4,"=A1+B1")
+    recalc(mut p)
+    p.selected = 2
+    let b = Book { pages: [p], goal: "14", lower: "0", upper: "10" }
+    optimize(mut b,"goal")?
+    assert (std.num.parse_f64(shown(b.pages[0],0))?-4.0).abs()<0.000001
+    b.goal = "50"
+    assert (try optimize(mut b,"goal")).is_err()
+    assert (std.num.parse_f64(shown(b.pages[0],0))?-4.0).abs()<0.000001
+    b.variables = "A1,B1"
+    b.pages[0].selected = 3
+    optimize(mut b,"min")?
+    assert std.num.parse_f64(shown(b.pages[0],3))?<0.00001
+    b.pages[0].selected = 4
+    optimize(mut b,"max")?
+    assert shown(b.pages[0],4)=="20"
+}

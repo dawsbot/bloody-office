@@ -1,0 +1,124 @@
+namespace sheets
+
+// Scan the draft independently of calculation. Even an unfinished SUM(A1:B
+// has a valid first endpoint. Keep rectangles compact for entire columns.
+@derive(Copy)
+priv struct ReferenceSpan { start: u64, end: u64 }
+
+priv fn formula_ranges(text: str, sheet: str) -> Vec<Rect> {
+    let spans: Vec<ReferenceSpan> = []
+    scan_draft(text,sheet,mut spans)
+}
+
+priv fn scan_draft(text: str, sheet: str, mut spans: Vec<ReferenceSpan>) -> Vec<Rect> {
+    let ranges: Vec<Rect> = []
+    if !text.starts_with("=") { return ranges }
+    let i: u64 = 1
+    while i<text.len() {
+        let start = i
+        let c = text.byte(i)
+        if c==34 || c==39 || c==91 {
+            let end = if c==91 { 93 } else { c }
+            let depth: u64 = 1
+            i += 1
+            while i<text.len() && depth>0 {
+                let ch = text.byte(i)
+                i += 1
+                if c==91 && ch==91 { depth += 1 }
+                if ch!=end { continue }
+                if c!=91 && i<text.len() && text.byte(i)==end { i += 1 }
+                else { depth -= 1 }
+            }
+            if c!=39 || depth>0 { continue }
+        } else if reference_char(c) {
+            while i<text.len() && reference_char(text.byte(i)) { i += 1 }
+        } else { i += 1
+            continue }
+        let local = true
+        let first = start
+        if i<text.len() && text.byte(i)==33 {
+            let owner = text[start..i].clone()
+            local = std.text.upper(owner)==std.text.upper(if c==39 { sheet_title(sheet) } else { sheet })
+            i += 1
+            first = i
+            while i<text.len() && reference_char(text.byte(i)) { i += 1 }
+        } else if c==39 { continue }
+        let left_end = i
+        let left = std.text.ascii_upper_str(text[first..i].clone()).replace("$","")
+        while i<text.len() && text.byte(i)==32 { i += 1 }
+        if i<text.len() && (text.byte(i)==40 || text.byte(i)==91) { continue }
+        if i<text.len() && text.byte(i)==58 {
+            i += 1
+            while i<text.len() && text.byte(i)==32 { i += 1 }
+            let next = i
+            while i<text.len() && reference_char(text.byte(i)) { i += 1 }
+            let right = std.text.ascii_upper_str(text[next..i].clone()).replace("$","")
+            if !local { continue }
+            if (try reference_area(left,right)) is .Ok(r) {
+                spans.push(ReferenceSpan { start, end: i })
+                ranges.push(r)
+                continue
+            }
+        }
+        if local && (try address(left)) is .Ok(k) {
+            spans.push(ReferenceSpan { start, end: left_end })
+            ranges.push(rect(k,k))
+        }
+    }
+    ranges
+}
+
+priv fn highlight_index(ranges: Vec<Rect>, k: u64) -> u64 {
+    for i in 0..ranges.len() {
+        if contains_cell(ranges[i],k) { return i%5+1 }
+    }
+    0
+}
+
+test "live formula references follow edits before closing parentheses" {
+    assert formula_ranges("A1:B1","Data").is_empty()
+    assert formula_ranges("=SUM(A","Data").is_empty()
+    for draft in ["=SUM(A1","=SUM(A1:","=SUM(A1:B"] {
+        let refs = formula_ranges(draft,"Data")
+        assert highlight_index(refs,0)==1
+        assert highlight_index(refs,1)==0
+    }
+    for draft in ["=SUM(A1:B1","=SUM(A1:B1)","=SUM($$b1 : A$1)"] {
+        let refs = formula_ranges(draft,"Data")
+        assert highlight_index(refs,0)==1
+        assert highlight_index(refs,1)==1
+        assert highlight_index(refs,2)==0
+        assert highlight_index(refs,16384)==0
+    }
+    let refs = formula_ranges("=SUM(A1:B2,D4)+LOG10(E5)+\"F6\"+Orders[A9]","Data")
+    assert refs.len()==3
+    assert highlight_index(refs,16385)==1
+    assert highlight_index(refs,49155)==2
+    assert highlight_index(refs,65540)==3
+    assert formula_ranges("=Sheet2!A1:C3+'Other tab'!A1:B3","Data").is_empty()
+    assert formula_ranges("='Sam''s'!A1:B2","Sam's").len()==1
+    assert formula_ranges("=SUM(A:B,3:4)","Data").len()==2
+}
+
+test "formula preview follows typing, navigation and refocusing" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [page("Data")] }
+            let cmds = ui.Cmds.new<Msg>()
+            b.pages[0].selected = 2
+            on(mut b,.Start { text: "=A1" },mut cmds)
+            assert highlight_index(b.pages[0].highlights,0)==1
+            on(mut b,.Type { text: "=SUM(A1:B1)" },mut cmds)
+            assert highlight_index(b.pages[0].highlights,1)==1
+            on(mut b,.Type { text: "=SUM(A1:" },mut cmds)
+            assert highlight_index(b.pages[0].highlights,1)==0
+            on(mut b,.Down,mut cmds)
+            assert b.pages[0].highlights.is_empty()
+            on(mut b,.Up,mut cmds)
+            on(mut b,.Focus,mut cmds)
+            assert highlight_index(b.pages[0].highlights,0)==1
+            on(mut b,.Collapse,mut cmds)
+            assert b.pages[0].highlights.is_empty()
+        }
+    }
+}

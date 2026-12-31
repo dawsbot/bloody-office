@@ -1,0 +1,151 @@
+namespace sheets
+
+priv fn simple_area(ref: str) -> Rect fails { Invalid } {
+    let parts = ref.split(":")
+    if parts.len()<1 || parts.len()>2 { fail .File }
+    let .Ok(a) = try address(parts[0]) else { fail .File }
+    let .Ok(b) = try address(parts[parts.len()-1]) else { fail .File }
+    rect(a,b)
+}
+
+priv fn supported_rule(text: str, area: Rect) -> Rule fails { Invalid } {
+    let tag = element(text,"cfRule")?.tag
+    let kind = attr(tag,text,"type")
+    if kind=="iconSet" && text.contains("3Arrows") || kind=="colorScale" && text.contains("FFFFD5D5") || kind=="dataBar" && text.contains("FF609FE9") {
+        return Rule { area, op: kind, fresh: false }
+    }
+    if kind=="expression" && !attr(tag,text,"dxfId").is_empty() {
+        let f = element(text,"formula")?
+        if f.tag.kind is .EmptyTag { fail .File }
+        return Rule { area, op: kind, formula: xml.decode(text[f.tag.end..f.close]), fresh: false }
+    }
+    let op = attr(tag,text,"operator")
+    if attr(tag,text,"type")!="cellIs" || !(op=="greaterThan" || op=="lessThan" || op=="equal") { fail .File }
+    let f = element(text,"formula")?
+    if f.tag.kind is .EmptyTag { fail .File }
+    let .Ok(n) = try std.num.parse_f64(text[f.tag.end..f.close]) else { fail .File }
+    Rule { area, op, threshold: n, fresh: false }
+}
+
+priv fn read_features(mut p: Page, text: str) fails { Invalid } {
+    read_controls(mut p,text)?
+    if text.contains("<pane") {
+        for e in elements(text,"pane")? {
+            if !attr(e.tag,text,"state").starts_with("frozen") { continue }
+            let x = std.num.parse_u64(attr(e.tag,text,"xSplit")) ?? 0
+            let y = std.num.parse_u64(attr(e.tag,text,"ySplit")) ?? 0
+            if x<16384 && y<1048576 { p.frozen = y*16384+x }
+            break
+        }
+    }
+    if text.contains("<mergeCell") {
+        for e in elements(text,"mergeCell")? { p.merges.push(simple_area(attr(e.tag,text,"ref"))?) }
+    }
+    if !text.contains("<conditionalFormatting") { return }
+    for block in elements(text,"conditionalFormatting")? {
+        let .Ok(area) = try simple_area(attr(block.tag,text,"sqref")) else { continue }
+        let node = text[block.tag.start..block.end].clone()
+        for e in elements(node,"cfRule")? {
+            if (try supported_rule(node[e.tag.start..e.end],area)) is .Ok(rule) { p.rules.push(move rule) }
+        }
+    }
+}
+
+priv fn freeze_xml(source: str, id: u64) -> str fails { Invalid } {
+    let pane = ""
+    if id!=0 {
+        let x = id%16384
+        let y = id/16384
+        let cell = label(id)
+        let side = if x==0 { "bottomLeft" } else if y==0 { "topRight" } else { "bottomRight" }
+        pane = "<pane"
+        if x>0 { pane.push(" xSplit='$x'") }
+        if y>0 { pane.push(" ySplit='$y'") }
+        pane.push(" topLeftCell='$cell' activePane='$side' state='frozen'/><selection pane='$side' activeCell='$cell' sqref='$cell'/>")
+    }
+    if elements(source,"sheetViews")?.is_empty() {
+        return insert_xml(source,"worksheet",["sheetFormatPr","cols","sheetData"],"<sheetViews><sheetView workbookViewId='0'>$pane</sheetView></sheetViews>")?
+    }
+    let views = elements(source,"sheetView")?
+    if views.is_empty() { return append_xml(source,"sheetViews","<sheetView workbookViewId='0'>$pane</sheetView>")? }
+    let e = views[0]
+    let view = source[e.tag.start..e.end].clone()
+    for tag in ["pane","selection"] {
+        let items = elements(view,tag)?
+        for i in 0..items.len() { view = replace_element(view,items[items.len()-1-i],"") }
+    }
+    let start = element(view,"sheetView")?.tag
+    if start.kind is .EmptyTag { view = append_xml(view,"sheetView",pane)? }
+    else { view = splice(view,start.end,start.end,pane) }
+    replace_element(source,e,view)
+}
+
+priv fn highlight_style(mut z: zip.Archive) -> u64 fails { Invalid } {
+    let path = style_path(z)?
+    let styles = xml_part(z,path)?
+    let node = "<dxf><fill><patternFill><bgColor rgb='FFFFC7CE'/></patternFill></fill></dxf>"
+    let id: u64 = 0
+    if elements(styles,"dxfs")?.is_empty() {
+        styles = insert_xml(styles,"styleSheet",["tableStyles","colors","extLst"],"<dxfs count='1'>$node</dxfs>")?
+    } else {
+        id = records(styles,"dxfs","dxf")?.len()
+        styles = extend_table(styles,"dxfs",node,id+1)?
+    }
+    store_part(mut z,path,styles)?
+    id
+}
+
+priv fn clear_rule_xml(source: str, p: Page) -> str fails { Invalid } {
+    let text = source.clone()
+    let blocks = elements(source,"conditionalFormatting")?
+    for i in 0..blocks.len() {
+        let e = blocks[blocks.len()-1-i]
+        let .Ok(area) = try simple_area(attr(e.tag,source,"sqref")) else { continue }
+        if !p.removed_rules.contains(area_text(area)) { continue }
+        let node = source[e.tag.start..e.end].clone()
+        let rules = elements(node,"cfRule")?
+        for j in 0..rules.len() {
+            let rule = rules[rules.len()-1-j]
+            if (try supported_rule(node[rule.tag.start..rule.end],area)).is_ok() { node = replace_element(node,rule,"") }
+        }
+        if elements(node,"cfRule")?.is_empty() { node = "" }
+        text = replace_element(text,e,node)
+    }
+    text
+}
+
+priv fn save_features(mut z: zip.Archive, pages: Vec<Page>, paths: Vec<str>) fails { Invalid } {
+    let dxf: Option<u64> = .None
+    for i in 0..pages.len() {
+        let p = pages[i]
+        if !p.lock_changed && !p.lists_changed && !p.freeze_changed && !p.merge_changed && !p.rules_changed { continue }
+        let text = write_controls(xml_part(z,paths[i])?,p)?
+        if p.freeze_changed { text = freeze_xml(text,p.frozen)? }
+        let after: Vec<str> = ["dataValidations","hyperlinks","printOptions","pageMargins","pageSetup","headerFooter","rowBreaks","colBreaks","customProperties","cellWatches","ignoredErrors","smartTags","drawing","legacyDrawing","legacyDrawingHF","picture","oleObjects","controls","webPublishItems","tableParts","extLst"]
+        if p.rules_changed {
+            if p.removed_rules.len()>0 { text = clear_rule_xml(text,p)? }
+            let priority: u64 = 0
+            for e in elements(text,"cfRule")? { priority = std.num.max(priority,std.num.parse_u64(attr(e.tag,text,"priority")) ?? 0) }
+            let extra = ""
+            for rule in p.rules {
+                if !rule.fresh { continue }
+                if dxf.is_none() { dxf = .Some(highlight_style(mut z)?) }
+                priority += 1
+                extra.push(visual_xml(rule,priority,dxf ?? 0))
+            }
+            if !extra.is_empty() { text = insert_xml(text,"worksheet",after,extra)? }
+        }
+        if p.merge_changed {
+            for e in elements(text,"mergeCells")? { text = replace_element(text,e,"") }
+            if p.merges.len()>0 {
+                let node = "<mergeCells count='${p.merges.len()}'>"
+                for r in p.merges { node.push("<mergeCell ref='${area_text(r)}'/>") }
+                node.push("</mergeCells>")
+                after.push("phoneticPr")
+                after.push("conditionalFormatting")
+                text = insert_xml(text,"worksheet",after,node)?
+            }
+        }
+        store_part(mut z,paths[i],text)?
+    }
+}

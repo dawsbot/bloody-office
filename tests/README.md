@@ -1,13 +1,14 @@
 # Formula compatibility
 
-Run `blood test -k compatibility --show-output` from the repository root. The two fixtures contain 768 distinct formulas. They compare scalar results with an absolute numeric tolerance of 1e-9 and exact text or error codes. These counts measure targeted examples, not the percentage of Excel functionality implemented.
+Run `blood test -k compatibility --show-output` from the repository root. The three fixtures contain 5,268 distinct formulas. They compare scalar results with an absolute numeric tolerance of 1e-9 and exact text or error codes. These counts measure targeted examples, not the percentage of Excel functionality implemented.
 
 | Fixture | Cases | Source of expected results |
 |---|---:|---|
 | [excel.tsv](excel.tsv) | 50 | Microsoft Excel for Windows using Range.Formula2 in G1, including three expected errors |
 | [independent.tsv](independent.tsv) | 718 | HyperFormula 3.1.0 for 708 cases and JavaScript Math.floor for 10 INT cases. All 718 also matched Excel for Windows. |
+| [coverage.tsv](coverage.tsv) | 4,500 | Seeded Python calculations covering arithmetic, dates, text, arrays, lookups, aggregation and logical branches. |
 
-Both use A1:D5 from [compatibility_tests.blood](../src/compatibility_tests.blood). The second set adds ascending keys 1, 4, 7, 10 and their tenfold values in I1:J4 and K1:N2. Cases vary range boundaries, criteria, wildcard patterns, text positions, conditional branches, rounding, dates and lookups. Separate Blood tests exercise spills, grid operations and XLSX round trips.
+All three use A1:D5 from [compatibility_tests.blood](../src/compatibility_tests.blood). The second set adds ascending keys 1, 4, 7, 10 and their tenfold values in I1:J4 and K1:N2. Cases vary range boundaries, criteria, wildcard patterns, text positions, conditional branches, rounding, dates and lookups. Separate Blood tests exercise spills, grid operations and XLSX round trips.
 
 ### Reproduce the independent results
 
@@ -23,12 +24,30 @@ blood test -k compatibility --show-output
 
 [The generator](../scripts/reference.cjs) sets 15-digit precision and Excel’s 1900 date system. It calculates every `INT(n/3)` case with `Math.floor` because HyperFormula 3.1 truncated negative fractions toward zero in the comparison. It excludes formulas already in the Windows fixture.
 
-### Verify both fixtures in Microsoft Excel
+Regenerate the third fixture with `python3 scripts/coverage.py`. The generator excludes duplicates in the other fixtures. See [function coverage](functions.md) for the dispatcher and the number of distinct fixture formulas that call each function.
 
-On December 31, 2026, Sheets and Excel for Windows 16.0.20729.20116 both matched all 768 expected results. The check covers formula outputs. It does not test Excel’s rendering of exported workbooks.
+### Verify all three fixtures in Microsoft Excel
 
-Run `./scripts/verify-excel.sh` from the repository root to run the local Blood checks and both fixtures in desktop Excel over SSH. The runner needs Python 3, an online Windows host with activated Excel, and a trusted SSH connection with key authentication. Configure each clone once with `git config --local sheets.excelHost user@host` or set `EXCEL_SSH_HOST` for one run. Do not commit the host or credentials.
+On December 31, 2026, Sheets and Excel for Windows 16.0.20729.20116 both matched all 5,268 expected results. The check covers formula outputs. It does not test Excel’s rendering of exported workbooks.
+
+Run `./scripts/verify-excel.sh` from the repository root to run the local Blood checks and all three fixtures in desktop Excel over SSH. The runner needs Python 3, an online Windows host with activated Excel, and a trusted SSH connection with key authentication. Configure each clone once with `git config --local sheets.excelHost user@host` or set `EXCEL_SSH_HOST` for one run. Do not commit the host or credentials.
 
 The runner streams the verification script and test inputs to Windows PowerShell in memory, checks that `SUM(SEQUENCE(3))` returns 6, and evaluates each formula in G1 using Range.Formula2. It reports mismatches and closes its workbook without saving. A failed connection, timeout or failed calculation is not a passing run. Office prompts or updates may require opening Excel interactively. On the Windows host itself, run `./scripts/verify-excel.ps1` from a trusted checkout to check the fixtures directly.
 
 The synthetic examples adapt techniques from [Microsoft SUMPRODUCT](https://support.microsoft.com/en-us/excel/functions/sumproduct-function), [Excel operator precedence](https://support.microsoft.com/en-us/excel/the-order-in-which-excel-performs-operations-in-formulas), [Exceljet multiple criteria](https://exceljet.net/formulas/count-rows-with-multiple-or-criteria), [INDEX and MATCH](https://exceljet.net/formulas/index-and-match-two-column-lookup) and [dynamic arrays](https://exceljet.net/articles/new-excel-functions).
+
+### Verify exported workbooks
+
+Run `./scripts/verify-workbook.sh` with the same SSH configuration. It generates a synthetic workbook in a temporary directory and sends only that workbook to the lab. Excel opens the file with macros and events disabled, recalculates the formulas, refreshes the native PivotTable and checks all three bar chart values. Changing B2 from 12 to 20 and back must move the PivotTable and both SUM results from 37 to 45 and back.
+
+The check also inspects the table and named range, bold text, alignment, borders, number format, conditional color changes, merged cells and freeze panes. Excel saves a new XLSX, closes it and repeats the checks on the reopened copy. Sheets imports that copy and tests changing and removing formatting. This verifies Excel objects and computed values. It does not compare screenshots or exercise the Sheets ribbon.
+
+The extended workbook also tests the slicer by excluding East and checking the remaining total of 20, two pivot averages, four additional chart types, calculated columns, totals, validation, protection, a color scale, data bars, icons and an expression rule.
+
+### Public workbook corpus
+
+Run `python3 scripts/check-corpus.py --samples` for ten pinned [Microsoft Power BI workbooks](https://github.com/microsoft/powerbi-desktop-samples/tree/6f90467ca56e9e9eee26d9413496ac3caafcc98e) and the [Microsoft Financial Sample](https://learn.microsoft.com/en-us/power-bi/create-reports/sample-financial-download). The runner checks each download against [the manifest](corpus.tsv). It verifies unchanged saves byte for byte, adds a worksheet, reopens it and checks original cell contents and unrelated archive parts.
+
+Add `--excel` after `--samples` to send edited public samples to the lab. Excel opens them with events, macros and link updates disabled, saves copies, reopens them and checks sheet counts and the added formula. This checks package integrity. It does not refresh queries or verify every chart, formula or data model.
+
+To check a local directory offline, run `python3 scripts/check-corpus.py /path/to/workbooks`. Local user workbooks stay on the machine.

@@ -1,0 +1,96 @@
+$ErrorActionPreference = 'Stop'
+$dir = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+[void][IO.Directory]::CreateDirectory($dir)
+$inputFile = Join-Path $dir 'input.xlsx'
+$savedFile = Join-Path $dir 'saved.xlsx'
+$excel = $null
+$book = $null
+try {
+    [IO.File]::WriteAllBytes($inputFile,[Convert]::FromBase64String($payload))
+    $excel = New-Object -ComObject Excel.Application
+    $excel.Visible = $false
+    $excel.DisplayAlerts = $false
+    $excel.AutomationSecurity = 3
+    $excel.EnableEvents = $false
+    Write-Output "Excel $($excel.Version) build $($excel.Build)"
+    foreach ($file in $inputFile,$savedFile) {
+        $book = $excel.Workbooks.Open($file,0,$false)
+        $excel.CalculateFull()
+        Write-Output "Opened $([IO.Path]::GetFileName($file))"
+        if ($book.RepairMode -or $book.Worksheets.Count -ne 9) { throw 'Workbook damaged' }
+        $data = $book.Worksheets.Item(1)
+        $pivot = $book.Worksheets.Item(2).PivotTables(1)
+        $chart = $book.Worksheets.Item(3).ChartObjects(1).Chart
+        $metrics = $book.Worksheets.Item(4)
+        $table = $metrics.ListObjects.Item("MetricsTable")
+        if (!$metrics.ProtectContents) { throw 'Sheet protection' }
+        if (!$table.ShowTotals) { throw 'Totals row' }
+        $style = $table.TableStyle
+        if ($style -isnot [string]) { $style = $style.Name }
+        if ($style -ne 'TableStyleMedium4') { throw "Table style $style" }
+        if ($metrics.Range("C4").Value2 -ne 60 -or $metrics.Range("C5").Value2 -ne 120) { throw 'Calculated column or totals' }
+        if ($metrics.Range("E2").Validation.Type -ne 3) { throw 'Dropdown' }
+        $types = @(3,4,6,2)
+        for ($i=0;$i -lt 4;$i++) {
+            if ($metrics.Cells.Item(2,$i+1).FormatConditions.Item(1).Type -ne $types[$i]) { throw "Format $i" }
+        }
+        $multi = $book.Worksheets.Item(5).PivotTables(1)
+        if (!$multi.RefreshTable()) { throw 'Multi-value pivot refresh' }
+        $fields = $multi.DataFields()
+        $bottom = $multi.TableRange2.Rows.Count
+        Write-Output "Multi-value PivotTable fields $($fields.Count) function $($fields.Item(1).Function) totals $($multi.TableRange2.Cells.Item($bottom,2).Value2), $($multi.TableRange2.Cells.Item($bottom,3).Value2)"
+        if ($fields.Count -ne 2 -or $fields.Item(1).Function -ne -4106) { throw 'Multi-value PivotTable' }
+        if ($multi.TableRange2.Cells.Item($bottom,2).Value2 -ne 20 -or $multi.TableRange2.Cells.Item($bottom,3).Value2 -ne 40) { throw 'Multi-value pivot averages' }
+        $expected = @(@(4,65),@(5),@(-4169,74,75))
+        for ($i=0;$i -lt 4;$i++) {
+            $extra = $book.Worksheets.Item(6+$i).ChartObjects(1).Chart
+            Write-Output "Chart $i type $($extra.ChartType)"
+            if ($i -lt 3 -and $extra.ChartType -notin $expected[$i]) { throw "Chart type $i" }
+            if ($i -eq 3 -and ($extra.SeriesCollection().Count -ne 2 -or $extra.SeriesCollection(2).ChartType -notin @(4,65))) { throw "Combo chart" }
+        }
+        $slicer = $book.SlicerCaches.Item(1)
+        if ($slicer.SlicerItems.Count -ne 2 -or $slicer.Slicers.Count -ne 1) { throw 'Slicer' }
+        $slicer.SlicerItems.Item("East").Selected = $false
+        if ($pivot.TableRange2.Cells.Item(3,2).Value2 -ne 20) { throw 'Slicer filtering' }
+        $slicer.ClearManualFilter()
+        $data.Activate()
+        if ($data.ListObjects.Item("Orders").Range.Address() -ne '$A$1:$B$4') { throw 'Table range' }
+        if ($book.Names.Item("Revenue").RefersToRange.Address() -ne '$B$2:$B$4') { throw 'Named range' }
+        $header = $data.Range("A1")
+        if (!$header.Font.Bold -or $header.HorizontalAlignment -ne -4108 -or $header.Borders.Item(7).LineStyle -ne 1) { throw 'Header formatting' }
+        if ($data.Range("B2").NumberFormat -ne '0.00') { throw 'Number format' }
+        if ($data.Range("D4").MergeArea.Address() -ne '$D$4:$E$4' -or $data.Range("D4").Value2 -ne 'Summary') { throw 'Merge' }
+        $window = $excel.ActiveWindow
+        if (!$window.FreezePanes -or $window.SplitRow -ne 1 -or $window.SplitColumn -ne 1) { throw 'Freeze panes' }
+        if ($data.Range("B3").FormatConditions.Count -ne 1 -or $data.Range("B3").DisplayFormat.Interior.Color -ne 13551615) { throw 'Conditional format' }
+        if ($chart.ChartType -ne 57 -or $chart.SeriesCollection(1).Points().Count -ne 3) { throw 'Chart' }
+        foreach ($amount in 12,20,12) {
+            if ($data.Range("B2").Value2 -ne $amount) { $data.Range("B2").Value2 = "$amount" }
+            $excel.CalculateFull()
+            if (!$pivot.RefreshTable()) { throw 'Refresh failed' }
+            $total = $amount + 25
+            if ($pivot.TableRange2.Cells.Item(4,2).Value2 -ne $total) { throw "Pivot total expected $total" }
+            $values = $chart.SeriesCollection(1).Values
+            if (($values -join ',') -ne "$amount,17,8") { throw "Chart values $values" }
+            foreach ($address in 'D1','D2') {
+                $cell = $data.Range($address)
+                if (!$cell.HasFormula -or $cell.Value2 -ne $total) { throw "Formula $address expected $total" }
+            }
+            if (($data.Range("B2").DisplayFormat.Interior.Color -eq 13551615) -ne ($amount -gt 15)) { throw 'Conditional recalculation' }
+        }
+        Write-Output "Verified ranges, formatting, formulas, slicer, charts and PivotTables (37 -> 45 -> 37)"
+        if ($file -eq $inputFile) { $book.SaveAs($savedFile,51) }
+        $book.Close($false)
+        $book = $null
+    }
+    Write-Output "OUTPUT $([Convert]::ToBase64String([IO.File]::ReadAllBytes($savedFile)))"
+} finally {
+    if ($book) { $book.Close($false) }
+    if ($excel) { $excel.Quit() }
+    foreach ($obj in @($slicer,$fields,$extra,$multi,$table,$metrics,$cell,$header,$window,$chart,$pivot,$data,$excel)) {
+        if ($obj) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($obj) }
+    }
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+    [IO.Directory]::Delete($dir,$true)
+}

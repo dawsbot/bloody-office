@@ -4,6 +4,29 @@ priv struct Edit { id: u64, before: str, after: str, batch: u64 = 0, looks: Opti
 priv struct Page {
     name: str,
     data: Sheet,
+    lists: Vec<Validation> = [],
+    lists_changed: bool = false,
+    locked: bool = false,
+    lock_imported: bool = false,
+    lock_changed: bool = false,
+    editing: bool = false,
+    extra_ranges: Vec<Rect> = [],
+    scroll_row: Option<u64> = .None,
+    wheel: f32 = 0.0,
+    highlights: Vec<Rect> = [],
+    frozen: u64 = 0,
+    freeze_changed: bool = false,
+    merge_changed: bool = false,
+    rules_changed: bool = false,
+    rules: Vec<Rule> = [],
+    removed_rules: std.Set<str> = std.Set.new(),
+    alignments: Map<u64,u64> = Map.new(),
+    align_edits: std.Set<u64> = std.Set.new(),
+    bordered: std.Set<u64> = std.Set.new(),
+    border_edits: std.Set<u64> = std.Set.new(),
+    merges: Vec<Rect> = [],
+    edited_names: Map<str,str> = Map.new(),
+    slicer: bool = false,
     report: Option<Report> = .None,
     worksheet_path: str = "",
     formulas: std.Set<u64> = std.Set.new(),
@@ -43,6 +66,17 @@ priv struct Book {
     copied_formulas: Map<u64,str> = Map.new(),
     copy_origin: u64 = 0,
     host: u64 = 0,
+    threshold: str = "0",
+    options: str = "",
+    variables: str = "A1",
+    lower: str = "-1000",
+    upper: str = "1000",
+    goal: str = "0",
+    gesture: Option<Gesture> = .None,
+    picker: str = "",
+    choice_page: u64 = 0,
+    context_menu: bool = false,
+    range_name: str = "",
     ribbon: str = "Home",
     custom_format: str = "#,##0.00",
     profiling: bool = false,
@@ -54,6 +88,11 @@ priv struct Book {
     preview_path: str = "",
 }
 priv enum Msg {
+    Picker { kind: str }, Pick { value: str }, MoreChoices,
+    Setting { key: str, text: str }, Run { op: str }, ReportView { chart: bool, mode: u64 },
+    Press { id: u64, menu: bool, add: bool, extend: bool, corner: bool }, Drag { id: u64 }, Release, CancelDrag,
+    Wheel { dy: f32, top: u64 }, Cycle, Complete,
+    Decorate { op: str }, Threshold { text: str }, RangeName { text: str }, Define { table: bool }, Locate,
     Ribbon { name: str }, Mask { text: str }, Format { pattern: str }, Action { tool: Tool },
     Choose { id: u64 }, Type { text: str }, Path { path: str }, Tab { i: u64 },
     Left, Right, Up, Down, Next, Prev, Undo, Redo, Sum, Clear, Bold, Fill,
@@ -113,6 +152,11 @@ priv fn act(mut p: Page, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> bool {
     let id = p.selected
     let row = id / 16384
     let col = id % 16384
+    if msg is .Type { text } | .Start { text } {
+        p.highlights = formula_ranges(text,p.name)
+    } else if (msg is .Focus) || (msg is .Choose { id: next } && next==id) {
+        p.highlights = formula_ranges(p.data.raw.get(id) ?? "",p.name)
+    }
     if msg is .Extend { key, edge } {
         extend(mut p, key, edge)
         return false
@@ -126,6 +170,8 @@ priv fn act(mut p: Page, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> bool {
         return format_range(mut p, msg)
     }
     p.anchor = .None
+    let down = msg is .Down | .Next
+    let right = msg is .Right
     match move msg {
         .Choose { id: next } => {
             if id == next { cmds.focus(ui.key("root").child("formula").child("input")) }
@@ -156,10 +202,141 @@ priv fn act(mut p: Page, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> bool {
         }
         _ => {}
     }
+    if merge_at(p,p.selected) is .Some(r) {
+        p.selected = r.t*16384+r.l
+        if id==p.selected {
+            if right && r.r<16383 { p.selected = r.t*16384+r.r+1 }
+            if down && r.b<1048575 { p.selected = (r.b+1)*16384+r.l }
+        }
+        if merge_at(p,p.selected) is .Some(next) { p.selected = next.t*16384+next.l }
+    }
     false
 }
 
 priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let tab = b.tab
+    if msg is .Picker { kind } {
+        b.picker = kind.clone()
+        b.choice_page = 0
+        return
+    }
+    if msg is .MoreChoices { b.choice_page += 1
+        return }
+    if msg is .Pick { value } {
+        let k = b.pages[tab].selected
+        if b.picker=="list" && !b.pages[tab].locked {
+            edit(mut b.pages[tab],value)
+            grow_ranges(mut b.pages,tab,k)
+            recalc_links(mut b.pages,false)
+            b.dirty = true
+        } else if b.picker=="filter" || b.picker=="slice" {
+            if choice_area(b) is .Some(r) { filter_area(mut b.pages[tab],r,k%16384,value)
+                recalc_links(mut b.pages,false) }
+        }
+        b.picker = ""
+        return
+    }
+    if !(msg is .Tick | .Drag { .. } | .Release) { b.picker = "" }
+    if msg is .Setting { key, text } {
+        match key {
+            "list" => b.options = text.clone(),
+            "variables" => b.variables = text.clone(),
+            "lower" => b.lower = text.clone(),
+            "upper" => b.upper = text.clone(),
+            _ => b.goal = text.clone(),
+        }
+        return
+    }
+    if msg is .Run { op } && op=="protect" {
+        if b.pages[tab].lock_imported { b.info = "Manage imported protection in Excel"
+            return }
+        b.pages[tab].locked = !b.pages[tab].locked
+        b.pages[tab].lock_changed = true
+        b.dirty = true
+        return
+    }
+    if b.pages[tab].locked && (msg is .Type { .. } | .Start { .. } | .Undo | .Redo | .Bold | .Fill | .Clear | .Sum | .Paste | .Cut | .Run { .. } | .Define { .. } | .Decorate { .. } | .Action { .. } | .Format { .. } | .Cycle | .Complete) {
+        b.info = "Protected sheet"
+        return
+    }
+    if msg is .ReportView { chart, mode } { select_report(mut b,chart,mode)
+        return }
+    if msg is .Run { op } {
+        if op=="slicer" {
+            if b.pages[tab].report is .Some(spec) && !spec.chart && b.pages[tab].worksheet_path.is_empty() {
+                b.pages[tab].slicer = !b.pages[tab].slicer
+                b.dirty = true
+                b.info = if b.pages[tab].slicer { "Slicer enabled" } else { "Slicer removed" }
+            } else { b.info = "Select a new PivotTable first" }
+        }
+        else if op=="list" { set_list(mut b) }
+        else if op=="style" || op=="total" || op=="calculate" { table_tool(mut b,op) }
+        else if (try optimize(mut b,op)).is_err() { b.info = "Check formula, numeric inputs, target and bounds" }
+        return
+    }
+    if msg is .Type { text } | .Start { text } {
+        let list = choices_at(b.pages[tab],b.pages[tab].selected)
+        if !list.is_empty() && !text.is_empty() && !list.split(",").contains(text) {
+            b.info = "Pick an item from the list"
+            return
+        }
+    }
+    if msg is .Wheel { dy, top } { scroll_grid(mut b.pages[tab],top,dy)
+        return }
+    if msg is .Press { id, menu, add, extend, corner } { press_grid(mut b,id,menu,add,extend,corner)
+        return }
+    if msg is .Drag { id } { drag_to(mut b,id)
+        return }
+    if msg is .CancelDrag { b.gesture = .None
+        return }
+    if msg is .Release { release_grid(mut b,mut cmds)
+        return }
+    if msg is .Cycle | .Complete {
+        let raw = b.pages[tab].data.raw.get(b.pages[tab].selected) ?? ""
+        if !raw.starts_with("=") { return }
+        let next = cycle_address(raw)
+        if msg is .Complete {
+            let tip = formula_tip(raw)
+            if tip.is_empty() { return }
+            let j = raw.len()
+            while j>0 && std.text.is_ascii_alpha(raw.byte(j-1)) { j -= 1 }
+            next = splice(raw,j,raw.len(),"$tip(")
+        }
+        draft(mut b,next)
+        cmds.focus(ui.key("root").child("formula").child("input"))
+        return
+    }
+    if !(msg is .Tick) {
+        b.context_menu = false
+        b.pages[tab].editing = msg is .Type | .Start | .Focus
+        b.pages[tab].highlights.clear()
+        if msg is .Up | .Down | .Next | .Prev | .Jump { .. } | .Extend { .. } | .Locate { b.pages[tab].scroll_row = .None
+            b.pages[tab].wheel = 0.0 }
+        if msg is .Bold | .Fill | .Clear {
+            let selected = b.pages[tab].selected
+            let anchor = b.pages[tab].anchor
+            let extras = b.pages[tab].extra_ranges.clone()
+            for area in extras {
+                b.pages[tab].selected = area.b*16384+area.r
+                b.pages[tab].anchor = .Some(area.t*16384+area.l)
+                if format_range(mut b.pages[tab],msg) { b.dirty = true }
+            }
+            b.pages[tab].selected = selected
+            b.pages[tab].anchor = anchor
+        } else { b.pages[tab].extra_ranges.clear() }
+    }
+    if msg is .Threshold { text } { b.threshold = text.clone()
+        return }
+    if msg is .Decorate { op } {
+        if decorate(mut b,op) { b.dirty = true }
+        return
+    }
+    if msg is .RangeName { text } { b.range_name = text.clone()
+        return }
+    if msg is .Locate { locate_range(mut b)
+        return }
+    if msg is .Define { table } { let _ = define_selection(mut b,table)
+        return }
     if msg is .Ribbon { name } { b.ribbon = name.clone()
         return }
     if msg is .Mask { text } { b.custom_format = text.clone()
@@ -237,7 +414,12 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         }
         _ => {
             let i = b.tab
+            if msg is .Type | .Start | .Sum {
+                if merge_at(b.pages[i],b.pages[i].selected) is .Some(r) { b.pages[i].selected = r.t*16384+r.l }
+            }
+            let typing = msg is .Start | .Type | .Redo | .Undo
             if act(mut b.pages[i], move msg, mut cmds) {
+                if typing { grow_ranges(mut b.pages,i,b.pages[i].selected) }
                 b.dirty = true
                 recalc_links(mut b.pages,false)
             }

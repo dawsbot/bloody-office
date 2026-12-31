@@ -1,8 +1,8 @@
-# Use a separate, unsaved workbook. The SSH runner provides both TSVs in memory.
+# Use a separate, unsaved workbook. The SSH runner provides all three TSVs in memory.
 $ErrorActionPreference = 'Stop'
 if (!$fixtures) {
     $fixtures = @{}
-    foreach ($name in 'excel','independent') {
+    foreach ($name in 'excel','independent','coverage') {
         $fixtures[$name] = Get-Content -LiteralPath (Join-Path $PSScriptRoot "../tests/$name.tsv") -Encoding UTF8
     }
 }
@@ -35,7 +35,7 @@ try {
     }
     $culture = [System.Globalization.CultureInfo]::InvariantCulture
     $bad = 0
-    foreach ($name in 'excel','independent') {
+    foreach ($name in 'excel','independent','coverage') {
         if ($name -eq 'independent') {
             for ($i = 0; $i -lt 4; $i++) {
                 $key = [double](1+3*$i)

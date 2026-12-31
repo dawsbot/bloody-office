@@ -18,7 +18,7 @@ def encode(data):
 
 # Pass data separately from the PowerShell source. Leave no files on the lab PC.
 lines = ['& {', 'try {', '$fixtures = @{}']
-for name in ('excel', 'independent'):
+for name in ('excel', 'independent', 'coverage'):
     raw = Path(f'tests/{name}.tsv').read_bytes()
     lines.append(f"$fixtures['{name}'] = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encode(raw)}')) -split '\\r?\\n'")
 lines.extend(Path('scripts/verify-excel.ps1').read_text().splitlines())
@@ -28,9 +28,9 @@ cmd = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
        '-o', 'StrictHostKeyChecking=yes', '--', sys.argv[1],
        'powershell.exe -NoLogo -NoProfile -NonInteractive -Command -']
 try:
-    result = subprocess.run(cmd, input='\n'.join(lines).encode(), stdout=subprocess.PIPE, timeout=180)
+    result = subprocess.run(cmd, input='\n'.join(lines).encode(), stdout=subprocess.PIPE, timeout=600)
 except subprocess.TimeoutExpired:
-    sys.exit('Excel verification timed out after 180 seconds')
+    sys.exit('Excel verification timed out after 600 seconds')
 output = result.stdout.decode(errors='replace').replace('\r', '')
 print(output, end='')
 if result.returncode or 'Excel verification complete' not in output.splitlines():
