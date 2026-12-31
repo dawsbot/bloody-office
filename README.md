@@ -47,7 +47,8 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 **[50/50 Excel test cases matched](tests/README.md)**, including three expected errors. [See every formula and result.](tests/excel.tsv)
 
 - **Edit** with F2. Hold Shift and tap the arrows to extend a selection.
-- **Print** with ⌘P or Ctrl+P. Use **File → Print selection** for just the good bits. The preview opens in your browser.
+- **File** lives in the macOS menu bar. On Windows and Linux, click the **File** tab or press Alt+F. Press Escape to return to the grid.
+- **Print** with ⌘P or Ctrl+P. Choose **Print Selection** for just the highlighted cells. The final preview opens in your browser.
 - **Save** as XLSX to keep formulas and sheets. CSV exports the active sheet’s values.
 
 ### ⚠️ Keep your originals
@@ -65,4 +66,4 @@ open dist/Sheets.app
 
 Run `./build.sh` for all three targets. Windows uses `uv` to install Zig 0.15.2. Linux needs Docker with amd64 support. Both x64 builds require x86-64-v3.
 
-On Ubuntu 24.04, keep `libwgpu_native.so` beside `Sheets`. You’ll need Vulkan and the desktop libraries. Enter full file paths in the toolbar.
+On Ubuntu 24.04, keep `libwgpu_native.so` beside `Sheets`. You’ll need Vulkan and the desktop libraries. Enter full file paths in the File tab.

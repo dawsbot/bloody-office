@@ -21,6 +21,12 @@ priv extern service AppKit {
     fn change(obj: u64, sel: u64, value: u64) = "objc_msgSend"
     @target(os = "macos")
     fn path(obj: u64, sel: u64) -> std.ffi.CStr = "objc_msgSend"
+    @target(os = "macos")
+    fn string(cls: u64, sel: u64, value: std.ffi.CStr) -> u64 = "objc_msgSend"
+    @target(os = "macos")
+    fn item(menu: u64, sel: u64, title: u64, action: u64, key: u64) -> u64 = "objc_msgSend"
+    @target(os = "macos")
+    fn insert(menu: u64, sel: u64, item: u64, index: u64) = "objc_msgSend"
 }
 
 @target(os = "macos")
@@ -66,4 +72,85 @@ priv fn drain_files(mut b: Book, q: u64) -> bool needs { AppKit, std.sys.Fs, std
         }
     }
     changed
+}
+
+// NSMenu sends the selected item to the queue on the main thread. Drain it
+// after AppKit returns, so a modal file panel never re-enters the view update.
+priv fn ns_text(s: std.ffi.CStr) -> u64 needs { AppKit } {
+    AppKit.string(AppKit.class_named(c"NSString"), AppKit.sel(c"stringWithUTF8String:"), s)
+}
+
+priv fn file_item(menu: u64, queue: u64, title: std.ffi.CStr, key: std.ffi.CStr, tag: u64, shift: bool) needs { AppKit } {
+    let item = AppKit.item(menu, AppKit.sel(c"addItemWithTitle:action:keyEquivalent:"), ns_text(title), AppKit.sel(c"addObject:"), ns_text(key))
+    AppKit.change(item, AppKit.sel(c"setTarget:"), queue)
+    AppKit.change(item, AppKit.sel(c"setTag:"), tag)
+    if shift { AppKit.change(item, AppKit.sel(c"setKeyEquivalentModifierMask:"), 1179648) }
+}
+
+priv fn separator(menu: u64) needs { AppKit } {
+    AppKit.change(menu, AppKit.sel(c"addItem:"), AppKit.send(AppKit.class_named(c"NSMenuItem"),AppKit.sel(c"separatorItem")))
+}
+
+priv fn install_file_menu() -> u64 needs { AppKit } {
+    let app = AppKit.send(AppKit.class_named(c"NSApplication"),AppKit.sel(c"sharedApplication"))
+    let bar = AppKit.send(app,AppKit.sel(c"mainMenu"))
+    if bar == 0 || AppKit.send(bar, AppKit.sel(c"numberOfItems")) == 0 { return 0 }
+    let q = AppKit.send(AppKit.class_named(c"NSMutableArray"),AppKit.sel(c"new"))
+    let menu = AppKit.send(AppKit.class_named(c"NSMenu"),AppKit.sel(c"new"))
+    let root = AppKit.send(AppKit.class_named(c"NSMenuItem"),AppKit.sel(c"new"))
+    AppKit.change(menu,AppKit.sel(c"setTitle:"),ns_text(c"File"))
+    AppKit.change(root,AppKit.sel(c"setTitle:"),ns_text(c"File"))
+    AppKit.change(root,AppKit.sel(c"setSubmenu:"),menu)
+    file_item(menu,q,c"New Workbook",c"n",1,false)
+    file_item(menu,q,c"Open…",c"o",2,false)
+    separator(menu)
+    // Move the shell's existing Close item, preserving its responder and Cmd-W.
+    let windows = AppKit.send(app,AppKit.sel(c"windowsMenu"))
+    let close = AppKit.send(windows,AppKit.sel(c"itemArray"))
+    let items = AppKit.send(close,AppKit.sel(c"objectEnumerator"))
+    loop {
+        let item = AppKit.send(items,AppKit.sel(c"nextObject"))
+        if item == 0 { break }
+        if AppKit.send(item,AppKit.sel(c"action")) == AppKit.sel(c"performClose:") {
+            let held = AppKit.send(item,AppKit.sel(c"retain"))
+            AppKit.change(windows,AppKit.sel(c"removeItem:"),held)
+            AppKit.change(menu,AppKit.sel(c"addItem:"),held)
+            let _ = AppKit.send(held,AppKit.sel(c"release"))
+            break
+        }
+    }
+    file_item(menu,q,c"Save",c"s",3,false)
+    file_item(menu,q,c"Save As…",c"s",4,true)
+    file_item(menu,q,c"Export as CSV…",c"",5,false)
+    separator(menu)
+    file_item(menu,q,c"Print…",c"p",6,false)
+    file_item(menu,q,c"Print Selection…",c"p",7,true)
+    AppKit.insert(bar,AppKit.sel(c"insertItem:atIndex:"),root,1)
+    let _ = AppKit.send(root,AppKit.sel(c"release"))
+    let _ = AppKit.send(menu,AppKit.sel(c"release"))
+    q
+}
+
+priv fn drain_menu(mut b: Book, q: u64) -> bool needs { AppKit, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+    if q == 0 || AppKit.send(q,AppKit.sel(c"count")) == 0 { return false }
+    let item = AppKit.send(q,AppKit.sel(c"firstObject"))
+    let tag = AppKit.send(item,AppKit.sel(c"tag"))
+    AppKit.change(q,AppKit.sel(c"removeObjectAtIndex:"),0)
+    match tag {
+        1 => {
+            let bundle = AppKit.send(AppKit.class_named(c"NSBundle"),AppKit.sel(c"mainBundle"))
+            let name = AppKit.send(bundle,AppKit.sel(c"bundlePath"))
+            let app = AppKit.path(name,AppKit.sel(c"fileSystemRepresentation")).to_str() ?? ""
+            let args: Vec<str> = ["/usr/bin/open","-n",app]
+            let opened: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(args))
+            if opened.is_none() { b.info = "Could not open another window" }
+        }
+        2 => files(mut b,.Open)
+        3 => files(mut b,.Save)
+        4 => files(mut b,.SaveAs)
+        5 => files(mut b,.Csv)
+        6 | 7 => preview(mut b,tag==7)
+        _ => return false
+    }
+    true
 }
