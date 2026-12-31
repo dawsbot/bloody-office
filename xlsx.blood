@@ -1,0 +1,166 @@
+namespace sheets
+
+priv fn sheet_xml(p: Page) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>")
+    let ids = p.data.raw.keys_view().to_vec()
+    ids.sort()
+    let prev: u64 = 0
+    for k in ids {
+        let row = k/16384+1
+        if row != prev {
+            if prev != 0 { out.push_str("</row>") }
+            out.push_str("<row r=\"$row\">")
+            prev = row
+        }
+        let s = p.data.raw.get(k) ?? ""
+        let style: u64 = if p.bold.contains(k) { 1 } else { 0 }
+        if p.fill.contains(k) { style += 2 }
+        out.push_str("<c r=\"${label(k)}\" s=\"$style\"")
+        if s.starts_with("=") {
+            out.push_str("><f>")
+            xml.escape_text(mut out, s[1..s.len()])
+            out.push_str("</f>")
+            if p.answers.lookup(k) is .Some(n) && (try std.num.parse_f64(n)).is_ok() { out.push_str("<v>$n</v>") }
+        } else if (try std.num.parse_f64(s)) is .Ok(n) && n.is_finite() && !(s.starts_with("0") && s.len() > 1 && !s.starts_with("0.")) {
+            out.push_str("><v>$s</v>")
+        } else {
+            out.push_str(" t=\"inlineStr\"><is><t xml:space=\"preserve\">")
+            xml.escape_text(mut out, s)
+            out.push_str("</t></is>")
+        }
+        out.push_str("</c>")
+    }
+    if prev != 0 { out.push_str("</row>") }
+    out.push_str("</sheetData></worksheet>")
+    out
+}
+
+priv fn pack(pages: Vec<Page>) -> Vec<u8> fails { zip.Error } {
+    let z = zip.Archive.new()
+    let ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    let start = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    z.put("_rels/.rels", "$start<Relationship Id=\"rId1\" Type=\"$ns/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>", .Deflated)?
+    let rel = "$start<Relationship Id=\"styles\" Type=\"$ns/styles\" Target=\"styles.xml\"/>"
+    let types = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>"
+    let wb = std.bytes.Bytes.new()
+    wb.push_str("<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"$ns\"><sheets>")
+    for i in 0..pages.len() {
+        let n = i+1
+        wb.push_str("<sheet name=\"")
+        xml.escape_attr(mut wb, pages[i].name)
+        wb.push_str("\" sheetId=\"$n\" r:id=\"rId$n\"/>")
+        rel.push("<Relationship Id=\"rId$n\" Type=\"$ns/worksheet\" Target=\"worksheets/sheet$n.xml\"/>")
+        types.push("<Override PartName=\"/xl/worksheets/sheet$n.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
+        let sheet = sheet_xml(pages[i])
+        z.put("xl/worksheets/sheet$n.xml",sheet.view_of(),.Deflated)?
+    }
+    wb.push_str("</sheets></workbook>")
+    rel.push("</Relationships>")
+    types.push("</Types>")
+    z.put("xl/workbook.xml", wb.view_of(), .Deflated)?
+    z.put("xl/_rels/workbook.xml.rels", rel, .Deflated)?
+    z.put("[Content_Types].xml", types, .Deflated)?
+    let styles = "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"2\"><font><sz val=\"11\"/></font><font><b/><sz val=\"11\"/></font></fonts><fills count=\"3\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFFEDCB\"/></patternFill></fill></fills><borders count=\"1\"><border/></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"4\">"
+    for i in 0..4 {
+        styles.push("<xf numFmtId=\"0\" fontId=\"${i%2}\" fillId=\"${i/2*2}\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\"/>")
+    }
+    styles.push("</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>")
+    z.put("xl/styles.xml",styles,.Deflated)?
+    z.to_bytes()
+}
+
+priv fn attr(t: xml.Token, buf: [u8], name: str) -> str {
+    if t.attr(buf,name) is .Some(a) { return a.value(buf) }
+    ""
+}
+
+priv fn scan(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str) fails { Invalid } {
+    let sc = xml.Scanner.new()
+    sc.push(data)
+    sc.finish()
+    let id: u64 = 0
+    let kind = ""
+    let field = ""
+    let text = ""
+    let formula = ""
+    loop {
+        let .Ok(step) = try sc.next() else { fail .File }
+        let .Token { token: t } = step else { break }
+        let buf = sc.buffer()
+        if t.kind is .Text {
+            if field == "f" { formula.push(xml.decode(t.content(buf))) }
+            if field == "v" || field == "t" { text.push(xml.decode(t.content(buf))) }
+            continue
+        }
+        let tag = std.text.from_utf8_slice(t.local(buf)) ?? ""
+        if t.kind is .StartTag | .EmptyTag {
+            if tag == "sheet" && mode == "names" { strings.push(attr(t,buf,"name")) }
+            if tag == "si" { text = "" }
+            if tag == "c" {
+                let .Ok(k) = try address(attr(t,buf,"r")) else { fail .File }
+                id = k
+                kind = attr(t,buf,"t")
+                text = ""
+                formula = ""
+                let style = attr(t,buf,"s")
+                if mode == "own" {
+                    if style == "1" || style == "3" { let _ = p.bold.insert(k) }
+                    if style == "2" || style == "3" { let _ = p.fill.insert(k) }
+                }
+            }
+            field = tag.clone()
+        }
+        if t.kind is .EndTag | .EmptyTag {
+            field = ""
+            if tag == "si" { strings.push(text.clone()) }
+            if tag == "c" {
+                if !formula.is_empty() { text = "=$formula" }
+                else if kind == "s" {
+                    let index = std.num.parse_u64(text) ?? std.u64.MAX
+                    if index >= strings.len() { fail .File }
+                    text = strings[index].clone()
+                }
+                if !text.is_empty() { p.data.raw.insert(id, text.clone()) }
+            }
+        }
+    }
+}
+
+priv fn part(z: zip.Archive, name: str) -> Vec<u8> fails { Invalid } {
+    let .Ok(data) = try z.bytes(name, zip.Options.default()) else { fail .File }
+    data
+}
+
+priv fn unpack(data: [u8]) -> Vec<Page> fails { Invalid } {
+    let .Ok(z) = try zip.Archive.from_bytes(data) else { fail .File }
+    let names: Vec<str> = []
+    let strings: Vec<str> = []
+    let pages: Vec<Page> = []
+    let temp = page("")
+    scan(part(z,"xl/workbook.xml")?,mut temp,mut names,"names")?
+    if names.is_empty() || names.len() > 256 { fail .File }
+    if z.find("xl/sharedStrings.xml").is_some() {
+        scan(part(z,"xl/sharedStrings.xml")?,mut temp,mut strings,"strings")?
+    }
+    let own = (std.text.from_utf8(part(z,"xl/_rels/workbook.xml.rels")?) ?? "").contains("Id=\"styles\"")
+    for i in 0..names.len() {
+        let p = page(names[i])
+        let bytes = part(z, "xl/worksheets/sheet${i+1}.xml")?
+        scan(bytes, mut p, mut strings, if own { "own" } else { "external" })?
+        recalc(mut p)
+        pages.push(move p)
+    }
+    pages
+}
+
+test "workbook round trip" {
+    let p = sample()
+    put(mut p, 32, "Red & blue")
+    let data = pack([p, page("Another")])?
+    let pages = unpack(data)?
+    assert pages.len() == 2
+    assert shown(pages[0],81923) == "565"
+    assert shown(pages[0],32) == "Red & blue"
+    assert pages[0].bold.contains(0)
+}

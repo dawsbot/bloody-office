@@ -1,0 +1,90 @@
+namespace sheets
+
+@derive(Copy)
+priv enum Invalid { File }
+
+priv fn delimited(data: [u8], tsv: bool) -> Page fails { Invalid } {
+    let opts = if tsv { csv.Options.tsv() } else { csv.Options.rfc4180() }
+    let p = page("Sheet 1")
+    let cursor = csv.Cursor.new(0, 1)
+    let record = csv.OwnedRecord.new()
+    let y: u64 = 0
+    loop {
+        let .Ok(next) = try cursor.next_record(data, opts, mut record) else { fail .File }
+        if next.is_none() { break }
+        if y >= 1048576 || record.len() > 16384 { fail .File }
+        for x in 0..record.len() {
+            let .Ok(s) = try std.text.from_utf8_slice(record.field(x)) else { fail .File }
+            if !s.is_empty() { p.data.raw.insert(y*16384+x, move s) }
+        }
+        y += 1
+    }
+    recalc(mut p)
+    p
+}
+
+priv fn load(mut b: Book, path: str) needs { std.sys.Fs } {
+    let .Ok(data) = try std.sys.Fs.read(path) else { b.info = "Cannot read file"
+        return }
+    let lower = std.text.ascii_lower_str(path)
+    let pages: Vec<Page> = []
+    if lower.ends_with(".xlsx") {
+        let .Ok(sheets) = try unpack(data) else { b.info = "Invalid XLSX"
+            return }
+        pages = move sheets
+    } else {
+        let .Ok(p) = try delimited(data, lower.ends_with(".tsv")) else { b.info = "Invalid CSV"
+            return }
+        pages.push(move p)
+    }
+    b.pages = move pages
+    b.tab = 0
+    b.dirty = false
+    b.path = path.clone()
+    b.info = std.path.file_name(path) ?? "Opened"
+}
+
+priv fn files(mut b: Book, msg: Msg) needs { std.sys.Fs, ui.desktop.Host } {
+    if msg is .Open {
+        if b.dirty { b.info = "Save XLSX before opening"
+            return }
+        let path = if std.os.linux() { b.path.clone() } else {
+            let .Some(paths) = ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: ["xlsx","csv","tsv"] }) ?? .None else { return }
+            if paths.is_empty() { return }
+            paths[0].clone()
+        }
+        load(mut b, path)
+        return
+    }
+    let ext = if msg is .Csv { "csv" } else { "xlsx" }
+    let path = if std.os.linux() {
+        if b.path.is_empty() || !b.path.ends_with(".$ext") { b.info = "Enter a .$ext path"
+            return }
+        b.path.clone()
+    } else {
+        let .Some(path) = ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some("Workbook.$ext"), allowed_extensions: [ext.clone()] }) ?? .None else { return }
+        path.clone()
+    }
+    let data = if msg is .Csv {
+        let p = b.pages[b.tab]
+        let s = rect(0, last(p))
+        if (s.b+1)*(s.r+1)>10000000 { b.info = "CSV too large"
+            return }
+        let bytes = table(p,s,false)
+        std.bytes.Bytes.into_vec(move bytes)
+    } else {
+        let .Ok(bytes) = try pack(b.pages) else { b.info = "Cannot encode XLSX"
+            return }
+        bytes
+    }
+    if (try std.sys.Fs.write_atomic(path, data)).is_err() { b.info = "Save failed"
+        return }
+    if msg is .Save { b.dirty = false }
+    b.info = "Saved $ext"
+}
+
+test "csv round trip" {
+    let p = delimited("\"x,y\",2,=B1*4",false)?
+    assert shown(p,2) == "8"
+    assert (table(p,rect(0,2),false).to_str() ?? "") == "\"x,y\",2,8"
+}

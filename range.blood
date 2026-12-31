@@ -1,0 +1,134 @@
+namespace sheets
+
+@derive(Copy)
+priv struct Rect { l: u64, t: u64, r: u64, b: u64 }
+
+priv fn rect(a: u64, b: u64) -> Rect {
+    Rect { l: std.num.min(a%16384,b%16384), t: std.num.min(a/16384,b/16384),
+        r: std.num.max(a%16384,b%16384), b: std.num.max(a/16384,b/16384) }
+}
+
+priv fn selection(p: Page) -> Rect { rect(p.anchor ?? p.selected, p.selected) }
+
+priv fn last(p: Page) -> u64 {
+    let x: u64 = 0
+    let y: u64 = 0
+    for k in p.data.raw.keys_view() {
+        x = std.num.max(x, k % 16384)
+        y = std.num.max(y, k / 16384)
+    }
+    y*16384+x
+}
+
+priv fn target(p: Page, key: ui.KeyIn, edge: bool) -> u64 {
+    let id = p.selected
+    let x = id % 16384
+    let y = id / 16384
+    let step = match key {
+        .Left | .Right => 1,
+        _ => 16384,
+    }
+    let n = match key {
+        .Up => y,
+        .Down => 1048575-y,
+        .Left => x,
+        .Right => 16383-x,
+        .Home => return 0,
+        .End => return last(p),
+        _ => return id,
+    }
+    let forward = key is .Right | .Down
+    let k = id
+    let filled = p.data.raw.contains(id)
+    for i in 0..n {
+        let next = if forward { k+step } else { k-step }
+        if !edge { return next }
+        if !p.data.raw.contains(next) {
+            if i > 0 && filled { break }
+            filled = false
+        } else if !filled { return next }
+        k = next
+    }
+    k
+}
+
+priv fn extend(mut p: Page, key: ui.KeyIn, edge: bool) {
+    if p.anchor.is_none() { p.anchor = .Some(p.selected) }
+    p.selected = target(p, key, edge)
+}
+
+priv fn format_range(mut p: Page, msg: Msg) -> bool {
+    let s = selection(p)
+    if (s.r-s.l+1)*(s.b-s.t+1) > 200000 { return false }
+    let first = p.anchor ?? p.selected
+    let bold = !p.bold.contains(first)
+    let fill = !p.fill.contains(first)
+    for y in s.t..=s.b {
+        for x in s.l..=s.r {
+            let k = y*16384+x
+            if msg is .Bold {
+                let _ = if bold { p.bold.insert(k) } else { p.bold.remove(k) }
+            } else if msg is .Fill {
+                let _ = if fill { p.fill.insert(k) } else { p.fill.remove(k) }
+            } else if p.data.raw.remove(k) is .Some(old) {
+                p.undo.push(Edit { id: k, before: old, after: "" })
+            }
+        }
+    }
+    if msg is .Clear { p.redo.clear()
+        recalc(mut p) }
+    true
+}
+
+priv fn table(p: Page, s: Rect, tsv: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for j in s.t..=s.b {
+        if j > s.t { out.push_str("\r\n") }
+        for i in s.l..=s.r {
+            if i > s.l { out.push_byte(if tsv { 9 } else { 44 }) }
+            let v = shown(p, j*16384+i)
+            if tsv { out.push_str(v) } else { csv.write_field(mut out, v, csv.Options.rfc4180()) }
+        }
+    }
+    out
+}
+
+priv fn clipboard(mut b: Book, msg: Msg) needs { ui.WindowHost } {
+    let i = b.tab
+    let s = selection(b.pages[i])
+    if msg is .Paste {
+        let .Some(text) = ui.engine.host_clipboard_read(b.host) else { return }
+        let rows = text.replace("\r\n","\n").split("\n")
+        for y in 0..rows.len() {
+            if y+s.t >= 1048576 || (y+1 == rows.len() && rows[y].is_empty()) { break }
+            let fields = rows[y].split("\t")
+            for x in 0..fields.len() {
+                if x+s.l >= 16384 { break }
+                let k = (s.t+y)*16384+s.l+x
+                let old = b.pages[i].data.raw.get(k) ?? ""
+                b.pages[i].undo.push(Edit { id: k, before: old, after: fields[x].clone() })
+                put(mut b.pages[i], k, fields[x])
+            }
+        }
+        b.pages[i].redo.clear()
+        recalc(mut b.pages[i])
+        b.dirty = true
+    } else {
+        if (s.r-s.l+1)*(s.b-s.t+1)>200000 { b.info = "Selection too large"
+            return }
+        let text = table(b.pages[i], s, true).to_str() ?? ""
+        if ui.engine.host_clipboard_write(b.host, text) && msg is .Cut {
+            b.dirty = format_range(mut b.pages[i], Msg.Clear)
+        }
+    }
+}
+
+test "shift down extends and reverses" {
+    let p = sample()
+    extend(mut p, .Down, false)
+    assert selection(p).b == 1
+    extend(mut p, .Right, false)
+    assert (table(p, selection(p), true).to_str() ?? "") == "Studio budget\tPlanned\r\nEquipment\t2400"
+    extend(mut p, .Up, false)
+    assert selection(p).b == 0
+}

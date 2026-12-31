@@ -1,29 +1,197 @@
-namespace office
+namespace sheets
 
-priv fn opener(path: str) -> Vec<str> {
-    if std.os.windows() {
-        ["rundll32.exe", "url.dll,FileProtocolHandler", path.clone()]
-    } else if std.os.macos() {
-        ["/usr/bin/open", path.clone()]
-    } else {
-        ["xdg-open", path.clone()]
+priv struct Edit { id: u64, before: str, after: str }
+priv struct Page {
+    name: str,
+    data: Sheet,
+    answers: Map<u64, str> = Map.new(),
+    bold: std.Set<u64> = std.Set.new(),
+    fill: std.Set<u64> = std.Set.new(),
+    undo: Vec<Edit> = [],
+    redo: Vec<Edit> = [],
+    selected: u64 = 0,
+    anchor: Option<u64> = .None,
+}
+priv struct Book {
+    pages: Vec<Page>,
+    tab: u64 = 0,
+    path: str = "",
+    info: str = "Ready",
+    dirty: bool = false,
+    host: u64 = 0,
+    profiling: bool = false,
+    stage: u64 = 0,
+}
+priv enum Msg {
+    Choose { id: u64 }, Type { text: str }, Path { path: str }, Tab { i: u64 },
+    Left, Right, Up, Down, Next, Prev, Undo, Redo, Sum, Clear, Bold, Fill,
+    Add, Open, Save, Csv, Demo, Focus,
+    Extend { key: ui.KeyIn, edge: bool }, Jump { key: ui.KeyIn },
+    Tick, All, Copy, Cut, Paste, Collapse, Start { text: str },
+}
+
+priv fn page(name: str) -> Page { Page { name: name.clone(), data: blank() } }
+
+priv fn recalc(mut p: Page) {
+    p.data.cache.clear()
+    p.data.fuel = 5000000
+    p.answers.clear()
+    let ids: Vec<u64> = []
+    p.data.raw.for_each { k, s => if s.starts_with("=") { ids.push(k) } }
+    for id in ids {
+        let value = result(mut p.data, id)
+        p.answers.insert(id, value)
     }
 }
 
-pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
-    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.compress.gzip.Error } {
-    let dir = std.path.join(std.sys.cache_dir() ?? ".", "BloodyOffice")
-    std.sys.Fs.make_dir_all(dir)?
-    let path = std.path.join(dir, "Sheets.html")
-    let compressed = std.enc.base64_decode_vec(asset(), .Standard)?
-    let html = std.compress.gzip.decompress(compressed, 16000000)?
-    std.sys.Fs.write(path, html)?
-    std.sys.Stdio.write_out("$path\n")?
-    if std.sys.Env.arg(0) is .Some("--extract") { return }
-    let _ = std.sys.Process.run(std.sys.argv_command(opener(path)))?
+priv fn shown(p: Page, id: u64) -> str {
+    p.answers.get(id) ?? (p.data.raw.get(id) ?? "")
 }
 
-test "paths with spaces stay together" {
-    let args = opener("My Files/Sheets.html")
-    assert args[args.len() - 1] == "My Files/Sheets.html"
+priv fn put(mut p: Page, id: u64, s: str) {
+    if s.is_empty() { let _ = p.data.raw.remove(id) }
+    else { p.data.raw.insert(id, s.clone()) }
+}
+
+priv fn edit(mut p: Page, text: str) {
+    let id = p.selected
+    let before = p.data.raw.get(id) ?? ""
+    if before == text { return }
+    p.undo.push(Edit { id, before, after: text.clone() })
+    p.redo.clear()
+    put(mut p, id, text)
+    recalc(mut p)
+}
+
+priv fn sample() -> Page {
+    let p = page("Budget")
+    let rows: Vec<Vec<str>> = [
+        ["Studio budget", "Planned", "Actual", "Remaining"],
+        ["Equipment", "2400", "2080", "=B2-C2"],
+        ["Travel", "1200", "975", "=B3-C3"],
+        ["Materials", "850", "910", "=B4-C4"],
+        ["Software", "360", "280", "=B5-C5"],
+        ["Total", "=SUM(B2:B5)", "=SUM(C2:C5)", "=B6-C6"],
+    ]
+    for j in 0..rows.len() {
+        for i in 0..rows[j].len() {
+            let id = j*16384+i
+            put(mut p, id, rows[j][i])
+            if j == 0 || j == 5 {
+                let _ = p.bold.insert(id)
+                let _ = p.fill.insert(id)
+            }
+        }
+    }
+    recalc(mut p)
+    p
+}
+
+priv fn act(mut p: Page, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> bool {
+    let id = p.selected
+    let row = id / 16384
+    let col = id % 16384
+    if msg is .Extend { key, edge } {
+        extend(mut p, key, edge)
+        return false
+    }
+    if msg is .All {
+        p.anchor = .Some(0)
+        p.selected = last(p)
+        return false
+    }
+    if msg is .Clear | .Bold | .Fill {
+        return format_range(mut p, msg)
+    }
+    p.anchor = .None
+    match move msg {
+        .Choose { id: next } => {
+            if id == next { cmds.focus(ui.key("root").child("formula").child("input")) }
+            p.selected = next
+        }
+        .Start { text } => {
+            edit(mut p, text)
+            cmds.focus(ui.key("root").child("formula").child("input"))
+            return true
+        }
+        .Jump { key } => p.selected = target(p, key, true)
+        .Focus => cmds.focus(ui.key("root").child("formula").child("input"))
+        .Left => if col > 0 { p.selected -= 1 }
+        .Right => if col < 16383 { p.selected += 1 }
+        .Up => if row > 0 { p.selected -= 16384 }
+        .Down => if row < 1048575 { p.selected += 16384 }
+        .Prev => p.selected -= std.num.min(row, 20)*16384
+        .Next => p.selected += std.num.min(1048575-row, 20)*16384
+        .Type { text } => { edit(mut p, text)
+            return true }
+        .Undo => {
+            if (try p.undo.pop()) is .Ok(e) {
+                put(mut p, e.id, e.before)
+                p.selected = e.id
+                p.redo.push(move e)
+                recalc(mut p)
+                return true
+            }
+        }
+        .Redo => {
+            if (try p.redo.pop()) is .Ok(e) {
+                put(mut p, e.id, e.after)
+                p.selected = e.id
+                p.undo.push(move e)
+                recalc(mut p)
+                return true
+            }
+        }
+        .Sum => if row > 0 && !p.data.raw.contains(id) {
+            edit(mut p, "=SUM(${column(col)}1:${column(col)}$row)")
+            return true
+        }
+        _ => {}
+    }
+    false
+}
+
+priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock } {
+    match msg {
+        .Tab { i } => b.tab = i
+        .Path { path } => b.path = path.clone()
+        .Add | .Demo => {
+            let next = if msg is .Demo { sample() } else { page("Sheet ${b.pages.len()+1}") }
+            b.tab = b.pages.len()
+            b.pages.push(move next)
+            b.dirty = true
+        }
+        .Open | .Save | .Csv => files(mut b, msg)
+        .Tick => profile(mut b, mut cmds)
+        .Copy | .Cut | .Paste => clipboard(mut b, msg)
+        _ => {
+            let i = b.tab
+            if act(mut b.pages[i], move msg, mut cmds) { b.dirty = true }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [page("Sheet 1")] }
+            if std.sys.Env.arg(0) is .Some(path) {
+                if path == "--profile" { b.profiling = true } else { load(mut b, path) }
+            }
+            let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+            defer runner.close()
+            loop {
+                b.host = runner.window_handle(ui.app.MAIN)
+                let running = runner.next(mut b,
+                    { book, mut shell =>
+                        shell.window(ui.app.MAIN, "Bloody Office Sheets", 1180.0, 760.0)
+                        if book.profiling { shell.every("profile", std.time.millis(if book.stage == 0 { 1 } else { 250 }), .Tick) }
+                    },
+                    { _, book, mut view => draw(book, mut view) },
+                    { mut book, move event, mut cmds => on(mut book, move event, mut cmds) })
+                if !running { break }
+            }
+            0
+        }
+    }
 }
