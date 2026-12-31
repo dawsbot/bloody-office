@@ -1,32 +1,68 @@
+<img src="assets/Sheets.svg" width="112" alt="Bloody Office Sheets logo">
+
 # Bloody Office Sheets
 
-A desktop spreadsheet written in Blood. The native build uses Blood UI for the grid, toolbar, text fields and keyboard handling. No browser engine runs in the desktop app.
+### 🩸 100,000 rows. 9.8 milliseconds. One CSV.
 
-[Private releases](https://github.com/dawsbot/bloody-office/releases) include an optional offline web edition. Its JavaScript UI and WebAssembly engine are preserved on the [webview-prototype branch](https://github.com/dawsbot/bloody-office/tree/webview-prototype). The two editions have different feature sets.
+Open a spreadsheet. Run the numbers. Get on with your day.
 
-## Build on Apple Silicon
+Sheets is a native spreadsheet for **macOS, Windows and Linux**. [Blood](https://blood-lang.org/) draws the grid, handles your keystrokes and runs the formulas. Zero embedded browsers.
 
-Install Blood 0.0.26, Xcode command line tools, fd and ripgrep. The Windows cross-build uses uv to install Zig 0.15.2 locally. Linux requires Docker with amd64 support and downloads the pinned wgpu-native library.
+**[📥 Download Sheets](https://github.com/dawsbot/bloody-office/releases)** · [⚡ Benchmarks](#-sheets-vs-apple-numbers) · [🛠 Build it](#-build-it) · [🌐 Web edition](https://github.com/dawsbot/bloody-office/tree/webview-prototype)
 
-Run `./build.sh` for all targets or specify `macos`, `windows` or `linux`. The script checks, lints and tests the package. Build outputs are in `dist/`. Run `open dist/Sheets.app` on macOS. On Linux keep libwgpu_native.so beside Sheets. The Linux build targets Ubuntu 24.04 with Vulkan and desktop libraries. The x64 targets require x86-64-v3.
+## ⚡ Sheets vs Apple Numbers
 
-## Use
+Same Mac. Same files. Median of five runs on an **Apple M5 Max** with macOS 27.3.1, Sheets 0.2.3 and Numbers 16.0.
 
-Click Example to add a budget. Select a cell and use the formula bar or F2. Shift + arrows extends a range. Use Command on Mac or Ctrl elsewhere with A, C, X, V, B, Z, Y, O or S. Shortcuts in the formula editor may act on text. Page Up and Page Down move 20 rows.
+**📂 Open a file**
 
-Choose **File** in the upper left of the Sheets window, then **Print preview** or **Print selection**. Command-P or Ctrl-P previews the active sheet. The default browser opens a local page with a **Print or save PDF** button. A temporary HTML copy is kept in the user cache until normal app exit. The preview limit is 200,000 cells and 64 columns.
+| Task | Sheets | Apple Numbers |
+|---|---:|---:|
+| Read 100,000 CSV rows | **9.8 ms** | 762.7 ms |
+| Open XLSX with 20,001 formulas | **16.4 ms** | 1,242.1 ms |
 
-Open CSV, TSV or simple XLSX workbooks. On Linux enter the full file path in the toolbar. Save XLSX to keep sheets and formulas. CSV exports active-sheet values. Save before closing. Keep originals since complex workbook features, formatting and sheet relationships may be lost. No macros or cross-sheet references.
+**✏️ Edit and save the 10,000-row workbook**
 
-Formulas support arithmetic, percentages, comparisons, text concatenation, and array constants. Editing recalculates all formulas.
+| Task | Sheets | Apple Numbers |
+|---|---:|---:|
+| Change A1 twenty times | **89.3 ms** | 404.5 ms |
+| Write XLSX | **11.5 ms** | 1,752.8 ms |
+| Export CSV | **2.8 ms** | 607.7 ms |
+| Reopen each app’s own XLSX | **15.6 ms** | 1,808.9 ms |
 
-- Use SUM, COUNT, AVERAGE, MIN, MAX, MEDIAN, LARGE and ROUND for calculations.
-- Use SUMPRODUCT with array masks, or SUMIF, SUMIFS, COUNTIFS, AVERAGEIFS and MAXIFS with comparisons, cell references and wildcards.
-- Combine IF, IFERROR, AND, OR and LET with INDEX and exact lookups. Specify 0 for MATCH and FALSE for VLOOKUP. XLOOKUP accepts an optional fallback.
-- Use SEQUENCE, FILTER, UNIQUE and SORT inside formulas that return one value, such as `=ROWS(UNIQUE(A1:A5))`. Filtering, deduplication and sorting operate on rows. Multi-cell results show `#SPILL!` because the grid does not yet populate adjacent cells.
+Both apps exported **all 10,000 rows with matching values**. Both reopened their workbooks with the correct total.
 
-See the [Excel compatibility tests](tests/README.md) for the formulas and reference values.
+These timings cover file operations and edits. Sheets times its own code. Numbers includes AppleScript overhead, especially for edits. Screen redraw and launch time are outside the test. [Raw runs, methodology and Windows caveats →](BENCHMARKS.md)
 
-## Profiling
+## 🧮 Give it a workout
 
-Only run `Sheets.exe --profile` inside an isolated scratch directory. It reads numbers.csv and model.xlsx, overwrites blood.xlsx, blood.csv, ready.txt and stage files, then quits. See [BENCHMARKS.md](BENCHMARKS.md).
+Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit right away.
+
+| Try this | Formula |
+|---|---|
+| Total open orders in the East | `=SUMIFS(C1:C5,A1:A5,"East",B1:B5,"Open")` |
+| Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
+| Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
+
+**[50/50 Excel test cases matched](tests/README.md)**, including three expected errors. [See every formula and result.](tests/excel.tsv)
+
+- **Edit** with F2. Hold Shift and tap the arrows to extend a selection.
+- **Print** with ⌘P or Ctrl+P. Use **File → Print selection** for just the good bits. The preview opens in your browser.
+- **Save** as XLSX to keep formulas and sheets. CSV exports the active sheet’s values.
+
+### ⚠️ Keep your originals
+
+Complex formatting and sheet relationships can get lost. No macros, cross-sheet references or automatic array spilling yet. Lookups use exact matches. Edits recalculate every formula.
+
+## 🛠 Build it
+
+On Apple Silicon, install Blood 0.0.26, Xcode Command Line Tools, `fd` and `ripgrep`.
+
+```sh
+./build.sh macos
+open dist/Sheets.app
+```
+
+Run `./build.sh` for all three targets. Windows uses `uv` to install Zig 0.15.2. Linux needs Docker with amd64 support. Both x64 builds require x86-64-v3.
+
+On Ubuntu 24.04, keep `libwgpu_native.so` beside `Sheets`. You’ll need Vulkan and the desktop libraries. Enter full file paths in the toolbar.
