@@ -46,7 +46,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 
 **[5,268 formula results matched Microsoft Excel for Windows](tests/README.md)** across three fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
 
-- **Edit** with F2. Type `=SU` and click the SUM suggestion. Argument hints follow the innermost function as you type. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. The formula preview and grid use matching colors. F4 cycles the trailing cell address through absolute and mixed references.
+- **Edit** with F2. Type `=SU` and click the SUM suggestion. The current argument turns bold green as you type at the end of a formula, including inside nested functions. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. The formula preview and grid use matching colors. F4 cycles the trailing cell address through absolute and mixed references.
 - **Select** by dragging. Shift extends a selection. Command-click or Ctrl-click adds another rectangle for Bold, Highlight or Clear. Right-click shows cell actions in the toolbar. Drag the lower-right handle down or right to fill. Scrolling moves the viewport independently of the selection.
 - **File** lives in the macOS menu bar. On Windows and Linux, click the **File** tab or press Alt+F. Press Escape to return to the grid.
 - **Print** with ⌘P or Ctrl+P. Choose **Print Selection** for just the highlighted cells. The final preview opens in your browser.
@@ -106,7 +106,7 @@ In implementation order. Each box covers the full item.
 - [x] Export line, pie, scatter and combo charts and change new single-series chart types.
 - [x] Exercise exported workbooks in Excel and check preservation against public sample workbooks.
 - [x] Add list validation, dropdowns, bounded Goal Seek, local optimization and basic sheet protection.
-- [ ] Support arbitrary formula cursor insertion, inline syntax coloring, active argument highlighting and full multi-area clipboard operations.
+- [ ] Support arbitrary formula cursor insertion, inline syntax coloring and full multi-area clipboard operations.
 - [ ] Add nested row and column fields, date grouping, slicer synchronization and editing arbitrary imported charts.
 - [ ] Add custom conditional palettes, rule priority editing, additional validation types, individual cell permissions and general Solver constraints.
 - [ ] Support VBA and Power Query.
