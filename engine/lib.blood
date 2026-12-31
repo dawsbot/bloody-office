@@ -1,0 +1,228 @@
+namespace engine
+
+@derive(Copy)
+priv enum Fault { Syntax, DivZero, Cycle, Value, Limit }
+
+priv struct Sheet {
+    raw: Map<u64, str>,
+    cache: Map<u64, f64>,
+    active: std.Set<u64>,
+    fuel: u64,
+}
+
+// Excel addresses packed into a row-major key.
+priv fn address(s: str) -> u64 fails { Fault } {
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && std.text.is_ascii_upper(s.byte(i)) {
+        col = col * 26 + (s.byte(i) - 64).to_u64()
+        if col > 16384 { fail .Syntax }
+        i += 1
+    }
+    let row = std.num.parse_u64(s[i..s.len()]) ?? 0
+    if row == 0 || row > 1048576 || col == 0 { fail .Syntax }
+    (row - 1) * 16384 + col - 1
+}
+
+priv fn cell(mut sh: Sheet, id: u64, depth: u64) -> f64 fails { Fault } {
+    if sh.cache.lookup(id) is .Some(v) { return v }
+    if !sh.active.insert(id) { fail .Cycle }
+    defer { let _ = sh.active.remove(id) }
+    let raw = sh.raw.get(id) ?? ""
+    let n = if raw.starts_with("=") {
+        if raw.len() > 4096 { fail .Limit }
+        let formula = std.text.ascii_upper_str(raw[1..raw.len()].clone()).replace("$", "")
+        expr(mut sh, formula, depth + 1)?
+    } else if raw.is_empty() {
+        0.0
+    } else {
+        let .Ok(x) = try std.num.parse_f64(raw.trim()) else { fail .Value }
+        x
+    }
+    if !n.is_finite() { fail .Value }
+    sh.cache.insert(id, n)
+    n
+}
+
+priv fn expr(mut sh: Sheet, input: str, depth: u64) -> f64 fails { Fault } {
+    if depth > 80 || sh.fuel == 0 { fail .Limit }
+    sh.fuel -= 1
+    let s = input.trim()
+    if s.is_empty() { fail .Syntax }
+    if (try std.num.parse_f64(s)) is .Ok(v) { return v }
+    let level: u64 = 0
+    let cut: u64 = 0
+    let rank: u64 = 4
+    let prev: u8 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 32 { continue }
+        if c == 40 { level += 1 }
+        if c == 41 {
+            if level == 0 { fail .Syntax }
+            level -= 1
+        }
+        if level == 0 && prev != 0 && prev != 43 && prev != 45 && prev != 42 && prev != 47 && prev != 94 {
+            let p: u64 = match c {
+                43 | 45 => 1,
+                42 | 47 => 2,
+                94 => 3,
+                _ => 5,
+            }
+            if p <= rank {
+                rank = p
+                cut = i
+            }
+        }
+        prev = c
+    }
+    if level != 0 { fail .Syntax }
+    if cut > 0 {
+        let a = expr(mut sh, s[0..cut], depth + 1)?
+        let b = expr(mut sh, s[cut + 1..s.len()], depth + 1)?
+        return match s.byte(cut) {
+            43 => a + b,
+            45 => a - b,
+            42 => a * b,
+            94 => std.f64.pow(a, b),
+            _ => if b == 0.0 { fail .DivZero } else { a / b },
+        }
+    }
+    if s.starts_with("-") { return -expr(mut sh, s[1..s.len()], depth + 1)? }
+    if s.ends_with("%") { return expr(mut sh, s[0..s.len() - 1], depth + 1)? / 100.0 }
+    if s.ends_with(")") {
+        let start = s.find("(") ?? 0
+        let args = s[start + 1..s.len() - 1].trim()
+        if start == 0 { return expr(mut sh, args, depth + 1)? }
+        return aggregate(mut sh, s[0..start].trim(), args, depth + 1)?
+    }
+    cell(mut sh, address(s)?, depth)?
+}
+
+priv fn aggregate(mut sh: Sheet, name: str, args: str, depth: u64) -> f64 fails { Fault } {
+    let count: f64 = 0.0
+    let sum: f64 = 0.0
+    let low: f64 = 0.0
+    let high: f64 = 0.0
+    for part in args.split(",") {
+        let ends = part.split(":")
+        if ends.len() > 2 { fail .Syntax }
+        let range = ends.len() == 2
+        let a = if range { address(ends[0].trim())? } else { 0 }
+        let b = if range { address(ends[1].trim())? } else { 0 }
+        if a / 16384 > b / 16384 || a % 16384 > b % 16384 { fail .Syntax }
+        for row in (a / 16384)..=(b / 16384) {
+            for col in (a % 16384)..=(b % 16384) {
+                if sh.fuel == 0 { fail .Limit }
+                sh.fuel -= 1
+                let id = row * 16384 + col
+                let n = if range {
+                    let .Some(raw) = sh.raw.lookup(id) else { continue }
+                    if !raw.starts_with("=") && (try std.num.parse_f64(raw.trim())).is_err() { continue }
+                    cell(mut sh, id, depth)?
+                } else { expr(mut sh, part, depth)? }
+                if count == 0.0 || n < low { low = n }
+                if count == 0.0 || n > high { high = n }
+                sum += n
+                count += 1.0
+            }
+        }
+    }
+    match name {
+        "SUM" => sum,
+        "AVERAGE" => if count == 0.0 { fail .DivZero } else { sum / count },
+        "MIN" => low,
+        "MAX" => high,
+        "COUNT" => count,
+        _ => fail .Syntax,
+    }
+}
+
+priv fn calculate(rows: Vec<Vec<str>>) -> str {
+    let sh = Sheet { raw: Map.new(), active: std.Set.new(), cache: Map.new(), fuel: 2000000 }
+    let ids: Vec<u64> = []
+    for pair in rows {
+        if pair.len() != 2 { return "null" }
+        let .Ok(id) = try address(pair[0]) else { return "null" }
+        sh.raw.insert(id, pair[1].clone())
+        if pair[1].starts_with("=") { ids.push(id) }
+    }
+    let results: Vec<str> = []
+    for id in ids {
+        let value = match (try cell(mut sh, id, 0)) {
+            .Ok(n) => std.text.show(n),
+            .Err(.DivZero) => "#DIV/0!",
+            .Err(.Cycle) => "#CYCLE!",
+            .Err(.Limit) => "#LIMIT!",
+            .Err(.Value) => "#VALUE!",
+            .Err(.Syntax) => "#ERROR!",
+        }
+        results.push(value)
+    }
+    std.json.encode(results)
+}
+
+priv fn records(data: [u8], opts: csv.Options) -> str {
+    let rows: Vec<Vec<str>> = []
+    let cursor = csv.Cursor.new(0, 1)
+    let record = csv.OwnedRecord.new()
+    loop {
+        let .Ok(next) = try cursor.next_record(data, opts, mut record) else { return "null" }
+        if next.is_none() { break }
+        let row: Vec<str> = []
+        for i in 0..record.len() {
+            row.push(std.text.from_utf8_slice(record.field(i)) ?? "")
+        }
+        rows.push(move row)
+    }
+    std.json.encode(rows)
+}
+
+@export("compute")
+pub fn compute(mode: u32, data: [u8], mut out: [u8]) -> u32 {
+    let opts = if mode == 2 { csv.Options.tsv() } else { csv.Options.rfc4180() }
+    let result = if mode == 1 || mode == 2 {
+        records(data, opts)
+    } else {
+        let input = std.text.from_utf8_slice(data) ?? ""
+        let rows = std.json.decode<Vec<Vec<str>>>(input) ?? []
+        if mode == 0 { calculate(rows) } else {
+            let buf = std.bytes.Bytes.new()
+            for row in rows {
+                for i in 0..row.len() {
+                    if i > 0 { buf.push_byte(44) }
+                    csv.write_field(mut buf, row[i], opts)
+                }
+                buf.push_str("\r\n")
+            }
+            buf.to_str() ?? ""
+        }
+    }
+    if result.len() <= out.len() {
+        for i in 0..result.len() { out[i] = result.byte(i) }
+    }
+    result.len().to_u32()
+}
+
+test "formulas" {
+    assert calculate([["A1", "2"], ["B2", "4"], ["C2", "=SUM(A1:B2)*3+1"]]).contains("19")
+    assert calculate([["A1", "=B1"], ["B1", "=A1"]]).contains("#CYCLE!")
+    assert calculate([["A1", "=1/0"]]).contains("#DIV/0!")
+}
+
+test "quoted csv" {
+    assert records("\"a,b\",c", csv.Options.rfc4180()) == "[[\"a,b\",\"c\"]]"
+}
+
+test "ranges skip blanks and text" {
+    let rows: Vec<Vec<str>> = [
+        ["A1", "Widgets"], ["B1", "4"], ["C1", "8"],
+        ["A2", "=average(A1:D1)"], ["B2", "=COUNT(A1:D1)"],
+        ["C2", "=MAX(A1:C1)-MIN(A1:C1)"],
+    ]
+    assert calculate(rows) == "[\"6.0\",\"2.0\",\"4.0\"]"
+}
+
+test "precedence, absolute cells and percent" {
+    assert calculate([["A1", "20"], ["B1", r"=($A$1-4)*25%+2^3"]]) == "[\"12.0\"]"
+}
