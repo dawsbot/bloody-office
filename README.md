@@ -18,7 +18,7 @@ Choose **File** in the upper left of the Sheets window, then **Print preview** o
 
 Open CSV, TSV or simple XLSX workbooks. On Linux enter the full file path in the toolbar. Save XLSX to keep sheets and formulas. CSV exports active-sheet values. Save before closing. Keep originals since complex workbook features, formatting and sheet relationships may be lost. No macros or cross-sheet references.
 
-Formulas support arithmetic, percentages, parentheses, SUM, MIN, MAX, COUNT and AVERAGE. Editing currently recalculates all formulas.
+Formulas support arithmetic, percentages, parentheses, SUM, MIN, MAX, COUNT, AVERAGE, and basic SUMIFS and SUMPRODUCT with aligned ranges and equality tests. Editing currently recalculates all formulas.
 
 ## Profiling
 

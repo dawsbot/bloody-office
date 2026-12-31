@@ -1,0 +1,100 @@
+namespace sheets
+
+// Aligned rectangular operands for SUMIFS and products of ranges or equality masks.
+priv struct Operand {
+    start: u64,
+    width: u64,
+    height: u64,
+    criterion: Option<str>,
+}
+
+priv fn operand(input: str, criterion: Option<str>) -> Operand fails { Fault } {
+    let ends = input.split(":")
+    if ends.len() != 2 { fail .Syntax }
+    let a = address(ends[0].trim())?
+    let b = address(ends[1].trim())?
+    if a%16384 > b%16384 || a/16384 > b/16384 { fail .Value }
+    Operand { start: a, width: b%16384-a%16384+1, height: b/16384-a/16384+1, criterion: criterion.clone() }
+}
+
+priv fn literal(input: str) -> str fails { Fault } {
+    let s = input.trim()
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        let text = s[1..s.len()-1].clone()
+        if text.contains("*") || text.contains("?") || text.starts_with(">") || text.starts_with("<") { fail .Syntax }
+        return text.replace("\"\"", "\"")
+    }
+    if (try std.num.parse_f64(s)).is_ok() { return s }
+    fail .Syntax
+}
+
+priv fn product_operand(input: str) -> Operand fails { Fault } {
+    let s = input.trim()
+    if s.starts_with("(") && s.ends_with(")") { s = s[1..s.len()-1].trim() }
+    if (try s.find("=")) is .Ok(i) {
+        return operand(s[0..i], .Some(literal(s[i+1..s.len()])?))?
+    }
+    operand(s, .None)?
+}
+
+priv fn conditional(mut sh: Sheet, name: str, args: str, depth: u64) -> f64 fails { Fault } {
+    let terms: Vec<Operand> = []
+    if name == "SUMIFS" {
+        let parts = args.split(",")
+        if parts.len() < 3 || parts.len()%2 == 0 { fail .Syntax }
+        terms.push(operand(parts[0], .None)?)
+        for i in 0..parts.len()/2 {
+            terms.push(operand(parts[1+2*i], .Some(literal(parts[2+2*i])?))?)
+        }
+    } else {
+        for arg in args.split(",") {
+            for part in arg.split("*") { terms.push(product_operand(part)?) }
+        }
+    }
+    if terms.is_empty() { fail .Syntax }
+    let w = terms[0].width
+    let h = terms[0].height
+    for t in terms {
+        if t.width != w || t.height != h { fail .Value }
+    }
+    let total: f64 = 0.0
+    for y in 0..h {
+        for x in 0..w {
+            let product: f64 = 1.0
+            for t in terms {
+                if sh.fuel == 0 { fail .Limit }
+                sh.fuel -= 1
+                let k = t.start + y*16384 + x
+                let raw = sh.raw.get(k) ?? ""
+                if t.criterion is .Some(expected) {
+                    let actual = if raw.starts_with("=") { std.text.show(cell(mut sh,k,depth)?) } else { raw.clone() }
+                    let equal = if (try std.num.parse_f64(expected)) is .Ok(n) {
+                        if (try std.num.parse_f64(actual)) is .Ok(m) { n == m } else { false }
+                    } else { std.text.eq_ignore_ascii_case(actual,expected) }
+                    if !equal { product = 0.0
+                        break }
+                } else if raw.starts_with("=") {
+                    product *= cell(mut sh,k,depth)?
+                } else { product *= (std.num.parse_f64(raw) ?? 0.0) }
+            }
+            total += product
+        }
+    }
+    total
+}
+
+test "conditional totals use matched rows and enforce equal dimensions" {
+    let s = blank()
+    s.raw.insert(0,"Blue")
+    s.raw.insert(1,"New")
+    s.raw.insert(2,"15")
+    s.raw.insert(16384,"Blue")
+    s.raw.insert(16385,"Done")
+    s.raw.insert(16386,"7")
+    s.raw.insert(4,"=SUMPRODUCT((A1:A3=\"blue\")*(B1:B3=\"NEW\"))")
+    s.raw.insert(5,"=SUMIFS(C1:C3,A1:A3,\"Blue\",B1:B3,\"New\")")
+    s.raw.insert(6,"=SUMIFS(C1:C3,A1:A2,\"Blue\")")
+    assert result(mut s,4) == "1"
+    assert result(mut s,5) == "15"
+    assert result(mut s,6) == "#VALUE!"
+}

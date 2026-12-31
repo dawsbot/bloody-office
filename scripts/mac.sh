@@ -8,12 +8,30 @@ cat > "$bundle/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>BloodySheets</string>
 <key>CFBundleName</key><string>Sheets</string>
 <key>CFBundleIdentifier</key><string>com.bloodyoffice.sheets.desktop</string>
-<key>CFBundleVersion</key><string>2</string>
-<key>CFBundleShortVersionString</key><string>0.2.0</string>
+<key>CFBundleVersion</key><string>4</string>
+<key>CFBundleShortVersionString</key><string>0.2.2</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleDocumentTypes</key><array>
+<dict>
+<key>CFBundleTypeName</key><string>Office Open XML spreadsheet</string>
+<key>CFBundleTypeRole</key><string>Editor</string>
+<key>LSHandlerRank</key><string>Alternate</string>
+<key>LSItemContentTypes</key><array><string>org.openxmlformats.spreadsheetml.sheet</string></array>
+<key>CFBundleTypeExtensions</key><array><string>xlsx</string></array>
+</dict>
+<dict>
+<key>CFBundleTypeName</key><string>Delimited text</string>
+<key>CFBundleTypeRole</key><string>Editor</string>
+<key>LSHandlerRank</key><string>Alternate</string>
+<key>LSItemContentTypes</key><array><string>public.comma-separated-values-text</string><string>public.tab-separated-values-text</string></array>
+<key>CFBundleTypeExtensions</key><array><string>csv</string><string>tsv</string></array>
+</dict>
+</array>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-blood build -o "$bundle/MacOS/BloodySheets"
+BLOOD_CC="$PWD/scripts/mac-link.sh" blood build -o "$bundle/MacOS/BloodySheets"
+plutil -lint "$bundle/Info.plist"
+nm -g "$bundle/MacOS/BloodySheets" | rg -q " T _sheets_open_file$"
 codesign -fs - "dist/Sheets.app"
 ditto -c -k --keepParent dist/Sheets.app dist/Sheets-macOS-arm64.zip
