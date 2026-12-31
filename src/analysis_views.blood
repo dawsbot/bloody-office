@@ -1,0 +1,217 @@
+namespace sheets
+
+@derive(Copy)
+priv struct Report { tab: u64, range: Rect, chart: bool }
+
+priv fn sheet_title(name: str) -> str {
+    "'${name.replace("'","''")}'"
+}
+
+priv fn report_page(source: Page, spec: Report, name: str) -> Page fails { Invalid } {
+    let r = spec.range
+    let p = page(name)
+    p.report = .Some(spec)
+    let start = r.t*16384+r.l
+    let category = shown(source,start)
+    let measure = shown(source,start+1)
+    if category.is_empty() || measure.is_empty() || std.text.upper(category)==std.text.upper(measure) { fail .File }
+    put(mut p,0,category)
+    put(mut p,1,if spec.chart { measure.clone() } else { "Sum of $measure" })
+    let groups: Map<str,u64> = Map.new()
+    let sums: Vec<f64> = []
+    let title = sheet_title(source.name)
+    for row in r.t+1..=r.b {
+        let key = row*16384+r.l
+        let label_text = shown(source,key)
+        let .Num(n) = value_at(source,key+1) else { fail .File }
+        if label_text.is_empty() { fail .File }
+        if spec.chart {
+            let id = (row-r.t)*16384
+            put(mut p,id,"=$title!${label(key)}")
+            put(mut p,id+1,"=$title!${label(key+1)}")
+        } else {
+            let group = std.text.upper(label_text)
+            let index = groups.get(group) ?? groups.len()
+            if index==groups.len() {
+                groups.insert(group,index)
+                sums.push(0.0)
+                put(mut p,(index+1)*16384,label_text)
+            }
+            sums[index] += n
+        }
+    }
+    if !spec.chart {
+        let total: f64 = 0.0
+        for i in 0..sums.len() {
+            put(mut p,(i+1)*16384+1,display(.Num(sums[i])))
+            total += sums[i]
+        }
+        let bottom = (sums.len()+1)*16384
+        put(mut p,bottom,"Grand Total")
+        put(mut p,bottom+1,display(.Num(total)))
+        let _ = p.bold.insert(bottom)
+        let _ = p.bold.insert(bottom+1)
+    }
+    let _ = p.bold.insert(0)
+    let _ = p.bold.insert(1)
+    recalc(mut p)
+    p
+}
+
+priv fn insert_report(mut b: Book, chart: bool) {
+    let range = selection(b.pages[b.tab])
+    if range.r!=range.l+1 || range.b==range.t || range.b-range.t>10000 {
+        b.info = "Select two columns with headers and 1–10,000 rows"
+        return
+    }
+    let spec = Report { tab: b.tab, range, chart }
+    let kind = if chart { "Chart" } else { "Pivot" }
+    let number: u64 = 1
+    let used = std.Set.new()
+    for p in b.pages { let _ = used.insert(std.text.upper(p.name)) }
+    while used.contains(std.text.upper("$kind $number")) { number += 1 }
+    let .Ok(p) = try report_page(b.pages[b.tab],spec,"$kind $number") else {
+        b.info = "Use distinct headers, labels and numeric values"
+        return
+    }
+    b.tab = b.pages.len()
+    b.pages.push(move p)
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    b.info = if chart { "Linked bar chart" } else { "PivotTable • Sum by category" }
+}
+
+priv fn refresh_report(mut b: Book) {
+    let .Some(spec) = b.pages[b.tab].report else { b.info = "Select a report tab"
+        return }
+    let .Ok(next) = try report_page(b.pages[spec.tab],spec,b.pages[b.tab].name) else {
+        b.info = "Check source labels and values"
+        return
+    }
+    let i = b.tab
+    if spec.chart { recalc_links(mut b.pages,false)
+        b.info = "Chart refreshed"
+        return }
+    let old_bottom: u64 = 1
+    while old_bottom<=10001 && shown(b.pages[i],old_bottom*16384)!="Grand Total" { old_bottom += 1 }
+    if old_bottom>10001 { b.info = "Missing pivot total"
+        return }
+    let bottom = last(next)/16384
+    if bottom>old_bottom {
+        for y in old_bottom+1..=bottom {
+            if b.pages[i].data.raw.contains(y*16384) || b.pages[i].data.raw.contains(y*16384+1) {
+                b.info = "Move cells below the pivot before refreshing"
+                return
+            }
+        }
+    }
+    b.pages[i].batch += 1
+    for y in 0..=std.num.max(old_bottom,bottom) {
+        for x in 0..2 {
+            let id = y*16384+x
+            record_edit(mut b.pages[i],id,next.data.raw.get(id) ?? "")
+            if y==old_bottom || y==bottom {
+                let _ = if y==bottom { b.pages[i].bold.insert(id) } else { b.pages[i].bold.remove(id) }
+                let _ = b.pages[i].bold_edits.insert(id)
+            }
+        }
+    }
+    b.pages[i].redo.clear()
+    recalc(mut b.pages[i])
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    b.info = "Refreshed"
+}
+
+test "pivot and chart exports include native object parts and linked values" {
+    let p = page("Q1 & Q2")
+    put(mut p,0,"Region")
+    put(mut p,1,"Sales")
+    put(mut p,16384,"West")
+    put(mut p,16385,"12")
+    put(mut p,32768,"East")
+    put(mut p,32769,"17")
+    put(mut p,49152,"West")
+    put(mut p,49153,"8")
+    let data = pack([p])?
+    let b = Book { pages: unpack(data)?, original_xlsx: data.clone() }
+    b.pages[0].selected = 49153
+    b.pages[0].anchor = .Some(0)
+    insert_report(mut b,false)
+    assert b.tab==1
+    assert shown(b.pages[1],16385)=="20"
+    assert shown(b.pages[1],49153)=="37"
+    b.tab = 0
+    insert_report(mut b,true)
+    assert b.tab==2
+    assert shown(b.pages[2],16384)=="West"
+    assert shown(b.pages[2],16385)=="12"
+    let saved = workbook_bytes(b)?
+    let archive = zip.Archive.from_bytes(saved)?
+    assert xml_part(archive,"xl/pivotTables/pivotTable1.xml")?.contains("subtotal='sum'")
+    assert xml_part(archive,"xl/charts/chart2.xml")?.contains("$$B$$2:$$B$$4")
+    let again = Book { pages: unpack(saved)?, original_xlsx: saved.clone() }
+    assert again.pages.len()==3
+    assert again.pages[1].report.is_some()
+    assert again.pages[2].report.is_some()
+    again.pages[0].selected = 16385
+    edit(mut again.pages[0],"15")
+    recalc_links(mut again.pages,false)
+    again.tab = 1
+    refresh_report(mut again)
+    assert shown(again.pages[1],16385)=="23"
+    assert shown(again.pages[2],16385)=="15"
+    assert unpack(workbook_bytes(again)?)?.len()==3
+}
+
+// Recognize our two-column reports on reopen. Other workbook drawings and
+// pivot layouts remain opaque and pass through the archive unchanged.
+priv fn report_target(z: zip.Archive, path: str, kind: str) -> str fails { Invalid } {
+    let dir = std.path.parent_in(.Posix,path) ?? ""
+    let name = std.path.file_name_in(.Posix,path) ?? ""
+    let rels = xml_part(z,"$dir/_rels/$name.rels")?
+    for link in elements(rels,"Relationship")? {
+        if attr(link.tag,rels,"Type")!="$DOC_REL/$kind" || attr(link.tag,rels,"TargetMode")=="External" { continue }
+        let target = attr(link.tag,rels,"Target")
+        if target.starts_with("/") { return target[1..target.len()].clone() }
+        return std.path.normalize_in(.Posix,"$dir/$target")
+    }
+    fail .File
+}
+
+priv fn restore_report(z: zip.Archive, pages: Vec<Page>, i: u64) -> Report fails { Invalid } {
+    let p = pages[i]
+    let chart = p.name.starts_with("Chart ")
+    let source = ""
+    let area = rect(0,0)
+    if chart {
+        let drawing = report_target(z,p.worksheet_path,"drawing")?
+        let file = report_target(z,drawing,"chart")?
+        if !xml_part(z,file)?.contains("barChart") { fail .File }
+        let formula = p.data.raw.get(16384) ?? ""
+        let split = std.text.rfind(formula,"!") ?? 0
+        if !formula.starts_with("='") || split<4 || formula.byte(split-1)!=39 { fail .File }
+        source = formula[2..split-1].clone().replace("''","'")
+        let .Ok(key) = try address(formula[split+1..formula.len()]) else { fail .File }
+        let height = last(p)/16384
+        if key<16384 || height==0 || height>10000 { fail .File }
+        area = rect(key-16384,key-16384+height*16384+1)
+    } else {
+        let file = report_target(z,p.worksheet_path,"pivotTable")?
+        let xml = xml_part(z,file)?
+        let table = element(xml,"pivotTableDefinition")?
+        if !attr(table.tag,xml,"name").starts_with("SheetsPivot") { fail .File }
+        let cache = xml_part(z,report_target(z,file,"pivotCacheDefinition")?)?
+        let ws = element(cache,"worksheetSource")?
+        source = attr(ws.tag,cache,"sheet")
+        let ends = attr(ws.tag,cache,"ref").split(":")
+        if ends.len()!=2 { fail .File }
+        let .Ok(bounds) = try reference_area(ends[0],ends[1]) else { fail .File }
+        area = bounds
+    }
+    if area.r!=area.l+1 || area.b<=area.t || area.b-area.t>10000 || area.b>=1048576 { fail .File }
+    for tab in 0..pages.len() {
+        if tab!=i && pages[tab].name==source { return Report { tab, range: area, chart } }
+    }
+    fail .File
+}

@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[50/50 Excel test cases matched](tests/README.md)**, including three expected errors. [See every formula and result.](tests/excel.tsv)
+**[768/768 formula checks matched Microsoft Excel for Windows](tests/README.md)**, including [50 original cases](tests/excel.tsv) and [718 independently generated cases](tests/independent.tsv).
 
 - **Edit** with F2. Hold Shift and tap the arrows to extend a selection.
 - **File** lives in the macOS menu bar. On Windows and Linux, click the **File** tab or press Alt+F. Press Escape to return to the grid.
@@ -55,7 +55,19 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 
 An unchanged XLSX saves byte for byte. Before overwriting an XLSX, Sheets keeps a numbered copy beside it, such as `Budget.xlsx.backup-1.xlsx`. Editing cells, changing bold or fill, and adding tabs now update the original XLSX archive. Sheets keeps unrelated parts, including embedded charts. Some XML layouts are unsupported. If Sheets cannot safely apply an edit, the save can fail. Keep your originals.
 
-Lookups use exact matches. Sheets does not run macros or follow links to other workbooks.
+Sheets does not run macros or follow links to other workbooks.
+
+### Work with your data
+
+| Tab | Try it |
+|---|---|
+| Format | Select cells and choose Number, Currency, Percent or Date. Apply a custom mask like `000000`, `#,##0.00`, `0.0%` or `dd/mm/yyyy`. Formulas still use the numeric value. |
+| Data | Select whole records without the header. Sort uses the active cell’s column. Filter by value keeps row 1 and matching rows visible for the current session. Show all clears it. |
+| Data | Select a source and destination together. Fill down or right copies formulas with adjusted references or extends a series from two numbers. |
+| Layout | Resize the active column or row, or delete it. XLSX saves the dimensions. |
+| Insert | Add a row above or a column to the left. Structural edits adjust ordinary references on that sheet. References from other sheets, named ranges, tables and anchored objects can need manual updates. |
+
+For a **PivotTable or bar chart**, select two columns with distinct headers, category labels on the left and numeric values on the right. Choose **Insert → PivotTable** to sum by category or **Insert → Bar chart** for a linked view. Each creates a new tab and a native XLSX object. Choose **Insert → Refresh** on a pivot tab after changing the source. The source range is fixed and supports up to 10,000 data rows. The chart preview shows the first 12 rows. Multi-field pivots, slicers and general chart editing are still pending.
 
 ## Excel compatibility roadmap
 
@@ -65,11 +77,13 @@ In implementation order. Each box covers the full item.
 - [ ] Support advanced references and formula-aware copy/paste, including mixed, cross-sheet, named and structured references.
 - [ ] Expand formula coverage, spill dynamic arrays and recalculate only affected formulas.
 - [ ] Expand formatting, sorting, filtering and Excel tables.
-- [ ] Add PivotTables and charts.
+- [ ] Expand PivotTables and charts beyond two-column sums and bar charts.
 - [ ] Support VBA and Power Query.
 
 ### Working so far
 
+- Formula support includes `COUNTIF`, `COUNTA`, `SUMSQ`, `TEXT`, `LEFT`, `RIGHT`, `MID`, `LEN`, `CONCAT`, `CONCATENATE`, `LOWER`, `UPPER`, `DATE`, `TODAY`, `IFNA`, `IFS` and `SWITCH`. Dates use the 1900 date system.
+- `VLOOKUP`, `HLOOKUP`, `MATCH`, `XLOOKUP` and `XMATCH` support exact, approximate and wildcard searches. Use sorted inputs for classic approximate lookups. `INDIRECT` supports A1 references and `OFFSET` supports positive range sizes.
 - XLSX import follows worksheet relationships, including reordered sheets. New tabs get their own worksheet files and relationships.
 - Bold and fill edits keep the cell’s number format, border and alignment. Other cells sharing its original style stay unchanged. Merged ranges, validation rules and drawings survive these edits.
 - Sheets refreshes cached results for supported scalar formulas on edited sheets. Other formulas may need recalculation in Excel.

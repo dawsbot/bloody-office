@@ -6,7 +6,7 @@ priv fn offset(g: Grid, bound: u64) -> u64 fails { Fault } {
     n.to_u64()-1
 }
 
-priv fn lookup(name: str, args: Vec<Grid>) -> Grid fails { Fault } {
+priv fn lookup(mut sh: Sheet, name: str, args: Vec<Grid>) -> Grid fails { Fault } {
     if name == "INDEX" {
         if args.len()<2 || args.len()>3 { fail .Syntax }
         let w = args[0].width
@@ -16,26 +16,67 @@ priv fn lookup(name: str, args: Vec<Grid>) -> Grid fails { Fault } {
         let x = if args.len()==3 { offset(args[2],w)? } else { 0 }
         return scalar(args[0].items[y*w+x].clone())
     }
-    // Restrict searches to exact mode. An approximate lookup must not
-    // silently return an exact result on an unsorted table.
-    if name=="MATCH" && (args.len()!=3 || numeric(args[2])? != 0.0) { fail .Syntax }
-    if name=="VLOOKUP" && (args.len()!=4 || numeric(args[3])? != 0.0) { fail .Syntax }
-    if name=="XLOOKUP" && (args.len()<3 || args.len()>4) { fail .Syntax }
+    let classic = name=="VLOOKUP" || name=="HLOOKUP"
+    let match_only = name=="MATCH" || name=="XMATCH"
+    let modern = name=="XLOOKUP" || name=="XMATCH"
+    let min: u64 = if match_only { 2 } else { 3 }
+    let max = min + if modern { if match_only { 2 } else { 3 } } else { 1 }
+    if args.len()<min || args.len()>max { fail .Syntax }
     let key = one(args[0])?
-    let w = args[1].width
-    let n = args[1].items.len()
-    if name!="VLOOKUP" && w!=1 && w!=n { fail .Value }
+    let width = args[1].width
+    let height = args[1].items.len()/width
+    if !classic && width>1 && height>1 { fail .Value }
     if name=="XLOOKUP" && !aligned(args[1],args[2]) { fail .Value }
-    let stride = if name=="VLOOKUP" { w } else { 1 }
-    let col = if name=="VLOOKUP" { offset(args[2],w)? } else { 0 }
-    for i in 0..n/stride {
-        if compare(key,args[1].items[i*stride]) == .Equal {
-            if name=="MATCH" { return scalar(.Num((i+1).to_f64())) }
-            if name=="VLOOKUP" { return scalar(args[1].items[i*w+col].clone()) }
-            return scalar(args[2].items[i].clone())
+    let horizontal = name=="HLOOKUP" || (!classic && width>1)
+    let length = if horizontal { width } else { height }
+    let stride = if horizontal { 1 } else { width }
+    let delta = if !classic { 0 } else if horizontal { offset(args[2],height)?*width } else { offset(args[2],width)? }
+    // -1 and +1 select the next smaller and next larger candidates.
+    let mode: f64 = 0.0
+    let reverse = false
+    if modern {
+        let option: u64 = if match_only { 2 } else { 4 }
+        if args.len()>option { mode = numeric(args[option])? }
+        if mode!=0.0 && mode!=1.0 && mode!= -1.0 && mode!=2.0 { fail .Value }
+        if args.len()>option+1 {
+            let direction = numeric(args[option+1])?
+            if direction.abs()!=1.0 && direction.abs()!=2.0 { fail .Value }
+            reverse = direction<0.0
         }
+    } else if classic {
+        if args.len()==3 || numeric(args[3])?!=0.0 { mode = -1.0 }
+    } else {
+        mode = if args.len()==2 { -1.0 } else { -numeric(args[2])? }
+        if mode.abs()!=1.0 && mode!=0.0 { fail .Value }
     }
-    if name=="XLOOKUP" && args.len()==4 { return args[3].clone() }
+    let rule = criterion(key)
+    let wild = (mode==2.0 || (!modern && mode==0.0)) && !rule.pattern.is_empty()
+    let best: Option<u64> = .None
+    for step in 0..length {
+        let i = if reverse { length-step-1 } else { step }
+        let item = args[1].items[i*stride]
+        let cmp = compare(item,key)
+        let found = if wild { satisfies(mut sh,rule,item)? } else { cmp==.Equal }
+        if found {
+            best = .Some(i)
+            if modern || mode==0.0 { break }
+            continue
+        }
+        if mode==0.0 || mode==2.0 || item is .Blank { continue }
+        if (item is .Text(_)) != (key is .Text(_)) { continue }
+        if mode<0.0 && cmp==.Greater || mode>0.0 && cmp==.Less { continue }
+        if best is .Some(previous) {
+            let order = compare(item,args[1].items[previous*stride])
+            if mode<0.0 && order==.Less || mode>0.0 && order==.Greater || modern && order==.Equal { continue }
+        }
+        best = .Some(i)
+    }
+    if best is .Some(i) {
+        if match_only { return scalar(.Num((i+1).to_f64())) }
+        if classic { return scalar(args[1].items[i*stride+delta].clone()) }
+        return scalar(args[2].items[i].clone())
+    }
+    if name=="XLOOKUP" && args.len()>=4 && !(args[3].items[0] is .Blank) { return args[3].clone() }
     fail .Missing
 }
 

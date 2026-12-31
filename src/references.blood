@@ -37,9 +37,15 @@ priv fn reference_char(c: u8) -> bool {
 
 // Keep quoted strings, sheet names, table fields and function names intact.
 priv fn translate_formula(s: str, src: u64, dst: u64) -> str {
-    if src == dst || !s.starts_with("=") { return s.clone() }
+    if src == dst { return s.clone() }
+    translate_tokens(s,src,dst,0,0,false)
+}
+
+priv fn translate_tokens(s: str, src: u64, dst: u64, axis: u64, at_line: u64, remove: bool) -> str {
+    if !s.starts_with("=") { return s.clone() }
     let out = ""
     let start: u64 = 0
+    let foreign_range = false
     let i: u64 = 0
     while i < s.len() {
         let c = s.byte(i)
@@ -54,7 +60,26 @@ priv fn translate_formula(s: str, src: u64, dst: u64) -> str {
             if i < s.len() && (s.byte(i) == 40 || s.byte(i) == 33 || s.byte(i) == 91) { continue }
             out.push(s[start..at])
             let endpoint = (at > 0 && s.byte(at-1)==58) || (i<s.len() && s.byte(i)==58)
-            out.push(shifted_token(s[at..i].clone(),src,dst,endpoint))
+            let token = s[at..i].clone()
+            if axis==0 { out.push(shifted_token(token,src,dst,endpoint)) }
+            else {
+                let right = at>0 && s.byte(at-1)==58
+                let left = i<s.len() && s.byte(i)==58
+                if !right { foreign_range = at>0 && s.byte(at-1)==33 }
+                if foreign_range { out.push(token) }
+                else if remove && (left || right) {
+                    let other = if left {
+                        let end = i+1
+                        while end<s.len() && reference_char(s.byte(end)) { end += 1 }
+                        s[i+1..end].clone()
+                    } else {
+                        let begin = at-1
+                        while begin>0 && reference_char(s.byte(begin-1)) { begin -= 1 }
+                        s[begin..at-1].clone()
+                    }
+                    out.push(shrink_endpoint(token,other,axis,at_line))
+                } else { out.push(move_reference(token,axis,at_line,remove)) }
+            }
             start = i
         } else { i += 1 }
     }
@@ -79,4 +104,64 @@ priv fn reference_area(left: str, right: str) -> Rect fails { Fault } {
         return rect(address("${left}1")?,address("${right}1048576")?)
     }
     rect(address(left)?,address(right)?)
+}
+
+// Resolve only A1 references. INDIRECT must not execute arbitrary expressions.
+priv fn dynamic_ref(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let indirect = name=="INDIRECT"
+    if indirect {
+        if parts.len()<1 || parts.len()>2 { fail .Syntax }
+        if parts.len()==2 && numeric(expr(mut sh,parts[1],depth,mut env)?)?==0.0 { fail .Ref }
+    } else if parts.len()<3 || parts.len()>5 { fail .Syntax }
+    let text = if indirect { as_text(one(expr(mut sh,parts[0],depth,mut env)?)?) } else { parts[0].clone() }
+    let (base,ref) = resolve_reference(sh,text)?
+    let ends = std.text.ascii_upper_str(ref).replace("$","").split(":")
+    if ends.len()<1 || ends.len()>2 { fail .Ref }
+    let .Ok(area) = try reference_area(ends[0],ends[ends.len()-1]) else { fail .Ref }
+    let y = area.t.to_f64()
+    let x = area.l.to_f64()
+    let h = (area.b-area.t+1).to_f64()
+    let w = (area.r-area.l+1).to_f64()
+    if !indirect {
+        y += std.f64.trunc(numeric(expr(mut sh,parts[1],depth,mut env)?)?)
+        x += std.f64.trunc(numeric(expr(mut sh,parts[2],depth,mut env)?)?)
+        if parts.len()>3 && !parts[3].is_empty() { h = std.f64.trunc(numeric(expr(mut sh,parts[3],depth,mut env)?)?) }
+        if parts.len()>4 { w = std.f64.trunc(numeric(expr(mut sh,parts[4],depth,mut env)?)?) }
+    }
+    if x<0.0 || y<0.0 || w<1.0 || h<1.0 || x+w>16384.0 || y+h>1048576.0 { fail .Ref }
+    let first = base+y.to_u64()*16384+x.to_u64()
+    let last_id = first+(h.to_u64()-1)*16384+w.to_u64()-1
+    read_area(mut sh,rect(first,last_id),depth)?
+}
+
+priv fn move_reference(token: str, axis: u64, line: u64, remove: bool) -> str {
+    let plain = std.text.ascii_upper_str(token).replace("$","")
+    let .Ok(id) = try address(plain) else { return token.clone() }
+    let pos = if axis==1 { id/16384 } else { id%16384 }
+    if pos<line { return token.clone() }
+    if remove && pos==line { return "#REF!" }
+    let step: u64 = if axis==1 { 16384 } else { 1 }
+    let next = if remove { id-step } else { id+step }
+    if next>=TAB_SIZE || (axis==2 && next/16384!=id/16384) { return "#REF!" }
+    let col = if token.starts_with("$") { "$" } else { "" }
+    col.push(column(next%16384))
+    if token[1..token.len()].contains("$") { col.push("$") }
+    "${col}${next/16384+1}"
+}
+
+priv fn shrink_endpoint(token: str, other: str, axis: u64, line: u64) -> str {
+    let .Ok(key) = try address(std.text.ascii_upper_str(other).replace("$","")) else {
+        return move_reference(token,axis,line,true)
+    }
+    let pos = if axis==1 { key/16384 } else { key%16384 }
+    let shifted = move_reference(token,axis,line,true)
+    if shifted!="#REF!" || pos==line { return shifted }
+    if pos>line { return token.clone() }
+    move_reference(token,axis,line-1,true)
+}
+
+test "deleting endpoints contracts ranges without moving external ranges" {
+    assert translate_tokens("=SUM(A1:A3)",0,0,1,0,true)=="=SUM(A1:A2)"
+    assert translate_tokens("=SUM(A1:A3)",0,0,1,2,true)=="=SUM(A1:A2)"
+    assert translate_tokens("=SUM(Data!A1:B3)+B3",0,0,1,1,true)=="=SUM(Data!A1:B3)+B2"
 }

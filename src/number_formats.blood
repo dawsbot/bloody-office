@@ -1,0 +1,95 @@
+namespace sheets
+
+priv fn formatted(p: Page, id: u64) -> str {
+    let text = shown(p,id)
+    let .Some(pattern) = p.formats.lookup(id) else { return text }
+    let .Ok(n) = try std.num.parse_f64(text) else { return text }
+    if !n.is_finite() { return text }
+    number_text(n,pattern) ?? text
+}
+
+priv fn apply_number_format(mut p: Page, pattern: str) -> bool {
+    let r = selection(p)
+    if (r.r-r.l+1)*(r.b-r.t+1)>200000 { return false }
+    if (try number_text(1.0,pattern)).is_err() { return false }
+    for y in r.t..=r.b {
+        for x in r.l..=r.r {
+            let id = y*16384+x
+            p.formats.insert(id,pattern.clone())
+            let _ = p.format_edits.insert(id)
+        }
+    }
+    true
+}
+
+priv fn built_in_formats() -> Vec<str> {
+    ["General","0","0.00","#,##0","#,##0.00","$#,##0","$#,##0","$#,##0.00","$#,##0.00","0%","0.00%","","","","m/d/yy"]
+}
+
+priv fn workbook_formats(z: zip.Archive) -> Vec<str> fails { Invalid } {
+    let path = style_path(z)?
+    if path.is_empty() { return [] }
+    let source = xml_part(z,path)?
+    let known = built_in_formats()
+    let custom: Map<u64,str> = Map.new()
+    for e in elements(source,"numFmt")? {
+        let id = std.num.parse_u64(attr(e.tag,source,"numFmtId")) ?? 0
+        if id>=164 { custom.insert(id,attr(e.tag,source,"formatCode").replace("\"","")) }
+    }
+    let result: Vec<str> = []
+    for xf in records(source,"cellXfs","xf")? {
+        let id = style_index(xf,"numFmtId")?
+        let mask = if id==0 { "" } else if id<known.len() { known[id].clone() } else { custom.get(id) ?? "" }
+        result.push(move mask)
+    }
+    result
+}
+
+priv fn format_id(mut styles: Styles, pattern: str) -> u64 fails { Invalid } {
+    if styles.format_ids.lookup(pattern) is .Some(id) { return id }
+    let known = built_in_formats()
+    for i in 0..known.len() {
+        if known[i]==pattern && !pattern.starts_with("$") { return i }
+    }
+    let next: u64 = 164
+    for e in elements(styles.xml,"numFmt")? {
+        let id = std.num.parse_u64(attr(e.tag,styles.xml,"numFmtId")) ?? 0
+        if attr(e.tag,styles.xml,"formatCode")==pattern { return id }
+        if id>=65535 { fail .File }
+        next = std.num.max(next,id+1)
+    }
+    let escaped = std.bytes.Bytes.new()
+    xml.escape_attr(mut escaped,pattern)
+    let code = escaped.to_str() ?? ""
+    let extra = "<numFmt numFmtId=\"$next\" formatCode=\"$code\"/>"
+    if elements(styles.xml,"numFmts")?.is_empty() {
+        let start = element(styles.xml,"styleSheet")?.tag.end
+        styles.xml = splice(styles.xml,start,start,"<numFmts count=\"1\">$extra</numFmts>")
+    } else {
+        let count = records(styles.xml,"numFmts","numFmt")?.len()
+        styles.xml = extend_table(styles.xml,"numFmts",extra,count+1)?
+    }
+    styles.format_ids.insert(pattern.clone(),next)
+    next
+}
+
+test "custom dates, currency and percentages survive saves as numeric cells" {
+    let p = page("Formats")
+    edit(mut p,"1234.5")
+    assert apply_number_format(mut p,"$#,##0.00")
+    p.selected = 1
+    edit(mut p,"0.225")
+    assert apply_number_format(mut p,"0.00%")
+    p.selected = 2
+    edit(mut p,"=DATE(2024,2,29)")
+    assert apply_number_format(mut p,"yyyy-mm-dd")
+    let bytes = pack([p])?
+    let b = Book { pages: unpack(bytes)?, original_xlsx: bytes.clone() }
+    assert formatted(b.pages[0],0)=="$1,234.50"
+    assert formatted(b.pages[0],1)=="22.50%"
+    assert formatted(b.pages[0],2)=="2024-02-29"
+    assert apply_number_format(mut b.pages[0],"000000")
+    let loaded = unpack(workbook_bytes(b)?)?
+    assert shown(loaded[0],0)=="1234.5"
+    assert formatted(loaded[0],0)=="001235"
+}

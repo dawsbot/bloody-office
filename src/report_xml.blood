@@ -1,0 +1,135 @@
+namespace sheets
+
+priv const DOC_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+priv const MAIN_XML: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+priv fn escaped_attr(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    xml.escape_attr(mut out,text)
+    out.to_str() ?? ""
+}
+
+priv fn report_link(mut z: zip.Archive, file: str, kind: str, target: str) fails { Invalid } {
+    let folder = std.path.parent_in(.Posix,file) ?? ""
+    let name = std.path.file_name_in(.Posix,file) ?? ""
+    let path = "$folder/_rels/$name.rels"
+    if z.find(path).is_some() { fail .File }
+    store_part(mut z,path,"<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'><Relationship Id='rId1' Type='$DOC_REL/$kind' Target='/$target'/></Relationships>")?
+}
+
+priv fn report_part(mut z: zip.Archive, mut types: str, path: str, kind: str, text: str) fails { Invalid } {
+    if z.find(path).is_some() { fail .File }
+    store_part(mut z,path,text)?
+    types.push("<Override PartName='/$path' ContentType='application/vnd.openxmlformats-officedocument.$kind+xml'/>")
+}
+
+priv fn chart_xml(mut z: zip.Archive, mut types: str, path: str, p: Page, n: u64, rows: u64) fails { Invalid } {
+    let draw = "xl/drawings/drawing$n.xml"
+    let chart = "xl/charts/chart$n.xml"
+    let sheet = append_xml(xml_part(z,path)?,"worksheet","<drawing xmlns:r='$DOC_REL' r:id='rId1'/>")?
+    store_part(mut z,path,sheet)?
+    report_link(mut z,path,"drawing",draw)?
+    report_link(mut z,draw,"chart",chart)?
+    let ns = "http://schemas.openxmlformats.org/drawingml/2006"
+    let anchor = "<xdr:wsDr xmlns:xdr='$ns/spreadsheetDrawing' xmlns:a='$ns/main' xmlns:c='$ns/chart' xmlns:r='$DOC_REL'><xdr:twoCellAnchor><xdr:from><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>11</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>19</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame macro=''><xdr:nvGraphicFramePr><xdr:cNvPr id='2' name='Chart $n'/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x='0' y='0'/><a:ext cx='0' cy='0'/></xdr:xfrm><a:graphic><a:graphicData uri='$ns/chart'><c:chart r:id='rId1'/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"
+    report_part(mut z,mut types,draw,"drawing",anchor)?
+    let title = escaped_attr(sheet_title(p.name))
+    let labels = ""
+    let values = ""
+    for i in 0..rows {
+        let id = (i+1)*16384
+        labels.push("<c:pt idx='$i'><c:v>${escaped_attr(shown(p,id))}</c:v></c:pt>")
+        let value = std.num.parse_f64(shown(p,id+1)) ?? 0.0
+        values.push("<c:pt idx='$i'><c:v>$value</c:v></c:pt>")
+    }
+    let cats = "<c:cat><c:strRef><c:f>$title!$$A$$2:$$A$$${rows+1}</c:f><c:strCache><c:ptCount val='$rows'/>$labels</c:strCache></c:strRef></c:cat>"
+    let nums = "<c:val><c:numRef><c:f>$title!$$B$$2:$$B$$${rows+1}</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val='$rows'/>$values</c:numCache></c:numRef></c:val>"
+    let series = "<c:ser><c:idx val='0'/><c:order val='0'/><c:tx><c:v>${escaped_attr(shown(p,1))}</c:v></c:tx>$cats$nums</c:ser>"
+    let axes = "<c:catAx><c:axId val='1'/><c:scaling><c:orientation val='minMax'/></c:scaling><c:axPos val='l'/><c:crossAx val='2'/></c:catAx><c:valAx><c:axId val='2'/><c:scaling><c:orientation val='minMax'/></c:scaling><c:axPos val='b'/><c:majorGridlines/><c:crossAx val='1'/></c:valAx>"
+    let xml = "<c:chartSpace xmlns:c='$ns/chart'><c:chart><c:plotArea><c:layout/><c:barChart><c:barDir val='bar'/><c:grouping val='clustered'/>$series<c:axId val='1'/><c:axId val='2'/></c:barChart>$axes</c:plotArea><c:plotVisOnly val='1'/></c:chart></c:chartSpace>"
+    report_part(mut z,mut types,chart,"drawingml.chart",xml)?
+}
+
+priv fn pivot_xml(mut z: zip.Archive, mut a: Additions, path: str, source: Page, r: Rect, n: u64) fails { Invalid } {
+    let table = "xl/pivotTables/pivotTable$n.xml"
+    let cache = "xl/pivotCache/pivotCacheDefinition$n.xml"
+    let records = "xl/pivotCache/pivotCacheRecords$n.xml"
+    let count = r.b-r.t
+    let first = r.t*16384+r.l
+    let label_name = escaped_attr(shown(source,first))
+    let metric = escaped_attr(shown(source,first+1))
+    let range = "${label(first)}:${label(r.b*16384+r.r)}"
+    let groups: Map<str,u64> = Map.new()
+    let labels = ""
+    let items = ""
+    let rows = ""
+    let data = "<pivotCacheRecords xmlns='$MAIN_XML' count='$count'>"
+    for y in r.t+1..=r.b {
+        let k = y*16384+r.l
+        let text = shown(source,k)
+        let key = std.text.upper(text)
+        let index = groups.get(key) ?? groups.len()
+        if index==groups.len() {
+            groups.insert(key,index)
+            labels.push("<s v=\"${escaped_attr(text)}\"/>")
+            items.push("<item x='$index'/>")
+            rows.push("<i><x v='$index'/></i>")
+        }
+        let .Num(value) = value_at(source,k+1) else { fail .File }
+        data.push("<r><x v='$index'/><n v='$value'/></r>")
+    }
+    data.push("</pivotCacheRecords>")
+    let size = groups.len()
+    let fields = "<cacheFields count='2'><cacheField name=\"$label_name\"><sharedItems count='$size'>$labels</sharedItems></cacheField><cacheField name=\"$metric\"><sharedItems containsSemiMixedTypes='0' containsString='0' containsNumber='1'/></cacheField></cacheFields>"
+    let definition = "<pivotCacheDefinition xmlns='$MAIN_XML' xmlns:r='$DOC_REL' r:id='rId1' refreshOnLoad='1' recordCount='$count' createdVersion='3' refreshedVersion='3'><cacheSource type='worksheet'><worksheetSource ref='$range' sheet=\"${escaped_attr(source.name)}\"/></cacheSource>$fields</pivotCacheDefinition>"
+    let layout = "<location ref='A1:B${size+2}' firstHeaderRow='1' firstDataRow='1' firstDataCol='1'/><pivotFields count='2'><pivotField axis='axisRow' showAll='0'><items count='${size+1}'>$items<item t='default'/></items></pivotField><pivotField dataField='1' showAll='0'/></pivotFields>"
+    let axes = "<rowFields count='1'><field x='0'/></rowFields><rowItems count='${size+1}'>$rows<i t='grand'><x/></i></rowItems><colItems count='1'><i t='data'><x/></i></colItems>"
+    let pivot = "<pivotTableDefinition xmlns='$MAIN_XML' name='SheetsPivot$n' cacheId='$n' dataCaption='Values' createdVersion='3' updatedVersion='3' useAutoFormatting='1'>$layout$axes<dataFields count='1'><dataField name=\"Sum of $metric\" fld='1' subtotal='sum'/></dataFields><pivotTableStyleInfo name='PivotStyleMedium9' showRowHeaders='1' showColHeaders='1'/></pivotTableDefinition>"
+    report_link(mut z,path,"pivotTable",table)?
+    report_link(mut z,table,"pivotCacheDefinition",cache)?
+    report_link(mut z,cache,"pivotCacheRecords",records)?
+    report_part(mut z,mut a.type_tags,table,"spreadsheetml.pivotTable",pivot)?
+    report_part(mut z,mut a.type_tags,cache,"spreadsheetml.pivotCacheDefinition",definition)?
+    report_part(mut z,mut a.type_tags,records,"spreadsheetml.pivotCacheRecords",data)?
+    while a.ids.contains("rId${a.next}") { a.next += 1 }
+    let id = "rId${a.next}"
+    a.next += 1
+    a.rel_tags.push("<Relationship Id='$id' Type='$DOC_REL/pivotCacheDefinition' Target='/$cache'/>")
+    let entry = "<pivotCache xmlns:r='$DOC_REL' cacheId='$n' r:id='$id'/>"
+    if elements(a.workbook,"pivotCaches")?.is_empty() {
+        let pos = element(a.workbook,"workbook")?.close
+        for name in ["smartTagPr","smartTagTypes","webPublishing","fileRecoveryPr","webPublishObjects","extLst"] {
+            for e in elements(a.workbook,name)? {
+                if e.tag.start>element(a.workbook,"sheets")?.end { pos = std.num.min(pos,e.tag.start) }
+            }
+        }
+        a.workbook = splice(a.workbook,pos,pos,"<pivotCaches>$entry</pivotCaches>")
+    } else { a.workbook = append_xml(a.workbook,"pivotCaches",entry)? }
+}
+
+priv fn attach_reports(mut z: zip.Archive, pages: Vec<Page>, paths: Vec<str>) fails { Invalid } {
+    let any = false
+    for p in pages { if p.report.is_some() && p.worksheet_path.is_empty() { any = true } }
+    if !any { return }
+    let a = additions(z)?
+    let n: u64 = 1
+    let ids = std.Set.new()
+    for e in elements(a.workbook,"pivotCache")? {
+        let _ = ids.insert(std.num.parse_u64(attr(e.tag,a.workbook,"cacheId")) ?? 0)
+    }
+    for i in 0..pages.len() {
+        if !pages[i].worksheet_path.is_empty() { continue }
+        let .Some(spec) = pages[i].report else { continue }
+        while ids.contains(n) || z.find("xl/charts/chart$n.xml").is_some() || z.find("xl/drawings/drawing$n.xml").is_some() ||
+            z.find("xl/pivotTables/pivotTable$n.xml").is_some() || z.find("xl/pivotCache/pivotCacheDefinition$n.xml").is_some() ||
+            z.find("xl/pivotCache/pivotCacheRecords$n.xml").is_some() { n += 1 }
+        if spec.chart {
+            chart_xml(mut z,mut a.type_tags,paths[i],pages[i],n,spec.range.b-spec.range.t)?
+        } else {
+            pivot_xml(mut z,mut a,paths[i],pages[spec.tab],spec.range,n)?
+        }
+        n += 1
+    }
+    store_part(mut z,"xl/workbook.xml",a.workbook)?
+    save_additions(mut z,a)?
+}

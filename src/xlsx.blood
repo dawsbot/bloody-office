@@ -58,13 +58,15 @@ priv fn sheet_xml(p: Page) -> std.bytes.Bytes {
     out
 }
 
-priv fn pack(pages: Vec<Page>) -> Vec<u8> fails { zip.Error } {
+priv fn pack(pages: Vec<Page>) -> Vec<u8> fails { Invalid } {
     let z = zip.Archive.new()
     let ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     let start = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
-    z.put("_rels/.rels", "$start<Relationship Id=\"rId1\" Type=\"$ns/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>", .Deflated)?
+    store_part(mut z,"_rels/.rels", "$start<Relationship Id=\"rId1\" Type=\"$ns/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>")?
     let rel = "$start<Relationship Id=\"styles\" Type=\"$ns/styles\" Target=\"styles.xml\"/>"
     let types = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>"
+    let styles = read_styles(default_styles())?
+    let paths: Vec<str> = []
     let wb = std.bytes.Bytes.new()
     wb.push_str("<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"$ns\"><sheets>")
     for i in 0..pages.len() {
@@ -74,16 +76,22 @@ priv fn pack(pages: Vec<Page>) -> Vec<u8> fails { zip.Error } {
         wb.push_str("\" sheetId=\"$n\" r:id=\"rId$n\"/>")
         rel.push("<Relationship Id=\"rId$n\" Type=\"$ns/worksheet\" Target=\"worksheets/sheet$n.xml\"/>")
         types.push("<Override PartName=\"/xl/worksheets/sheet$n.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
-        let sheet = sheet_xml(pages[i])
-        z.put("xl/worksheets/sheet$n.xml",sheet.view_of(),.Deflated)?
+        let sheet = if pages[i].format_edits.len()>0 {
+            let ids = page_styles(mut styles,pages[i])?
+            patch_formatted("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData/></worksheet>",pages[i],move ids)?
+        } else { sheet_xml(pages[i]) }
+        paths.push("xl/worksheets/sheet$n.xml")
+        store_part(mut z,"xl/worksheets/sheet$n.xml",sheet.view_of())?
     }
     wb.push_str("</sheets></workbook>")
     rel.push("</Relationships>")
     types.push("</Types>")
-    z.put("xl/workbook.xml", wb.view_of(), .Deflated)?
-    z.put("xl/_rels/workbook.xml.rels", rel, .Deflated)?
-    z.put("[Content_Types].xml", types, .Deflated)?
-    z.put("xl/styles.xml",default_styles(),.Deflated)?
+    store_part(mut z,"xl/workbook.xml", wb.view_of())?
+    store_part(mut z,"xl/_rels/workbook.xml.rels", rel)?
+    store_part(mut z,"[Content_Types].xml", types)?
+    store_part(mut z,"xl/styles.xml",style_xml(styles)?)?
+    save_sizes(mut z,pages,paths)?
+    attach_reports(mut z,pages,paths)?
     z.to_bytes()
 }
 
@@ -133,6 +141,7 @@ priv fn scan(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str) fails { 
                 }
                 continue
             }
+            if tag=="col" || tag=="row" { read_size(mut p,tag,t,buf) }
             if tag == "si" { text = "" }
             if tag == "c" {
                 let .Ok(k) = try address(attr(t,buf,"r")) else { fail .File }
@@ -188,6 +197,7 @@ priv fn unpack(data: [u8]) -> Vec<Page> fails { Invalid } {
         paths.insert(links[2*i].clone(),path)
     }
     let flags = style_flags(z) ?? []
+    let masks = workbook_formats(z) ?? []
     for i in 0..names.len()/2 {
         let p = page(names[2*i])
         let .Some(path) = paths.lookup(names[2*i+1]) else { fail .File }
@@ -196,6 +206,7 @@ priv fn unpack(data: [u8]) -> Vec<Page> fails { Invalid } {
         scan(bytes, mut p, mut strings, "worksheet")?
         for k in p.style_ids.keys_view() {
             let id = p.style_ids.get(k) ?? 0
+            if id<masks.len() && !masks[id].is_empty() { p.formats.insert(k,masks[id].clone()) }
             if id >= flags.len() { continue }
             if flags[id]%2==1 { let _ = p.bold.insert(k) }
             if flags[id]>=2 { let _ = p.fill.insert(k) }
@@ -211,6 +222,12 @@ priv fn unpack(data: [u8]) -> Vec<Page> fails { Invalid } {
     pages[0].data.tables = move tables
     pages[0].data.names = defined_ranges(workbook) ?? Map.new()
     recalc_links(mut pages,true)
+    for i in 0..pages.len() {
+        if pages[i].name.starts_with("Chart ") || pages[i].name.starts_with("Pivot ") {
+            let spec: Option<Report> = try restore_report(z,pages,i)
+            pages[i].report = spec
+        }
+    }
     pages
 }
 

@@ -1,0 +1,105 @@
+namespace sheets
+
+priv fn as_text(a: Atom) -> str {
+    if a is .Blank { return "" }
+    display(a)
+}
+
+priv fn text_function(name: str, args: Vec<Grid>) -> Grid fails { Fault } {
+    if name=="CONCAT" || name=="CONCATENATE" {
+        let out = ""
+        for g in args {
+            for a in g.items {
+                out.push(as_text(a))
+                if out.len()>131068 { fail .Value }
+            }
+        }
+        if std.text.char_count(out)>32767 { fail .Value }
+        return scalar(.Text(out))
+    }
+    let text = as_text(one(args[0])?)
+    if name=="LEN" || name=="UPPER" || name=="LOWER" {
+        if args.len()!=1 { fail .Syntax }
+        if name=="LEN" { return scalar(.Num(std.text.char_count(text).to_f64())) }
+        return scalar(.Text(if name=="LOWER" { std.text.lower(text) } else { std.text.upper(text) }))
+    }
+    if name=="MID" && args.len()!=3 || name!="MID" && args.len()>2 { fail .Syntax }
+    let n = if args.len()>1 { std.f64.trunc(numeric(args[args.len()-1])?) } else { 1.0 }
+    let start = if name=="MID" { std.f64.trunc(numeric(args[1])?)-1.0 } else { 0.0 }
+    if n<0.0 || start<0.0 { fail .Value }
+    let size = std.text.char_count(text)
+    let count = std.num.min(n,size.to_f64()).to_u64()
+    let first = if name=="RIGHT" { size-count } else { std.num.min(start,size.to_f64()).to_u64() }
+    let out = ""
+    let i: u64 = 0
+    for c in text.chars() {
+        if i>=first+count { break }
+        if i>=first { std.text.push_scalar(mut out,c) }
+        i += 1
+    }
+    scalar(.Text(out))
+}
+
+// Excel's 1900 date system reserves serial 60 for the fictitious leap day.
+priv fn excel_date(args: Vec<Grid>) -> f64 fails { Fault } {
+    if args.len()!=3 { fail .Syntax }
+    let year = std.f64.trunc(numeric(args[0])?)
+    let month = std.f64.trunc(numeric(args[1])?)
+    let day = std.f64.trunc(numeric(args[2])?)
+    if year<0.0 || year>9999.0 || month.abs()>120000.0 || day.abs()>4000000.0 { fail .Num }
+    if year<1900.0 { year += 1900.0 }
+    let jan = std.time.Date { year: year.to_i32(), month: 1, day: 1 }
+    let first = std.time.add_months(jan,month.to_i64()-1)
+    let unix = std.time.days_from_civil(first)
+    let serial = unix + (if unix < -25508 { 25568 } else { 25569 }) + day.to_i64()-1
+    if serial<0 || serial>2958465 { fail .Num }
+    serial.to_f64()
+}
+
+priv fn today_serial() -> f64 needs { std.sys.Clock } {
+        let now = std.sys.Clock.wall()
+        let date = (std.time.local(now) ?? std.time.utc(now)).date
+        (std.time.days_from_civil(date)+25569).to_f64()
+}
+
+priv fn date_text(serial: f64, pattern: str) -> str fails { Fault } {
+    if serial<0.0 || serial>=2958466.0 { fail .Num }
+    let n = serial.to_i64()
+    let unix = n - (if n<60 { 25568 } else { 25569 })
+    let iso = if n==60 { "1900-02-29" } else { std.time.format_date(std.time.civil_from_days(unix)) }
+    let y = iso[0..4]
+    let m = iso[5..7]
+    let d = iso[8..10]
+    if pattern=="m/d/yy" { return "${std.num.parse_u64(m) ?? 0}/${std.num.parse_u64(d) ?? 0}/${iso[2..4]}" }
+    pattern.replace("yyyy",y).replace("yy",iso[2..4]).replace("mm",m).replace("dd",d)
+}
+
+priv fn number_text(value: f64, format: str) -> str fails { Fault } {
+    let pattern = std.text.ascii_lower_str(format)
+    if pattern=="yyyy-mm-dd" || pattern=="mm/dd/yyyy" || pattern=="dd/mm/yyyy" || pattern=="m/d/yy" {
+        return date_text(value,pattern)?
+    }
+    if pattern=="general" { return display(.Num(value)) }
+    let percent = pattern.ends_with("%")
+    let currency = pattern.starts_with("$")
+    let plain = pattern.replace("$","").replace("%","").replace("#,##","")
+    let pieces = plain.split(".")
+    if pieces.len()>2 || pieces.len()==0 || pieces[0].is_empty() || !plain.replace(".","").replace("0","").is_empty() { fail .Value }
+    let digits = if pieces.len()==2 { pieces[1].len() } else { 0 }
+    if digits>15 || pieces[0].len()>32 { fail .Value }
+    let n = value.abs()*(if percent { 100.0 } else { 1.0 })
+    if !n.is_finite() { fail .Num }
+    let parts = std.text.fmt_f64_fixed(n,digits).split(".")
+    let whole = parts[0].clone()
+    while whole.len()<pieces[0].len() { whole = "0$whole" }
+    let out = if value<0.0 { "-" } else { "" }
+    if currency { out.push("$") }
+    for i in 0..whole.len() {
+        if i>0 && pattern.contains(",") && (whole.len()-i)%3==0 { out.push(",") }
+        out.push(whole[i..i+1])
+    }
+    if parts.len()>1 { out.push(".")
+        out.push(parts[1]) }
+    if percent { out.push("%") }
+    out
+}

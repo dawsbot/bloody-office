@@ -1,0 +1,114 @@
+namespace sheets
+
+// Column widths are character units, row heights are points. The grid uses
+// logical pixels and approximates the default Excel digit width at 7 pixels.
+priv fn read_size(mut p: Page, tag: str, t: xml.Token, buf: [u8]) {
+    if tag=="col" {
+        let first = std.num.parse_u64(attr(t,buf,"min")) ?? 0
+        let last_col = std.num.parse_u64(attr(t,buf,"max")) ?? 0
+        let w = std.num.parse_f64(attr(t,buf,"width")) ?? 0.0
+        if first>0 && first<=last_col && last_col<=16384 && w>0.0 {
+            for col in first..=last_col { p.widths.insert(col-1,std.num.clamp(w*7.0,30.0,600.0).to_f32()) }
+        }
+    } else if tag=="row" {
+        let y = std.num.parse_u64(attr(t,buf,"r")) ?? 0
+        let h = std.num.parse_f64(attr(t,buf,"ht")) ?? 0.0
+        if y>0 && y<=1048576 && h>0.0 { p.heights.insert(y-1,std.num.clamp(h/0.75,18.0,200.0).to_f32()) }
+    }
+}
+
+priv fn layout_attr(text: str, row: bool, name: str, value: str) -> str fails { Invalid } {
+    let token = element(text,if row { "row" } else { "col" })?.tag
+    if token.attr_qualified(text,name) is .Some(a) { return splice(text,a.value_start,a.value_end,value) }
+    splice(text,token.name_end,token.name_end," $name=\"$value\"")
+}
+
+priv fn column_xml(original: str, first: u64, last_col: u64, width: f32) -> str fails { Invalid } {
+    let node = layout_attr(original,false,"min","$first")?
+    node = layout_attr(node,false,"max","$last_col")?
+    if width>0.0 {
+        node = layout_attr(node,false,"width",std.text.fmt_f64_fixed(width.to_f64()/7.0,6))?
+        node = layout_attr(node,false,"customWidth","1")?
+    }
+    node
+}
+
+priv fn save_sizes(mut z: zip.Archive, pages: Vec<Page>, paths: Vec<str>) fails { Invalid } {
+    for i in 0..pages.len() {
+        let p = pages[i]
+        if p.resized_cols.len()==0 && p.resized_rows.len()==0 { continue }
+        let text = xml_part(z,paths[i])?
+        if p.resized_cols.len()>0 {
+            let ids = p.resized_cols.items_view().to_vec()
+            ids.sort()
+            let cols = "<cols>"
+            let next: u64 = 0
+            for e in elements(text,"col")? {
+                let first = std.num.parse_u64(attr(e.tag,text,"min")) ?? 0
+                let end = std.num.parse_u64(attr(e.tag,text,"max")) ?? 0
+                if first==0 || end<first { fail .File }
+                let original = text[e.tag.start..e.end].clone()
+                while next<ids.len() && ids[next]<end {
+                    let n = ids[next]+1
+                    if n>first { cols.push(column_xml(original,first,n-1,0.0)?) }
+                    cols.push(column_xml(if n<first { "<col/>" } else { original },n,n,p.widths.get(n-1) ?? 109.0)?)
+                    if n>=first { first = n+1 }
+                    next += 1
+                }
+                if first<=end { cols.push(column_xml(original,first,end,0.0)?) }
+            }
+            while next<ids.len() {
+                let n = ids[next]+1
+                cols.push(column_xml("<col/>",n,n,p.widths.get(n-1) ?? 109.0)?)
+                next += 1
+            }
+            cols.push("</cols>")
+            let groups = elements(text,"cols")?
+            if groups.len()>1 { fail .File }
+            if groups.is_empty() {
+                let at = element(text,"sheetData")?.tag.start
+                text = splice(text,at,at,cols)
+            } else { text = splice(text,groups[0].tag.start,groups[0].end,cols) }
+        }
+        if p.resized_rows.len()>0 {
+            let ids = p.resized_rows.items_view().to_vec()
+            ids.sort()
+            let pos: u64 = 0
+            let next: u64 = 0
+            let out = ""
+            let block = element(text,"sheetData")?
+            if block.tag.kind is .EmptyTag {
+                text = splice(text,block.close,block.end,"></sheetData>")
+                block = element(text,"sheetData")?
+            }
+            for e in elements(text,"row")? {
+                if next>=ids.len() { break }
+                let row = std.num.parse_u64(attr(e.tag,text,"r")) ?? 0
+                if row<ids[next]+1 { continue }
+                out.push(text[pos..e.tag.start])
+                pos = e.tag.start
+                while next<ids.len() && ids[next]<row {
+                    let n = ids[next]+1
+                    let h = (p.heights.get(n-1) ?? 26.0)*0.75
+                    if n==row {
+                        let old = text[pos..e.end].clone()
+                        let node = layout_attr(old,true,"ht","$h")?
+                        out.push(layout_attr(node,true,"customHeight","1")?)
+                        pos = e.end
+                    } else { out.push("<row r=\"$n\" ht=\"$h\" customHeight=\"1\"/>") }
+                    next += 1
+                }
+            }
+            out.push(text[pos..block.close])
+            while next<ids.len() {
+                let n = ids[next]+1
+                let h = (p.heights.get(n-1) ?? 26.0)*0.75
+                out.push("<row r=\"$n\" ht=\"$h\" customHeight=\"1\"/>")
+                next += 1
+            }
+            out.push(text[block.close..text.len()])
+            text = move out
+        }
+        store_part(mut z,paths[i],text)?
+    }
+}

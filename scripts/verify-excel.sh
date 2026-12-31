@@ -1,0 +1,38 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+host=${EXCEL_SSH_HOST:-$(git config --get sheets.excelHost || true)}
+if [ -z "$host" ]; then
+    echo 'Configure the Windows lab with git config --local sheets.excelHost user@host' >&2
+    exit 1
+fi
+blood test -k compatibility --show-output
+exec python3 - "$host" <<'PY'
+import base64
+from pathlib import Path
+import subprocess
+import sys
+
+def encode(data):
+    return base64.b64encode(data).decode('ascii')
+
+# Pass data separately from the PowerShell source. Leave no files on the lab PC.
+lines = ['& {', 'try {', '$fixtures = @{}']
+for name in ('excel', 'independent'):
+    raw = Path(f'tests/{name}.tsv').read_bytes()
+    lines.append(f"$fixtures['{name}'] = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encode(raw)}')) -split '\\r?\\n'")
+lines.extend(Path('scripts/verify-excel.ps1').read_text().splitlines())
+lines.extend(['} catch { Write-Output $_.Exception.Message; Write-Output $_.ScriptStackTrace; exit 1 }',
+              'Write-Output "Excel verification complete"', '}', '', ''])
+cmd = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+       '-o', 'StrictHostKeyChecking=yes', '--', sys.argv[1],
+       'powershell.exe -NoLogo -NoProfile -NonInteractive -Command -']
+try:
+    result = subprocess.run(cmd, input='\n'.join(lines).encode(), stdout=subprocess.PIPE, timeout=180)
+except subprocess.TimeoutExpired:
+    sys.exit('Excel verification timed out after 180 seconds')
+output = result.stdout.decode(errors='replace').replace('\r', '')
+print(output, end='')
+if result.returncode or 'Excel verification complete' not in output.splitlines():
+    sys.exit('Windows Excel verification failed')
+PY

@@ -1,18 +1,28 @@
 namespace sheets
 
-priv struct Edit { id: u64, before: str, after: str }
+priv struct Edit { id: u64, before: str, after: str, batch: u64 = 0, looks: Option<LookChange> = .None }
 priv struct Page {
     name: str,
     data: Sheet,
+    report: Option<Report> = .None,
     worksheet_path: str = "",
     formulas: std.Set<u64> = std.Set.new(),
     links: std.Set<u64> = std.Set.new(),
     linked: bool = false,
     refresh_cache: bool = false,
     changed_cells: std.Set<u64> = std.Set.new(),
+    formats: Map<u64,str> = Map.new(),
+    format_edits: std.Set<u64> = std.Set.new(),
+    moved_styles: std.Set<u64> = std.Set.new(),
     style_ids: Map<u64,u64> = Map.new(),
     bold_edits: std.Set<u64> = std.Set.new(),
     fill_edits: std.Set<u64> = std.Set.new(),
+    batch: u64 = 0,
+    resized_cols: std.Set<u64> = std.Set.new(),
+    resized_rows: std.Set<u64> = std.Set.new(),
+    widths: Map<u64,f32> = Map.new(),
+    heights: Map<u64,f32> = Map.new(),
+    hidden: std.Set<u64> = std.Set.new(),
     answers: Map<u64, str> = Map.new(),
     bold: std.Set<u64> = std.Set.new(),
     fill: std.Set<u64> = std.Set.new(),
@@ -33,6 +43,8 @@ priv struct Book {
     copied_formulas: Map<u64,str> = Map.new(),
     copy_origin: u64 = 0,
     host: u64 = 0,
+    ribbon: str = "Home",
+    custom_format: str = "#,##0.00",
     profiling: bool = false,
     stage: u64 = 0,
     file_menu: bool = false,
@@ -42,6 +54,7 @@ priv struct Book {
     preview_path: str = "",
 }
 priv enum Msg {
+    Ribbon { name: str }, Mask { text: str }, Format { pattern: str }, Action { tool: Tool },
     Choose { id: u64 }, Type { text: str }, Path { path: str }, Tab { i: u64 },
     Left, Right, Up, Down, Next, Prev, Undo, Redo, Sum, Clear, Bold, Fill,
     Add, Open, Save, Csv, Demo, Focus,
@@ -127,30 +140,16 @@ priv fn act(mut p: Page, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> bool {
         .Focus => cmds.focus(ui.key("root").child("formula").child("input"))
         .Left => if col > 0 { p.selected -= 1 }
         .Right => if col < 16383 { p.selected += 1 }
-        .Up => if row > 0 { p.selected -= 16384 }
-        .Down => if row < 1048575 { p.selected += 16384 }
+        .Up => while p.selected>=16384 { p.selected -= 16384
+            if !p.hidden.contains(p.selected/16384) { break } }
+        .Down => while p.selected/16384<1048575 { p.selected += 16384
+            if !p.hidden.contains(p.selected/16384) { break } }
         .Prev => p.selected -= std.num.min(row, 20)*16384
         .Next => p.selected += std.num.min(1048575-row, 20)*16384
         .Type { text } => { edit(mut p, text)
             return true }
-        .Undo => {
-            if (try p.undo.pop()) is .Ok(e) {
-                put(mut p, e.id, e.before)
-                p.selected = e.id
-                p.redo.push(move e)
-                recalc_edit(mut p,p.selected)
-                return true
-            }
-        }
-        .Redo => {
-            if (try p.redo.pop()) is .Ok(e) {
-                put(mut p, e.id, e.after)
-                p.selected = e.id
-                p.undo.push(move e)
-                recalc_edit(mut p,p.selected)
-                return true
-            }
-        }
+        .Undo => return replay(mut p,true)
+        .Redo => return replay(mut p,false)
         .Sum => if row > 0 && !p.data.raw.contains(id) {
             edit(mut p, "=SUM(${column(col)}1:${column(col)}$row)")
             return true
@@ -161,6 +160,17 @@ priv fn act(mut p: Page, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> bool {
 }
 
 priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    if msg is .Ribbon { name } { b.ribbon = name.clone()
+        return }
+    if msg is .Mask { text } { b.custom_format = text.clone()
+        return }
+    if msg is .Format { pattern } {
+        if apply_number_format(mut b.pages[b.tab],pattern) { b.dirty = true }
+        else { b.info = "Unsupported format or selection" }
+        return
+    }
+    if msg is .Action { tool } { grid_tool(mut b,tool)
+        return }
     if msg is .Path { path } {
         b.file_path = path.clone()
         return
@@ -252,6 +262,23 @@ pub fn main() -> u8 {
                 }
             }
             loop {
+                let day = today_serial()
+                let refresh = false
+                for i in 0..b.pages.len() {
+                    if b.pages[i].data.today != day {
+                        b.pages[i].data.today = day
+                        for k in b.pages[i].formulas.items_view() {
+                            if std.text.ascii_upper_str(b.pages[i].data.raw.get(k) ?? "").contains("TODAY(") {
+                                refresh = true
+                                break
+                            }
+                        }
+                    }
+                }
+                if refresh {
+                    for i in 0..b.pages.len() { recalc(mut b.pages[i]) }
+                    recalc_links(mut b.pages,false)
+                }
                 b.host = runner.window_handle(ui.app.MAIN)
                 let running = runner.next(mut b,
                     { book, mut shell =>
