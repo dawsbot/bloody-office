@@ -60,17 +60,21 @@ Sheets does not run macros or follow links to other workbooks.
 
 ### Work with your data
 
+Use the File tab on Windows or the File menu on macOS. Save, Undo and Redo are above the ribbon. Escape returns from a ribbon panel to its parent tab.
+
+Use **Formulas → Show Formulas** to switch between expressions and results. **F9** recalculates the workbook. **Ctrl+1** on Windows or **Command+1** on Mac opens Number Format. **View → Gridlines** toggles the grid.
+
 | Tab | Try it |
 |---|---|
-| Format | Select cells and choose Number, Currency, Percent or Date. Apply a custom mask like `000000`, `#,##0.00`, `0.0%` or `dd/mm/yyyy`. Formulas still use the numeric value. |
+| Home → Number Format | Select cells and choose Number, Currency, Percent or Date. Apply a custom mask like `000000`, `#,##0.00`, `0.0%` or `dd/mm/yyyy`. Formulas still use the numeric value. |
 | Data | Select whole records without the header. Sort uses the active cell’s column. Filter by value keeps row 1 and matching rows visible for the current session. Show all clears it. |
 | Data | Select a source and destination together. Fill down or right copies formulas with adjusted references or extends a series from two numbers. |
-| Ranges | Select a rectangle, enter a name and choose **Set table** or **Set name**. Repeat with the same name to resize. **Go to** selects the named rectangle. |
-| Style | Toggle thin cell borders, align left, center or right, or merge and unmerge. Merging requires all cells except the upper left to be empty. |
-| Style | Select B2 and choose **Freeze panes** to keep row 1 and column A visible. A2 freezes just row 1. B1 freezes just column A. Choose **Unfreeze** to reset. |
-| Rules | Choose **Color scale**, **Data bars** or **Icons**, enter a numeric threshold for `>`, `<` or `=`, or enter a formula like `=$B2>15` and click **Formula**. **Clear rules** removes whole supported rules intersecting the selection. |
-| Tools | Enter `Open,Closed` and click **Add dropdown**. Select a validated cell and use **Choose**. **Protect sheet** applies a sheet-wide edit lock without a password. It does not encrypt the file. |
-| Layout | Resize the active column or row, or delete it. XLSX saves the dimensions. |
+| Insert → Table or Formulas → Name Manager | Select a rectangle, enter a name and choose **Set table** or **Set name**. Repeat with the same name to resize. **Go to** selects the named rectangle. |
+| Home → Alignment | Toggle thin cell borders, align left, center or right, or merge and unmerge. Merging requires all cells except the upper left to be empty. |
+| View | Select B2 and choose **Freeze panes** to keep row 1 and column A visible. A2 freezes just row 1. B1 freezes just column A. Choose **Unfreeze** to reset. |
+| Home → Conditional Formatting | Choose **Color scale**, **Data bars** or **Icons**, enter a numeric threshold for `>`, `<` or `=`, or enter a formula like `=$B2>15` and click **Formula**. **Clear rules** removes whole supported rules intersecting the selection. |
+| Data → Data Validation | Enter `Open,Closed` and click **Add dropdown**. Select a validated cell and use **Choose**. **Review → Protect Sheet** applies a sheet-wide edit lock without a password. It does not encrypt the file. |
+| Home → Cells | Resize the active column or row, or delete it. XLSX saves the dimensions. |
 | Insert | Add a row above or a column to the left. Structural edits adjust ordinary references on that sheet. References from other sheets, named ranges, tables and anchored objects can need manual updates. |
 
 For an **Excel table**, include one row of unique text headers and at least one data row. Type or paste values immediately below the table to extend it, or add a header immediately to its right to include another column. Editing a header updates simple column references such as `Orders[Sales]`. Use **Calculated column** on a formula to fill an otherwise empty column. **Totals row** adds filtered sums, **Table style** switches between two styles, and **Filter** selects a value for the current session. Tables with totals rows or hidden headers cannot be resized here.
@@ -81,7 +85,7 @@ For a **PivotTable**, select a category column and up to 12 numeric columns with
 
 For a **chart**, select labels and a numeric series, then choose **Insert → Charts**. Scatter needs numeric X values. Combo needs two numeric series after the labels. Change a new single-series chart's type on its chart tab. Charts and pivots use fixed ranges of up to 10,000 data rows. The preview shows up to 12 points.
 
-For **Goal Seek**, select a formula cell, open **Tools → Goal Seek / Solver**, enter the address of one numeric input, set lower and upper bounds and enter a target. A failed search leaves the inputs untouched. **Minimize** and **Maximize** accept up to eight comma-separated input cells with shared bounds. They use a local coordinate search and can miss a global optimum.
+For **Goal Seek**, select a formula cell, open **Data → What-If Analysis**, enter the address of one numeric input, set lower and upper bounds and enter a target. A failed search leaves the inputs untouched. **Minimize** and **Maximize** accept up to eight comma-separated input cells with shared bounds. They use a local coordinate search and can miss a global optimum.
 
 ## Excel compatibility roadmap
 
