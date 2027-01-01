@@ -21,6 +21,12 @@ try {
         Write-Output "Opened $([IO.Path]::GetFileName($file))"
         if ($book.RepairMode -or $book.Worksheets.Count -ne 9) { throw "Workbook failed integrity check. Repair $($book.RepairMode), sheets $($book.Worksheets.Count)" }
         $data = $book.Worksheets.Item(1)
+        $pivotValues = @(37,20,17)
+        for ($j = 0; $j -lt $pivotValues.Count; $j++) {
+            $lookup = $data.Cells.Item(1,72+$j)
+            if (!$lookup.HasFormula -or $lookup.Value2 -ne $pivotValues[$j]) { throw "Pivot lookup $($lookup.Formula2) got $($lookup.Text)" }
+        }
+        Write-Output 'Verified GETPIVOTDATA grand total and regional sales'
         $stats = @((61.0/3),2,4,1)
         for ($j = 0; $j -lt $stats.Count; $j++) {
             $metric = $data.Cells.Item(1,63+$j)

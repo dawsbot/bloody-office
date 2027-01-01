@@ -1,6 +1,6 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 483 functions. 484 appear in the 12,709 formula fixtures.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 486 functions. 487 appear in the 12,848 formula fixtures.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.
 
@@ -173,7 +173,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `ERFC` | Implemented | 13 |
 | `ERFC.PRECISE` | Implemented | 13 |
 | `ERROR.TYPE` | Implemented | 5 |
-| `EUROCONVERT` | Missing | 0 |
+| `EUROCONVERT` | Implemented | 50 |
 | `EVEN` | Implemented | 50 |
 | `EXACT` | Implemented | 12 |
 | `EXP` | Implemented | 50 |
@@ -224,7 +224,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `GCD` | Implemented | 6 |
 | `GEOMEAN` | Implemented | 5 |
 | `GESTEP` | Implemented | 24 |
-| `GETPIVOTDATA` | Missing | 0 |
+| `GETPIVOTDATA` | Implemented | 3 |
 | `GROUPBY` | Implemented | 55 |
 | `GROWTH` | Implemented | 30 |
 | `HARMEAN` | Implemented | 5 |
@@ -238,8 +238,8 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `HYPGEOM.DIST` | Implemented | 43 |
 | `HYPGEOMDIST` | Implemented | 26 |
 | `IF` | Implemented | 533 |
-| `IFERROR` | Implemented | 217 |
-| `IFNA` | Implemented | 35 |
+| `IFERROR` | Implemented | 218 |
+| `IFNA` | Implemented | 36 |
 | `IFS` | Implemented | 25 |
 | `IMABS` | Implemented | 10 |
 | `IMAGE` | Missing | 0 |
@@ -310,7 +310,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `LOGNORM.DIST` | Implemented | 18 |
 | `LOGNORM.INV` | Implemented | 11 |
 | `LOGNORMDIST` | Implemented | 9 |
-| `LOOKUP` | Missing | 0 |
+| `LOOKUP` | Implemented | 86 |
 | `LOWER` | Implemented | 186 |
 | `MAKEARRAY` | Missing | 0 |
 | `MAP` | Missing | 0 |
@@ -339,7 +339,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `MULTINOMIAL` | Implemented | 6 |
 | `MUNIT` | Implemented | 35 |
 | `N` | Implemented | 5 |
-| `NA` | Implemented | 41 |
+| `NA` | Implemented | 44 |
 | `NEGBINOM.DIST` | Implemented | 17 |
 | `NEGBINOMDIST` | Implemented | 9 |
 | `NETWORKDAYS` | Implemented | 4 |
@@ -460,7 +460,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `STOCKHISTORY` | Missing | 0 |
 | `SUBSTITUTE` | Implemented | 12 |
 | `SUBTOTAL` | Implemented | 23 |
-| `SUM` | Implemented | 811 |
+| `SUM` | Implemented | 812 |
 | `SUMIF` | Implemented | 195 |
 | `SUMIFS` | Implemented | 25 |
 | `SUMPRODUCT` | Implemented | 24 |
@@ -487,7 +487,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `TEXT` | Implemented | 41 |
 | `TEXTAFTER` | Implemented | 9 |
 | `TEXTBEFORE` | Implemented | 11 |
-| `TEXTJOIN` | Implemented | 45 |
+| `TEXTJOIN` | Implemented | 48 |
 | `TEXTSPLIT` | Implemented | 12 |
 | `TIME` | Implemented | 54 |
 | `TIMEVALUE` | Implemented | 24 |

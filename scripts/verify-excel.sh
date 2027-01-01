@@ -18,7 +18,11 @@ def encode(data):
 
 # Pass data separately from the PowerShell source. Leave no files on the lab PC.
 lines = ['& {', 'try {', '$fixtures = [ordered]@{}']
+native_only = set(Path('tests/native-only.txt').read_text().splitlines())
 for name in Path('tests/formulas.txt').read_text().splitlines():
+    if name in native_only:
+        print(f"{name}.tsv excluded from desktop Excel comparison (native only)", flush=True)
+        continue
     if not name.isidentifier():
         sys.exit("Invalid fixture name")
     raw = Path(f'tests/{name}.tsv').read_bytes()

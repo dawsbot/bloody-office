@@ -1,0 +1,104 @@
+namespace sheets
+
+// LOOKUP skips empty and error cells. Keep source offsets for each type
+// so a hole in the key vector never shifts the corresponding result.
+priv fn lookup_kind(a: Atom) -> u64 {
+    match a {
+        .Text(_) => 1,
+        .Bool(_) => 2,
+        _ => 0,
+    }
+}
+
+// Locate the final key <= the query. Excel assumes ascending keys, and
+// duplicates resolve to the last matching entry rather than the first.
+priv fn lookup_position(mut sh: Sheet,query: Atom,keys: Grid,stride: u64,indices: Vec<u64>) -> Option<u64> fails { Fault } {
+    let lo: u64 = 0
+    let hi = indices.len()
+    while lo<hi {
+        charge(mut sh,1)?
+        let mid = lo+(hi-lo-1)/2
+        if compare(keys.items[indices[mid]*stride],query)==.Greater { hi = mid }
+        else { lo = mid+1 }
+    }
+    if lo==0 { return .None }
+    .Some(indices[lo-1])
+}
+
+// A short reference extends along its own axis. A single-cell reference
+// extends right even for a vertical lookup vector. Constants never extend.
+priv fn lookup_result_cell(mut sh: Sheet,area: Rect,i: u64,depth: u64) -> Atom fails { Fault } {
+    if area.l!=area.r && area.t!=area.b { return .Error(.Missing) }
+    let x = if area.t==area.b { area.l+i } else { area.l }
+    let y = if area.t==area.b { area.t } else { area.t+i }
+    if x>=16384 || area.t/1048576!=y/1048576 { return .Error(.Ref) }
+    let id = y*16384+x
+    if sh.evaluating is .Some(owner) { sh.inputs.push_entry(owner,rect(id,id)) }
+    match (try cell(mut sh,id,depth)) {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            if e is .Cycle | .Limit { fail e }
+            .Error(e)
+        },
+    }
+}
+
+priv fn vector_lookup(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    if parts.len()<2 || parts.len()>3 { fail .Syntax }
+    let query = if parts[0].is_empty() { scalar(.Num(0.0)) } else { expr(mut sh,parts[0],depth,mut env)? }
+    if parts[1].is_empty() { fail .Value }
+    let keys = expr(mut sh,parts[1],depth,mut env)?
+    let location: Option<Rect> = .None
+    let values = Grid { width: 1,items: [] }
+    if parts.len()==3 {
+        if parts[2].is_empty() { fail .Value }
+        location = (try subtotal_area(sh,parts[2])).ok()
+        if location.is_none() { values = expr(mut sh,parts[2],depth,mut env)? }
+    }
+    let rows = keys.items.len()/keys.width
+    let horizontal = keys.width>rows
+    let stride = if horizontal { 1 } else { keys.width }
+    let count = if horizontal { keys.width } else { rows }
+    let offset = if horizontal { (rows-1)*keys.width } else { keys.width-1 }
+    charge(mut sh,count+query.items.len())?
+    let indices: Vec<Vec<u64>> = [[],[],[]]
+    for i in 0..count {
+        let key = keys.items[i*stride]
+        if key is .Error(_) | .Blank { continue }
+        indices[lookup_kind(key)].push(i)
+    }
+    let items: Vec<Atom> = []
+    for value in query.items {
+        if value is .Error(e) {
+            items.push(.Error(e))
+            continue
+        }
+        let .Some(i) = lookup_position(mut sh,value,keys,stride,indices[lookup_kind(value)])? else {
+            items.push(.Error(.Missing))
+            continue
+        }
+        let result = if parts.len()==2 { keys.items[i*stride+offset].clone() }
+            else if location is .Some(area) { lookup_result_cell(mut sh,area,i,depth)? }
+            else if i>=values.items.len() || (values.width>1 && values.width!=values.items.len()) { Atom.Error(.Missing) }
+            else { values.items[i].clone() }
+        if result is .Blank { items.push(.Num(0.0)) }
+        else { items.push(move result) }
+    }
+    Grid { width: query.width, items }
+}
+
+priv fn check_vector_lookup() -> bool {
+    let p = page("Sorted")
+    put(mut p,0,"=LOOKUP({0;2;5},{1,2,2,4},{11,22,33,44})")
+    put(mut p,1,"=LOOKUP(3,{1,2,3;10,20,30})")
+    put(mut p,2,"=LOOKUP(2,1/{1,0,1},{10,20,30})")
+    put(mut p,3,"=LOOKUP(2,{1,10;2,20;3,30})")
+    recalc(mut p)
+    shown(p,0)=="#N/A" && shown(p,16384)=="33" && shown(p,32768)=="44" &&
+        shown(p,1)=="30" && shown(p,2)=="30" && shown(p,3)=="20"
+}
+
+test "LOOKUP vector and array compatibility" {
+    provide { std.sys.Host } { check_cases("tests/lookup.tsv",86)? }
+    assert check_vector_lookup()
+}

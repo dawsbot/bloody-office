@@ -1,0 +1,126 @@
+namespace sheets
+
+// Resolve against the displayed pivot snapshot. Source edits only affect
+// these formulas once the report is refreshed, just like reading a pivot cell.
+priv fn pivot_lookup(mut sh: Sheet, parts: Vec<str>, depth: u64, mut env: Vec<Binding>) -> Grid fails { Fault } {
+    if parts.len()<2 || parts.len()%2!=0 || parts.len()>254 { fail .Syntax }
+    let metric = std.text.upper(display(one(expr(mut sh,parts[0],depth,mut env)?)?))
+    let .Ok(anchor) = try subtotal_area(sh,parts[1]) else { fail .Ref }
+    let tab = anchor.t/1048576
+    let .Some(view) = sh.pivots.lookup(tab) else { fail .Ref }
+    let area = view.area
+    area.t += tab*1048576
+    area.b += tab*1048576
+    if !intersects(anchor,area) { fail .Ref }
+    if sh.evaluating is .Some(owner) { sh.inputs.push_entry(owner,area) }
+    charge(mut sh,view.measures.len()+1)?
+    let col = area.l
+    for i in 0..view.measures.len() {
+        let x = area.l+1+i
+        if metric==std.text.upper(view.measures[i]) || metric==std.text.upper(display(cell(mut sh,area.t*16384+x,depth)?)) {
+            col = x
+            break
+        }
+    }
+    if col==area.l { fail .Ref }
+    if parts.len()==2 { return scalar(cell(mut sh,area.b*16384+col,depth)?) }
+    // Native reports currently have exactly one row dimension. Extra pairs
+    // cannot identify a visible item, even when the field is repeated.
+    if parts.len()!=4 { fail .Ref }
+    let field = display(one(expr(mut sh,parts[2],depth,mut env)?)?)
+    if std.text.upper(field)!=std.text.upper(view.category) { fail .Ref }
+    let keys = expr(mut sh,parts[3],depth,mut env)?
+    charge(mut sh,area.b-area.t+keys.items.len())?
+    let rows: Map<str,u64> = Map.new()
+    for y in area.t+1..area.b {
+        let label = cell(mut sh,y*16384+area.l,depth)?
+        rows.insert(std.text.upper(display(label)),y)
+    }
+    let items: Vec<Atom> = []
+    for key in keys.items {
+        if key is .Error(e) { items.push(.Error(e))
+            continue }
+        let .Some(y) = rows.lookup(std.text.upper(display(key))) else {
+            items.push(.Error(.Ref))
+            continue
+        }
+        match (try cell(mut sh,y*16384+col,depth)) {
+            .Ok(a) => items.push(a.clone()),
+            .Err(e) => {
+                if e is .Cycle | .Limit { fail e }
+                items.push(.Error(e))
+            },
+        }
+    }
+    Grid { width: keys.width, items }
+}
+
+priv fn check_pivot_lookup() -> bool {
+    let b = probe_book()
+    let formulas: Vec<Vec<str>> = [
+        ["=GETPIVOTDATA(\"Sales\",'Pivot 1'!A1)","37"],
+        ["=GETPIVOTDATA(\"Sum of Sales\",'Pivot 1'!B2,\"Region\",\"West\")","20"],
+        ["=GETPIVOTDATA(B1,'Pivot 1'!A1:B4,A1,A3)","17"],
+        ["=GETPIVOTDATA(\"sales\",'Pivot 1'!B4,\"region\",\"east\")","17"],
+        ["=GETPIVOTDATA(\"Sales\",'Chart 1'!B2)","#REF!"],
+        ["=GETPIVOTDATA(\"Sales\",'Pivot 1'!A5)","#REF!"],
+        ["=GETPIVOTDATA(\"Sales\",'Pivot 1'!A1,\"Region\",\"South\")","#REF!"],
+        ["=GETPIVOTDATA(\"Sales\",'Pivot 1'!A1,\"Quarter\",\"West\")","#REF!"],
+        ["=GETPIVOTDATA(\"Profit\",'Pivot 1'!A1)","#REF!"],
+        ["=GETPIVOTDATA(\"Sales\",PivotAnchor,\"Region\",{\"West\",\"South\",\"East\"})","20"],
+    ]
+    b.pages[0].data.names.insert(":PIVOTANCHOR","'Pivot 1'!$$A$$2")
+    for i in 0..formulas.len() { put(mut b.pages[0],i*16384+7,formulas[i][0]) }
+    recalc(mut b.pages[0])
+    recalc_links(mut b.pages,false)
+    for i in 0..formulas.len() { if shown(b.pages[0],i*16384+7)!=formulas[i][1] { return false } }
+    shown(b.pages[0],9*16384+8)=="#REF!" && shown(b.pages[0],9*16384+9)=="17"
+}
+
+test "GETPIVOTDATA distinguishes report measurements from ordinary cells" {
+    assert check_pivot_lookup()
+}
+
+test "GETPIVOTDATA follows saved totals and refreshed report dimensions" {
+    let b = probe_book()
+    put(mut b.pages[0],9,"=GETPIVOTDATA(\"Sales\",'Pivot 1'!A1)")
+    put(mut b.pages[1],9,"=GETPIVOTDATA(\"Sales\",B2,\"Region\",\"West\")")
+    recalc(mut b.pages[0])
+    recalc(mut b.pages[1])
+    recalc_links(mut b.pages,false)
+    let copy = Book { pages: unpack(workbook_bytes(b)?)?, tab: 1 }
+    assert shown(copy.pages[0],9)=="37"
+    assert shown(copy.pages[1],9)=="20"
+    put(mut copy.pages[0],49152,"South")
+    put(mut copy.pages[0],49153,"10")
+    recalc_links(mut copy.pages,false)
+    assert shown(copy.pages[0],9)=="37"
+    assert shown(copy.pages[1],9)=="20"
+    refresh_report(mut copy)
+    assert shown(copy.pages[0],9)=="39"
+    assert shown(copy.pages[1],9)=="12"
+}
+
+test "GETPIVOTDATA compatibility outside a PivotTable" {
+    provide { std.sys.Host } { check_cases("tests/pivot_lookup.tsv",3)? }
+}
+
+test "GETPIVOTDATA resolves additional measures and item errors on an unlinked sheet" {
+    let p = page("Rows")
+    let labels: Vec<str> = ["Batch","Sales","Profit","10","3","12","10","7","14","20","1","0"]
+    for i in 0..labels.len() { put(mut p,i/3*16384+i%3,labels[i]) }
+    let spec = Report { tab: 0, range: rect(0,49154), chart: false, mode: 2 }
+    let pivot = report_page(p,spec,"Pivot 1")?
+    put(mut pivot,5,"=GETPIVOTDATA(\"Average of Profit\",B2,\"Batch\",10)")
+    put(mut pivot,6,"=GETPIVOTDATA(\"Sales\",C4,\"Batch\",20)")
+    put(mut pivot,7,"=GETPIVOTDATA(\"Profit\",A1,\"Batch\",A6:A8)")
+    put(mut pivot,81920,"10")
+    put(mut pivot,98304,"=1/0")
+    put(mut pivot,114688,"20")
+    recalc(mut pivot)
+    assert shown(pivot,5)=="13"
+    assert shown(pivot,6)=="1"
+    assert shown(pivot,7)=="13"
+    assert shown(pivot,16391)=="#DIV/0!"
+    assert shown(pivot,32775)=="0"
+}
