@@ -1,0 +1,123 @@
+namespace sheets
+
+// A column of running totals, `SUM($A$1:An)`, reads a longer range on
+// every row. Within one pass, the totals of a column from a fixed top row
+// are kept as prefix sums and extended only as far as a formula reads.
+// Each prefix adds the same numbers in the same order as SUM does.
+priv struct RunningTotal { next: u64, sums: Vec<f64>, fault_row: u64 = std.u64.MAX, fault: Fault = .Value, usable: bool = true }
+
+// The range of `SUM(<one column range>)`, or `.None` for anything else.
+priv fn running_area(sh: Sheet,input: str) -> Option<Rect> {
+    if !std.text.ascii_upper_str(input[0..4].clone()).starts_with("SUM(") { return .None }
+    let .Ok((base,ref)) = try resolve_reference(sh,input[4..input.len()-1].clone()) else { return .None }
+    let ends = std.text.ascii_upper_str(ref).replace("$","").split(":")
+    if ends.len()!=2 { return .None }
+    let .Ok(area) = try reference_area(ends[0].trim(),ends[1].trim()) else { return .None }
+    // A long whole column is left to the sparse total of the plain memo.
+    if area.l!=area.r || area.b-area.t>=262144 { return .None }
+    area.t += base/16384
+    area.b += base/16384
+    .Some(area)
+}
+
+priv fn running_total(mut sh: Sheet,input: str,depth: u64) -> Option<Grid> fails { Fault } {
+    if input.len()<10 || sh.in_what_if || !sh.inspect_id.is_none() || sh.active.len()>64 { return .None }
+    let .Some(area) = running_area(sh,input) else { return .None }
+    // A cell being evaluated must still read as a cycle.
+    for id in sh.active.items_view() { if contains_cell(area,id) { return .None } }
+    let key = "${area.l}:${area.t}"
+    let entry = sh.memo_running.remove(key) ?? RunningTotal { next: area.t, sums: [] }
+    if !entry.usable {
+        sh.memo_running.insert(key,move entry)
+        return .None
+    }
+    let epoch = sh.memo_epoch
+    let total = if entry.sums.is_empty() { 0.0 } else { entry.sums[entry.sums.len()-1] }
+    while entry.next<=area.b {
+        let id = entry.next*16384+area.l
+        match (try cell(mut sh,id,depth)) {
+            .Ok(a) => match a {
+                .Num(n) => total += n,
+                .Error(e) => if entry.fault_row==std.u64.MAX {
+                    entry.fault_row = entry.next
+                    entry.fault = e
+                },
+                .Picture(_) | .Entity { .. } => entry.usable = false,
+                _ => {},
+            },
+            // The plain evaluation reports the cycle or the exhausted budget.
+            .Err(e) => if e is .Cycle | .Limit { return .None } else if entry.fault_row==std.u64.MAX {
+                entry.fault_row = entry.next
+                entry.fault = e
+            },
+        }
+        if !entry.usable { break }
+        entry.sums.push(total)
+        entry.next += 1
+    }
+    // A spill while reading may change cells that were already read.
+    if sh.memo_epoch!=epoch { return .None }
+    if !entry.usable {
+        sh.memo_running.insert(key,move entry)
+        return .None
+    }
+    if sh.evaluating is .Some(owner) { sh.inputs.push_entry(owner,area) }
+    charge(mut sh,area.b-area.t+1)?
+    let fault_row = entry.fault_row
+    let fault = entry.fault
+    let sum = entry.sums[area.b-area.t]
+    sh.memo_running.insert(key,move entry)
+    if fault_row<=area.b { fail fault }
+    .Some(scalar(.Num(sum)))
+}
+
+// Every running total must agree with the same formula calculated alone.
+test "running totals match totals calculated alone" {
+    let values: Vec<str> = ["1","2.5","","x","TRUE","-3","=1/0","4","'5","0.1","0.2","=NA()","7","-0","1E+300","1E+300","=SEQUENCE(2)","","9","0.3"]
+    let p = page("Rows")
+    for i in 0..values.len() {
+        if !values[i].is_empty() { p.data.raw.insert(i*16384,values[i].clone()) }
+        p.data.raw.insert(i*16384+1,"${i}.25")
+    }
+    let formulas: Vec<str> = []
+    for i in 0..values.len() {
+        let n = i+1
+        formulas.push("=SUM($$B$$1:B$n)")
+        formulas.push("=SUM(B$$3:B$n)")
+        formulas.push("=sum(B$n:B$$1)")
+        formulas.push("=SUM($$A$$1:A$n)")
+        formulas.push("=SUM(A$$8:A$n)")
+        formulas.push("=SUM(Rows!$$B$$1:B$n)*2")
+        formulas.push("=SUM($$C$$1:C$n)")
+    }
+    for i in 0..formulas.len() { p.data.raw.insert((30+i)*16384+4,formulas[i].clone()) }
+    // Column C refers back to the running totals.
+    for i in 0..values.len() { p.data.raw.insert(i*16384+2,"=${i}+E${31+7*i}") }
+    let alone = p.clone()
+    recalc(mut p)
+    assert shown(p,(30+7*19)*16384+4)==display(.Num(0.25*20.0+190.0))
+    for i in 0..formulas.len() {
+        let k = (30+i)*16384+4
+        let q = alone.clone()
+        for j in 0..formulas.len() { if j!=i && j%7!=0 { let _ = q.data.raw.remove((30+j)*16384+4) } }
+        recalc(mut q)
+        assert shown(p,k)==shown(q,k)
+    }
+}
+
+test "running totals follow edits and report cycles" {
+    let p = page("Rows")
+    for y in 0..300 {
+        let n = y+1
+        p.data.raw.insert(y*16384,"$n")
+        p.data.raw.insert(y*16384+1,"=SUM($$A$$1:A$n)")
+        // Each running total in C includes itself after the first row.
+        p.data.raw.insert(y*16384+2,"=SUM($$C$$1:C$n)")
+    }
+    recalc(mut p)
+    assert shown(p,299*16384+1)=="45150"
+    assert shown(p,16384+2)=="#CYCLE!"
+    p.selected = 0
+    edit(mut p,"101")
+    assert shown(p,299*16384+1)=="45250" && shown(p,1)=="101"
+}
