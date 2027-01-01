@@ -133,6 +133,10 @@ The runner streams the verification script and test inputs to Windows PowerShell
 
 The synthetic examples adapt techniques from [Microsoft SUMPRODUCT](https://support.microsoft.com/en-us/excel/functions/sumproduct-function), [Excel operator precedence](https://support.microsoft.com/en-us/excel/the-order-in-which-excel-performs-operations-in-formulas), [Exceljet multiple criteria](https://exceljet.net/formulas/count-rows-with-multiple-or-criteria), [INDEX and MATCH](https://exceljet.net/formulas/index-and-match-two-column-lookup) and [dynamic arrays](https://exceljet.net/articles/new-excel-functions).
 
+### Verify macro-enabled workbooks
+
+Run `python3 scripts/verify-xlsm.py` to check VBA preservation in desktop Excel. It uses the same SSH host as the other checks. [Fixture.xlsm](xlsm/Fixture.xlsm) comes from Excel itself: `--regenerate` has Excel build it again from the source in [verify-xlsm.ps1](../scripts/verify-xlsm.ps1). That source is a standard module, a class, a UserForm, and code in the ThisWorkbook and Sheet1 modules. Excel saves it with personal information removed. Sheets opens the fixture, edits a cell and saves it as .xlsm. It rebuilds the project with new Module1 text, including accented characters, and saves a macro-free .xlsx copy. Excel opens all three files with macros enabled, for this fixture only, and checks that none needs repair. Through VBProject it compares the module source and the component types. It runs macros in the standard module, the class and both document modules. For the .xlsx copy it confirms that no project remains. Without the SSH step, `blood test -k "Excel xlsm round trip"` runs the Sheets side against the checked-in fixture.
+
 ### Verify exported workbooks
 
 Run `./scripts/verify-workbook.sh --fonts` to check typefaces, emphasis, colors, shared styles and permissions. Run `./scripts/verify-workbook.sh --slicers` to change a multi-selection in desktop Excel and check totals and GETPIVOTDATA after reopening.

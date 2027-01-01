@@ -42,6 +42,14 @@ The interpreter covers the core VBA language, Collection, Dictionary and class m
 - .xlsm, .xlsb, .xlam and .xltm containers with a single internal VBA project relationship, or a raw file named vbaProject.bin.
 - The project reader skips compiled data. Embedded modules support UTF-8 and selected Windows, Mac and DOS single-byte encodings. Protected projects, unsupported encodings and malformed containers can be refused. Limits include 32 MiB per project file, 8 MiB of decoded source and 256 modules. A single module is limited to 4 MiB and 250,000 tokens. Project analysis accepts up to 500,000 tokens across modules.
 
+## Macro-enabled workbooks
+
+Open an .xlsm, .xltm or .xlam file and it opens as a workbook. **Developer → Visual Basic** then shows its project. Save As offers .xlsm first for a workbook with a VBA project. The project is saved unchanged, byte for byte, as `xl/vbaProject.bin`. The save also keeps its relationship, any signature parts, the `codeName` attributes that bind ThisWorkbook and the sheet modules, customUI ribbons and ActiveX control parts. Templates and add-ins are saved as macro-enabled workbooks.
+
+If you save such a workbook as .xlsx, Sheets shows Excel's warning first: "The following features cannot be saved in macro-free workbooks". Choose No to keep the project, then pick .xlsm. Choose Yes to write the file without its project and signatures. Save a Copy keeps the project in the open workbook. Sheets refuses to save Excel 4.0 macro sheets as .xlsx.
+
+The project writer in `src/vba_writer.blood` rebuilds a project from new module text with `vba_project_replace_sources`. It keeps the references, module list, PROJECT properties and designer storages. It stores each module as source compressed per MS-OVBA 2.4.1 in a new compound file, drops the SRP caches and writes `_VBA_PROJECT` with version 0xFFFF, so Excel recompiles the modules instead of running stale p-code. Replacing module text inside an .xlsm also removes the project signature, which no longer matches. The editor doesn't use this writer yet.
+
 ## Command line
 
 Run the packaged binary with a source file or project. On Mac, for example, use the following from the repository root.
@@ -93,9 +101,10 @@ The parser tracks nested single-line If statements, colon-separated branches and
 ```sh
 blood test -k VBA --show-output
 SHEETS_VBA_FIXTURE=build/Inspection.xlsm blood test -k "VBA CLI fixture generation"
+python3 scripts/verify-xlsm.py
 python3 scripts/verify-vba.py --host "$(git config sheets.excelHost)"
 ```
 
-The last check compares both packaged apps against the same seven exported modules and a generated two-module container. It checks procedure names, loop and Exit targets, cross-module links, syntax diagnostic locations, input file integrity and identical JSON output. It never launches Excel.
+The second-to-last check is `python3 scripts/verify-xlsm.py`, covered in the [macro-enabled workbook check](../tests/README.md#verify-macro-enabled-workbooks). The last check compares both packaged apps against the same seven exported modules and a generated two-module container. It checks procedure names, loop and Exit targets, cross-module links, syntax diagnostic locations, input file integrity and identical JSON output. It never launches Excel.
 
 The grammar follows the Microsoft references for [Sub](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/sub-statement), [Property Get](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/property-get-statement), [Declare](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/declare-statement) and [conditional statements](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/ifthenelse-statement).

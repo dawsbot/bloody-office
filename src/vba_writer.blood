@@ -1,0 +1,155 @@
+namespace sheets
+
+// MS-OVBA 2.3.4.1. Reserved1 0x61CC, Version 0xFFFF, then three reserved
+// zero bytes and no performance cache. An unknown version makes the host
+// discard compiled state and recompile every module from its source.
+priv fn vba_stale_project() -> Vec<u8> { [204,97,255,255,0,0,0] }
+
+priv struct VbaDirModule { name: str,stream: str,offset_at: u64 }
+
+// Locate each module record set in a decompressed dir stream. Records
+// between MODULENAME and the terminator are size-prefixed, so only the
+// fields that matter for rebuilding are interpreted.
+priv fn vba_dir_modules(dir: Vec<u8>) -> (u64,Vec<VbaDirModule>) fails { VbaImportError } {
+    let pos: u64 = 0
+    let (cp,count) = vba_dir_header(dir,mut pos)?
+    let modules: Vec<VbaDirModule> = []
+    for _ in 0..count {
+        let first = vba_expect(dir,mut pos,25)?
+        let name = vba_decode(dir.view_range(first.at,first.end),cp)?
+        let stream = ""
+        let offset_at = std.u64.MAX
+        loop {
+            let rec = vba_record(dir,mut pos)?
+            if rec.kind==43 { break }
+            if rec.kind==71 { name = vba_unicode(dir.view_range(rec.at,rec.end))? }
+            if rec.kind==26 && stream.is_empty() { stream = vba_decode(dir.view_range(rec.at,rec.end),cp)? }
+            if rec.kind==50 && rec.end>rec.at { stream = vba_unicode(dir.view_range(rec.at,rec.end))? }
+            if rec.kind==49 {
+                if rec.end-rec.at!=4 { fail .Malformed }
+                offset_at = rec.at
+            }
+        }
+        if stream.is_empty() || offset_at==std.u64.MAX { fail .Malformed }
+        modules.push(VbaDirModule { name,stream,offset_at })
+    }
+    (cp,modules)
+}
+
+priv fn vba_encode(text: str,codepage: u64) -> Vec<u8> fails { VbaImportError } {
+    let out: Vec<u8> = []
+    let table = vba_codepage(codepage)
+    for c in text.chars() {
+        let point: u32 = c
+        if point==0 { fail .Malformed }
+        if point<128 {
+            out.push(point.to_u8())
+            continue
+        }
+        if codepage==65001 {
+            let _ = out.push_scalar(point)
+            continue
+        }
+        let found: u64 = std.u64.MAX
+        for i in 0..table.len() { if table[i]==point {
+            found = i
+            break
+        } }
+        if found==std.u64.MAX { fail .Unsupported }
+        out.push((128+found).to_u8())
+    }
+    out
+}
+
+// Modules store CRLF line breaks. Keep the original Attribute header when
+// the replacement omits it, because the host takes VB_Name and related
+// document bindings from these lines.
+priv fn vba_module_text(original: str,replacement: str) -> str {
+    let lines = replacement.replace("\r\n","\n").replace("\r","\n").split("\n")
+    let text = ""
+    let first = ""
+    for line in lines { if !line.trim().is_empty() {
+        first = line.trim()
+        break
+    } }
+    if !std.text.ascii_lower_str(first).starts_with("attribute vb_") {
+        for line in original.replace("\r\n","\n").split("\n") {
+            if !std.text.ascii_lower_str(line).starts_with("attribute ") { break }
+            text.push(line)
+            text.push("\r\n")
+        }
+    }
+    for i in 0..lines.len() {
+        if i+1==lines.len() && lines[i].is_empty() { break }
+        text.push(lines[i])
+        text.push("\r\n")
+    }
+    text
+}
+
+// Rebuild a vbaProject.bin with replacement module text. References,
+// the module list, PROJECT properties, designer storages and all other
+// streams are retained. Every module stream is rewritten as compressed
+// source at offset 0, SRP caches are dropped and _VBA_PROJECT is marked
+// stale so Excel recompiles instead of running old p-code.
+priv fn vba_project_replace_sources(bin: Vec<u8>,sources: Vec<VbaSource>) -> Vec<u8> fails { VbaImportError } {
+    let current = vba_project_sources(bin)?
+    let entries = cfb_entries(bin)?
+    let dir_index = std.u64.MAX
+    for i in 0..entries.len() {
+        if std.text.upper(entries[i].path)=="VBA/DIR" { dir_index = i }
+    }
+    if dir_index==std.u64.MAX { fail .Malformed }
+    let dir = vba_expand(entries[dir_index].data,0,2097152)?
+    let (cp,modules) = vba_dir_modules(dir)?
+    if modules.len()!=current.len() { fail .Malformed }
+    let used: std.Set<u64> = std.Set.new()
+    let texts: Map<str,Vec<u8>> = Map.new()
+    for m in 0..modules.len() {
+        let text = current[m].text.clone()
+        for s in 0..sources.len() {
+            if std.text.upper(sources[s].name)!=std.text.upper(modules[m].name) { continue }
+            if !used.insert(s) { fail .Malformed }
+            text = vba_module_text(current[m].text,sources[s].text)
+        }
+        texts.insert(std.text.upper("VBA/${modules[m].stream}"),vba_compress(vba_encode(text,cp)?.view_of())?)
+        dir.put_u32_le(modules[m].offset_at,0)
+    }
+    if used.len()!=sources.len() { fail .Missing }
+    let rebuilt: Vec<CfbEntry> = []
+    let found: u64 = 0
+    for e in entries {
+        let key = std.text.upper(e.path)
+        if key.starts_with("VBA/__SRP_") { continue }
+        let next = e.clone()
+        if key=="VBA/_VBA_PROJECT" { next.data = vba_stale_project() }
+        else if key=="VBA/DIR" { next.data = vba_compress(dir.view_of())? }
+        else if texts.lookup(key) is .Some(data) {
+            next.data = data
+            found += 1
+        }
+        rebuilt.push(move next)
+    }
+    if found!=modules.len() { fail .Malformed }
+    let out = cfb_write(rebuilt)?
+    // Read the result back with the same checks used on import.
+    let check = vba_project_sources(out)?
+    if check.len()!=current.len() { fail .Malformed }
+    for i in 0..check.len() { if check[i].name!=current[i].name { fail .Malformed } }
+    out
+}
+
+// Replace module text inside a macro-enabled package. Any digital
+// signature no longer matches the project, so remove the signature parts
+// as Excel does when an unsigned edit is saved.
+priv fn xlsm_replace_sources(xlsm: Vec<u8>,sources: Vec<VbaSource>) -> Vec<u8> fails { VbaImportError } {
+    let .Ok(z) = try zip.Archive.from_bytes_with(xlsm.view_of(),xlsx_limits()) else { fail .Malformed }
+    let index = vba_part(z)?
+    let path = z.entries()[index].path.clone()
+    let limits = zip.Options { max_entry_bytes: VBA_FILE_LIMIT,max_inflate_bytes: VBA_FILE_LIMIT }
+    let .Ok(bin) = try z.bytes_at(index,limits) else { fail .Malformed }
+    let rebuilt = vba_project_replace_sources(bin,sources)?
+    if (try z.put(path,rebuilt.view_of(),.Deflated)).is_err() { fail .Malformed }
+    if (try macro_strip_signatures(mut z,path)).is_err() { fail .Malformed }
+    z.to_bytes()
+}
