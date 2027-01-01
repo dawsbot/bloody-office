@@ -1,0 +1,124 @@
+namespace sheets
+
+priv fn record_pages() -> Vec<Page> {
+    let pages = vba_xl_test_pages("Sheet1\nC1=old\nC2=old\nSheet2")
+    for i in 0..pages.len() { recalc(mut pages[i]) }
+    pages
+}
+
+priv fn record_type(mut b: Book,text: str,mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    on(mut b,.Start { text: text.clone() },mut cmds)
+    on(mut b,.Traverse { vertical: true,reverse: false },mut cmds)
+}
+
+priv fn record_source(b: Book) -> str {
+    for s in b.macros.sources { if s.name=="Module1.bas" { return s.text.clone() } }
+    ""
+}
+
+// Run a recorded macro on fresh pages through the interpreter.
+priv fn record_replay(b: Book,name: str,move pages: Vec<Page>) -> Option<VbaExcel> {
+    let prog = vba_program(b.macros.sources)
+    let .Ok(rt) = try vba_start(prog) else { return .None }
+    rt.excel = vba_excel_from_pages(move pages)
+    let out = vba_call_macro(prog,mut rt,name,[])
+    if !out.ok { return .None }
+    let x = rt.excel
+    for i in 0..x.pages.len() { recalc(mut x.pages[i]) }
+    recalc_links(mut x.pages,false)
+    .Some(x)
+}
+
+test "Recording edits, formats, clearing and a sheet switch writes a macro that replays them" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: record_pages() }
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Macro { op: .Record },mut cmds)
+            assert b.macros.recorder.dialog && b.macros.recorder.name=="Macro1" && macro_modal(b)
+            on(mut b,.Macro { op: .RecordNote("Fills the budget") },mut cmds)
+            on(mut b,.Macro { op: .RecordOk },mut cmds)
+            assert b.macros.recorder.active && !macro_modal(b)
+            on(mut b,.Choose { id: 16385 },mut cmds)
+            record_type(mut b,"5",mut cmds)
+            record_type(mut b,"=B2*2",mut cmds)
+            on(mut b,.Choose { id: 0 },mut cmds)
+            record_type(mut b,"Say \"hi\"",mut cmds)
+            on(mut b,.Choose { id: 16385 },mut cmds)
+            on(mut b,.Extend { key: .Down,edge: false },mut cmds)
+            on(mut b,.Bold,mut cmds)
+            on(mut b,.Fill,mut cmds)
+            on(mut b,.Format { pattern: "0.00" },mut cmds)
+            on(mut b,.Choose { id: 2 },mut cmds)
+            on(mut b,.Extend { key: .Down,edge: false },mut cmds)
+            on(mut b,.Clear,mut cmds)
+            on(mut b,.Tab { i: 1 },mut cmds)
+            on(mut b,.Choose { id: 16384 },mut cmds)
+            record_type(mut b,"=Sheet1!B3+1",mut cmds)
+            on(mut b,.Macro { op: .Record },mut cmds)
+            assert !b.macros.recorder.active
+            let text = record_source(b)
+            assert text.contains("Sub Macro1()\r\n'\r\n' Macro1 Macro\r\n' Fills the budget\r\n")
+            assert text.contains("    Range(\"B2\").Select\r\n    ActiveCell.FormulaR1C1 = \"5\"\r\n    Range(\"B3\").Select\r\n    ActiveCell.FormulaR1C1 = \"=R[-1]C*2\"\r\n")
+            assert text.contains("ActiveCell.FormulaR1C1 = \"Say \"\"hi\"\"\"")
+            assert text.contains("    Range(\"B2:B3\").Select\r\n    Selection.Font.Bold = True\r\n")
+            assert text.contains("Selection.Interior.Color = ") && text.contains("Selection.NumberFormat = \"0.00\"")
+            assert text.contains("    Range(\"C1:C2\").Select\r\n    Selection.ClearContents\r\n    Sheets(\"Sheet2\").Select\r\n")
+            assert text.contains("ActiveCell.FormulaR1C1 = \"=Sheet1!R[1]C[1]+1\"") && text.ends_with("End Sub\r\n")
+            // The macro is listed, belongs to a new project and saves as .xlsm.
+            assert macro_names(b)==["Macro1"] && b.macros.edited && b.macros.enabled && book_has_vba(b)
+            let assert .Some(x) = record_replay(b,"Macro1",record_pages())
+            for cell in ["A1","B2","B3","B4","C1","C2"] {
+                let k = address(cell) ?? 0
+                assert shown(x.pages[0],k)==shown(b.pages[0],k)
+            }
+            assert shown(x.pages[0],16385)=="5" && shown(x.pages[0],0)=="Say \"hi\"" && shown(x.pages[0],2).is_empty()
+            assert shown(x.pages[1],16384)==shown(b.pages[1],16384) && shown(x.pages[1],16384)=="11"
+            for k in [16385u64,32769] {
+                assert x.pages[0].bold.contains(k) && x.pages[0].fill.contains(k)
+                assert (x.pages[0].formats.get(k) ?? "")==(b.pages[0].formats.get(k) ?? "")
+            }
+            assert !x.pages[0].bold.contains(0) && x.pages[1].selected==32768
+            // A second recording goes to the same module with the next name.
+            on(mut b,.Macro { op: .Record },mut cmds)
+            assert b.macros.recorder.name=="Macro2"
+            on(mut b,.Macro { op: .RecordName("1bad") },mut cmds)
+            on(mut b,.Macro { op: .RecordOk },mut cmds)
+            assert b.macros.recorder.dialog && !b.macros.recorder.error.is_empty()
+            on(mut b,.Macro { op: .RecordName("Macro2") },mut cmds)
+            on(mut b,.Macro { op: .RecordOk },mut cmds)
+            on(mut b,.Choose { id: 0 },mut cmds)
+            on(mut b,.Macro { op: .Record },mut cmds)
+            assert macro_names(b)==["Macro1","Macro2"] && record_source(b).contains("Sub Macro2()")
+        }
+    }
+}
+
+test "Use Relative References records offsets that replay from another active cell" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [page("Sheet1")] }
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Macro { op: .RecordRelative },mut cmds)
+            on(mut b,.Macro { op: .Record },mut cmds)
+            on(mut b,.Macro { op: .RecordOk },mut cmds)
+            on(mut b,.Choose { id: 16385 },mut cmds)
+            record_type(mut b,"7",mut cmds)
+            record_type(mut b,"=B2+1",mut cmds)
+            on(mut b,.Choose { id: 16385 },mut cmds)
+            on(mut b,.Extend { key: .Down,edge: false },mut cmds)
+            on(mut b,.Bold,mut cmds)
+            on(mut b,.Macro { op: .Record },mut cmds)
+            let text = record_source(b)
+            assert text.contains("    ActiveCell.Offset(1, 1).Range(\"A1\").Select\r\n    ActiveCell.FormulaR1C1 = \"7\"\r\n    ActiveCell.Offset(1, 0).Range(\"A1\").Select\r\n")
+            assert text.contains("    ActiveCell.Offset(-1, 0).Range(\"A1:A2\").Select\r\n    Selection.Font.Bold = True\r\n")
+            // Replayed from D5 the same steps land one row down and one column right of it.
+            let fresh: Vec<Page> = [page("Sheet1")]
+            fresh[0].selected = address("D5") ?? 0
+            let assert .Some(x) = record_replay(b,"Macro1",move fresh)
+            assert shown(x.pages[0],address("E6") ?? 0)=="7" && shown(x.pages[0],address("E7") ?? 0)=="8"
+            assert x.pages[0].bold.contains(address("E6") ?? 0) && x.pages[0].bold.contains(address("E7") ?? 0)
+            assert shown(x.pages[0],16385).is_empty()
+        }
+    }
+}

@@ -1,0 +1,284 @@
+namespace sheets
+
+// Developer → Record Macro. While recording, every message that reaches
+// `on` is compared before and after (macro_record_mark/macro_record_check):
+// new undo entries become cell and format statements, and selection and
+// sheet changes become Select statements, as Excel's recorder writes them.
+// The recorder keeps its own idea of the selection: what a replay of the
+// lines so far would select, so each statement acts where the user did.
+@derive(std.Default)
+priv struct MacroRecorder {
+    dialog: bool = false,
+    name: str = "",
+    note: str = "",
+    error: str = "",
+    active: bool = false,
+    relative: bool = false,
+    lines: Vec<str> = [],
+    // Replay state: sheet, selected area and active cell.
+    tab: u64 = 0,
+    area: Rect = Rect { l: 0, t: 0, r: 0, b: 0 },
+    cell: u64 = 0,
+    // The active cell before the last line, when that line is a Select, so
+    // a following Select replaces it.
+    select_base: Option<u64> = .None,
+    // The standard module this session records into.
+    module: str = "",
+}
+
+priv struct MacroRecordMark { on: bool = false, tab: u64 = 0, undo: u64 = 0, runs: u64 = 0, drag: bool = false }
+
+priv fn macro_record_mark(b: Book,msg: Msg) -> MacroRecordMark {
+    if !b.macros.recorder.active || b.tab>=b.pages.len() { return MacroRecordMark {} }
+    MacroRecordMark { on: true, tab: b.tab, undo: b.pages[b.tab].undo.len(), runs: b.macros.runs, drag: msg is .Drag | .SizeMove | .ChartMotion }
+}
+
+priv fn macro_record_quote(s: str) -> str { "\"${s.replace("\"","\"\"")}\"" }
+
+priv fn macro_record_address(r: Rect) -> str {
+    let first = label(r.t*16384+r.l)
+    if r.l==r.r && r.t==r.b { return first }
+    "$first:${label(r.b*16384+r.r)}"
+}
+
+// The target of a statement at `r`: Range("B2") or, with relative
+// references, ActiveCell.Offset(1, 0).Range("A1") from the active cell.
+priv fn macro_record_target(rec: MacroRecorder,base: u64,r: Rect) -> str {
+    if !rec.relative { return "Range(${macro_record_quote(macro_record_address(r))})" }
+    let dr = r.t.to_i64()-(base/16384).to_i64()
+    let dc = r.l.to_i64()-(base%16384).to_i64()
+    let size = macro_record_address(Rect { l: 0, t: 0, r: r.r-r.l, b: r.b-r.t })
+    let at = if dr==0 && dc==0 { "ActiveCell" } else { "ActiveCell.Offset($dr, $dc)" }
+    "$at.Range(${macro_record_quote(size)})"
+}
+
+priv fn macro_record_line(mut rec: MacroRecorder,line: str) {
+    rec.lines.push("    $line")
+    rec.select_base = .None
+}
+
+// Select `r` with `active` as the active cell, unless the replay already has it.
+priv fn macro_record_select(mut rec: MacroRecorder,r: Rect,active: u64) {
+    let single = r.l==r.r && r.t==r.b
+    if rec.area==r && (rec.cell==active || !single) { return }
+    let base = rec.cell
+    if rec.select_base is .Some(before) {
+        let _ = try rec.lines.pop()
+        base = before
+    }
+    rec.lines.push("    ${macro_record_target(rec,base,r)}.Select")
+    rec.area = r
+    rec.cell = r.t*16384+r.l
+    rec.select_base = .Some(base)
+}
+
+priv fn macro_record_follow(mut rec: MacroRecorder,p: Page) {
+    rec.area = selection(p)
+    rec.cell = rec.area.t*16384+rec.area.l
+    if contains_cell(rec.area,p.selected) { rec.cell = p.selected }
+}
+
+// What the value entries of one message become.
+priv fn macro_record_values(mut rec: MacroRecorder,p: Page,cells: Vec<u64>,values: Vec<str>) {
+    let cleared = true
+    for v in values { if !v.is_empty() { cleared = false } }
+    let current = selection(p)
+    let inside = true
+    for k in cells { if !contains_cell(current,k) { inside = false } }
+    if cleared && inside && cells.len()>1 {
+        macro_record_select(mut rec,current,p.selected)
+        macro_record_line(mut rec,"Selection.ClearContents")
+        return
+    }
+    for i in 0..cells.len() {
+        let k = cells[i]
+        let text = if values[i].is_empty() { "" } else { vba_xl_to_r1c1(values[i],k/16384,k%16384) }
+        if cells.len()==1 {
+            macro_record_select(mut rec,rect(k,k),k)
+            if text.is_empty() { macro_record_line(mut rec,"Selection.ClearContents") }
+            else { macro_record_line(mut rec,"ActiveCell.FormulaR1C1 = ${macro_record_quote(text)}") }
+        } else {
+            macro_record_line(mut rec,"${macro_record_target(rec,rec.cell,rect(k,k))}.FormulaR1C1 = ${macro_record_quote(text)}")
+        }
+    }
+}
+
+priv fn macro_record_looks(mut rec: MacroRecorder,p: Page,changes: Vec<LookChange>) {
+    let bold: Option<bool> = .None
+    let fill: Option<str> = .None
+    let mask: Option<str> = .None
+    for c in changes {
+        if c.before.bold!=c.after.bold { bold = .Some(c.after.bold) }
+        if c.before.fill!=c.after.fill || c.before.face.paper!=c.after.face.paper {
+            fill = .Some(if c.after.fill { "Selection.Interior.Color = ${vba_xl_bgr(c.after.face.paper ?? 0xffedcb)}" } else { "Selection.Interior.Pattern = xlNone" })
+        }
+        if c.before.mask!=c.after.mask { mask = .Some(if c.after.mask.is_empty() { "General" } else { c.after.mask.clone() }) }
+    }
+    if bold.is_none() && fill.is_none() && mask.is_none() { return }
+    macro_record_select(mut rec,selection(p),p.selected)
+    if bold is .Some(on) { macro_record_line(mut rec,"Selection.Font.Bold = ${if on { "True" } else { "False" }}") }
+    if fill is .Some(line) { macro_record_line(mut rec,line) }
+    if mask is .Some(m) { macro_record_line(mut rec,"Selection.NumberFormat = ${macro_record_quote(m)}") }
+}
+
+// After a message: turn what changed into VBA.
+priv fn macro_record_check(mut b: Book,mark: MacroRecordMark) {
+    if !mark.on || !b.macros.recorder.active || b.macros.runs!=mark.runs || b.inspector.is_some() || b.tab>=b.pages.len() { return }
+    let rec = std.mem.take(mut b.macros.recorder)
+    defer { b.macros.recorder = move rec }
+    let p = b.pages[b.tab]
+    if b.tab!=rec.tab {
+        macro_record_line(mut rec,"Sheets(${macro_record_quote(p.name)}).Select")
+        rec.tab = b.tab
+        macro_record_follow(mut rec,p)
+        return
+    }
+    if p.undo.len()>mark.undo {
+        let cells: Vec<u64> = []
+        let values: Vec<str> = []
+        let looks: Vec<LookChange> = []
+        for k in mark.undo..p.undo.len() {
+            let e = p.undo[k]
+            if edit_looks(e) is .Some(c) { looks.push(c) }
+            else if e.layout.is_none() && e.before!=e.after {
+                cells.push(e.id)
+                values.push(p.data.raw.get(e.id) ?? "")
+            }
+        }
+        if !cells.is_empty() { macro_record_values(mut rec,p,cells,values) }
+        if !looks.is_empty() { macro_record_looks(mut rec,p,looks) }
+    }
+    if mark.drag || p.editing || b.pick_origin.is_some() { return }
+    macro_record_select(mut rec,selection(p),p.selected)
+}
+
+priv fn macro_record_default(b: Book) -> str {
+    let n: u64 = 1
+    loop {
+        let name = "Macro$n"
+        let taken = false
+        for e in b.macros.macros { if vba_key_of(e.proc)==vba_key_of(name) { taken = true } }
+        if !taken { return name }
+        n += 1
+    }
+}
+
+priv fn macro_record_open(mut b: Book) {
+    if b.macros.recorder.active { macro_record_stop(mut b)
+        return }
+    b.macros.recorder.dialog = true
+    b.macros.recorder.name = macro_record_default(b)
+    b.macros.recorder.note = ""
+    b.macros.recorder.error = ""
+}
+
+priv fn macro_record_start(mut b: Book) {
+    let name = b.macros.recorder.name.trim().clone()
+    if !vbe_valid_name(name) {
+        b.macros.recorder.error = "The macro name must start with a letter and use only letters, numbers and underscores"
+        return
+    }
+    for e in b.macros.macros {
+        if vba_key_of(e.proc)==vba_key_of(name) { b.macros.recorder.error = "A macro named $name already exists"
+            return }
+    }
+    b.macros.recorder.name = name.clone()
+    b.macros.recorder.dialog = false
+    b.macros.recorder.active = true
+    b.macros.recorder.lines = []
+    b.macros.recorder.select_base = .None
+    b.macros.recorder.tab = b.tab
+    macro_record_follow(mut b.macros.recorder,b.pages[b.tab])
+    b.info = "Recording $name"
+}
+
+// The Sub as Excel writes it, with \r\n line ends like the rest of a module.
+priv fn macro_record_sub(rec: MacroRecorder) -> str {
+    let text = "Sub ${rec.name}()\r\n'\r\n' ${rec.name} Macro\r\n"
+    if !rec.note.trim().is_empty() { text.push("' ${rec.note.trim()}\r\n") }
+    text.push("'\r\n")
+    for line in rec.lines { text.push("$line\r\n") }
+    text.push("End Sub\r\n")
+    text
+}
+
+// Stop Recording: add the Sub to this session's recording module, making
+// a project or the module when there is none.
+priv fn macro_record_stop(mut b: Book) {
+    if !b.macros.recorder.active { return }
+    b.macros.recorder.active = false
+    let sources = b.macros.sources.clone()
+    let created = !macro_has_project(b.macros) && !package_has_vba(b.original_xlsx)
+    if sources.is_empty() { sources = vbe_template(b.pages) }
+    let module = b.macros.recorder.module.clone()
+    let found: Option<u64> = .None
+    for i in 0..sources.len() {
+        if !module.is_empty() && !sources[i].class_module && vba_key_of(macro_module_name(vba_parse(sources[i].text),sources[i]))==vba_key_of(module) { found = .Some(i) }
+    }
+    let sub = macro_record_sub(b.macros.recorder)
+    if found is .Some(i) {
+        let text = sources[i].text.clone()
+        if !text.ends_with("\n") { text.push("\r\n") }
+        text.push("\r\n$sub")
+        sources[i].text = text
+    } else {
+        let n: u64 = 1
+        let taken = true
+        while taken {
+            taken = false
+            for s in sources { if vba_key_of(macro_module_name(vba_parse(s.text),s))==vba_key_of("Module$n") { taken = true } }
+            if taken { n += 1 }
+        }
+        module = "Module$n"
+        sources.push(VbaSource { name: "$module.bas",text: "${vba_module_header(module,.Standard,"")}$sub" })
+    }
+    b.macros.recorder.module = module.clone()
+    b.macros.macros = macro_list(sources)
+    b.macros.sources = move sources
+    b.macros.edited = true
+    b.macros.events = .None
+    if created {
+        b.macros.enabled = true
+        b.macros.bar = false
+        b.macros.prompt = false
+    }
+    b.dirty = true
+    b.info = "Recorded ${b.macros.recorder.name} in $module"
+}
+
+priv fn macro_record_action(mut b: Book,op: MacroOp) {
+    match op {
+        .Record => macro_record_open(mut b),
+        .RecordRelative => b.macros.recorder.relative = !b.macros.recorder.relative,
+        .RecordName(t) => { b.macros.recorder.name = t.clone()
+            b.macros.recorder.error = "" },
+        .RecordNote(t) => b.macros.recorder.note = t.clone(),
+        .RecordOk => macro_record_start(mut b),
+        .RecordCancel => b.macros.recorder.dialog = false,
+        _ => {},
+    }
+}
+
+priv fn macro_record_view(b: Book,s: MacroStyles,mut v: ui.View<Msg>) {
+    let rec = b.macros.recorder
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    v.key(.Enter,ui.Mods {},.Macro { op: .RecordOk })
+    v.key(.Escape,ui.Mods {},.Macro { op: .RecordCancel })
+    macro_frame(mut v,s,"recordMacro",460.0,300.0) { mut v =>
+        v.text_box("title","Record Macro",.Fill,.Fixed(30.0),s.title)
+        v.text_box("nameLabel","Macro name:",.Fill,.Fixed(22.0),s.muted)
+        v.row("name",ui.Box { h: .Fixed(34.0) }) { mut v =>
+            v.field("input","",rec.name,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Macro { op: .RecordName(t) } }
+        }
+        v.text_box("noteLabel","Description:",.Fill,.Fixed(22.0),s.muted)
+        v.row("note",ui.Box { h: .Fixed(34.0) }) { mut v =>
+            v.field("input","",rec.note,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Macro { op: .RecordNote(t) } }
+        }
+        v.text_box("error",rec.error,.Fill,.Fill,s.text)
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("ok","OK",.Fixed(96.0),.Fill,s.primary,.Macro { op: .RecordOk })
+            v.button_box("cancel","Cancel",.Fixed(96.0),.Fill,s.plain,.Macro { op: .RecordCancel })
+        }
+    }
+}
