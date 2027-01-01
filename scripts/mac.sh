@@ -2,6 +2,7 @@
 set -eu
 bundle="dist/Sheets.app/Contents"
 mkdir -p "$bundle/MacOS" "$bundle/Resources"
+cp assets/THIRD_PARTY_NOTICES.txt "$bundle/Resources/"
 cp assets/Sheets.icns "$bundle/Resources/"
 cat > "$bundle/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -10,8 +11,8 @@ cat > "$bundle/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Sheets</string>
 <key>CFBundleIconFile</key><string>Sheets.icns</string>
 <key>CFBundleIdentifier</key><string>com.bloodyoffice.sheets.desktop</string>
-<key>CFBundleVersion</key><string>50</string>
-<key>CFBundleShortVersionString</key><string>0.2.48</string>
+<key>CFBundleVersion</key><string>51</string>
+<key>CFBundleShortVersionString</key><string>0.2.49</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleDocumentTypes</key><array>
 <dict>

@@ -1,0 +1,213 @@
+namespace sheets
+
+priv struct DatabaseTerm {
+    column: u64,
+    condition: Criterion,
+    formula: str = "",
+}
+
+// A plain label is a case-insensitive prefix. An explicit equality
+// expression (e.g. "=East") requires an exact match. The wildcard and
+// comparison syntax is shared with COUNTIFS.
+priv fn database_criterion(a: Atom) -> Criterion {
+    let rule = criterion(a)
+    if a is .Text(text) && rule.value is .Text(_) && !text.starts_with("=") &&
+        !text.starts_with("<") && !text.starts_with(">") && rule.pattern.is_empty() {
+        return criterion(.Text("${text}*"))
+    }
+    rule
+}
+
+priv fn database_formula(sh: Sheet,source: str,x: u64,y: u64) -> str fails { Fault } {
+    let .Ok(area) = try subtotal_area(sh,source) else { fail .Value }
+    let id = (area.t+y)*16384+area.l+x
+    if id/TAB_SIZE!=(sh.evaluating ?? 0)/TAB_SIZE { fail .Value }
+    let raw = if sh.sources.is_empty() { sh.raw.get(id) ?? "" }
+        else { sh.sources[id/TAB_SIZE].get(id%TAB_SIZE) ?? "" }
+    if !raw.starts_with("=") { fail .Value }
+    raw
+}
+
+// Criteria in one row are ANDed. Separate rows are alternatives. A repeated
+// header can bound a field twice, such as Amount >=10 and Amount <100.
+priv fn database_groups(sh: Sheet,source: str,criteria: Grid,headers: Map<str,u64>) -> Vec<Vec<DatabaseTerm>> fails { Fault } {
+    let groups: Vec<Vec<DatabaseTerm>> = []
+    for y in 1..criteria.items.len()/criteria.width {
+        let terms: Vec<DatabaseTerm> = []
+        for x in 0..criteria.width {
+            let value = criteria.items[y*criteria.width+x]
+            if value is .Blank || value==.Text("") { continue }
+            let key = std.text.upper(as_text(criteria.items[x]))
+            if !key.is_empty() && headers.lookup(key) is .Some(column) {
+                terms.push(DatabaseTerm { column, condition: database_criterion(value) })
+            } else {
+                let formula = database_formula(sh,source,x,y)?
+                terms.push(DatabaseTerm { column: 0, condition: criterion(value), formula })
+            }
+        }
+        groups.push(move terms)
+    }
+    groups
+}
+
+priv fn database_match(mut sh: Sheet,data: Grid,row: u64,groups: Vec<Vec<DatabaseTerm>>,depth: u64) -> bool fails { Fault } {
+    for group in groups {
+        let matches = for term in group {
+            charge(mut sh,1)?
+            if !term.formula.is_empty() {
+                // Excel evaluates a calculated criterion against each
+                // record, advancing relative row references only.
+                let formula = translate_formula(term.formula,0,(row-1)*16384)
+                let env: Vec<Binding> = []
+                let predicate = expr(mut sh,formula[1..formula.len()],depth+1,mut env)?
+                if numeric(predicate)?==0.0 { break false }
+                continue
+            }
+            let item = data.items[row*data.width+term.column]
+            if item is .Blank && term.condition.value is .Num(_) {
+                if term.condition.op!="<>" { break false }
+                continue
+            }
+            if !satisfies(mut sh,term.condition,item)? { break false }
+        } else { true }
+        if matches { return true }
+    }
+    false
+}
+
+priv fn database_call(mut sh: Sheet,name: str,args: Vec<Grid>,parts: Vec<str>,depth: u64) -> Grid fails { Fault } {
+    if args.len()!=3 { fail .Syntax }
+    let data = args[0]
+    let criteria = args[2]
+    if data.width==0 || data.items.len()<=data.width || criteria.width==0 || criteria.items.len()<=criteria.width { fail .Value }
+    let headers: Map<str,u64> = Map.new()
+    for x in 0..data.width {
+        let key = std.text.upper(as_text(data.items[x]))
+        if !key.is_empty() && !headers.contains(key) { headers.insert(key,x) }
+    }
+    let field = one(args[1])?
+    let records = field is .Blank && (name=="DCOUNT" || name=="DCOUNTA")
+    let column: u64 = 0
+    if !records {
+        if field is .Num(n) {
+            if n<1.0 || n>data.width.to_f64() { fail .Value }
+            column = n.to_u64()-1
+        } else {
+            let .Some(index) = headers.lookup(std.text.upper(as_text(field))) else { fail .Value }
+            column = index
+        }
+    }
+    let groups = database_groups(sh,parts[2],criteria,headers)?
+    let matched: u64 = 0
+    let nonblank: u64 = 0
+    let found = Atom.Blank
+    let n: f64 = 0.0
+    let sum: f64 = 0.0
+    let product: f64 = 1.0
+    let extreme: f64 = 0.0
+    let mean: f64 = 0.0
+    let m2: f64 = 0.0
+    for row in 1..data.items.len()/data.width {
+        if !database_match(mut sh,data,row,groups,depth)? { continue }
+        matched += 1
+        let item = data.items[row*data.width+column]
+        if name=="DGET" {
+            if matched>1 { fail .Num }
+            found = item.clone()
+            continue
+        }
+        if !(item is .Blank) { nonblank += 1 }
+        let .Num(x) = item else { continue }
+        if n==0.0 || name=="DMIN" && x<extreme || name=="DMAX" && x>extreme { extreme = x }
+        n += 1.0
+        sum += x
+        if name=="DPRODUCT" { product *= x }
+        let delta = x-mean
+        mean += delta/n
+        m2 += delta*(x-mean)
+    }
+    if name=="DGET" {
+        if matched==0 { fail .Value }
+        return scalar(found)
+    }
+    if records { return scalar(.Num(matched.to_f64())) }
+    let value = match name {
+        "DCOUNT" => n,
+        "DCOUNTA" => nonblank.to_f64(),
+        "DSUM" => sum,
+        "DMIN" | "DMAX" => extreme,
+        "DAVERAGE" => if n==0.0 { fail .DivZero } else { sum/n },
+        "DPRODUCT" => if n==0.0 { 0.0 } else { product },
+        _ => {
+            let divisor = if name=="DVAR" || name=="DSTDEV" { n-1.0 } else { n }
+            if divisor<=0.0 { fail .DivZero }
+            if name=="DSTDEV" || name=="DSTDEVP" { std.f64.sqrt(m2/divisor) } else { m2/divisor }
+        },
+    }
+    if !value.is_finite() { fail .Num }
+    scalar(.Num(value))
+}
+
+priv fn check_database() -> bool {
+    let p = page("Orders")
+    let rows: Vec<Vec<str>> = [
+        ["Region","Amount","Units","","Region","Amount","Amount","","Rule"],
+        ["East","5","3","","Ea",">=10","<40","","=B2>20"],
+        ["Eastern","25","2","","West","<10",""],
+        ["West","7","8"],
+        ["West","30","1"],
+        ["East","","5"],
+        ["East","sample","6"],
+    ]
+    for y in 0..rows.len() {
+        for x in 0..rows[y].len() { put(mut p,y*16384+x,rows[y][x]) }
+    }
+    let cases: Vec<Vec<str>> = [
+        ["=DSUM(A1:C7,\"Amount\",E1:G3)","32"],
+        ["=DGET(A1:C7,1,E1:G2)","Eastern"],
+        ["=DCOUNT(A1:C7,,E1:E2)","4"],
+        ["=DCOUNT(A1:C7,2,E1:E2)","2"],
+        ["=DCOUNTA(A1:C7,2,E1:E2)","3"],
+        ["=DVARP(A1:C7,2,E1:E2)","100"],
+        ["=DGET(A1:C7,1,E1:E2)","#NUM!"],
+        ["=DSUM(A1:C7,2,I1:I2)","55"],
+    ]
+    for i in 0..cases.len() { put(mut p,i*16384+10,cases[i][0]) }
+    recalc(mut p)
+    for i in 0..cases.len() { if shown(p,i*16384+10)!=cases[i][1] { return false } }
+    true
+}
+
+test "database criteria rows and calculated predicates" { assert check_database() }
+
+test "Database function compatibility" {
+    provide { std.sys.Host } { check_cases("tests/database.tsv",164)? }
+}
+
+test "database exact text, wildcard escapes, blank predicates and duplicate alternatives" {
+    let p = page("Inventory")
+    let data: Vec<Vec<str>> = [
+        ["Code","Qty","","Code","Qty"],
+        ["A*","4","","A~*",""],
+        ["ABC","8","","A~*",""],
+        ["AB","6"],
+        ["","3"],
+    ]
+    for y in 0..data.len() {
+        for x in 0..data[y].len() { put(mut p,16384*y+x,data[y][x]) }
+    }
+    put(mut p,5,"=DSUM(A1:B5,\"qty\",D1:E3)")
+    recalc(mut p)
+    assert shown(p,5)=="4"
+    put(mut p,16387,"=\"=AB\"")
+    put(mut p,32771,"A?C")
+    recalc(mut p)
+    assert shown(p,5)=="14"
+    put(mut p,32771,"")
+    recalc(mut p)
+    assert shown(p,5)=="21"
+    put(mut p,16387,"=\"=\"")
+    put(mut p,32771,"A~*")
+    recalc(mut p)
+    assert shown(p,5)=="7"
+}

@@ -1,6 +1,6 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 354 functions. 354 appear in the 10,103 formula fixtures.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 397 functions. 397 appear in the 10,763 formula fixtures.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.
 
@@ -29,7 +29,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `AMORDEGRC` | Implemented | 5 |
 | `AMORLINC` | Implemented | 7 |
 | `AND` | Implemented | 183 |
-| `ARABIC` | Missing | 0 |
+| `ARABIC` | Implemented | 27 |
 | `AREAS` | Missing | 0 |
 | `ARRAYTOTEXT` | Implemented | 5 |
 | `ASC` | Missing | 0 |
@@ -93,10 +93,10 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `COMPLEX` | Implemented | 17 |
 | `CONCAT` | Implemented | 1 |
 | `CONCATENATE` | Implemented | 1 |
-| `CONFIDENCE` | Missing | 0 |
-| `CONFIDENCE.NORM` | Missing | 0 |
+| `CONFIDENCE` | Implemented | 11 |
+| `CONFIDENCE.NORM` | Implemented | 11 |
 | `CONFIDENCE.T` | Missing | 0 |
-| `CONVERT` | Missing | 0 |
+| `CONVERT` | Implemented | 62 |
 | `CORREL` | Implemented | 4 |
 | `COS` | Implemented | 50 |
 | `COSH` | Implemented | 50 |
@@ -131,38 +131,38 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `DATE` | Implemented | 517 |
 | `DATEDIF` | Implemented | 26 |
 | `DATEVALUE` | Implemented | 13 |
-| `DAVERAGE` | Missing | 0 |
+| `DAVERAGE` | Implemented | 13 |
 | `DAY` | Implemented | 15 |
 | `DAYS` | Implemented | 6 |
 | `DAYS360` | Implemented | 10 |
 | `DB` | Implemented | 12 |
 | `DBCS` | Missing | 0 |
-| `DCOUNT` | Missing | 0 |
-| `DCOUNTA` | Missing | 0 |
+| `DCOUNT` | Implemented | 25 |
+| `DCOUNTA` | Implemented | 18 |
 | `DDB` | Implemented | 7 |
 | `DEC2BIN` | Implemented | 15 |
 | `DEC2HEX` | Implemented | 17 |
 | `DEC2OCT` | Implemented | 17 |
 | `DECIMAL` | Implemented | 11 |
 | `DEGREES` | Implemented | 50 |
-| `DELTA` | Missing | 0 |
+| `DELTA` | Implemented | 24 |
 | `DETECTLANGUAGE` | Missing | 0 |
 | `DEVSQ` | Implemented | 4 |
-| `DGET` | Missing | 0 |
+| `DGET` | Implemented | 9 |
 | `DISC` | Implemented | 11 |
-| `DMAX` | Missing | 0 |
-| `DMIN` | Missing | 0 |
+| `DMAX` | Implemented | 13 |
+| `DMIN` | Implemented | 12 |
 | `DOLLAR` | Implemented | 3 |
 | `DOLLARDE` | Implemented | 5 |
 | `DOLLARFR` | Implemented | 5 |
-| `DPRODUCT` | Missing | 0 |
+| `DPRODUCT` | Implemented | 12 |
 | `DROP` | Implemented | 100 |
-| `DSTDEV` | Missing | 0 |
-| `DSTDEVP` | Missing | 0 |
-| `DSUM` | Missing | 0 |
+| `DSTDEV` | Implemented | 12 |
+| `DSTDEVP` | Implemented | 12 |
+| `DSUM` | Implemented | 14 |
 | `DURATION` | Implemented | 11 |
-| `DVAR` | Missing | 0 |
-| `DVARP` | Missing | 0 |
+| `DVAR` | Implemented | 12 |
+| `DVARP` | Implemented | 12 |
 | `EDATE` | Implemented | 67 |
 | `EFFECT` | Implemented | 4 |
 | `ENCODEURL` | Implemented | 3 |
@@ -178,8 +178,8 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `EXACT` | Implemented | 12 |
 | `EXP` | Implemented | 50 |
 | `EXPAND` | Missing | 0 |
-| `EXPON.DIST` | Missing | 0 |
-| `EXPONDIST` | Missing | 0 |
+| `EXPON.DIST` | Implemented | 19 |
+| `EXPONDIST` | Implemented | 19 |
 | `F.DIST` | Missing | 0 |
 | `F.DIST.RT` | Missing | 0 |
 | `F.INV` | Missing | 0 |
@@ -187,7 +187,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `F.TEST` | Missing | 0 |
 | `FACT` | Implemented | 8 |
 | `FACTDOUBLE` | Implemented | 8 |
-| `FALSE` | Implemented | 29 |
+| `FALSE` | Implemented | 102 |
 | `FDIST` | Missing | 0 |
 | `FIELDVALUE` | Missing | 0 |
 | `FILTER` | Implemented | 1 |
@@ -195,8 +195,8 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `FIND` | Implemented | 6 |
 | `FINDB` | Implemented | 2 |
 | `FINV` | Missing | 0 |
-| `FISHER` | Missing | 0 |
-| `FISHERINV` | Missing | 0 |
+| `FISHER` | Implemented | 9 |
+| `FISHERINV` | Implemented | 9 |
 | `FIXED` | Implemented | 3 |
 | `FLOOR` | Implemented | 18 |
 | `FLOOR.MATH` | Implemented | 37 |
@@ -220,10 +220,10 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `GAMMAINV` | Missing | 0 |
 | `GAMMALN` | Missing | 0 |
 | `GAMMALN.PRECISE` | Missing | 0 |
-| `GAUSS` | Missing | 0 |
+| `GAUSS` | Implemented | 9 |
 | `GCD` | Implemented | 6 |
 | `GEOMEAN` | Implemented | 5 |
-| `GESTEP` | Missing | 0 |
+| `GESTEP` | Implemented | 24 |
 | `GETPIVOTDATA` | Missing | 0 |
 | `GROUPBY` | Missing | 0 |
 | `GROWTH` | Missing | 0 |
@@ -267,7 +267,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `IMSUB` | Implemented | 11 |
 | `IMSUM` | Implemented | 12 |
 | `IMTAN` | Implemented | 15 |
-| `INDEX` | Implemented | 306 |
+| `INDEX` | Implemented | 307 |
 | `INDIRECT` | Implemented | 1 |
 | `INFO` | Missing | 0 |
 | `INT` | Implemented | 191 |
@@ -306,10 +306,10 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `LOG` | Implemented | 53 |
 | `LOG10` | Implemented | 51 |
 | `LOGEST` | Missing | 0 |
-| `LOGINV` | Missing | 0 |
-| `LOGNORM.DIST` | Missing | 0 |
-| `LOGNORM.INV` | Missing | 0 |
-| `LOGNORMDIST` | Missing | 0 |
+| `LOGINV` | Implemented | 11 |
+| `LOGNORM.DIST` | Implemented | 18 |
+| `LOGNORM.INV` | Implemented | 11 |
+| `LOGNORMDIST` | Implemented | 9 |
 | `LOOKUP` | Missing | 0 |
 | `LOWER` | Implemented | 186 |
 | `MAKEARRAY` | Missing | 0 |
@@ -345,14 +345,14 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `NETWORKDAYS` | Implemented | 4 |
 | `NETWORKDAYS.INTL` | Implemented | 54 |
 | `NOMINAL` | Implemented | 4 |
-| `NORM.DIST` | Missing | 0 |
-| `NORM.INV` | Missing | 0 |
-| `NORM.S.DIST` | Missing | 0 |
-| `NORM.S.INV` | Missing | 0 |
-| `NORMDIST` | Missing | 0 |
-| `NORMINV` | Missing | 0 |
-| `NORMSDIST` | Missing | 0 |
-| `NORMSINV` | Missing | 0 |
+| `NORM.DIST` | Implemented | 19 |
+| `NORM.INV` | Implemented | 11 |
+| `NORM.S.DIST` | Implemented | 18 |
+| `NORM.S.INV` | Implemented | 10 |
+| `NORMDIST` | Implemented | 19 |
+| `NORMINV` | Implemented | 11 |
+| `NORMSDIST` | Implemented | 9 |
+| `NORMSINV` | Implemented | 10 |
 | `NOT` | Implemented | 12 |
 | `NOW` | Missing | 0 |
 | `NPER` | Implemented | 5 |
@@ -379,7 +379,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `PERCENTRANK.INC` | Implemented | 6 |
 | `PERMUT` | Implemented | 9 |
 | `PERMUTATIONA` | Implemented | 9 |
-| `PHI` | Missing | 0 |
+| `PHI` | Implemented | 9 |
 | `PHONETIC` | Missing | 0 |
 | `PI` | Implemented | 50 |
 | `PIVOTBY` | Missing | 0 |
@@ -409,16 +409,16 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `RATE` | Implemented | 3 |
 | `RECEIVED` | Implemented | 11 |
 | `REDUCE` | Missing | 0 |
-| `REGEXEXTRACT` | Missing | 0 |
-| `REGEXREPLACE` | Missing | 0 |
-| `REGEXTEST` | Missing | 0 |
+| `REGEXEXTRACT` | Implemented | 10 |
+| `REGEXREPLACE` | Implemented | 12 |
+| `REGEXTEST` | Implemented | 10 |
 | `REGISTER.ID` | Missing | 0 |
 | `REPLACE` | Implemented | 6 |
 | `REPLACEB` | Implemented | 2 |
 | `REPT` | Implemented | 12 |
 | `RIGHT` | Implemented | 206 |
 | `RIGHTB` | Implemented | 3 |
-| `ROMAN` | Missing | 0 |
+| `ROMAN` | Implemented | 27 |
 | `ROUND` | Implemented | 125 |
 | `ROUNDDOWN` | Implemented | 180 |
 | `ROUNDUP` | Implemented | 121 |
@@ -449,7 +449,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `SORTBY` | Missing | 0 |
 | `SQRT` | Implemented | 11 |
 | `SQRTPI` | Implemented | 51 |
-| `STANDARDIZE` | Missing | 0 |
+| `STANDARDIZE` | Implemented | 10 |
 | `STDEV` | Implemented | 32 |
 | `STDEV.P` | Implemented | 32 |
 | `STDEV.S` | Implemented | 32 |
@@ -487,7 +487,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `TEXT` | Implemented | 41 |
 | `TEXTAFTER` | Implemented | 9 |
 | `TEXTBEFORE` | Implemented | 11 |
-| `TEXTJOIN` | Implemented | 13 |
+| `TEXTJOIN` | Implemented | 15 |
 | `TEXTSPLIT` | Implemented | 9 |
 | `TIME` | Implemented | 54 |
 | `TIMEVALUE` | Implemented | 24 |
@@ -501,7 +501,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `TRIM` | Implemented | 12 |
 | `TRIMMEAN` | Implemented | 5 |
 | `TRIMRANGE` | Missing | 0 |
-| `TRUE` | Implemented | 35 |
+| `TRUE` | Implemented | 108 |
 | `TRUNC` | Implemented | 25 |
 | `TTEST` | Missing | 0 |
 | `TYPE` | Implemented | 5 |
@@ -523,8 +523,8 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `WEBSERVICE` | Missing | 0 |
 | `WEEKDAY` | Implemented | 93 |
 | `WEEKNUM` | Implemented | 70 |
-| `WEIBULL` | Missing | 0 |
-| `WEIBULL.DIST` | Missing | 0 |
+| `WEIBULL` | Implemented | 19 |
+| `WEIBULL.DIST` | Implemented | 19 |
 | `WORKDAY` | Implemented | 8 |
 | `WORKDAY.INTL` | Implemented | 88 |
 | `WRAPCOLS` | Missing | 0 |

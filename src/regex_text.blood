@@ -1,0 +1,140 @@
+namespace sheets
+
+// PCRE searches expose byte ranges. Validate boundaries before constructing
+// a string, since patterns can explicitly ask the engine to match raw bytes.
+priv fn regex_piece(text: str,span: regex.Span) -> str fails { Fault } {
+    if span.lo>span.hi || span.hi>text.len() || !text.is_char_boundary(span.lo) ||
+        !text.is_char_boundary(span.hi) { fail .Value }
+    text[span.lo..span.hi].clone()
+}
+
+// Replacements use Excel's numbered capture syntax. Do not expand an
+// unbounded replacement in one operation before checking the cell limit.
+priv fn append_replacement(mut out: str,text: str,groups: Vec<Option<regex.Span>>,replacement: str) fails { Fault } {
+    let at: u64 = 0
+    while at<replacement.len() {
+        if out.len()>131068 { fail .Value }
+        let next = replacement.find_from("$",at) ?? replacement.len()
+        out.push(replacement[at..next])
+        if next==replacement.len() { break }
+        at = next+1
+        if at==replacement.len() || !std.text.is_ascii_digit(replacement.byte(at)) {
+            out.push("$")
+            if at<replacement.len() && replacement.byte(at)==36 { at += 1 }
+            continue
+        }
+        let first = at
+        while at<replacement.len() && std.text.is_ascii_digit(replacement.byte(at)) { at += 1 }
+        let index = std.num.parse_u64(replacement[first..at]) ?? groups.len()
+        if index>=groups.len() { fail .Value }
+        if groups[index] is .Some(span) { out.push(regex_piece(text,span)?) }
+    }
+}
+
+priv fn regex_matches(mut sh: Sheet,m: regex.PcreMatcher,text: str,all: bool) -> Vec<Vec<Option<regex.Span>>> fails { Fault } {
+    let at: u64 = 0
+    let out: Vec<Vec<Option<regex.Span>>> = []
+    let scratch = m.scratch()
+    while at<=text.len() {
+        let .Ok(hit) = try m.try_captures_at_scratch(text,at,mut scratch) else { fail .Limit }
+        let .Some(groups) = hit else { break }
+        if groups.is_empty() { fail .Value }
+        let .Some(span) = groups[0] else { fail .Value }
+        if span.lo<at || span.hi<span.lo || span.hi>text.len() || !text.is_char_boundary(span.lo) ||
+            !text.is_char_boundary(span.hi) { fail .Value }
+        charge(mut sh,groups.len()+span.hi-at)?
+        if (out.len()+1)*groups.len()>200000 { fail .Limit }
+        out.push(move groups)
+        if !all { break }
+        at = span.hi
+        if span.lo==at {
+            if at==text.len() { break }
+            at += std.text.decode_char(text,at).len
+        }
+    }
+    out
+}
+
+priv fn regex_extract(mut sh: Sheet,m: regex.PcreMatcher,text: str,mode: f64) -> Grid fails { Fault } {
+    if mode!=0.0 && mode!=1.0 && mode!=2.0 { fail .Value }
+    let hits = regex_matches(mut sh,m,text,mode==1.0)?
+    if hits.is_empty() { fail .Missing }
+    let items: Vec<Atom> = []
+    if mode==2.0 {
+        if hits[0].len()<2 { fail .Missing }
+        for j in 1..hits[0].len() {
+            let token = if hits[0][j] is .Some(span) { regex_piece(text,span)? } else { "" }
+            items.push(.Text(token))
+        }
+    } else {
+        for hit in hits {
+            let .Some(span) = hit[0] else { fail .Value }
+            items.push(.Text(regex_piece(text,span)?))
+        }
+    }
+    Grid { width: items.len(), items }
+}
+
+priv fn regex_replace(mut sh: Sheet,m: regex.PcreMatcher,text: str,replacement: str,occurrence: f64) -> Grid fails { Fault } {
+    let hits = regex_matches(mut sh,m,text,true)?
+    if occurrence.abs()>hits.len().to_f64() { return scalar(.Text(text.clone())) }
+    let wanted = if occurrence<0.0 { hits.len()+1-occurrence.abs().to_u64() } else { occurrence.to_u64() }
+    let last: u64 = 0
+    let out = ""
+    for j in 0..hits.len() {
+        if wanted!=0 && j+1!=wanted { continue }
+        let .Some(span) = hits[j][0] else { fail .Value }
+        out.push(text[last..span.lo])
+        charge(mut sh,replacement.len())?
+        append_replacement(mut out,text,hits[j],replacement)?
+        if out.len()>131068 { fail .Value }
+        last = span.hi
+    }
+    out.push(text[last..text.len()])
+    if std.text.char_count(out)>32767 { fail .Value }
+    scalar(.Text(out))
+}
+
+priv fn regex_formula(mut sh: Sheet,name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+    let flag: u64 = if name=="REGEXTEST" { 2 } else if name=="REGEXEXTRACT" { 3 } else { 4 }
+    if args.len()<2 || args.len()>flag+1 || flag==4 && args.len()<3 { fail .Syntax }
+    let mode = text_option(args,flag,0.0)?
+    if mode!=0.0 && mode!=1.0 { fail .Value }
+    let pattern = as_text(one(args[1])?)
+    charge(mut sh,pattern.len())?
+    let options = regex.PcreOptions { case_insensitive: mode==1.0, need_captures: flag!=2 }
+    let .Ok(m) = try regex.compile_pcre_with(pattern,options) else { fail .Value }
+    if flag==2 {
+        let items: Vec<Atom> = []
+        for a in args[0].items {
+            let text = as_text(a)
+            charge(mut sh,text.len())?
+            let .Ok(found) = try m.try_is_match(text) else { fail .Limit }
+            items.push(.Bool(found))
+        }
+        return Grid { width: args[0].width, items }
+    }
+    let text = as_text(one(args[0])?)
+    if flag==3 { return regex_extract(mut sh,m,text,text_option(args,2,0.0)?)? }
+    regex_replace(mut sh,m,text,as_text(one(args[2])?),std.f64.trunc(text_option(args,3,0.0)?))?
+}
+
+priv fn check_regex_extra() -> bool {
+    let p = page("Patterns")
+    let cases: Vec<Vec<str>> = [
+        ["=REGEXTEST(\"AB42\",\"^[a-z]+[0-9]+$\",1)","TRUE"],
+        ["=REGEXEXTRACT(\"ref:ABC\",\"(?<=:)[A-Z]+\")","ABC"],
+        ["=TEXTJOIN(\"/\",TRUE,REGEXEXTRACT(\"AB-42\",\"([A-Z]+)-([0-9]+)\",2))","AB/42"],
+        ["=REGEXREPLACE(\"A1 B2\",\"[0-9]\",\"X\",-1)","A1 BX"],
+        ["=REGEXTEST(\"abc\",\"[\")","#VALUE!"],
+    ]
+    for i in 0..cases.len() { put(mut p,i*16384,cases[i][0]) }
+    recalc(mut p)
+    for i in 0..cases.len() { if shown(p,i*16384)!=cases[i][1] { return false } }
+    true
+}
+
+test "Regex formula compatibility" {
+    provide { std.sys.Host } { check_cases("tests/regex.tsv",32)? }
+    assert check_regex_extra()
+}

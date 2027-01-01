@@ -1,0 +1,118 @@
+namespace sheets
+
+// Scalar distribution functions accept either scalars or matching arrays.
+// Supply the original argument count so optional parameters retain defaults.
+priv fn probability_grid(args: Vec<Grid>,lo: u64,hi: u64,evaluate: |Vec<f64>| -> Result<f64,Fault>) -> Grid fails { Fault } {
+    if args.len()<lo || args.len()>hi { fail .Syntax }
+    let shape: u64 = 0
+    for j in 1..args.len() {
+        if args[j].items.len()==1 { continue }
+        if args[shape].items.len()!=1 && !aligned(args[shape],args[j]) { fail .Value }
+        shape = j
+    }
+    let items: Vec<Atom> = []
+    let v: Vec<f64> = Vec.filled(args.len(),0.0)
+    for i in 0..args[shape].items.len() {
+        for j in 0..args.len() {
+            let g = args[j]
+            v[j] = number(g.items[if g.items.len()==1 { 0 } else { i }])?
+            if !v[j].is_finite() { fail .Num }
+        }
+        let result = match evaluate(v) { .Ok(x) => x, .Err(e) => fail e }
+        if !result.is_finite() { fail .Num }
+        items.push(.Num(result))
+    }
+    Grid { width: args[shape].width, items }
+}
+
+priv fn normal_density(x: f64) -> f64 {
+    0.3989422804014327*std.f64.exp(-0.5*x*x)
+}
+
+priv fn normal_cdf(x: f64) -> f64 {
+    0.5*std.f64.erfc(-x*0.7071067811865475)
+}
+
+// Invert the smaller tail directly. Avoid cancellation at probabilities
+// near 1 and avoid changing the sign of zero for the median.
+priv fn normal_quantile(p: f64) -> f64 fails { Fault } {
+    if p<=0.0 || p>=1.0 { fail .Num }
+    if p==0.5 { return 0.0 }
+    let tail = if p<0.5 { p } else { 1.0-p }
+    let lo: f64 = 0.0
+    let hi: f64 = 40.0
+    for i in 0..80 {
+        let mid = (lo+hi)*0.5
+        if mid==lo || mid==hi { break }
+        if normal_cdf(-mid)>tail { lo = mid } else { hi = mid }
+    }
+    let result = (lo+hi)*0.5
+    if p<0.5 { -result } else { result }
+}
+
+priv fn normal_value(name: str,v: Vec<f64>) -> f64 fails { Fault } {
+    let x = v[0]
+    match name {
+        "PHI" => normal_density(x),
+        "GAUSS" => 0.5*std.f64.erf(x*0.7071067811865475),
+        "FISHER" => inverse_tanh(x)?,
+        "FISHERINV" => std.f64.tanh(x),
+        "NORM.S.DIST" | "NORMSDIST" => {
+            if v.len()==1 || v[1]!=0.0 { normal_cdf(x) } else { normal_density(x) }
+        },
+        "NORM.S.INV" | "NORMSINV" => normal_quantile(x)?,
+        "NORM.INV" | "NORMINV" | "LOGNORM.INV" | "LOGINV" => {
+            if v[2]<=0.0 { fail .Num }
+            let y = v[1]+v[2]*normal_quantile(x)?
+            if name.starts_with("LOG") { std.f64.exp(y) } else { y }
+        },
+        "CONFIDENCE" | "CONFIDENCE.NORM" => {
+            let n = std.f64.trunc(v[2])
+            if x<=0.0 || x>=1.0 || v[1]<=0.0 || n<1.0 { fail .Num }
+            -normal_quantile(x*0.5)?*v[1]/std.f64.sqrt(n)
+        },
+        "EXPON.DIST" | "EXPONDIST" => {
+            if x<0.0 || v[1]<=0.0 { fail .Num }
+            if v[2]!=0.0 { -std.f64.expm1(-x*v[1]) } else { v[1]*std.f64.exp(-x*v[1]) }
+        },
+        "WEIBULL" | "WEIBULL.DIST" => {
+            let a = v[1]
+            let b = v[2]
+            if x<0.0 || a<=0.0 || b<=0.0 { fail .Num }
+            if x==0.0 {
+                if v[3]!=0.0 || a>1.0 { return 0.0 }
+                if a<1.0 { fail .DivZero }
+                return 1.0/b
+            }
+            let scaled = x/b
+            let t = std.f64.pow(scaled,a)
+            if v[3]!=0.0 { -std.f64.expm1(-t) }
+            else if t>745.0 { 0.0 }
+            else { a/b*std.f64.pow(scaled,a-1.0)*std.f64.exp(-t) }
+        },
+        _ => {
+            let log = name.starts_with("LOG")
+            if v[2]<=0.0 || log && x<=0.0 { fail .Num }
+            let z = ((if log { std.f64.ln(x) } else { x })-v[1])/v[2]
+            if name=="STANDARDIZE" { return z }
+            if v.len()==3 || v[3]!=0.0 { normal_cdf(z) }
+            else { normal_density(z)/v[2]/(if log { x } else { 1.0 }) }
+        },
+    }
+}
+
+priv fn check_normal() -> bool {
+    let p = page("Normal")
+    put(mut p,0,"=ROUND(NORM.S.INV(0.975),5)")
+    put(mut p,1,"=NORM.DIST(10,10,3,TRUE())")
+    put(mut p,2,"=ROUND(WEIBULL.DIST(2,1,2,TRUE()),5)")
+    put(mut p,3,"=ROUND(FISHERINV(FISHER(0.2)),5)")
+    put(mut p,4,"=ROUND(CONFIDENCE.NORM(0.05,2,100),5)")
+    recalc(mut p)
+    shown(p,0)=="1.95996" && shown(p,1)=="0.5" && shown(p,2)=="0.63212" &&
+        shown(p,3)=="0.2" && shown(p,4)=="0.39199"
+}
+
+test "standard normal tails and probability calculations" { assert check_normal() }
+
+test "Normal formula compatibility" { provide { std.sys.Host } { check_cases("tests/normal.tsv",300)? } }
