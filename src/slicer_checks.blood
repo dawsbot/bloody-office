@@ -1,0 +1,120 @@
+namespace sheets
+
+priv fn slicer_fixture(mode: u64) -> Book {
+    let b = Book { pages: [page("Orders")] }
+    let rows: Vec<Vec<str>> = [["Region","Sales"],["West","12"],["East","17"],["West","8"],["South","10"]]
+    for y in 0..rows.len() {
+        for x in 0..2 { put(mut b.pages[0],y*16384+x,rows[y][x]) }
+    }
+    put(mut b.pages[0],3,"=GETPIVOTDATA(\"Sales\",'Pivot 1'!A1)")
+    put(mut b.pages[0],4,"=GETPIVOTDATA(\"Sales\",'Pivot 1'!A1,\"Region\",\"East\")")
+    recalc(mut b.pages[0])
+    b.pages[0].anchor = .Some(0)
+    b.pages[0].selected = 65537
+    make_report(mut b,false,mode)
+    b.pages[1].slicer = true
+    b
+}
+
+priv fn check_slicers() -> bool {
+    let b = slicer_fixture(0)
+    if shown(b.pages[0],3)!="47" { return false }
+    b.picker = "slice"
+    if !slice_picker(mut b,.Pick { value: "west" }) { return false }
+    if shown(b.pages[0],3)!="20" || shown(b.pages[0],4)!="#REF!" || shown(b.pages[1],32769)!="20" { return false }
+    if slice_choices(b).len()!=3 || b.pages[1].slice.selected!=["West"] { return false }
+    if !replay(mut b.pages[1],true) || !b.pages[1].slice.selected.is_empty() { return false }
+    recalc_links(mut b.pages,false)
+    if shown(b.pages[0],3)!="47" || !replay(mut b.pages[1],false) { return false }
+    recalc_links(mut b.pages,false)
+    if shown(b.pages[0],3)!="20" { return false }
+    put(mut b.pages[1],49153,"blocked")
+    apply_slice(mut b,[])
+    if shown(b.pages[1],49153)!="blocked" || b.pages[1].slice.selected!=["West"] { return false }
+    put(mut b.pages[1],49153,"")
+    b.pages[1].locked = true
+    apply_slice(mut b,["East"])
+    if b.pages[1].slice.selected!=["West"] { return false }
+    b.pages[1].locked = false
+    apply_slice(mut b,[])
+    if shown(b.pages[0],3)!="47" || shown(b.pages[0],4)!="17" { return false }
+    let totals: Vec<str> = ["30","3","10","8","12"]
+    for i in 0..totals.len() {
+        let avg = slicer_fixture(i)
+        apply_slice(mut avg,["West","South"])
+        if shown(avg.pages[0],3)!=totals[i] { return false }
+    }
+    true
+}
+
+test "Pivot slicers update group totals, metrics, GETPIVOTDATA and Undo" {
+    assert check_slicers()
+}
+
+test "Excel slicers round trip" {
+    let b = slicer_fixture(0)
+    b.picker = "slice"
+    assert slice_picker(mut b,.Picker { kind: "sliceMulti" })
+    assert multi_picker(mut b,.Pick { value: "West" })
+    assert multi_picker(mut b,.Pick { value: "South" })
+    assert slice_picker(mut b,.Picker { kind: "sliceApply" })
+    assert shown(b.pages[0],3)=="30"
+    let data = workbook_bytes(b)?
+    let local = unpack(data)?
+    assert local[1].slicer && local[1].slice.selected==["West","South"]
+    let external = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,data)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { data = std.sys.Fs.read(path)?
+            external = true }
+    }
+    let copy = Book { pages: unpack(data)?,tab: 1,original_xlsx: data }
+    assert copy.pages[1].slicer && slice_choices(copy).len()==3
+    if external {
+        assert copy.pages[1].slice.selected==["East"]
+        assert shown(copy.pages[0],3)=="17" && shown(copy.pages[0],4)=="17"
+    } else {
+        assert shown(copy.pages[0],3)=="30" && shown(copy.pages[0],4)=="#REF!"
+    }
+    apply_slice(mut copy,["West"])
+    assert shown(copy.pages[0],3)=="20" && shown(copy.pages[1],32769)=="20"
+    let patch = workbook_bytes(copy)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_SLICE_PATCH") is .Some(path) { std.sys.Fs.write_atomic(path,patch)? }
+    }
+    let updated = unpack(patch)?
+    assert updated[1].slice.selected==["West"] && shown(updated[0],3)=="20"
+    apply_slice(mut copy,[])
+    let cleared = unpack(workbook_bytes(copy)?)?
+    assert cleared[1].slice.selected.is_empty() && shown(cleared[0],3)=="47"
+}
+
+test "Pivot slicers select, change, cancel and clear from the grid" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = slicer_fixture(0)
+            b.dirty = false
+            let scene = ui.Scene.new<Msg>(1080.0,760.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let tools = ui.key("root").child("tools")
+            let picker = ui.key("root").child("formula").child("filters")
+            let buttons = [picker,tools.child("multi"),tools.child("pick0"),tools.child("pick2"),tools.child("applyValues"),
+                picker,tools.child("pick1"),picker,tools.child("multi"),tools.child("pick0"),tools.child("close"),picker,tools.child("all")]
+            for i in 0..buttons.len() {
+                let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                let events = menu_click(scene,buttons[i],1080.0)
+                assert !events.is_empty()
+                for ev in events {
+                    scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                            move cmds })
+                }
+                if i<4 { assert !b.dirty && shown(b.pages[0],3)=="47" }
+                if i==4 { assert b.dirty && shown(b.pages[0],3)=="30" }
+                if i==6 || i==10 { assert shown(b.pages[0],3)=="17" && b.picker.is_empty() }
+            }
+            assert shown(b.pages[0],3)=="47" && b.pages[1].slice.selected.is_empty()
+        }
+    }
+}

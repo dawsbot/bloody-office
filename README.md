@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[17,392 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
+**[17,942 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
 
 - **Edit** with F2. Type `=SU` and click the SUM suggestion. The current argument turns bold green as you move the caret through a formula, including inside nested functions. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. References in the formula bar have colored underlines that match their grid outlines. Select part of a formula or place the caret where an operand belongs to pick a replacement cell, range, row or column, including on another sheet. The remaining formula stays in place. F4 cycles the reference at the caret or both ends of a range through absolute and mixed references. It also toggles anchors on whole rows, columns and spill references.
 - **Enter data** with Tab to move across the selected cells or Enter to move down. Hold Shift to reverse direction. Escape cancels the draft. Press Ctrl+Enter on Windows or Command+Enter on Mac to fill all selected cells and adjust relative references. Undo reverses the fill in one step.
@@ -56,6 +56,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 - **Zoom** with the minus and plus buttons on View or at the bottom right. Click the percentage to reset to 100%. Zoom ranges from 60% to 200% and lasts for the current session on each sheet. Page Up and Page Down still move through rows.
 - **Rename a sheet** from Home → Cells → Rename Sheet. Sheets updates direct formula references, defined names and supported table, PivotTable and chart sources. References built from text, for example with INDIRECT, need separate review.
 - **Hide a sheet** from Home → Cells → Hide & Unhide. Unhide Sheet lists ordinary hidden sheets. Excel’s VeryHidden sheets stay hidden.
+- **Home → Font** changes typeface, size, emphasis and colors. Use Ctrl+I, Ctrl+U or Ctrl+5 for italic, underline or strikethrough. Use Command on Mac. The preview supports Arial, Times New Roman and Courier New. Other imported fonts and theme colors may use a display fallback.
 - **Wrap Text** from Home → Alignment and choose Top, Middle or Bottom. Row height estimates wrapped lines. Manual heights and merged cells keep their height. The grid draws up to 30 lines per cell.
 - **Switch sheets** with the arrows next to the tabs, Ctrl+Page Up or Ctrl+Page Down on Windows, or Option+Left or Option+Right on Mac. Shift+F11 or **+** adds a worksheet at the end.
 - **Pick a reference on another sheet** by typing `=SUM(`, switching tabs and dragging over cells or headers. Release to return to your formula, then type `)`. Escape cancels the pick.
@@ -111,7 +112,7 @@ For an **Excel table**, include one row of unique text headers and at least one 
 
 For a **workbook name**, select the data cells, for example B2:B4, and name them `Revenue`. Entering a value in B5 extends the range used by `=SUM(Revenue)`. This expansion happens in Sheets for static workbook ranges. Formula entries alone do not trigger expansion. Excel receives the resulting absolute reference.
 
-For a **PivotTable**, select up to 13 columns with unique headers. Arrange row fields first, then column fields, then numeric values. In **Insert → PivotTable** choose the number of **Rows** fields, then **Columns**, then Sum, Count, Average, Min or Max. For example, with Region, Rep, Product and Sales, choose two row fields and one column field to compare sales by product for each rep. Nested reports repeat labels, omit subtotals and support up to 200,000 output cells. **Refresh** updates the report after source edits and checks for occupied cells before expanding. **Slice by value** filters visible rows locally. **Add slicer** on a new single-category pivot creates a native Excel slicer for its category field. Local filter selections do not set the exported slicer state.
+For a **PivotTable**, select up to 13 columns with unique headers. Arrange row fields first, then column fields, then numeric values. In **Insert → PivotTable** choose the number of **Rows** fields, then **Columns**, then Sum, Count, Average, Min or Max. For example, with Region, Rep, Product and Sales, choose two row fields and one column field to compare sales by product for each rep. Nested reports repeat labels, omit subtotals and support up to 200,000 output cells. **Refresh** updates the report after source edits and checks for occupied cells before expanding. Use **Add slicer** on a new single-category pivot to create a native Excel slicer. **Slice by value** changes the report totals and GETPIVOTDATA results. Single and multiple selections persist in Excel for supported single-category reports with one linked slicer. Refresh the cache in Excel first if the set of imported categories changes.
 
 For a **chart**, select labels and a numeric series, then choose **Insert → Charts**. Scatter needs numeric X values. Combo needs two numeric series after the labels. Change a new single-series chart's type on its chart tab. Charts and pivots use fixed ranges of up to 10,000 data rows. The preview shows up to 12 points.
 
@@ -167,7 +168,9 @@ In implementation order. Each box covers the full item.
 - [x] Wrap cell text and set vertical alignment.
 - [x] Rename sheets and verify references and reports after an Excel round trip.
 - [x] Apply individual borders, scientific, accounting and fraction formats and adjust decimal places.
-- [ ] Add date grouping, slicer synchronization and editing arbitrary imported charts.
+- [x] Synchronize category selections and PivotTable totals with one linked slicer.
+- [x] Add font sizes, emphasis, font and fill colors and native desktop font selection.
+- [ ] Add date grouping and editing arbitrary imported charts.
 - [x] Navigate selected ranges, cancel pending edits and fill a selection with Ctrl+Enter or Command+Enter.
 - [x] Apply seven types of data validation and check them in desktop Excel.
 - [x] Index scalar dependencies across worksheets and compare incremental results with a full recalculation.
@@ -207,7 +210,7 @@ In implementation order. Each box covers the full item.
 
 ### Check against desktop Excel
 
-Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 17,392 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 17,942 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 

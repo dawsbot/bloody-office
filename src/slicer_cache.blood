@@ -1,0 +1,158 @@
+namespace sheets
+
+// Cache relationships may have arbitrary IDs and target names. Only edit
+// single-pivot tabular caches whose report and category can be identified.
+priv fn slicer_links(z: zip.Archive) -> Map<str,str> fails { Invalid } {
+    let links: Map<str,str> = Map.new()
+    let rels = xml_part(z,"xl/_rels/workbook.xml.rels")?
+    for rel in elements(rels,"Relationship")? {
+        if attr(rel.tag,rels,"Type")!="$SLICER_REL/slicerCache" || attr(rel.tag,rels,"TargetMode")=="External" { continue }
+        let target = attr(rel.tag,rels,"Target")
+        let path = if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"xl/$target") }
+        let cache = xml_part(z,path)?
+        let refs = elements(cache,"pivotTable")?
+        for e in refs {
+            let id = attr(e.tag,cache,"tabId")
+            let name = attr(e.tag,cache,"name")
+            let key = "$id:$name"
+            if refs.len()!=1 || links.contains(key) { links.insert(key,"") }
+            else { links.insert(key,path.clone()) }
+        }
+    }
+    links
+}
+
+priv fn slice_labels(z: zip.Archive,table: str) -> Vec<str> fails { Invalid } {
+    let cache = xml_part(z,report_target(z,table,"pivotCacheDefinition")?)?
+    let fields = elements(cache,"cacheField")?
+    if fields.is_empty() { fail .File }
+    let first = cache[fields[0].tag.start..fields[0].end].clone()
+    let values: Vec<str> = []
+    for e in elements(first,"s")? {
+        let v = attr(e.tag,first,"v")
+        if v.is_empty() || values.len()>=10000 { fail .File }
+        values.push(v)
+    }
+    if values.is_empty() || slice_keys(values).len()!=values.len() { fail .File }
+    values
+}
+
+priv fn row_field_items(pivot: str) -> Element fails { Invalid } {
+    let fields = elements(pivot,"pivotField")?
+    if fields.is_empty() || attr(fields[0].tag,pivot,"axis")!="axisRow" { fail .File }
+    fields[0].clone()
+}
+
+priv fn read_slice_flags(xml: str,labels: Vec<str>,pivot: bool) -> Vec<str> fails { Invalid } {
+    let active: Vec<str> = []
+    let seen = std.Set.new()
+    for e in elements(xml,if pivot { "item" } else { "i" })? {
+        if pivot && attr(e.tag,xml,"t")=="default" { continue }
+        let x = std.num.parse_u64(attr(e.tag,xml,"x")) ?? labels.len()
+        if x>=labels.len() || !seen.insert(x) { fail .File }
+        let flag = attr(e.tag,xml,if pivot { "h" } else { "s" })
+        if validation_flag(flag)!=pivot { active.push(labels[x].clone()) }
+    }
+    if seen.len()!=labels.len() || active.is_empty() { fail .File }
+    if active.len()==labels.len() { active.clear() }
+    active
+}
+
+priv fn read_pivot_slice(z: zip.Archive,path: str,tab_id: str,links: Map<str,str>,view: PivotView) -> PivotSelection fails { Invalid } {
+    let table = report_target(z,path,"pivotTable")?
+    let pivot = xml_part(z,table)?
+    let name = attr(element(pivot,"pivotTableDefinition")?.tag,pivot,"name")
+    let labels = slice_labels(z,table)?
+    let field = row_field_items(pivot)?
+    let selected = read_slice_flags(pivot[field.tag.start..field.end].clone(),labels,true)?
+    let cache = ""
+    if links.lookup("$tab_id:$name") is .Some(file) {
+        if file.is_empty() { fail .File }
+        let text = xml_part(z,file)?
+        let root = element(text,"slicerCacheDefinition")?
+        if attr(root.tag,text,"sourceName")!=view.category { fail .File }
+        let _ = element(text,"tabular")?
+        if slice_keys(read_slice_flags(text,labels,false)?)!=slice_keys(selected) { fail .File }
+        cache = file.clone()
+    }
+    PivotSelection { selected,cache,labels }
+}
+
+priv fn restore_slicers(z: zip.Archive,workbook: str,mut pages: Vec<Page>) {
+    let .Ok(links) = try slicer_links(z) else { return }
+    let .Ok(tabs) = try elements(workbook,"sheet") else { return }
+    if tabs.len()!=pages.len() { return }
+    for i in 0..pages.len() {
+        if !flat_pivot(pages[i]) { continue }
+        let .Some(view) = pages[i].data.pivots.lookup(0) else { continue }
+        let id = attr(tabs[i].tag,workbook,"sheetId")
+        let .Ok(slice) = try read_pivot_slice(z,pages[i].worksheet_path,id,links,view) else { continue }
+        pages[i].slicer = !slice.cache.is_empty()
+        pages[i].slice = move slice
+    }
+}
+
+// Slicer <i> order may be alphabetical while the pivot and source use
+// first occurrence order. Both point at shared cache values through x.
+priv fn slice_xml_flags(text: str,labels: Vec<str>,include: std.Set<str>,pivot: bool) -> str fails { Invalid } {
+    let out = ""
+    let pos: u64 = 0
+    let attr_name = if pivot { "h" } else { "s" }
+    let tag = if pivot { "item" } else { "i" }
+    for e in elements(text,tag)? {
+        if pivot && attr(e.tag,text,"t")=="default" { continue }
+        let x = std.num.parse_u64(attr(e.tag,text,"x")) ?? labels.len()
+        if x>=labels.len() { fail .File }
+        let visible = include.is_empty() || include.contains(std.text.upper(labels[x]))
+        let flag = visible!=pivot
+        if validation_flag(attr(e.tag,text,attr_name))==flag { continue }
+        out.push(text[pos..e.tag.start])
+        let node = text[e.tag.start..e.end].clone()
+        out.push(set_attr(node,element(node,tag)?.tag,attr_name,if flag { 1 } else { 0 }))
+        pos = e.end
+    }
+    out.push(text[pos..text.len()])
+    out
+}
+
+priv fn write_slice(mut z: zip.Archive,p: Page,path: str,cache: str) fails { Invalid } {
+    let .Some(view) = p.data.pivots.lookup(0) else { fail .File }
+    let table = report_target(z,path,"pivotTable")?
+    let text = xml_part(z,table)?
+    let field = row_field_items(text)?
+    let node = text[field.tag.start..field.end].clone()
+    let labels = slice_labels(z,table)?
+    let include = slice_keys(p.slice.selected)
+    let positions: Map<str,u64> = Map.new()
+    for item in elements(node,"item")? {
+        if attr(item.tag,node,"t")=="default" { continue }
+        let x = std.num.parse_u64(attr(item.tag,node,"x")) ?? labels.len()
+        if x>=labels.len() { fail .File }
+        let index = positions.len()
+        positions.insert(std.text.upper(labels[x]),index)
+    }
+    if positions.len()!=labels.len() { fail .File }
+    let r = view.area
+    if r.l!=0 || r.t!=0 || r.b<2 || r.b-1!=(if include.is_empty() { labels.len() } else { include.len() }) { fail .File }
+    let rows = "<rowItems count='${r.b}'>"
+    let used = std.Set.new()
+    for y in 1..r.b {
+        let key = std.text.upper(shown(p,y*16384))
+        let .Some(x) = positions.lookup(key) else { fail .File }
+        if !used.insert(key.clone()) || (!include.is_empty() && !include.contains(key)) { fail .File }
+        rows.push("<i><x v='$x'/></i>")
+    }
+    rows.push("<i t='grand'><x/></i></rowItems>")
+    text = replace_element(text,field,slice_xml_flags(node,labels,include,true)?)
+    text = replace_element(text,element(text,"rowItems")?,rows)
+    text = set_text_attr(text,element(text,"location")?.tag,"ref",area_text(r))
+    store_part(mut z,table,text)?
+    if !cache.is_empty() { store_part(mut z,cache,slice_xml_flags(xml_part(z,cache)?,labels,include,false)?)? }
+}
+
+priv fn save_slicer_changes(mut z: zip.Archive,pages: Vec<Page>) fails { Invalid } {
+    for p in pages {
+        if p.worksheet_path.is_empty() || !p.slice.changed { continue }
+        write_slice(mut z,p,p.worksheet_path,p.slice.cache)?
+    }
+}

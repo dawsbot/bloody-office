@@ -10,10 +10,11 @@ priv struct Styles {
     borders: Vec<str> = [],
     new_borders: Vec<str> = [],
     border_ids: Map<str,u64> = Map.new(),
-    add_fill: bool = false,
+    new_fills: Vec<str> = [],
+    fill_ids: Map<u32,u64> = Map.new(),
     format_ids: Map<str,u64> = Map.new(),
-    variants: Map<u64,u64> = Map.new(),
-    font_ids: Map<u64,u64> = Map.new(),
+    variants: Map<str,u64> = Map.new(),
+    font_ids: Map<str,u64> = Map.new(),
 }
 
 priv fn records(source: str, group: str, item: str) -> Vec<str> fails { Invalid } {
@@ -44,18 +45,12 @@ priv fn is_bold(font: str) -> bool fails { Invalid } {
     false
 }
 
-priv fn font_variant(mut styles: Styles, id: u64, bold: bool) -> u64 fails { Invalid } {
-    if id >= styles.fonts.len() { fail .File }
-    let key = id*2 + if bold { 1 } else { 0 }
+priv fn font_variant(mut styles: Styles,id: u64,bold: u64,face: CellFont) -> u64 fails { Invalid } {
+    if id>=styles.fonts.len() { fail .File }
+    let key = "$id:$bold:${font_change_key(face)}"
     if styles.font_ids.lookup(key) is .Some(found) { return found }
-    let font = styles.fonts[id].clone()
-    if is_bold(font)? == bold { return id }
-    let flags = elements(font,"b")?
-    if flags.len()>0 {
-        font = splice(font,flags[0].tag.start,flags[0].end,if bold { "<b/>" } else { "" })
-    } else {
-        font = append_xml(font,"font","<b/>")?
-    }
+    let font = font_patch(styles.fonts[id],face,bold)?
+    if styles.fonts[id]==font { return id }
     let index = styles.fonts.len()+styles.new_fonts.len()
     styles.new_fonts.push(move font)
     styles.font_ids.insert(key,index)
@@ -64,23 +59,24 @@ priv fn font_variant(mut styles: Styles, id: u64, bold: bool) -> u64 fails { Inv
 
 // Each original cell format remains intact. A variant changes only the
 // properties the user toggled and is shared across all matching cells.
-priv fn variant(mut styles: Styles, base: u64, bold: u64, fill: u64, number: u64, flags: u64, protection: u64) -> u64 fails { Invalid } {
+priv fn variant(mut styles: Styles, base: u64, bold: u64, fill: u64, number: u64, flags: u64, protection: u64,face: CellFont) -> u64 fails { Invalid } {
     if base >= styles.xfs.len() { fail .File }
-    let key = (((base*9+bold*3+fill)*65537+number)*320000+flags)*5+protection
+    let rgb = face.paper ?? 0xffedcb
+    let key = "$base:$bold:$fill:$number:$flags:$protection:$rgb:${font_change_key(face)}"
     if styles.variants.lookup(key) is .Some(found) { return found }
     let xf = styles.xfs[base].clone()
     if number>0 {
         xf = set_attr(xf,element(xf,"xf")?.tag,"numFmtId",number-1)
         xf = set_attr(xf,element(xf,"xf")?.tag,"applyNumberFormat",1)
     }
-    if bold!=0 {
-        let id = font_variant(mut styles,style_index(xf,"fontId")?,bold==2)?
+    if bold!=0 || cell_font_changed(face) {
+        let id = font_variant(mut styles,style_index(xf,"fontId")?,bold,face)?
         xf = set_attr(xf,element(xf,"xf")?.tag,"fontId",id)
         xf = set_attr(xf,element(xf,"xf")?.tag,"applyFont",1)
     }
     if fill!=0 {
-        if fill==2 { styles.add_fill = true }
-        xf = set_attr(xf,element(xf,"xf")?.tag,"fillId",if fill==2 { styles.fills } else { 0 })
+        let fid = if fill==2 { fill_variant(mut styles,rgb) } else { 0 }
+        xf = set_attr(xf,element(xf,"xf")?.tag,"fillId",fid)
         xf = set_attr(xf,element(xf,"xf")?.tag,"applyFill",1)
     }
     if protection!=0 { xf = apply_protection(xf,protection-1)? }
@@ -99,9 +95,8 @@ priv fn extend_table(source: str, name: str, extra: str, count: u64) -> str fail
 
 priv fn style_xml(styles: Styles) -> str fails { Invalid } {
     let text = extend_table(styles.xml,"fonts",std.text.join(styles.new_fonts,""),styles.fonts.len()+styles.new_fonts.len())?
-    if styles.add_fill {
-        let fill = "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFFEDCB\"/></patternFill></fill>"
-        text = extend_table(text,"fills",fill,styles.fills+1)?
+    if !styles.new_fills.is_empty() {
+        text = extend_table(text,"fills",std.text.join(styles.new_fills,""),styles.fills+styles.new_fills.len())?
     }
     if !styles.new_borders.is_empty() {
         text = extend_table(text,"borders",std.text.join(styles.new_borders,""),styles.borders.len()+styles.new_borders.len())?
@@ -126,6 +121,7 @@ priv fn style_flags(z: zip.Archive) -> Vec<u64> fails { Invalid } {
 priv fn page_styles(mut styles: Styles, p: Page) -> Map<u64,u64> fails { Invalid } {
     let fresh = p.worksheet_path.is_empty()
     let ids = p.bold_edits.clone()
+    for k in p.font_edits.items_view() { let _ = ids.insert(k) }
     for k in p.permissions.edits.keys_view() { let _ = ids.insert(k) }
     for k in p.align_edits.items_view() { let _ = ids.insert(k) }
     for k in p.border_edits.items_view() { let _ = ids.insert(k) }
@@ -149,7 +145,7 @@ priv fn page_styles(mut styles: Styles, p: Page) -> Map<u64,u64> fails { Invalid
         let fill: u64 = if !fresh && !p.fill_edits.contains(id) { 0 } else if p.fill.contains(id) { 2 } else { 1 }
         let number = if p.format_edits.contains(id) { format_id(mut styles,p.formats.get(id) ?? "General")?+1 } else { 0 }
         let protection = if p.permissions.edits.lookup(id) is .Some(bits) { bits+1 } else { 0 }
-        let index = variant(mut styles,inherited_style(p,id),bold,fill,number,decoration(p,id),protection)?
+        let index = variant(mut styles,inherited_style(p,id),bold,fill,number,decoration(p,id),protection,p.fonts.get(id) ?? CellFont {})?
         result.insert(id,index)
     }
     result
