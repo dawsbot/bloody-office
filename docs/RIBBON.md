@@ -21,9 +21,9 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 78 | 18 | 43 |
-| Windows shortcuts | 130 | 4 | 14 |
-| Mac shortcuts | 92 | 9 | 5 |
+| Ribbon commands (below) | 80 | 17 | 42 |
+| Windows shortcuts | 131 | 3 | 14 |
+| Mac shortcuts | 93 | 8 | 5 |
 
 This change added 27 Windows shortcuts and 27 Mac shortcuts. F4 used to only
 toggle references and now also repeats the last action. It also added the
@@ -145,8 +145,8 @@ two-letter key tips. Before the change the counts were:
 | Formula Auditing | Evaluate Formula | yes | |
 | Formula Auditing | Watch Window | yes | |
 | Calculation | Calculate Now | yes | |
-| Calculation | Calculate Sheet | partial | Recalculates all sheets |
-| Calculation | Calculation Options (Automatic, Manual) | missing | |
+| Calculation | Calculate Sheet | yes | Shift+F9. Formulas that read other sheets update with it |
+| Calculation | Calculation Options (Automatic, Automatic Except for Data Tables, Manual) | yes | New. Saved as calcPr in XLSX. In Manual, entered formulas calculate and others wait; the status bar shows **Calculate** |
 
 ## Data
 

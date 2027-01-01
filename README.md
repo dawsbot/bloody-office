@@ -115,7 +115,7 @@ Press **Shift+F10** for commands specific to the selected cells, rows or columns
 
 Press **F10** to display ribbon key tips. Use the displayed letter, Tab or arrow keys and Enter. Escape goes back. Windows also supports Alt+F/H/N/P/M/A/R/W/L to reach File, Home, Insert, Page Layout, Formulas, Data, Review, View or Developer. Pressing Alt alone does not open key tips. On macOS, use the system menus for workbook commands, including Edit, View, Insert, Format, Formulas, Data and Review.
 
-Use **Formulas → Show Formulas** to switch between expressions and results. **F9** recalculates the workbook. **Ctrl+1** on Windows or **Command+1** on Mac opens Number Format. **View → Gridlines** toggles the grid.
+Use **Formulas → Show Formulas** to switch between expressions and results. **F9** recalculates the workbook and **Shift+F9** the active sheet. **Formulas → Calculation Options** switches to Manual, which the XLSX keeps. **Ctrl+1** on Windows or **Command+1** on Mac opens Number Format. **View → Gridlines** toggles the grid.
 
 | Tab | Try it |
 |---|---|
