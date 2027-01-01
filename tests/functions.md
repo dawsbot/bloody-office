@@ -1,6 +1,6 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 61 functions. 52 appear in the 5,268 formula fixtures.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 81 functions. 72 appear in the 5,508 formula fixtures.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL currently supports codes 9 and 109 for direct ranges.
 
@@ -84,7 +84,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `CHOOSE` | Missing | 0 |
 | `CHOOSECOLS` | Missing | 0 |
 | `CHOOSEROWS` | Missing | 0 |
-| `CLEAN` | Missing | 0 |
+| `CLEAN` | Implemented | 12 |
 | `CODE` | Missing | 0 |
 | `COLUMN` | Missing | 0 |
 | `COLUMNS` | Implemented | 0 |
@@ -104,7 +104,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `COTH` | Missing | 0 |
 | `COUNT` | Implemented | 18 |
 | `COUNTA` | Implemented | 15 |
-| `COUNTBLANK` | Missing | 0 |
+| `COUNTBLANK` | Implemented | 12 |
 | `COUNTIF` | Implemented | 196 |
 | `COUNTIFS` | Implemented | 16 |
 | `COUPDAYBS` | Missing | 0 |
@@ -175,7 +175,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `ERROR.TYPE` | Missing | 0 |
 | `EUROCONVERT` | Missing | 0 |
 | `EVEN` | Missing | 0 |
-| `EXACT` | Missing | 0 |
+| `EXACT` | Implemented | 12 |
 | `EXP` | Missing | 0 |
 | `EXPAND` | Missing | 0 |
 | `EXPON.DIST` | Missing | 0 |
@@ -187,7 +187,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `F.TEST` | Missing | 0 |
 | `FACT` | Missing | 0 |
 | `FACTDOUBLE` | Missing | 0 |
-| `FALSE` | Missing | 0 |
+| `FALSE` | Implemented | 12 |
 | `FDIST` | Missing | 0 |
 | `FIELDVALUE` | Missing | 0 |
 | `FILTER` | Implemented | 1 |
@@ -237,9 +237,9 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `HYPERLINK` | Missing | 0 |
 | `HYPGEOM.DIST` | Missing | 0 |
 | `HYPGEOMDIST` | Missing | 0 |
-| `IF` | Implemented | 388 |
+| `IF` | Implemented | 532 |
 | `IFERROR` | Implemented | 212 |
-| `IFNA` | Implemented | 20 |
+| `IFNA` | Implemented | 32 |
 | `IFS` | Implemented | 25 |
 | `IMABS` | Missing | 0 |
 | `IMAGE` | Missing | 0 |
@@ -275,22 +275,22 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `INTRATE` | Missing | 0 |
 | `IPMT` | Missing | 0 |
 | `IRR` | Missing | 0 |
-| `ISBLANK` | Missing | 0 |
-| `ISERR` | Missing | 0 |
-| `ISERROR` | Missing | 0 |
+| `ISBLANK` | Implemented | 12 |
+| `ISERR` | Implemented | 12 |
+| `ISERROR` | Implemented | 12 |
 | `ISEVEN` | Missing | 0 |
 | `ISFORMULA` | Missing | 0 |
-| `ISLOGICAL` | Missing | 0 |
-| `ISNA` | Missing | 0 |
-| `ISNONTEXT` | Missing | 0 |
-| `ISNUMBER` | Missing | 0 |
+| `ISLOGICAL` | Implemented | 12 |
+| `ISNA` | Implemented | 12 |
+| `ISNONTEXT` | Implemented | 12 |
+| `ISNUMBER` | Implemented | 12 |
 | `ISO.CEILING` | Missing | 0 |
 | `ISODD` | Missing | 0 |
 | `ISOMITTED` | Missing | 0 |
 | `ISOWEEKNUM` | Missing | 0 |
 | `ISPMT` | Missing | 0 |
 | `ISREF` | Missing | 0 |
-| `ISTEXT` | Missing | 0 |
+| `ISTEXT` | Implemented | 12 |
 | `JIS` | Missing | 0 |
 | `KURT` | Missing | 0 |
 | `LAMBDA` | Missing | 0 |
@@ -339,7 +339,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `MULTINOMIAL` | Missing | 0 |
 | `MUNIT` | Missing | 0 |
 | `N` | Missing | 0 |
-| `NA` | Missing | 0 |
+| `NA` | Implemented | 36 |
 | `NEGBINOM.DIST` | Missing | 0 |
 | `NEGBINOMDIST` | Missing | 0 |
 | `NETWORKDAYS` | Missing | 0 |
@@ -353,7 +353,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `NORMINV` | Missing | 0 |
 | `NORMSDIST` | Missing | 0 |
 | `NORMSINV` | Missing | 0 |
-| `NOT` | Missing | 0 |
+| `NOT` | Implemented | 12 |
 | `NOW` | Missing | 0 |
 | `NPER` | Missing | 0 |
 | `NPV` | Missing | 0 |
@@ -415,7 +415,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `REGISTER.ID` | Missing | 0 |
 | `REPLACE` | Missing | 0 |
 | `REPLACEB` | Missing | 0 |
-| `REPT` | Missing | 0 |
+| `REPT` | Implemented | 12 |
 | `RIGHT` | Implemented | 206 |
 | `RIGHTB` | Missing | 0 |
 | `ROMAN` | Missing | 0 |
@@ -444,7 +444,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `SKEW.P` | Missing | 0 |
 | `SLN` | Missing | 0 |
 | `SLOPE` | Missing | 0 |
-| `SMALL` | Missing | 0 |
+| `SMALL` | Implemented | 12 |
 | `SORT` | Implemented | 1 |
 | `SORTBY` | Missing | 0 |
 | `SQRT` | Implemented | 10 |
@@ -458,7 +458,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `STDEVPA` | Missing | 0 |
 | `STEYX` | Missing | 0 |
 | `STOCKHISTORY` | Missing | 0 |
-| `SUBSTITUTE` | Missing | 0 |
+| `SUBSTITUTE` | Implemented | 12 |
 | `SUBTOTAL` | Implemented | 0 |
 | `SUM` | Implemented | 397 |
 | `SUMIF` | Implemented | 195 |
@@ -487,7 +487,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `TEXT` | Implemented | 0 |
 | `TEXTAFTER` | Missing | 0 |
 | `TEXTBEFORE` | Missing | 0 |
-| `TEXTJOIN` | Missing | 0 |
+| `TEXTJOIN` | Implemented | 12 |
 | `TEXTSPLIT` | Missing | 0 |
 | `TIME` | Missing | 0 |
 | `TIMEVALUE` | Missing | 0 |
@@ -498,10 +498,10 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `TRANSLATE` | Missing | 0 |
 | `TRANSPOSE` | Missing | 0 |
 | `TREND` | Missing | 0 |
-| `TRIM` | Missing | 0 |
+| `TRIM` | Implemented | 12 |
 | `TRIMMEAN` | Missing | 0 |
 | `TRIMRANGE` | Missing | 0 |
-| `TRUE` | Missing | 0 |
+| `TRUE` | Implemented | 12 |
 | `TRUNC` | Missing | 0 |
 | `TTEST` | Missing | 0 |
 | `TYPE` | Missing | 0 |

@@ -10,8 +10,8 @@ cat > "$bundle/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Sheets</string>
 <key>CFBundleIconFile</key><string>Sheets.icns</string>
 <key>CFBundleIdentifier</key><string>com.bloodyoffice.sheets.desktop</string>
-<key>CFBundleVersion</key><string>21</string>
-<key>CFBundleShortVersionString</key><string>0.2.19</string>
+<key>CFBundleVersion</key><string>22</string>
+<key>CFBundleShortVersionString</key><string>0.2.20</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleDocumentTypes</key><array>
 <dict>

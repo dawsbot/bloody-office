@@ -46,4 +46,35 @@ while len(cases) < 4500:
             cases["="+formula] = expected
         if len(cases)==4500:
             break
+# Exercise the type predicates with matching and nonmatching operands.
+for i in range(1, 13):
+    word = f"East{i}"
+    n = i % 4 + 1
+    items = [i, 2-i, 42, -i]
+    array = "{" + ",".join(map(str, items)) + "}"
+    for formula, expected in [
+        (f'IF(ISNUMBER({i}),1,0)', 1),
+        (f'IF(ISTEXT("{i}"),1,0)', 1),
+        (f'IF(ISNONTEXT("{word}"),1,0)', 0),
+        (f'IF(ISLOGICAL({i}>3),1,0)', 1),
+        (f'IF(ISBLANK(C{i}),1,0)', int(i > 5)),
+        (f'IF(ISNA(IF({i}>6,NA(),1)),1,0)', int(i > 6)),
+        (f'IF(ISERROR(1/({i}-4)),1,0)', int(i == 4)),
+        (f'IF(ISERR(IF({i}>6,NA(),1/0)),1,0)', int(i <= 6)),
+        (f'IF(NOT({i}<6),1,0)', int(i >= 6)),
+        (f'IF(TRUE(),{i},0)', i),
+        (f'IF(FALSE(),1,{i})', i),
+        (f'IFNA(NA(),{i}+1)', i+1),
+        (f'COUNTBLANK(A1:A{i})', max(0, i-5)),
+        (f'SMALL({array},{n})', sorted(items)[n-1]),
+        (f'IF(EXACT("{word}","{word.lower()}"),1,0)', 0),
+        (f'TRIM("   {word}    sales  ")', f"{word} sales"),
+        (f'CLEAN("{word}")', word),
+        (f'SUBSTITUTE("{word}-East","East","West",2)', f"{word}-West"),
+        (f'REPT("ab",{i})', "ab"*i),
+        (f'TEXTJOIN("|",TRUE,"{word}","","end")', f"{word}|end"),
+    ]:
+        assert "="+formula not in cases and "="+formula not in seen
+        cases["="+formula] = expected
+assert len(cases) == 4740
 (tests/"coverage.tsv").write_text("".join(f"{f}\t{v}\n" for f,v in cases.items()))

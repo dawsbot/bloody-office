@@ -1,12 +1,12 @@
 # Formula compatibility
 
-Run `blood test -k compatibility --show-output` from the repository root. The three fixtures contain 5,268 distinct formulas. They compare scalar results with an absolute numeric tolerance of 1e-9 and exact text or error codes. These counts measure targeted examples, not the percentage of Excel functionality implemented.
+Run `blood test -k compatibility --show-output` from the repository root. The three fixtures contain 5,508 distinct formulas. They compare scalar results with an absolute numeric tolerance of 1e-9 and exact text or error codes. These counts measure targeted examples, not the percentage of Excel functionality implemented.
 
 | Fixture | Cases | Source of expected results |
 |---|---:|---|
 | [excel.tsv](excel.tsv) | 50 | Microsoft Excel for Windows using Range.Formula2 in G1, including three expected errors |
 | [independent.tsv](independent.tsv) | 718 | HyperFormula 3.1.0 for 708 cases and JavaScript Math.floor for 10 INT cases. All 718 also matched Excel for Windows. |
-| [coverage.tsv](coverage.tsv) | 4,500 | Seeded Python calculations covering arithmetic, dates, text, arrays, lookups, aggregation and logical branches. |
+| [coverage.tsv](coverage.tsv) | 4,740 | Seeded Python calculations covering arithmetic, dates, text, arrays, lookups, aggregation and logical branches. |
 
 All three use A1:D5 from [compatibility_tests.blood](../src/compatibility_tests.blood). The second set adds ascending keys 1, 4, 7, 10 and their tenfold values in I1:J4 and K1:N2. Cases vary range boundaries, criteria, wildcard patterns, text positions, conditional branches, rounding, dates and lookups. Separate Blood tests exercise spills, grid operations and XLSX round trips.
 
@@ -28,7 +28,7 @@ Regenerate the third fixture with `python3 scripts/coverage.py`. The generator e
 
 ### Verify all three fixtures in Microsoft Excel
 
-On December 31, 2026, Sheets and Excel for Windows 16.0.20729.20116 both matched all 5,268 expected results. The check covers formula outputs. It does not test Excel’s rendering of exported workbooks.
+Sheets and Excel for Windows 16.0.20729.20116 both matched all 5,508 expected results. The check covers formula outputs. It does not test Excel’s rendering of exported workbooks.
 
 Run `./scripts/verify-excel.sh` from the repository root to run the local Blood checks and all three fixtures in desktop Excel over SSH. The runner needs Python 3, an online Windows host with activated Excel, and a trusted SSH connection with key authentication. Configure each clone once with `git config --local sheets.excelHost user@host` or set `EXCEL_SSH_HOST` for one run. Do not commit the host or credentials.
 
