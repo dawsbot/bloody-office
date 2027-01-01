@@ -1,0 +1,88 @@
+namespace sheets
+
+// Fraction of detrended energy in the positive frequency bin 1 / period.
+// A rotating unit vector avoids a trigonometric call per observation.
+priv fn ets_power(y: Vec<f64>,period: u64) -> f64 {
+    let angle = 2.0*std.f64.PI/period.to_f64()
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    let x: f64 = 1.0
+    let z: f64 = 0.0
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let energy: f64 = 0.0
+    for v in y {
+        re += v*x
+        im += v*z
+        energy += v*v
+        let next = x*c-z*s
+        z = x*s+z*c
+        x = next
+    }
+    if energy==0.0 { return 0.0 }
+    (re*re+im*im)/(y.len().to_f64()*energy)
+}
+
+// A trend can flatten the first autocorrelation peak, and noise can
+// shift it by a step. Recheck ambiguous peaks after removing an OLS line.
+// This additional quadratic search is bounded to small samples.
+priv fn ets_period(mut sh: Sheet,y: Vec<f64>) -> u64 fails { Fault } {
+    let p = ets_primary_period(mut sh,y)?
+    let n = y.len()
+    if n<12 || n>512 { return p }
+    let limit = n*2/5
+    let slope = ets_slope(y)
+    let mean: f64 = 0.0
+    for v in y { mean += v-y[0] }
+    let intercept = mean/n.to_f64()-slope*(n-1).to_f64()/2.0
+    let residual: Vec<f64> = []
+    let changes: Vec<f64> = []
+    for i in 0..n {
+        residual.push(y[i]-y[0]-intercept-slope*i.to_f64())
+        if i>0 { changes.push(y[i]-y[i-1]) }
+    }
+    if p>0 {
+        let strength = ets_correlation(residual,p)
+        if strength>=0.4 { return p }
+        let power = ets_power(residual,p)
+        let lower = if p>2 { ets_power(residual,p-1) } else { 0.0 }
+        let upper = if p<limit { ets_power(residual,p+1) } else { 0.0 }
+        if std.f64.max(lower,upper)>std.f64.max(0.12,1.5*power) {
+            return if lower>upper { p-1 } else { p+1 }
+        }
+        if power>=0.1 { return p }
+        if strength<0.2 { return 0 }
+    }
+    if n<20 { return p }
+
+    // Prefer recurring changes over a peak caused solely by the trend.
+    // Weaker signals require a strong fundamental and a second repetition.
+    let best: u64 = 0
+    let weak: u64 = 0
+    let score: f64 = 0.5
+    let previous = ets_correlation(y,1)
+    let current = ets_correlation(y,2)
+    for i in 2..limit+1 {
+        charge(mut sh,6*(n-i))?
+        let next = if i==limit { -1.0 } else { ets_correlation(y,i+1) }
+        if current>previous+1e-8 && current>next+1e-8 {
+            let strength = ets_correlation(residual,i)
+            if strength>score && strength-ets_correlation(residual,i-1)>0.1 && ets_correlation(changes,i)>0.9 {
+                best = i
+                score = strength
+            }
+            if weak==0 && i*2<=limit && current>0.7 && strength>0.2 && ets_correlation(residual,2*i)>0.2 && ets_power(residual,i)>0.15 {
+                weak = i
+            }
+        }
+        previous = current
+        current = next
+    }
+    if best==0 { return if p>0 { p } else { weak } }
+    // Avoid counting a strong second harmonic as two distinct cycles.
+    let half = best/2
+    if half>=2 && best%2==0 && ets_correlation(residual,half)>0.4 && ets_correlation(changes,half)>0.4 && ets_power(residual,half)>ets_power(residual,best) {
+        return half
+    }
+    best
+}

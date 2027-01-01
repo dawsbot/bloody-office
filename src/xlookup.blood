@@ -1,0 +1,234 @@
+namespace sheets
+
+// Exact lookups distinguish numbers, text, logical values and empty cells.
+// Approximate lookups can cross the numeric, text and logical type boundaries.
+priv fn x_order(a: Atom,b: Atom) -> Ordering {
+    if (a is .Blank)!=(b is .Blank) { return if a is .Blank { .Greater } else { .Less } }
+    let x = lookup_kind(a)
+    let y = lookup_kind(b)
+    if x<y { .Less } else if x>y { .Greater } else { compare(a,b) }
+}
+
+priv fn x_index(n: u64,reverse: bool,i: u64) -> u64 {
+    if reverse { n-i-1 } else { i }
+}
+
+// Keep direct range inputs lazy. Full-column lookups must not allocate a
+// million atoms for each key or return column just to project one row.
+priv struct XSource {
+    area: Option<Rect> = .None,
+    data: Grid,
+    width: u64,
+    height: u64,
+    depth: u64,
+}
+
+priv fn x_source(mut sh: Sheet,part: str,depth: u64,mut env: Vec<Binding>) -> XSource fails { Fault } {
+    if part.is_empty() { fail .Value }
+    if part.contains(":") && !part.contains("(") {
+        if (try subtotal_area(sh,part)) is .Ok(area) {
+            if sh.evaluating is .Some(owner) { sh.inputs.push_entry(owner,area) }
+            return XSource { area: .Some(area), data: Grid { width: 1, items: [] },
+                width: area.r-area.l+1, height: area.b-area.t+1, depth }
+        }
+    }
+    let data = expr(mut sh,part,depth,mut env)?
+    let width = data.width
+    let height = data.items.len()/width
+    XSource { data, width, height, depth }
+}
+
+priv fn x_key(mut sh: Sheet,keys: XSource,i: u64) -> Atom fails { Fault } {
+    charge(mut sh,1)?
+    let .Some(area) = keys.area else { return keys.data.items[i].clone() }
+    let id = (area.t+i/keys.width)*16384+area.l+i%keys.width
+    match (try cell(mut sh,id,keys.depth)) {
+        .Ok(a) => a.clone(),
+        .Err(e) => {
+            if e is .Cycle | .Limit { fail e }
+            .Error(e)
+        },
+    }
+}
+
+priv fn x_project(mut sh: Sheet,mut out: Grid,values: XSource,i: u64,horizontal: bool,single: bool) fails { Fault } {
+    let count = if !single { 1 } else if horizontal { values.height } else { values.width }
+    if single && !horizontal { out.width = count }
+    if values.area is .Some(area) {
+        let x = if horizontal { area.l+i } else { area.l }
+        let y = if horizontal { area.t } else { area.t+i }
+        let slice = Rect { l: x,t: y,r: if horizontal { x } else { x+count-1 },
+            b: if horizontal { y+count-1 } else { y } }
+        let projected = read_area(mut sh,slice,values.depth)?
+        for j in 0..count { append_entity_cell(mut out,entity_cell(projected,j)) }
+    } else {
+        charge(mut sh,count)?
+        for j in 0..count {
+            let index = if horizontal { j*values.width+i } else { i*values.width+j }
+            append_entity_cell(mut out,entity_cell(values.data,index))
+        }
+    }
+}
+
+// Search the same ascending view for either binary direction. Lower bound
+// selects the first duplicate for exact matches and the last predecessor.
+priv fn x_binary(mut sh: Sheet,keys: XSource,key: Atom,mode: f64,reverse: bool) -> Option<u64> fails { Fault } {
+    let n = keys.width*keys.height
+    let lo: u64 = 0
+    let hi = n
+    while lo<hi {
+        let mid = lo+(hi-lo-1)/2
+        let item = x_key(mut sh,keys,x_index(n,reverse,mid))?
+        if item is .Error(_) || x_order(item,key)!=.Less { hi = mid }
+        else { lo = mid+1 }
+    }
+    if lo<n {
+        let i = x_index(n,reverse,lo)
+        let item = x_key(mut sh,keys,i)?
+        if !(item is .Error(_)) && (x_order(item,key)==.Equal || mode>0.0 && !(item is .Blank)) { return .Some(i) }
+    }
+    if mode<0.0 && lo>0 { return .Some(x_index(n,reverse,lo-1)) }
+    .None
+}
+
+priv fn x_position(mut sh: Sheet,keys: XSource,key: Atom,mode: f64,direction: f64) -> Option<u64> fails { Fault } {
+    if key is .Error(e) { fail e }
+    let n = keys.width*keys.height
+    let reverse = direction<0.0
+    if direction.abs()==2.0 { return x_binary(mut sh,keys,key,mode,reverse)? }
+    if mode==3.0 {
+        let pattern = as_text(key)
+        charge(mut sh,pattern.len())?
+        let options = regex.PcreOptions { case_insensitive: false, need_captures: false }
+        let .Ok(m) = try regex.compile_pcre_with(pattern,options) else { fail .Value }
+        for step in 0..n {
+            let i = x_index(n,reverse,step)
+            let item = x_key(mut sh,keys,i)?
+            if item is .Error(_) | .Blank { continue }
+            let text = as_text(item)
+            charge(mut sh,text.len())?
+            let .Ok(found) = try m.try_is_match(text) else { fail .Limit }
+            if found { return .Some(i) }
+        }
+        return .None
+    }
+    let pattern: Vec<u32> = []
+    if mode==2.0 {
+        if key is .Text(s) { pattern = criterion(.Text("=$s")).pattern }
+    }
+    let best: Option<u64> = .None
+    let candidate: Atom = .Blank
+    for step in 0..n {
+        let i = x_index(n,reverse,step)
+        let item = x_key(mut sh,keys,i)?
+        if item is .Error(_) { continue }
+        if !pattern.is_empty() {
+            if item is .Text(t) {
+                if wildcard(mut sh,pattern,t)? { return .Some(i) }
+            }
+            continue
+        }
+        let order = x_order(item,key)
+        if order==.Equal { return .Some(i) }
+        if mode.abs()!=1.0 || item is .Blank { continue }
+        let target = if mode<0.0 { Ordering.Less } else { Ordering.Greater }
+        if order!=target { continue }
+        if !best.is_none() && x_order(candidate,item)!=target { continue }
+        candidate = item
+        best = .Some(i)
+    }
+    best
+}
+
+priv fn modern_lookup(mut sh: Sheet,position: bool,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let opt: u64 = if position { 2 } else { 4 }
+    if parts.len()<2 || !position && parts.len()<3 || parts.len()>opt+2 { fail .Syntax }
+    let query = if parts[0].is_empty() { scalar(.Blank) } else { expr(mut sh,parts[0],depth,mut env)? }
+    let keys = x_source(mut sh,parts[1],depth,mut env)?
+    let n = keys.width*keys.height
+    if keys.width!=1 && keys.height!=1 { fail .Value }
+    let values: Option<XSource> = .None
+    let horizontal = keys.width>1
+    if !position {
+        let source = x_source(mut sh,parts[2],depth,mut env)?
+        if n==1 { horizontal = source.width==1 }
+        if (if horizontal { source.width } else { source.height })!=n { fail .Value }
+        values = .Some(source)
+    }
+    let mode = if parts.len()>opt && !parts[opt].is_empty() {
+        std.f64.trunc(numeric(expr(mut sh,parts[opt],depth,mut env)?)?)
+    } else { 0.0 }
+    let direction = if parts.len()>opt+1 && !parts[opt+1].is_empty() {
+        std.f64.trunc(numeric(expr(mut sh,parts[opt+1],depth,mut env)?)?)
+    } else { 1.0 }
+    if mode< -1.0 || mode>3.0 || direction.abs()!=1.0 && direction.abs()!=2.0 ||
+       mode>=2.0 && direction.abs()==2.0 { fail .Value }
+
+    // A single lookup projects the complete matching row or column. An
+    // array query instead keeps its own shape and uses one value per key.
+    let single = query.items.len()==1 && !query.array_value
+    let out = Grid { width: query.width, items: [],array_value: !single }
+    let fallback: Option<Grid> = .None
+    charge(mut sh,query.items.len())?
+    for key in query.items {
+        match (try x_position(mut sh,keys,key,mode,direction)) {
+            .Err(e) => {
+                if single || e is .Limit | .Cycle { fail e }
+                out.items.push(.Error(e))
+            },
+            .Ok(.None) => {
+                if position || parts.len()<4 || parts[3].is_empty() {
+                    if single { fail .Missing }
+                    out.items.push(.Error(.Missing))
+                    continue
+                }
+                if fallback.is_none() {
+                    match (try expr(mut sh,parts[3],depth,mut env)) {
+                        .Ok(g) => fallback = .Some(g.clone()),
+                        .Err(e) => {
+                            if single || e is .Limit | .Cycle { fail e }
+                            fallback = .Some(scalar(.Error(e)))
+                        },
+                    }
+                }
+                let .Some(g) = fallback else { fail .Syntax }
+                if single { return g.clone() }
+                append_entity_cell(mut out,entity_cell(g,0))
+            },
+            .Ok(.Some(i)) => {
+                if position {
+                    out.items.push(.Num((i+1).to_f64()))
+                    continue
+                }
+                let .Some(source) = values else { fail .Syntax }
+                x_project(mut sh,mut out,source,i,horizontal,single)?
+            },
+        }
+    }
+    out
+}
+
+priv fn check_xlookup() -> bool {
+    let p = page("Lookups")
+    put(mut p,0,"=XLOOKUP(2,{1;2;3},{11,12;21,22;31,32})")
+    put(mut p,2,"=XLOOKUP(1,{1,2,3},{11,21,31;12,22,32})")
+    put(mut p,3,"=XMATCH({1;2;6},{3,2,2,1},0,-2)")
+    put(mut p,4,"=XLOOKUP({2;8;1},{1;2},{4,5;6,7},1/0)")
+    put(mut p,5,"=SUM(A1#)")
+    put(mut p,6,"=XLOOKUP(7,I:I,J:K)")
+    put(mut p,8,"7")
+    put(mut p,9,"42")
+    put(mut p,10,"99")
+    recalc(mut p)
+    if shown(p,6)!="42" || shown(p,7)!="99" { return false }
+    put(mut p,9,"53")
+    recalc(mut p)
+    shown(p,6)=="53" && shown(p,0)=="21" && shown(p,1)=="22" && shown(p,2)=="11" && shown(p,16386)=="12" &&
+        shown(p,3)=="4" && shown(p,16387)=="3" && shown(p,32771)=="#N/A" &&
+        shown(p,4)=="6" && shown(p,16388)=="#DIV/0!" && shown(p,32772)=="4" && shown(p,5)=="43"
+}
+
+test "XLOOKUP and XMATCH spills and match modes" {
+    provide { std.sys.Host } { check_cases("tests/xlookup.tsv",137)? }
+    assert check_xlookup()
+}

@@ -1,0 +1,96 @@
+namespace sheets
+
+// Only the in-workbook clipboard carries a gap mask. In exported TSV a
+// missing cell is an empty field, so never include its underlying value.
+priv fn copied_gap(b: Book,index: u64) -> bool {
+    index<b.copied_ids.len() && b.copied_ids[index]==std.u64.MAX
+}
+
+priv struct AreaMove {
+    tab: u64,
+    sheet: str,
+    originals: Map<u64,str> = Map.new(),
+}
+
+priv fn move_blocked(p: Page,k: u64) -> bool {
+    p.data.spills.contains(k) || p.data.shapes.contains(k) || merge_at(p,k).is_some()
+}
+
+priv fn cut_allowed(p: Page,plan: CopyPlan) -> bool {
+    if p.locked { return false }
+    for y in plan.rows {
+        for x in plan.cols {
+            let k = y*16384+x
+            if !plan.gaps.contains(k) && move_blocked(p,k) { return false }
+        }
+    }
+    true
+}
+
+priv fn move_intact(b: Book,source: AreaMove) -> bool {
+    let p = b.pages[b.tab]
+    if source.tab!=b.tab || source.sheet!=p.name || p.locked { return false }
+    for n in 0..b.copied_ids.len() {
+        let k = b.copied_ids[n]
+        if copied_gap(b,n) { continue }
+        if move_blocked(p,k) || look_at(p,k)!=b.copied_styles[n] ||
+            (p.data.raw.get(k) ?? "")!=(source.originals.get(k) ?? "") { return false }
+    }
+    true
+}
+
+// All destination edits have already been validated. A cell that's both
+// source and destination receives exactly one edit, including for Undo.
+priv fn clear_move_source(p: Page,source: AreaMove,seen: std.Set<u64>,batch: u64,mut edits: Vec<Edit>) {
+    for k in source.originals.keys_view() {
+        if seen.contains(k) { continue }
+        let before = look_at(p,k)
+        let raw = source.originals.get(k) ?? ""
+        let looks: Option<LookChange> = .None
+        if before!=(CellLook {}) { looks = .Some(LookChange { before,after: CellLook {} }) }
+        if raw.is_empty() && looks.is_none() { continue }
+        edits.push(Edit { id: k,before: raw,after: "",batch,looks })
+    }
+}
+
+// If a disjoint destination exactly describes the clipboard's shape,
+// scatter one matrix over it in worksheet order. Otherwise the existing
+// tiling rules apply independently to each destination rectangle.
+priv fn scatter_plan(b: Book,w: u64,h: u64,internal: bool,transposed: bool) -> Option<CopyPlan> fails { Invalid } {
+    let p = b.pages[b.tab]
+    if p.extra_ranges.is_empty() || (!internal && (w==1 || h==1)) { return .None }
+    let .Ok(plan) = try copy_plan(p) else { return .None }
+    if plan.rows.len()!=h || plan.cols.len()!=w { return .None }
+    if plan.gaps.is_empty() && plan.cols[w-1]-plan.cols[0]+1==w && plan.rows[h-1]-plan.rows[0]+1==h {
+        return .None
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let index = if transposed { x*h+y } else { y*w+x }
+            if plan.gaps.contains(plan.rows[y]*16384+plan.cols[x])!=(internal && copied_gap(b,index)) { fail .File }
+        }
+    }
+    .Some(move plan)
+}
+
+priv fn clipboard_fields(text: str) -> Vec<Vec<str>> fails { Invalid } {
+    let rows: Vec<Vec<str>> = []
+    let cursor = csv.Cursor.new(0,1)
+    let record = csv.OwnedRecord.new()
+    let data = std.bytes.of_str(text)
+    let count: u64 = 0
+    loop {
+        let .Ok(next) = try cursor.next_record(data,csv.Options.tsv(),mut record) else { fail .File }
+        if next.is_none() { break }
+        count += record.len()
+        if count>200000 { fail .File }
+        let row: Vec<str> = []
+        for x in 0..record.len() {
+            let .Ok(value) = try std.text.from_utf8_slice(record.field(x)) else { fail .File }
+            row.push(move value)
+        }
+        rows.push(move row)
+    }
+    if rows.is_empty() { rows.push([""]) }
+    rows
+}

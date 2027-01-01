@@ -21,6 +21,15 @@ try {
         Write-Output "Opened $([IO.Path]::GetFileName($file))"
         if ($book.RepairMode -or $book.Worksheets.Count -ne 9) { throw "Workbook failed integrity check. Repair $($book.RepairMode), sheets $($book.Worksheets.Count)" }
         $data = $book.Worksheets.Item(1)
+        foreach ($anchor in 'CJ1','CL1','CM1','CO1','CP1') {
+            if (!$data.Range($anchor).HasSpill) { throw "Expected a dynamic array at $anchor" }
+        }
+        $arrayCells = @{CJ1=21; CK1=22; CL1=2; CL2=1; CN1=3; CN2=2; CO1=3; CO2=4; CQ1=3; CQ2=6; CR1=14}
+        foreach ($key in $arrayCells.Keys) {
+            $value = $data.Range($key).Value2
+            if ($value -ne $arrayCells[$key]) { throw "Array result at $key was $value" }
+        }
+        Write-Output 'Verified XLOOKUP, XMATCH, SORT, UNIQUE and FILTER spills'
         $lambdaResults = @(10,3,4,6,1,6,2,4,6,1,2,1,10)
         for ($j = 0; $j -lt $lambdaResults.Count; $j++) {
             $lambdaCell = $data.Cells.Item(1,75+$j)

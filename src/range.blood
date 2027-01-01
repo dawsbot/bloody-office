@@ -143,7 +143,7 @@ priv fn table(p: Page, s: Rect, tsv: bool) -> std.bytes.Bytes {
     out
 }
 
-priv struct CopyPlan { rows: Vec<u64> = [], cols: Vec<u64> = [] }
+priv struct CopyPlan { rows: Vec<u64> = [], cols: Vec<u64> = [], gaps: std.Set<u64> = std.Set.new() }
 
 // A disjoint selection can be compacted if the selected cells cover every
 // intersection of the included rows and columns exactly once.
@@ -164,22 +164,39 @@ priv fn copy_plan(p: Page) -> CopyPlan fails { Invalid } {
             }
         }
     }
-    if plan.rows.len()*plan.cols.len()!=ids.len() { fail .File }
     plan.rows.sort()
     plan.cols.sort()
+    if plan.rows.len()*plan.cols.len()!=ids.len() {
+        let top = plan.rows[0]
+        let bottom = plan.rows[plan.rows.len()-1]
+        let left = plan.cols[0]
+        let right = plan.cols[plan.cols.len()-1]
+        if (bottom-top+1)*(right-left+1)>200000 { fail .File }
+        plan.rows.clear()
+        plan.cols.clear()
+        for x in left..=right { plan.cols.push(x) }
+        for y in top..=bottom {
+            plan.rows.push(y)
+            for x in left..=right {
+                let k = y*16384+x
+                if !ids.contains(k) { let _ = plan.gaps.insert(k) }
+            }
+        }
+    }
     plan
 }
 
 priv fn copy_text(p: Page, plan: CopyPlan) -> str {
-    let text = ""
+    let out = std.bytes.Bytes.new()
     for y in plan.rows {
-        if y!=plan.rows[0] { text.push("\r\n") }
+        if y!=plan.rows[0] { out.push_str("\r\n") }
         for x in plan.cols {
-            if x!=plan.cols[0] { text.push("\t") }
-            text.push(shown(p,y*16384+x))
+            if x!=plan.cols[0] { out.push_byte(9) }
+            let k = y*16384+x
+            if !plan.gaps.contains(k) { csv.write_field(mut out,shown(p,k),csv.Options.tsv()) }
         }
     }
-    text
+    out.to_str() ?? ""
 }
 
 priv fn clear_copy(mut b: Book) {
@@ -189,16 +206,26 @@ priv fn clear_copy(mut b: Book) {
     b.copied_formulas.clear()
     b.clipboard_text = ""
     b.cutting = false
+    b.area_move = .None
 }
 
 priv fn snapshot_copy(mut b: Book, plan: CopyPlan, text: str, cutting: bool) {
     clear_copy(mut b)
     b.cutting = cutting
+    let moving = cutting && !b.pages[b.tab].extra_ranges.is_empty()
+    let source = AreaMove { tab: b.tab,sheet: b.pages[b.tab].name.clone() }
     b.clipboard_text = text.replace("\r\n","\n")
     for y in plan.rows {
         let row: Vec<str> = []
         for x in plan.cols {
             let id = y*16384+x
+            if plan.gaps.contains(id) {
+                b.copied_ids.push(std.u64.MAX)
+                b.copied_styles.push(CellLook {})
+                row.push("")
+                continue
+            }
+            if moving { source.originals.insert(id,b.pages[b.tab].data.raw.get(id) ?? "") }
             b.copied_ids.push(id)
             row.push(shown(b.pages[b.tab],id))
             b.copied_styles.push(look_at(b.pages[b.tab],id))
@@ -208,12 +235,23 @@ priv fn snapshot_copy(mut b: Book, plan: CopyPlan, text: str, cutting: bool) {
         }
         b.copied_values.push(move row)
     }
+    if moving { b.area_move = .Some(move source) }
 }
 
 priv fn paste_text(mut b: Book, text: str, msg: Msg) {
     let i = b.tab
     let normalized = text.replace("\r\n","\n")
     let internal = normalized==b.clipboard_text && !b.copied_values.is_empty()
+    if b.pages[i].locked { b.info = "Protected sheet"
+        return }
+    if b.area_move is .Some(source) {
+        if !internal { b.info = "Clipboard changed. Press Esc to cancel the cut"
+            return }
+        if !(msg is .Paste) || source.tab!=i { b.info = "Use Paste on the original sheet to move ranges"
+            return }
+        if !move_intact(b,source) { b.info = "Cut cells changed. Select and cut them again"
+            return }
+    }
     let formats = msg is .PasteFormats
     if !internal && formats { b.info = "Copy cells in this workbook to paste formats"
         return }
@@ -223,16 +261,10 @@ priv fn paste_text(mut b: Book, text: str, msg: Msg) {
         cells = b.copied_values.clone()
         width = cells[0].len()
     } else {
-        let rows = normalized.split("\n")
-        let lines = rows.len()
-        if lines>1 && rows[lines-1].is_empty() { lines -= 1 }
-        if lines==0 || lines>200000 { b.info = "Paste too large"
+        let .Ok(rows) = try clipboard_fields(normalized) else { b.info = "Invalid or oversized clipboard data"
             return }
-        for y in 0..lines {
-            let fields = rows[y].split("\t")
-            width = std.num.max(width,fields.len())
-            cells.push(move fields)
-        }
+        for row in rows { width = std.num.max(width,row.len()) }
+        cells = move rows
     }
     let height = cells.len()
     let transposed = msg is .TransposeValues
@@ -243,6 +275,13 @@ priv fn paste_text(mut b: Book, text: str, msg: Msg) {
         return }
     let areas = b.pages[i].extra_ranges.clone()
     areas.push(selection(b.pages[i]))
+    let .Ok(scatter) = try scatter_plan(b,w,h,internal,transposed) else { b.info = "Select a destination matching the copied cells"
+        return }
+    if scatter.is_some() { areas = [Rect { l: 0,t: 0,r: w-1,b: h-1 }] }
+    if b.area_move.is_some() && (areas.len()!=1 || areas[0].r-areas[0].l>=w || areas[0].b-areas[0].t>=h) {
+        b.info = "Move to one cell or a matching selection"
+        return
+    }
     let edits: Vec<Edit> = []
     let batch = b.pages[i].batch+1
     let seen: std.Set<u64> = std.Set.new()
@@ -271,13 +310,20 @@ priv fn paste_text(mut b: Book, text: str, msg: Msg) {
                 let x = if transposed { dy%h } else { dx%w }
                 let y = if transposed { dx%w } else { dy%h }
                 if x>=cells[y].len() { continue }
-                let k = (area.t+dy)*16384+area.l+dx
+                let offset = y*width+x
+                if internal && copied_gap(b,offset) { continue }
+                let k = if scatter is .Some(plan) { plan.rows[dy]*16384+plan.cols[dx] } else { (area.t+dy)*16384+area.l+dx }
+                if !formats && b.pages[i].data.spills.contains(k) { b.info = "Cannot replace part of a spilled array"
+                    return }
+                if b.area_move.is_some() && move_blocked(b.pages[i],k) { b.info = "Cannot move into merged or spilled cells"
+                    return }
                 if !seen.insert(k) { b.info = "Paste destinations overlap"
                     return }
                 let value = cells[y][x].clone()
                 if internal && !values && !formats {
-                    let src = b.copied_ids[y*width+x]
-                    if b.copied_formulas.lookup(src) is .Some(f) {
+                    let src = b.copied_ids[offset]
+                    if b.area_move is .Some(source) { value = source.originals.get(src) ?? "" }
+                    else if b.copied_formulas.lookup(src) is .Some(f) {
                         value = if b.cutting { f.clone() } else { translate_formula(f,src,k) }
                     }
                 }
@@ -311,6 +357,14 @@ priv fn paste_text(mut b: Book, text: str, msg: Msg) {
             }
         }
     }
+    if b.area_move is .Some(source) {
+        clear_move_source(b.pages[i],source,seen,batch,mut edits)
+        // Keep the internal copy mask until the OS clipboard changes. A
+        // second paste must never treat omitted cells as empty values.
+        b.area_move = .None
+        b.cutting = false
+    }
+    b.info = "Pasted"
     if edits.is_empty() { return }
     b.pages[i].batch = batch
     for change in edits {
@@ -324,28 +378,31 @@ priv fn paste_text(mut b: Book, text: str, msg: Msg) {
     b.pages[i].redo.clear()
     recalc(mut b.pages[i])
     b.dirty = true
-    b.info = "Pasted"
 }
 
 priv fn clipboard(mut b: Book, msg: Msg) needs { ui.WindowHost } {
     let i = b.tab
     if msg is .Paste | .PasteValues | .PasteFormats | .PasteFormulas | .TransposeValues | .SkipBlanks {
-        let .Some(text) = ui.engine.host_clipboard_read(b.host) else { return }
+        let .Some(text) = ui.engine.host_clipboard_read(b.host) else { b.info = "Cannot read clipboard"
+            return }
         paste_text(mut b,text,msg)
         b.ribbon = "Home"
     } else {
-        if msg is .Cut && !b.pages[i].extra_ranges.is_empty() { b.info = "Cut one rectangle at a time"
-            return }
         let .Ok(plan) = try copy_plan(b.pages[i]) else {
-            b.info = "Select aligned, non-overlapping ranges up to 200,000 cells"
+            b.info = "Select non-overlapping ranges within 200,000 cells"
             return
         }
+        if msg is .Cut && !cut_allowed(b.pages[i],plan) { b.info = "Cannot cut merged or spilled cells"
+            return }
         let text = copy_text(b.pages[i],plan)
-        if !ui.engine.host_clipboard_write(b.host, text) { return }
+        if !ui.engine.host_clipboard_write(b.host, text) { b.info = "Cannot write to clipboard"
+            return }
         snapshot_copy(mut b,plan,text,msg is .Cut)
-        if msg is .Cut {
+        if b.area_move.is_some() { b.info = "Select destination and Paste, or Esc to cancel" }
+        else if msg is .Cut {
             if format_range(mut b.pages[i], Msg.Clear) { b.dirty = true }
-        }
+            b.info = "Cut"
+        } else { b.info = "Copied" }
     }
 }
 
@@ -460,7 +517,8 @@ priv fn check_multi_copy() -> bool {
     navigate(mut b,"A1:B2,B2:C3")
     if (try copy_plan(b.pages[0])).is_ok() { return false }
     navigate(mut b,"A1,C3")
-    (try copy_plan(b.pages[0])).is_err()
+    let .Ok(sparse) = try copy_plan(b.pages[0]) else { return false }
+    sparse.gaps.len()==7
 }
 
 test "copy aligned disjoint areas in grid order with original source offsets" {

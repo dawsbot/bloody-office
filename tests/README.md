@@ -1,11 +1,13 @@
 # Formula compatibility
 
-Run `blood test -k compatibility --show-output` from the repository root. The fixtures contain 13,206 distinct formulas. They compare scalar results with an absolute numeric tolerance of 1e-9 and exact text or error codes. These counts measure targeted examples, not the percentage of Excel functionality implemented.
+Run `blood test -k compatibility --show-output` from the repository root. The fixtures contain 14,034 distinct formulas, including 13,757 checked in desktop Excel. They compare scalar results with an absolute numeric tolerance of 1e-9 and exact text or error codes. These counts measure targeted examples, not the percentage of Excel functionality implemented.
 
 | Fixture | Cases | Source of expected results |
 |---|---:|---|
 | [excel.tsv](excel.tsv) | 50 | Microsoft Excel for Windows using Range.Formula2 in G1, including three expected errors |
 | [independent.tsv](independent.tsv) | 718 | HyperFormula 3.1.0 for 708 cases and JavaScript Math.floor for 10 INT cases. All 718 also matched Excel for Windows. |
+| [records.tsv](records.tsv) | 414 | Excel for Windows using ARRAYTOTEXT to verify entire SORT, UNIQUE and FILTER results |
+| [xlookup.tsv](xlookup.tsv) | 137 | Excel for Windows, including whole columns, array queries, match modes and multi-cell returns |
 | [coverage.tsv](coverage.tsv) | 7,113 | Seeded Python calculations and fixed expectations covering arithmetic, dates, text, arrays, lookups, aggregation and logical branches. |
 | [statistics.tsv](statistics.tsv) | 116 | Python statistics, quantiles and rank calculations |
 | [text.tsv](text.tsv) | 146 | Text, character encoding and number parsing |
@@ -69,7 +71,7 @@ Run `dist/Sheets.app/Contents/MacOS/BloodySheets --verify-formulas` from the rep
 
 ### Verify all fixtures in Microsoft Excel
 
-Sheets and Excel for Windows 16.0.20729.20116 matched on 13,202 of 13,206 formulas with 4 known differences. The check covers formula outputs. The [native-only list](native-only.txt) records fixtures that run in both Sheets executables and are excluded from these Excel totals. It includes the 50 [EUROCONVERT examples](euroconvert.tsv) because the lab has no active Euro Currency Tools add-in. It also includes four [FORMATNUMBER value tests](preferred.tsv) because the lab returns `#NAME?` for this function. Japanese width conversion is checked locally. The US Excel checks use the lab’s language settings. Random functions are tested for shape, bounds and integer behavior. The [inventory](functions.md) counts each function or method separately and distinguishes native from Excel comparisons. The TODAY case checks for a whole date serial after 2020. These comparisons do not test every argument combination or Excel’s rendering of exported workbooks.
+Sheets and Excel for Windows 16.0.20729.20116 matched on 13,753 of 13,757 formulas with 4 known differences. The check covers formula outputs. The [native-only list](native-only.txt) records fixtures that run in both Sheets executables and are excluded from these Excel totals. It includes the 50 [EUROCONVERT examples](euroconvert.tsv) because the lab has no active Euro Currency Tools add-in. It also includes four [FORMATNUMBER value tests](preferred.tsv) because the lab returns `#NAME?` for this function. Japanese width conversion is checked locally. The US Excel checks use the lab’s language settings. Random functions are tested for shape, bounds and integer behavior. The [inventory](functions.md) counts each function or method separately and distinguishes native from Excel comparisons. The TODAY case checks for a whole date serial after 2020. These comparisons do not test every argument combination or Excel’s rendering of exported workbooks.
 
 Run `./scripts/verify-excel.sh` from the repository root to run the local Blood checks and all fixtures in desktop Excel over SSH. The runner needs Python 3, an online Windows host with activated Excel, and a trusted SSH connection with key authentication. Configure each clone once with `git config --local sheets.excelHost user@host` or set `EXCEL_SSH_HOST` for one run. Do not commit the host or credentials.
 
@@ -98,15 +100,17 @@ To check a local directory offline, run `python3 scripts/check-corpus.py /path/t
 
 The 289 [selected examples](ets.tsv) cover all four FORECAST.ETS functions. A separate benchmark covers two development sets of [94](ets_benchmark.tsv) and [100](ets_extended.tsv) forecasts. All 194 one-step results agreed within 1e-9.
 
-For [240 new validation cases](ets_validation.tsv), 225 agreed within 1e-9. The mean absolute difference was 0.448 and the maximum was 28.327. These cases include horizons of one, four and ten steps. The figures below are separate from the primary comparison suite.
+The [240 multi-step examples](ets_validation.tsv) helped refine cycle detection and trend selection. These cover horizons of one, four and ten steps. Agreement improved from 225 to 237 within 1e-9, with a mean absolute difference of 0.136 and a maximum of 28.327. All three remaining differences involve automatic seasonality.
 
-| Seasonality | Agreed with Excel | Mean absolute difference |
-|---|---:|---:|
-| Disabled | 77/80 | 0.262 |
-| Specified | 78/80 | 0.205 |
-| Automatic | 70/80 | 0.876 |
+After freezing the model, we compared [100 new synthetic series](ets_holdout.tsv) with Excel. The series include noise, changing trends and level shifts. Each has a forecast and a confidence interval half-width at a horizon from one to fifteen steps, plus an automatic period estimate. The forecast and interval use automatic seasonality for half the series and specified periods for the rest.
 
-Run `blood test -k "ETS forecast" --show-output` for both sets or `./scripts/verify-excel.sh --forecast` to also check the stored reference numbers in Windows Excel.
+| Holdout measurement | Agreed within 1e-9 | Mean absolute difference | Maximum difference |
+|---|---:|---:|---:|
+| Forecast | 86/100 | 1.368 | 65.042 |
+| Confidence interval half-width | 86/100 | 2.111 | 166.253 |
+| Period in steps | 74/100 | 1.280 | 10 |
+
+The benchmarks are separate from the primary comparison suite. Run `blood test -k "ETS forecast" --show-output` to report all results or `./scripts/verify-excel.sh --forecast` to also check the stored reference numbers in Windows Excel.
 
 ## Local data sources
 

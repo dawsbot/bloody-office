@@ -17,66 +17,51 @@ priv fn lookup(mut sh: Sheet, name: str, args: Vec<Grid>) -> Grid fails { Fault 
         return scalar(args[0].items[y*w+x].clone())
     }
     let classic = name=="VLOOKUP" || name=="HLOOKUP"
-    let match_only = name=="MATCH" || name=="XMATCH"
-    let modern = name=="XLOOKUP" || name=="XMATCH"
+    let match_only = name=="MATCH"
     let min: u64 = if match_only { 2 } else { 3 }
-    let max = min + if modern { if match_only { 2 } else { 3 } } else { 1 }
+    let max = min+1
     if args.len()<min || args.len()>max { fail .Syntax }
     let key = one(args[0])?
     let width = args[1].width
     let height = args[1].items.len()/width
     if !classic && width>1 && height>1 { fail .Value }
-    if name=="XLOOKUP" && !aligned(args[1],args[2]) { fail .Value }
     let horizontal = name=="HLOOKUP" || (!classic && width>1)
     let length = if horizontal { width } else { height }
     let stride = if horizontal { 1 } else { width }
     let delta = if !classic { 0 } else if horizontal { offset(args[2],height)?*width } else { offset(args[2],width)? }
     // -1 and +1 select the next smaller and next larger candidates.
     let mode: f64 = 0.0
-    let reverse = false
-    if modern {
-        let option: u64 = if match_only { 2 } else { 4 }
-        if args.len()>option { mode = numeric(args[option])? }
-        if mode!=0.0 && mode!=1.0 && mode!= -1.0 && mode!=2.0 { fail .Value }
-        if args.len()>option+1 {
-            let direction = numeric(args[option+1])?
-            if direction.abs()!=1.0 && direction.abs()!=2.0 { fail .Value }
-            reverse = direction<0.0
-        }
-    } else if classic {
+    if classic {
         if args.len()==3 || numeric(args[3])?!=0.0 { mode = -1.0 }
     } else {
         mode = if args.len()==2 { -1.0 } else { -numeric(args[2])? }
         if mode.abs()!=1.0 && mode!=0.0 { fail .Value }
     }
     let rule = criterion(key)
-    let wild = (mode==2.0 || (!modern && mode==0.0)) && !rule.pattern.is_empty()
+    let wild = mode==0.0 && !rule.pattern.is_empty()
     let best: Option<u64> = .None
-    for step in 0..length {
-        let i = if reverse { length-step-1 } else { step }
+    for i in 0..length {
         let item = args[1].items[i*stride]
         let cmp = compare(item,key)
         let found = if wild { satisfies(mut sh,rule,item)? } else { cmp==.Equal }
         if found {
             best = .Some(i)
-            if modern || mode==0.0 { break }
+            if mode==0.0 { break }
             continue
         }
-        if mode==0.0 || mode==2.0 || item is .Blank { continue }
+        if mode==0.0 || item is .Blank { continue }
         if (item is .Text(_)) != (key is .Text(_)) { continue }
         if mode<0.0 && cmp==.Greater || mode>0.0 && cmp==.Less { continue }
         if best is .Some(previous) {
             let order = compare(item,args[1].items[previous*stride])
-            if mode<0.0 && order==.Less || mode>0.0 && order==.Greater || modern && order==.Equal { continue }
+            if mode<0.0 && order==.Less || mode>0.0 && order==.Greater { continue }
         }
         best = .Some(i)
     }
     if best is .Some(i) {
         if match_only { return scalar(.Num((i+1).to_f64())) }
-        if classic { return scalar(args[1].items[i*stride+delta].clone()) }
-        return scalar(args[2].items[i].clone())
+        return scalar(args[1].items[i*stride+delta].clone())
     }
-    if name=="XLOOKUP" && args.len()>=4 && !(args[3].items[0] is .Blank) { return args[3].clone() }
     fail .Missing
 }
 
@@ -94,10 +79,12 @@ priv fn sequence(mut sh: Sheet, args: Vec<Grid>) -> Grid fails { Fault } {
 
 // Type tags and lengths keep distinct rows separate even when text contains
 // punctuation or looks like a number.
-priv fn row_key(g: Grid, y: u64) -> str {
+priv fn record_key(g: Grid, y: u64,columns: bool) -> str {
     let fields: Vec<str> = []
-    for x in 0..g.width {
-        let a = g.items[y*g.width+x]
+    let size = if columns { g.items.len()/g.width } else { g.width }
+    for x in 0..size {
+        let i = if columns { x*g.width+y } else { y*g.width+x }
+        let a = g.items[i]
         let tag = match a { .Picture(_) => "p", .Entity { .. } => "r", .Error(_) => "e", .Blank => "b", .Num(_) => "n", .Text(_) => "t", .Bool(_) => "l" }
         let s = std.text.upper(display(a))
         fields.push("${tag}${s.len()}:$s")
@@ -105,49 +92,138 @@ priv fn row_key(g: Grid, y: u64) -> str {
     std.text.join(fields,"")
 }
 
+priv fn array_switch(a: Atom) -> bool fails { Fault } {
+    if a is .Text(value) {
+        let s = std.text.ascii_upper_str(value)
+        if s=="TRUE" || s=="FALSE" { return s=="TRUE" }
+        fail .Value
+    }
+    number(a)?!=0.0
+}
+
+priv fn array_option(args: Vec<Grid>,index: u64) -> bool fails { Fault } {
+    if index>=args.len() || args[index].items.is_empty() { return false }
+    array_switch(one(args[index])?)?
+}
+
+// All three functions select whole records. An empty selection is handled
+// before construction so grids always have a positive width and height.
+priv fn select_records(g: Grid,order: Vec<u64>,columns: bool) -> Grid fails { Fault } {
+    if order.is_empty() { fail .Empty }
+    let width = if columns { order.len() } else { g.width }
+    let rows = if columns { g.items.len()/g.width } else { order.len() }
+    let out = Grid { width,items: [],array_value: true }
+    let decorated = !g.icons.is_empty() || !g.metadata.is_empty() || !g.preferred.is_empty()
+    for y in 0..rows {
+        for x in 0..width {
+            let i = if columns { y*g.width+order[x] } else { order[y]*g.width+x }
+            if decorated { append_entity_cell(mut out,entity_cell(g,i)) }
+            else { out.items.push(g.items[i].clone()) }
+        }
+    }
+    out
+}
+
+priv fn filter_records(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    if parts.len()<2 || parts.len()>3 { fail .Syntax }
+    let g = expr(mut sh,parts[0],depth,mut env)?
+    let include = expr(mut sh,parts[1],depth,mut env)?
+    let rows = g.items.len()/g.width
+    let columns = include.width==g.width && include.items.len()==g.width
+    if !columns && (include.width!=1 || include.items.len()!=rows) { fail .Value }
+    charge(mut sh,g.items.len())?
+    let order: Vec<u64> = []
+    for i in 0..include.items.len() {
+        if array_switch(include.items[i])? { order.push(i) }
+    }
+    if order.is_empty() && parts.len()==3 && !parts[2].is_empty() {
+        return expr(mut sh,parts[2],depth,mut env)?
+    }
+    select_records(g,order,columns)?
+}
+
+priv fn unique_records(g: Grid,args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()>3 { fail .Syntax }
+    let columns = array_option(args,1)?
+    let once = array_option(args,2)?
+    let n = if columns { g.width } else { g.items.len()/g.width }
+    let order: Vec<u64> = []
+    let first: Map<str,u64> = Map.new()
+    let repeated: std.Set<u64> = std.Set.new()
+    for i in 0..n {
+        let key = record_key(g,i,columns)
+        if first.lookup(key) is .Some(index) {
+            if once { repeated.insert(index) }
+        } else {
+            first.insert(move key,i)
+            order.push(i)
+        }
+    }
+    if !repeated.is_empty() {
+        let singles: Vec<u64> = []
+        for i in order { if !repeated.contains(i) { singles.push(i) } }
+        return select_records(g,singles,columns)?
+    }
+    select_records(g,order,columns)?
+}
+
+priv fn sort_keys(args: Vec<Grid>,index: u64) -> Vec<f64> fails { Fault } {
+    if index>=args.len() || args[index].items.is_empty() { return [1.0] }
+    let g = args[index]
+    if g.width!=1 && g.width!=g.items.len() { fail .Value }
+    let keys: Vec<f64> = []
+    for a in g.items {
+        let value = number(a)?
+        if !value.is_finite() { fail .Value }
+        keys.push(std.f64.trunc(value))
+    }
+    keys
+}
+
+priv fn sort_records(mut sh: Sheet,g: Grid,args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()>4 { fail .Syntax }
+    let columns = array_option(args,3)?
+    let rows = g.items.len()/g.width
+    let n = if columns { g.width } else { rows }
+    let limit = if columns { rows } else { g.width }
+    let keys = sort_keys(args,1)?
+    let directions = sort_keys(args,2)?
+    if directions.len()!=1 && directions.len()!=keys.len() { fail .Value }
+    charge(mut sh,keys.len()*n)?
+    let indices: Vec<u64> = []
+    let descending: Vec<bool> = []
+    for i in 0..keys.len() {
+        let dir = directions[i%directions.len()]
+        if dir.abs()!=1.0 || keys[i]<1.0 || keys[i]>limit.to_f64() { fail .Value }
+        indices.push(keys[i].to_u64()-1)
+        descending.push(dir<0.0)
+    }
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    order.sort_by { a,b =>
+        let result = Ordering.Equal
+        for j in 0..indices.len() {
+            let k = indices[j]
+            let u = if columns { k*g.width+a } else { a*g.width+k }
+            let v = if columns { k*g.width+b } else { b*g.width+k }
+            result = sort_pair(g.items[u],g.items[v],descending[j])
+            if result!=.Equal { break }
+        }
+        if result!=.Equal { result } else if a<b { .Less } else if a>b { .Greater } else { .Equal }
+    }
+    select_records(g,order,columns)?
+}
+
 priv fn array_call(mut sh: Sheet,name: str,args: Vec<Grid>) -> Grid fails { Fault } {
     if name=="SEQUENCE" { return sequence(mut sh,args)? }
     let g = args[0]
-    let width = g.width
-    let rows = g.items.len()/width
     if name=="ROWS" {
         if args.len()!=1 { fail .Syntax }
-        return scalar(.Num(rows.to_f64()))
+        return scalar(.Num((g.items.len()/g.width).to_f64()))
     }
     charge(mut sh,g.items.len())?
-    let order: Vec<u64> = []
-    if name=="SORT" {
-        if args.len()>3 { fail .Syntax }
-        let col = if args.len()>1 { offset(args[1],width)? } else { 0 }
-        let dir = if args.len()>2 { numeric(args[2])? } else { 1.0 }
-        if dir!=1.0 && dir!= -1.0 { fail .Value }
-        for y in 0..rows { order.push(y) }
-        order.sort_by { a,b =>
-            let cmp = compare(g.items[a*width+col],g.items[b*width+col])
-            if dir<0.0 { cmp.reverse() } else { cmp }
-        }
-    } else if name=="UNIQUE" {
-        if args.len()!=1 { fail .Syntax }
-        let seen: std.Set<str> = std.Set.new()
-        for y in 0..rows {
-            if seen.insert(row_key(g,y)) { order.push(y) }
-        }
-    } else {
-        if args.len()<2 || args.len()>3 { fail .Syntax }
-        if args[1].width!=1 || args[1].items.len()!=rows { fail .Value }
-        for y in 0..rows {
-            if number(args[1].items[y])? != 0.0 { order.push(y) }
-        }
-        if order.is_empty() {
-            if args.len()==3 { return args[2].clone() }
-            fail .Empty
-        }
-    }
-    let items: Vec<Atom> = []
-    for y in order {
-        for x in 0..width { items.push(g.items[y*width+x].clone()) }
-    }
-    Grid { width, items }
+    if name=="SORT" { return sort_records(mut sh,g,args)? }
+    unique_records(g,args)?
 }
 
 // Return the first included index and the number retained on one axis.
@@ -208,4 +284,20 @@ priv fn reshape_array(mut sh: Sheet,name: str,args: Vec<Grid>) -> Grid fails { F
         }
     }
     Grid { width, items }
+}
+
+priv fn check_record_arrays() -> bool {
+    let p = page("Records")
+    put(mut p,0,"=UNIQUE({1,1,3;2,2,4},TRUE,TRUE)")
+    put(mut p,2,"=SORT({2,3,1;7,4,5},2,1,TRUE)")
+    put(mut p,5,"=FILTER({1,2,3;4,5,6},{1,0,1},1/0)")
+    put(mut p,7,"=SUM(F1#)")
+    recalc(mut p)
+    shown(p,0)=="3" && shown(p,16384)=="4" && shown(p,2)=="3" && shown(p,16388)=="7" &&
+        shown(p,5)=="1" && shown(p,16390)=="6" && shown(p,7)=="14"
+}
+
+test "SORT UNIQUE FILTER array compatibility" {
+    provide { std.sys.Host } { check_cases("tests/records.tsv",414)? }
+    assert check_record_arrays()
 }

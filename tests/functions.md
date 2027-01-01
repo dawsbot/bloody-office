@@ -1,6 +1,6 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. Sheets recognizes 533 entries. 533 appear in 13,483 native formula cases. Of these, 512 entries appear in 13,206 formulas in the Windows Excel comparison suite.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. Sheets recognizes 533 entries. 533 appear in 14,034 native formula cases. Of these, 512 entries appear in 13,757 formulas in the Windows Excel comparison suite.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.
 
@@ -31,7 +31,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `AND` | Implemented | 187 | 187 |
 | `ARABIC` | Implemented | 27 | 27 |
 | `AREAS` | Implemented | 2 | 2 |
-| `ARRAYTOTEXT` | Implemented | 5 | 5 |
+| `ARRAYTOTEXT` | Implemented | 462 | 462 |
 | `ASC` | Implemented | 11 | 11 |
 | `ASIN` | Implemented | 51 | 51 |
 | `ASINH` | Implemented | 7 | 7 |
@@ -190,7 +190,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `FALSE` | Implemented | 102 | 102 |
 | `FDIST` | Implemented | 9 | 9 |
 | `FIELDVALUE` | Implemented | 3 | 0 |
-| `FILTER` | Implemented | 1 | 1 |
+| `FILTER` | Implemented | 106 | 106 |
 | `FILTERXML` | Implemented | 37 | 36 |
 | `FIND` | Implemented | 6 | 6 |
 | `FINDB` | Implemented | 2 | 2 |
@@ -233,11 +233,11 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `HEX2OCT` | Implemented | 14 | 14 |
 | `HLOOKUP` | Implemented | 10 | 10 |
 | `HOUR` | Implemented | 76 | 76 |
-| `HSTACK` | Implemented | 27 | 27 |
+| `HSTACK` | Implemented | 30 | 30 |
 | `HYPERLINK` | Implemented | 10 | 10 |
 | `HYPGEOM.DIST` | Implemented | 43 | 43 |
 | `HYPGEOMDIST` | Implemented | 26 | 26 |
-| `IF` | Implemented | 535 | 535 |
+| `IF` | Implemented | 536 | 536 |
 | `IFERROR` | Implemented | 222 | 220 |
 | `IFNA` | Implemented | 36 | 36 |
 | `IFS` | Implemented | 25 | 25 |
@@ -267,7 +267,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `IMSUB` | Implemented | 11 | 11 |
 | `IMSUM` | Implemented | 12 | 12 |
 | `IMTAN` | Implemented | 15 | 15 |
-| `INDEX` | Implemented | 821 | 813 |
+| `INDEX` | Implemented | 822 | 814 |
 | `INDIRECT` | Implemented | 2 | 2 |
 | `INFO` | Implemented | 10 | 10 |
 | `INT` | Implemented | 194 | 194 |
@@ -339,7 +339,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `MULTINOMIAL` | Implemented | 6 | 6 |
 | `MUNIT` | Implemented | 35 | 35 |
 | `N` | Implemented | 5 | 5 |
-| `NA` | Implemented | 44 | 44 |
+| `NA` | Implemented | 54 | 54 |
 | `NEGBINOM.DIST` | Implemented | 17 | 17 |
 | `NEGBINOMDIST` | Implemented | 9 | 9 |
 | `NETWORKDAYS` | Implemented | 4 | 4 |
@@ -445,7 +445,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `SLN` | Implemented | 3 | 3 |
 | `SLOPE` | Implemented | 4 | 4 |
 | `SMALL` | Implemented | 12 | 12 |
-| `SORT` | Implemented | 1 | 1 |
+| `SORT` | Implemented | 217 | 217 |
 | `SORTBY` | Implemented | 41 | 41 |
 | `SQRT` | Implemented | 11 | 11 |
 | `SQRTPI` | Implemented | 51 | 51 |
@@ -460,7 +460,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `STOCKHISTORY` | Implemented | 16 | 0 |
 | `SUBSTITUTE` | Implemented | 12 | 12 |
 | `SUBTOTAL` | Implemented | 23 | 23 |
-| `SUM` | Implemented | 828 | 821 |
+| `SUM` | Implemented | 829 | 822 |
 | `SUMIF` | Implemented | 195 | 195 |
 | `SUMIFS` | Implemented | 25 | 25 |
 | `SUMPRODUCT` | Implemented | 24 | 24 |
@@ -477,7 +477,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `T.INV` | Implemented | 7 | 7 |
 | `T.INV.2T` | Implemented | 7 | 7 |
 | `T.TEST` | Implemented | 24 | 24 |
-| `TAKE` | Implemented | 100 | 100 |
+| `TAKE` | Implemented | 101 | 101 |
 | `TAN` | Implemented | 50 | 50 |
 | `TANH` | Implemented | 50 | 50 |
 | `TBILLEQ` | Implemented | 5 | 5 |
@@ -507,7 +507,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `TYPE` | Implemented | 17 | 15 |
 | `UNICHAR` | Implemented | 4 | 4 |
 | `UNICODE` | Implemented | 3 | 3 |
-| `UNIQUE` | Implemented | 1 | 1 |
+| `UNIQUE` | Implemented | 80 | 80 |
 | `UPPER` | Implemented | 186 | 186 |
 | `VALUE` | Implemented | 6 | 6 |
 | `VALUETOTEXT` | Implemented | 6 | 5 |
@@ -519,7 +519,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `VARPA` | Implemented | 6 | 6 |
 | `VDB` | Implemented | 9 | 9 |
 | `VLOOKUP` | Implemented | 31 | 31 |
-| `VSTACK` | Implemented | 24 | 24 |
+| `VSTACK` | Implemented | 26 | 26 |
 | `WEBSERVICE` | Implemented | 6 | 0 |
 | `WEEKDAY` | Implemented | 93 | 93 |
 | `WEEKNUM` | Implemented | 70 | 70 |
@@ -530,8 +530,8 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `WRAPCOLS` | Implemented | 25 | 25 |
 | `WRAPROWS` | Implemented | 27 | 27 |
 | `XIRR` | Implemented | 5 | 5 |
-| `XLOOKUP` | Implemented | 1 | 1 |
-| `XMATCH` | Implemented | 1 | 1 |
+| `XLOOKUP` | Implemented | 92 | 92 |
+| `XMATCH` | Implemented | 49 | 49 |
 | `XNPV` | Implemented | 5 | 5 |
 | `XOR` | Implemented | 5 | 5 |
 | `YEAR` | Implemented | 16 | 16 |
