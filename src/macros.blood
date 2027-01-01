@@ -1,0 +1,401 @@
+namespace sheets
+
+// Statements one run may execute. Runs are synchronous on the UI thread,
+// so this bounds how long a runaway macro can stall the window.
+priv const MACRO_STEP_LIMIT: u64 = 5000000
+
+// Trust Center macro settings, stored in Preferences.macros.
+priv const MACRO_NOTIFY: u64 = 0
+priv const MACRO_SILENT: u64 = 1
+priv const MACRO_PROMPT: u64 = 2
+
+// Preferences.allow bits. Every capability is off unless the user opts in.
+priv const ALLOW_FILES: u64 = 1
+priv const ALLOW_PROCESSES: u64 = 2
+priv const ALLOW_NETWORK: u64 = 4
+priv const ALLOW_NATIVE: u64 = 8
+
+// A public Sub without parameters in a standard module, as the Macros
+// dialog lists it. `name` is qualified only when two modules share it.
+priv struct MacroEntry { name: str, qualified: str, module: str, proc: str, line: u64 }
+
+// What a finished run shows: MsgBox prompts collected while it ran, then
+// a run-time error if it stopped on one.
+priv struct MacroReport {
+    title: str = "",
+    messages: Vec<str> = [],
+    shown: u64 = 0,
+    failed: bool = false,
+    number: i64 = 0,
+    description: str = "",
+    line: u64 = 0,
+}
+
+// Macro state for the open workbook. Nothing here survives opening another
+// workbook: enabling content is per workbook and per session.
+priv struct MacroSession {
+    sources: Vec<VbaSource> = [],
+    macros: Vec<MacroEntry> = [],
+    // The original package is macro-enabled (.xlsm or .xltm).
+    package: bool = false,
+    enabled: bool = false,
+    bar: bool = false,
+    prompt: bool = false,
+    picker: bool = false,
+    selected: u64 = 0,
+    confirm: str = "",
+    report: Option<MacroReport> = .None,
+    log: Vec<str> = [],
+    immediate: bool = false,
+    input: str = "",
+    status: str = "",
+    trust: bool = false,
+}
+
+priv enum MacroOp {
+    Open, Pick(u64), Up, Down, Run, Edit, Cancel,
+    RunNamed(str), RunSelected,
+    Enable, Dismiss, Confirm, Decline, Next, End,
+    Immediate, Input(str), Evaluate, Clear,
+    Trust(u64), Allow(u64), TrustCenter,
+}
+
+priv fn macro_has_project(s: MacroSession) -> bool { !s.sources.is_empty() }
+
+priv fn macro_modal(b: Book) -> bool {
+    b.macros.report.is_some() || b.macros.picker || !b.macros.confirm.is_empty() || b.macros.prompt
+}
+
+priv fn macro_module_name(m: VbaModule,source: VbaSource) -> str {
+    if !m.name.is_empty() { return m.name.clone() }
+    let base = source.name.clone()
+    if (try base.find(".")) is .Ok(dot) { base = base[0..dot].clone() }
+    base
+}
+
+// Excel lists public parameterless Subs from standard modules. Private
+// procedures, Functions and modules marked Option Private Module are hidden.
+priv fn macro_list(sources: Vec<VbaSource>) -> Vec<MacroEntry> {
+    let found: Vec<MacroEntry> = []
+    for source in sources {
+        if source.class_module { continue }
+        let m = vba_parse(source.text)
+        let module = macro_module_name(m,source)
+        let hidden = false
+        for s in m.statements { if s.kind=="Option" && s.name=="PRIVATE" { hidden = true } }
+        if hidden { continue }
+        for id in m.procedures {
+            let s = m.statements[id]
+            if s.kind!="Sub" || s.visibility=="PRIVATE" || !s.parameters.is_empty() || s.name.is_empty() { continue }
+            let line = m.lex.lines[s.logical].tokens[s.first].line
+            found.push(MacroEntry { name: s.name.clone(),qualified: "$module.${s.name}",module: module.clone(),proc: s.name.clone(),line })
+        }
+    }
+    for i in 0..found.len() {
+        for j in 0..found.len() {
+            if i!=j && vba_key_of(found[i].proc)==vba_key_of(found[j].proc) { found[i].name = found[i].qualified.clone() }
+        }
+    }
+    found.sort_by { a,b =>
+        let x = std.text.ascii_lower_str(a.name)
+        let y = std.text.ascii_lower_str(b.name)
+        if x<y { .Less } else if x>y { .Greater } else { .Equal }
+    }
+    found
+}
+
+// Read the VBA project of freshly opened workbook bytes. Nothing runs here.
+priv fn macro_session(bytes: Vec<u8>) -> MacroSession {
+    let sources = (try vba_sources(bytes)).ok() ?? []
+    let s = MacroSession { macros: macro_list(sources) }
+    s.sources = move sources
+    s
+}
+
+// Called after a workbook opens. Workbook_Open and Auto_Open never run
+// here; the Trust Center setting only decides how macros are announced.
+priv fn macro_opened(mut b: Book) {
+    if !macro_has_project(b.macros) { return }
+    let mode = b.preferences.macros
+    b.macros.bar = mode==MACRO_NOTIFY
+    b.macros.prompt = mode==MACRO_PROMPT
+}
+
+// Hook for opening events once content is enabled. Event procedures such as
+// Workbook_Open and Auto_Open are reported but not run until event support
+// wires them here, and never before the user enables content.
+priv fn macro_after_enable(mut b: Book) {
+    if !b.macros.enabled { return }
+    for e in b.macros.macros {
+        if vba_key_of(e.proc)=="AUTO_OPEN" { b.info = "Content enabled. Auto_Open was not run." }
+    }
+}
+
+priv fn macro_permissions(p: Preferences) -> VbaPermissions {
+    VbaPermissions {
+        files: p.allow & ALLOW_FILES!=0,
+        processes: p.allow & ALLOW_PROCESSES!=0,
+        network: p.allow & ALLOW_NETWORK!=0,
+        native: p.allow & ALLOW_NATIVE!=0,
+    }
+}
+
+// Move the workbook into the interpreter's Excel host and back. These two
+// functions are the only coupling to the object model's storage.
+priv fn macro_attach(mut rt: VbaRuntime,move pages: Vec<Page>,active: u64) {
+    rt.excel = VbaExcel { pages: move pages, active }
+}
+
+priv fn macro_detach(mut rt: VbaRuntime) -> (Vec<Page>,u64) {
+    let active = rt.excel.active
+    (std.mem.take(mut rt.excel.pages),active)
+}
+
+// Run one macro against the workbook. Cell changes apply to the workbook,
+// mark it dirty and undo as one step on each sheet they touched.
+priv fn book_run_macro(mut b: Book,name: str) -> VbaOutcome {
+    book_run_sources(mut b,b.macros.sources,name)
+}
+
+priv fn book_run_sources(mut b: Book,sources: Vec<VbaSource>,name: str) -> VbaOutcome {
+    let prog = vba_program(sources)
+    let started = try vba_start(prog)
+    let .Ok(rt) = started else {
+        let .Err(e) = started else { return VbaOutcome { ok: false } }
+        return VbaOutcome { ok: false, error_number: e.number, error_description: e.description.clone(), error_line: e.line }
+    }
+    rt.step_limit = MACRO_STEP_LIMIT
+    rt.permissions = macro_permissions(b.preferences)
+    let before = b.pages.clone()
+    macro_attach(mut rt,std.mem.take(mut b.pages),b.tab)
+    let out = vba_call_macro(prog,mut rt,name,[])
+    let (pages,active) = macro_detach(mut rt)
+    if pages.is_empty() {
+        b.pages = move before
+        return out
+    }
+    b.pages = move pages
+    b.tab = if active<b.pages.len() { active } else { std.num.min(b.tab,b.pages.len()-1) }
+    macro_apply_changes(mut b,before)
+    out
+}
+
+// Compare cell inputs with the snapshot taken before the run and record the
+// differences as one undo batch per sheet, replacing any history the host
+// may have written during the run.
+priv fn macro_apply_changes(mut b: Book,before: Vec<Page>) {
+    let changed = false
+    for i in 0..std.num.min(before.len(),b.pages.len()) {
+        let old = before[i]
+        let diffs: Vec<(u64,str,str)> = []
+        for k in b.pages[i].data.raw.keys_view() {
+            let was = old.data.raw.get(k) ?? ""
+            let now = b.pages[i].data.raw.get(k) ?? ""
+            if was!=now { diffs.push((k,was,now)) }
+        }
+        for k in old.data.raw.keys_view() {
+            if !b.pages[i].data.raw.contains(k) { diffs.push((k,old.data.raw.get(k) ?? "","")) }
+        }
+        b.pages[i].undo = old.undo.clone()
+        if diffs.is_empty() {
+            b.pages[i].redo = old.redo.clone()
+            continue
+        }
+        let batch = std.num.max(old.batch,b.pages[i].batch)+1
+        b.pages[i].batch = batch
+        b.pages[i].redo.clear()
+        for d in diffs {
+            let (id,was,now) = d
+            if !b.pages[i].worksheet_path.is_empty() { let _ = b.pages[i].changed_cells.insert(id) }
+            b.pages[i].undo.push(Edit { id,before: was.clone(),after: now.clone(),batch })
+        }
+        recalc(mut b.pages[i])
+        changed = true
+    }
+    if before.len()!=b.pages.len() { changed = true }
+    if changed {
+        recalc_links(mut b.pages,false)
+        b.dirty = true
+    }
+}
+
+priv fn macro_blocked(b: Book) -> str {
+    if b.preferences.macros==MACRO_SILENT {
+        return "Macros are disabled by the Trust Center setting \"Disable all macros without notification\"."
+    }
+    ""
+}
+
+// Ask before running, unless the user already enabled content for this
+// workbook. Enabling content never grants file, process, network or
+// native library access.
+priv fn macro_request(mut b: Book,name: str) {
+    b.macros.picker = false
+    let blocked = macro_blocked(b)
+    if !blocked.is_empty() {
+        b.macros.report = .Some(MacroReport { title: name.clone(),failed: true,number: 0,
+            description: "Cannot run the macro '$name'. $blocked" })
+        return
+    }
+    if !b.macros.enabled {
+        b.macros.confirm = name.clone()
+        return
+    }
+    macro_execute(mut b,name)
+}
+
+priv fn macro_execute(mut b: Book,name: str) {
+    let out = book_run_macro(mut b,name)
+    macro_finish(mut b,name,out)
+}
+
+priv fn macro_log(mut s: MacroSession,text: str) {
+    for line in text.split("\n") { s.log.push(line.clone()) }
+    if s.log.len()>500 { s.log = s.log.slice(s.log.len()-500,s.log.len()) }
+}
+
+priv fn macro_error_text(out: VbaOutcome) -> str {
+    if out.error_number==18 && out.error_description.contains("statement limit") {
+        return "Macro stopped after $MACRO_STEP_LIMIT statements. Check it for an endless loop."
+    }
+    out.error_description.clone()
+}
+
+priv fn macro_finish(mut b: Book,name: str,out: VbaOutcome) {
+    if !out.immediate.is_empty() { macro_log(mut b.macros,out.immediate) }
+    let report = MacroReport { title: name.clone(),messages: out.dialogs.clone() }
+    if !out.ok {
+        report.failed = true
+        report.number = out.error_number
+        report.description = macro_error_text(out)
+        report.line = out.error_line
+        b.info = "Macro $name stopped with run-time error ${out.error_number}"
+    } else {
+        b.info = if out.ended { "Macro $name ended" } else { "Macro $name finished (${out.steps} statements)" }
+    }
+    b.macros.status = b.info.clone()
+    if report.failed || !report.messages.is_empty() { b.macros.report = .Some(move report) }
+}
+
+priv fn macro_edit(mut b: Book,entry: MacroEntry) {
+    let state = vba_inspector_open(if b.path.is_empty() { "VBAProject" } else { b.path },vba_inspect_sources(b.macros.sources))
+    state.workbook = true
+    for i in 0..state.project.modules.len() {
+        if vba_key_of(state.project.modules[i].name)==vba_key_of(entry.module) {
+            vba_show_module(mut state,i)
+            vba_jump(mut state,entry.line,1)
+        }
+    }
+    b.inspector = .Some(move state)
+}
+
+// The Sub at the inspector's cursor, when it is a macro the dialog lists.
+priv fn macro_at_cursor(b: Book) -> Option<MacroEntry> {
+    let .Some(state) = b.inspector else { return .None }
+    if !state.workbook || state.module>=state.project.modules.len() { return .None }
+    let module = state.project.modules[state.module]
+    let at = if state.line>0 { state.line } else { state.top+1 }
+    let best: Option<VbaInspectorProcedure> = .None
+    for p in module.procedures { if p.line<=at { best = .Some(p.clone()) } }
+    let .Some(proc) = best else { return .None }
+    for e in b.macros.macros {
+        if vba_key_of(e.module)==vba_key_of(module.name) && vba_key_of(e.proc)==vba_key_of(proc.name) { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn macro_action(mut b: Book,op: MacroOp,mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    match op {
+        .Open => {
+            b.macros.picker = true
+            b.macros.selected = std.num.min(b.macros.selected,if b.macros.macros.is_empty() { 0 } else { b.macros.macros.len()-1 })
+        },
+        .Pick(i) => if i<b.macros.macros.len() { b.macros.selected = i },
+        .Up => if b.macros.selected>0 { b.macros.selected -= 1 },
+        .Down => if b.macros.selected+1<b.macros.macros.len() { b.macros.selected += 1 },
+        .Run => {
+            if b.macros.selected<b.macros.macros.len() { macro_request(mut b,b.macros.macros[b.macros.selected].qualified) }
+        },
+        .RunNamed(name) => macro_request(mut b,name),
+        .RunSelected => {
+            if macro_at_cursor(b) is .Some(e) { macro_request(mut b,e.qualified) }
+            else if b.inspector is .Some(state) && !state.workbook {
+                b.macros.status = "Run Macro works on the open workbook's project. Open the workbook to run its macros."
+            } else { b.macros.status = "Place the cursor in a public Sub without parameters to run it" }
+        },
+        .Edit => {
+            if b.macros.selected<b.macros.macros.len() {
+                let entry = b.macros.macros[b.macros.selected].clone()
+                b.macros.picker = false
+                macro_edit(mut b,entry)
+            }
+        },
+        .Cancel => {
+            b.macros.picker = false
+            b.macros.confirm = ""
+            b.macros.report = .None
+            if b.macros.prompt { b.macros.prompt = false
+                b.macros.bar = true }
+        },
+        .Enable => {
+            b.macros.enabled = true
+            b.macros.bar = false
+            b.macros.prompt = false
+            b.info = "Macros enabled for this workbook until it closes"
+            macro_after_enable(mut b)
+        },
+        .Dismiss => b.macros.bar = false,
+        .Decline => {
+            b.macros.prompt = false
+            b.macros.confirm = ""
+            b.info = "Macros remain disabled"
+        },
+        .Confirm => {
+            let name = b.macros.confirm.clone()
+            b.macros.confirm = ""
+            b.macros.enabled = true
+            b.macros.bar = false
+            macro_after_enable(mut b)
+            if name==MACRO_IMMEDIATE_REQUEST { macro_immediate_run(mut b) }
+            else if !name.is_empty() { macro_execute(mut b,name) }
+        },
+        .Next => {
+            if move std.mem.take(mut b.macros.report) is .Some(r) {
+                r.shown += 1
+                if r.shown<r.messages.len() || r.failed && r.shown==r.messages.len() { b.macros.report = .Some(move r) }
+            }
+        },
+        .End => b.macros.report = .None,
+        .Immediate => {
+            b.macros.immediate = !b.macros.immediate
+            if b.macros.immediate {
+                if move std.mem.take(mut b.inspector) is .Some(state) {
+                    state.search.pane = .Closed
+                    b.inspector = .Some(move state)
+                }
+                cmds.focus(ui.key("vba").child("immediate").child("line").child("input"))
+            }
+        },
+        .Input(text) => b.macros.input = text.clone(),
+        .Evaluate => macro_immediate_request(mut b),
+        .Clear => b.macros.log.clear(),
+        .Trust(mode) => macro_preference(mut b,"macros:$mode"),
+        .Allow(bit) => macro_preference(mut b,"allow:$bit"),
+        .TrustCenter => b.macros.trust = !b.macros.trust,
+    }
+}
+
+priv fn macro_preference(mut b: Book,key: str) needs { std.sys.Fs } {
+    adjust_option(mut b,key)
+}
+
+// While a macro dialog is open it receives every message; Escape and the
+// window close button cancel it instead of reaching the grid.
+priv fn macro_modal_input(mut b: Book,msg: Msg,mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    if msg is .Macro { op } { macro_action(mut b,op,mut cmds) }
+    else if msg is .RequestQuit | .Collapse {
+        if b.macros.report.is_some() { macro_action(mut b,.Next,mut cmds) }
+        else { macro_action(mut b,.Cancel,mut cmds) }
+    }
+    if !macro_modal(b) && b.inspector.is_none() { cmds.focus(ui.key("root").child("grid")) }
+}

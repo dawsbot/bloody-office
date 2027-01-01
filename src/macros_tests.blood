@@ -1,0 +1,248 @@
+namespace sheets
+
+priv fn macro_names(b: Book) -> Vec<str> {
+    let names: Vec<str> = []
+    for e in b.macros.macros { names.push(e.name.clone()) }
+    names
+}
+
+test "Macros dialog lists public parameterless Subs from standard modules" {
+    let b = macro_book()
+    let names = macro_names(b)
+    assert names==["Auto_Open","Broken","Cleanup.Summary","ReadFile","Report.Summary","RunForever"]
+    assert b.macros.macros[4].module=="Report" && b.macros.macros[4].line==3
+    assert b.macros.bar && !b.macros.enabled && !b.macros.prompt
+}
+
+test "Opening a workbook with macros runs nothing and shows the message bar" {
+    let b = macro_book()
+    let before = b.pages[0].data.raw.clone()
+    assert b.macros.report.is_none() && b.macros.log.is_empty() && b.pages[0].data.raw==before && !b.dirty
+    let prompt = Book { pages: [sample()],preferences: Preferences { macros: MACRO_PROMPT } }
+    prompt.macros = MacroSession { sources: macro_example_sources() }
+    macro_opened(mut prompt)
+    assert prompt.macros.prompt && !prompt.macros.bar
+    let silent = Book { pages: [sample()],preferences: Preferences { macros: MACRO_SILENT } }
+    silent.macros = MacroSession { sources: macro_example_sources() }
+    macro_opened(mut silent)
+    assert !silent.macros.prompt && !silent.macros.bar
+    let plain = Book { pages: [sample()] }
+    macro_opened(mut plain)
+    assert !plain.macros.bar
+}
+
+test "Running a macro asks first, then shows messages and Debug.Print output" {
+    provide { std.sys.Host } {
+        let b = macro_book()
+        let cmds = ui.Cmds.new<Msg>()
+        macro_action(mut b,.Open,mut cmds)
+        assert b.macros.picker
+        for _ in 0..4 { macro_action(mut b,.Down,mut cmds) }
+        macro_action(mut b,.Run,mut cmds)
+        assert !b.macros.picker && b.macros.confirm=="Report.Summary" && b.macros.report.is_none()
+        macro_action(mut b,.Confirm,mut cmds)
+        assert b.macros.enabled && !b.macros.bar
+        assert b.macros.log==["Total 42 "]
+        let assert .Some(r) = b.macros.report
+        assert r.messages==["Summary complete","Second message"] && !r.failed
+        macro_action(mut b,.Next,mut cmds)
+        assert b.macros.report is .Some(next) && next.shown==1
+        macro_action(mut b,.Next,mut cmds)
+        assert b.macros.report.is_none()
+        // Enabled content skips the question for later runs.
+        macro_action(mut b,.RunNamed("Cleanup.Summary"),mut cmds)
+        assert b.macros.confirm.is_empty() && b.macros.log==["Total 42 ","cleanup"]
+    }
+}
+
+test "Declining keeps macros disabled and nothing runs" {
+    provide { std.sys.Host } {
+        let b = macro_book()
+        let cmds = ui.Cmds.new<Msg>()
+        macro_action(mut b,.RunNamed("Report.Summary"),mut cmds)
+        macro_action(mut b,.Decline,mut cmds)
+        assert !b.macros.enabled && b.macros.log.is_empty() && b.macros.report.is_none()
+        b.preferences.macros = MACRO_SILENT
+        macro_action(mut b,.RunNamed("Report.Summary"),mut cmds)
+        let assert .Some(r) = b.macros.report
+        assert r.failed && r.description.contains("without notification") && b.macros.log.is_empty()
+    }
+}
+
+test "Enabled content still refuses file access with a run-time error" {
+    provide { std.sys.Host } {
+        let b = macro_book()
+        let cmds = ui.Cmds.new<Msg>()
+        macro_action(mut b,.Enable,mut cmds)
+        macro_action(mut b,.RunNamed("Report.ReadFile"),mut cmds)
+        let assert .Some(r) = b.macros.report
+        assert r.failed && r.number==70 && r.description.starts_with("Permission denied") && r.line==13
+        let granted = macro_permissions(b.preferences)
+        assert !granted.files && !granted.processes && !granted.network && !granted.native
+        macro_action(mut b,.End,mut cmds)
+        assert b.macros.report.is_none()
+        macro_action(mut b,.RunNamed("Report.Broken"),mut cmds)
+        let assert .Some(e) = b.macros.report
+        assert e.number==9 && e.description=="Subscript out of range"
+    }
+}
+
+test "The statement limit stops a runaway macro with a clear message" {
+    provide { std.sys.Host } {
+        let b = macro_book()
+        let cmds = ui.Cmds.new<Msg>()
+        macro_action(mut b,.Enable,mut cmds)
+        macro_action(mut b,.RunNamed("Report.RunForever"),mut cmds)
+        let assert .Some(r) = b.macros.report
+        assert r.failed && r.number==18 && r.description.contains("endless loop")
+    }
+}
+
+test "Macro cell changes apply, mark the workbook dirty and undo as one step" {
+    let b = macro_book()
+    let before = b.pages.clone()
+    let undo = b.pages[0].undo.len()
+    put(mut b.pages[0],0,"changed")
+    put(mut b.pages[0],16384*500+7,"new")
+    let old = b.pages[0].data.raw.get(1) ?? ""
+    put(mut b.pages[0],1,"")
+    macro_apply_changes(mut b,before)
+    assert b.dirty && b.pages[0].undo.len()==undo+3
+    let batch = b.pages[0].undo[undo].batch
+    assert batch!=0 && b.pages[0].undo[undo+2].batch==batch
+    assert replay(mut b.pages[0],true)
+    assert b.pages[0].undo.len()==undo && (b.pages[0].data.raw.get(0) ?? "")==(before[0].data.raw.get(0) ?? "") && (b.pages[0].data.raw.get(1) ?? "")==old && !b.pages[0].data.raw.contains(16384*500+7)
+    let quiet = macro_book()
+    let same = quiet.pages.clone()
+    macro_apply_changes(mut quiet,same)
+    assert !quiet.dirty
+}
+
+test "Immediate Window prints expressions and runs single statements" {
+    let b = macro_book()
+    b.macros.enabled = true
+    b.macros.input = "? Helper() * 2"
+    macro_immediate_run(mut b)
+    b.macros.input = "Debug.Print \"a\" & \"b\""
+    macro_immediate_run(mut b)
+    b.macros.input = "x = 1 +"
+    macro_immediate_run(mut b)
+    b.macros.input = "Err.Raise 513"
+    macro_immediate_run(mut b)
+    b.macros.input = "End Sub"
+    macro_immediate_run(mut b)
+    assert b.macros.log[0]=="> ? Helper() * 2" && b.macros.log[1]==" 42 " && b.macros.log[3]=="ab"
+    assert b.macros.log[5].starts_with("Compile error")
+    assert b.macros.log[7].starts_with("Run-time error '513'")
+    assert b.macros.log[9]=="Compile error: Invalid in Immediate pane"
+    assert vba_immediate_module("?1")=="Sub SheetsImmediateRun()\nDebug.Print 1\nEnd Sub\n"
+    assert vba_immediate_module("Print 2\nMsgBox 3")=="Sub SheetsImmediateRun()\nDebug.Print 2\nEnd Sub\n"
+}
+
+test "Immediate Window needs enabled content when the workbook has a project" {
+    let b = macro_book()
+    b.macros.input = "? 1"
+    macro_immediate_request(mut b)
+    assert b.macros.confirm==MACRO_IMMEDIATE_REQUEST && b.macros.log.is_empty()
+    let plain = Book { pages: [sample()] }
+    plain.macros.input = "? 1 + 1"
+    macro_immediate_request(mut plain)
+    assert plain.macros.log==["> ? 1 + 1"," 2 "]
+}
+
+test "Trust Center settings persist and never enable access by default" {
+    let p = Preferences { macros: MACRO_PROMPT,allow: ALLOW_FILES | ALLOW_NATIVE }
+    assert decode_options(options_text(p))==p
+    assert decode_options("0 1 100 true true true")==Preferences {}
+    assert decode_options("0 1 100 true true true 9 255").macros==MACRO_NOTIFY
+    assert decode_options("0 1 100 true true true 1 255").allow==15
+    let granted = macro_permissions(p)
+    assert granted.files && granted.native && !granted.processes && !granted.network
+    assert (Preferences {}).macros==MACRO_NOTIFY && (Preferences {}).allow==0
+}
+
+test "Macro dialogs render with their buttons" {
+    let kinds = ["dialog","confirm","message","error"]
+    for kind in kinds {
+        let b = macro_book()
+        if kind=="dialog" { b.macros.picker = true }
+        if kind=="confirm" { b.macros.confirm = "Report.Summary" }
+        if kind=="message" { b.macros.report = .Some(MacroReport { title: "Report.Summary",messages: ["Hello"] }) }
+        if kind=="error" { b.macros.report = .Some(MacroReport { title: "Report.ReadFile",failed: true,number: 70,description: "Permission denied" }) }
+        let scene = ui.Scene.new<Msg>(1000.0,700.0)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+        let target = match kind {
+            "dialog" => ui.key("macros").child("dialog").child("body").child("buttons").child("run"),
+            "confirm" => ui.key("confirm").child("dialog").child("buttons").child("enable"),
+            "message" => ui.key("message").child("dialog").child("buttons").child("ok"),
+            _ => ui.key("error").child("dialog").child("buttons").child("end"),
+        }
+        let assert .Some(box) = scene.rect_of(target)
+        assert box.w>0.0 && box.x+box.w<=1000.0 && box.y+box.h<=700.0
+    }
+}
+
+test "Message bar appears under the ribbon and Enable Content dismisses it" {
+    let b = macro_book()
+    b.ribbon = "Developer"
+    let scene = ui.Scene.new<Msg>(1100.0,720.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+    let root = ui.key("root")
+    let assert .Some(enable) = scene.rect_of(root.child("macroBar").child("enable"))
+    assert scene.rect_of(root.child("grid")).is_some() && scene.rect_of(root.child("tools").child("macros")).is_some()
+    let x = enable.x+enable.w/2.0
+    let y = enable.y+enable.h/2.0
+    let events: Vec<ui.Input> = [.Down { x,y },.Up { x,y }]
+    for ev in events {
+        scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+            { mut book,move msg,move cmds =>
+                if msg is .Macro { op } && op is .Enable { book.macros.enabled = true
+                    book.macros.bar = false }
+                move cmds })
+    }
+    assert b.macros.enabled && !b.macros.bar
+}
+
+test "Edit opens the inspector at the macro and F5 runs the Sub at the cursor" {
+    provide { std.sys.Host } {
+        let b = macro_book()
+        let cmds = ui.Cmds.new<Msg>()
+        macro_action(mut b,.Open,mut cmds)
+        macro_action(mut b,.Pick(3),mut cmds)
+        macro_action(mut b,.Edit,mut cmds)
+        let assert .Some(state) = b.inspector
+        assert !b.macros.picker && state.workbook && state.project.modules[state.module].name=="Report" && state.line==12
+        let assert .Some(entry) = macro_at_cursor(b)
+        assert entry.qualified=="Report.ReadFile"
+        macro_action(mut b,.RunSelected,mut cmds)
+        assert b.macros.confirm=="Report.ReadFile"
+        macro_action(mut b,.Decline,mut cmds)
+        // A project opened from a file is not the workbook's and cannot run.
+        b.inspector = .Some(vba_inspector_open("Other.bas",vba_inspect_sources(macro_example_sources())))
+        macro_action(mut b,.RunSelected,mut cmds)
+        assert b.macros.confirm.is_empty() && b.macros.status.contains("open workbook")
+        macro_action(mut b,.Immediate,mut cmds)
+        assert b.macros.immediate
+    }
+}
+
+test "A macro-enabled workbook opens as a workbook, keeps macros off and saves as xlsm" {
+    provide { std.sys.Host } {
+        let (pid,nonce) = std.sys.Fs.temp_seed("macros")
+        let path = std.path.join(std.sys.temp_dir(),"sheets-$pid-$nonce.xlsm")
+        std.sys.Fs.write_atomic(path,vba_test_workbook()?)?
+        defer { let _ = try std.sys.Fs.remove(path) }
+        let b = Book { pages: [page("Sheet 1")] }
+        load(mut b,path)
+        assert b.inspector.is_none() && b.pages.len()==1 && b.path==path
+        assert b.macros.sources.len()==2 && b.macros.package && b.macros.bar && !b.macros.enabled
+        assert b.macros.report.is_none() && !b.dirty
+        assert workbook_extension(b,.Save)=="xlsm" && workbook_extension(b,.Csv)=="csv"
+        request_book(mut b,.Blank)
+        assert !macro_has_project(b.macros) && !b.macros.bar
+    }
+}
