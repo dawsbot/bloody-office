@@ -291,6 +291,8 @@ In implementation order. Each box covers the full item.
 - [x] Add a bounded local search for continuous nonlinear constraints.
 - [x] Evaluate named formulas and named LAMBDA functions, including dynamic OFFSET and INDEX ranges.
 - [x] Add ribbon key tips, customizable Quick Access pins and native Mac workbook menus.
+- [x] [Compare the ribbon and keyboard shortcuts with Excel](docs/RIBBON.md) on Windows and Mac. Add Insert and Delete Cells, Repeat (F4), row and column selection and two-letter key tips.
+- [ ] Match every Excel ribbon command and keyboard shortcut. [docs/RIBBON.md](docs/RIBBON.md) lists what is missing.
 - [x] Copy validation settings and move notes and What-If inputs on row and column edits.
 - [x] Add pinned recent workbooks, Quick Access commands and a prompt before replacing unsaved work.
 - [x] [Inspect and parse VBA source](docs/VBA.md) from the Developer tab or the command line.
@@ -298,6 +300,7 @@ In implementation order. Each box covers the full item.
 - [x] [Run VBA macros](docs/VBA.md#run-macros) from the Macros dialog and the Immediate Window in a sandbox with Trust Center settings.
 - [x] [Debug VBA macros](docs/VBA.md#debug-macros) with breakpoints, stepping, locals, watches and the call stack, and answer MsgBox and InputBox while a macro runs.
 - [x] Run [workbook and worksheet events](docs/VBA.md#events) (Workbook_Open, Worksheet_Change, Worksheet_SelectionChange, Workbook_BeforeSave) after content is enabled.
+- [x] Show [UserForms](docs/VBA.md#userforms) from macros with their designer controls and events, and keep form designers byte for byte on save.
 - [ ] Support the Excel object model in macros.
 - [ ] Support Power Query. Sheets keeps query parts intact, shows queries in **Data → Queries & Connections**, and refreshes a subset of M in a sandbox. See [Get & Transform](docs/EXTERNAL_DATA.md#get--transform-power-query) for what works. Not yet verified against desktop Excel.
 

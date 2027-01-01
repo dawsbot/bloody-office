@@ -1,0 +1,1099 @@
+namespace sheets
+
+// UserForms at run time. A form instance is a class object of the form's
+// module (its code, Me and module-level fields work as in any class) with
+// a VbaFormState in rt.forms holding the controls' live properties. The
+// module name (UserForm1) names the default instance, loaded on first
+// use; New UserForm1 makes another one.
+//
+// Show waits like MsgBox: in an interactive session the statement stops
+// with a "UserForm" dialog and runs again once the form is hidden or
+// unloaded. While it waits, the user's input (vba_form_input) changes
+// controls and queues event procedures; each runs as its own session on
+// the same runtime (vba_form_resume), so a MsgBox in a Click handler waits
+// too. Events raised by code (TextBox1.Text = "x" fires TextBox1_Change)
+// run at once, inside the statement that raised them.
+
+priv struct VbaControlState {
+    def: VbaFormControl = VbaFormControl {},
+    // TextBox and ComboBox text.
+    text: str = "",
+    // CheckBox, OptionButton and ToggleButton: True, False or Null.
+    checked: VbaValue = VbaValue { tag: .Boolean },
+    // ListBox and ComboBox rows, each a list of column values.
+    list: Vec<Vec<VbaValue>> = [],
+    list_index: i64 = -1,
+    selected: Vec<bool> = [],
+    handle: u64 = 0,
+    font: u64 = 0,
+}
+
+priv struct VbaFormState {
+    module: u64 = 0,
+    object: u64 = 0,
+    name: str = "",
+    caption: str = "",
+    width: f64 = 0.0, height: f64 = 0.0, left: f64 = 0.0, top: f64 = 0.0,
+    back_color: u64 = 2147483663,
+    tag: str = "",
+    controls: Vec<VbaControlState> = [],
+    loaded: bool = true,
+    shown: bool = false,
+    controls_handle: u64 = 0,
+    // Control the user or SetFocus last focused.
+    focus: i64 = -1,
+}
+
+// An event procedure to run for user input, and what to do once it returns.
+@derive(Copy, Eq)
+priv enum VbaFormThen { Nothing, Close }
+
+priv struct VbaFormTask { proc: VbaProc, me: u64, args: Vec<VbaArg> = [], then: VbaFormThen = .Nothing, slot: u64 = 0, mark: u64 = 0, cancel: Option<VbaPlace> = .None }
+
+// A session waiting for an event procedure it started, with the events
+// still queued behind that one.
+priv struct VbaOuter { session: VbaSession, task: VbaFormTask, rest: Vec<VbaFormTask> = [] }
+
+// What the user did on a form shown by a waiting macro.
+priv enum VbaFormInput {
+    // Typed or pasted text into a TextBox or ComboBox.
+    Text { control: u64, text: str },
+    // Clicked a control: presses a button, toggles a check box, selects an
+    // option button. Clicking the form itself raises UserForm_Click.
+    Click { control: u64 },
+    Form,
+    // Chose a list row (ListBox, ComboBox); in a multi-select ListBox this
+    // toggles the row.
+    Pick { control: u64, index: i64 },
+    DoubleClick { control: u64 },
+    // The close box, or Escape without a Cancel button.
+    Close,
+}
+
+priv const VBA_FORM_CONTROL_MENU: i64 = 0
+priv const VBA_FORM_CODE: i64 = 1
+
+// ---------------------------------------------------------------------------
+// Instances
+
+priv fn vba_form_slot(rt: VbaRuntime,h: u64) -> Option<u64> {
+    if h==0 || h>=rt.objects.len() { return .None }
+    let f = rt.objects[h].form
+    if f==0 || f>rt.forms.len() { return .None }
+    .Some(f-1)
+}
+
+priv fn vba_control_state(def: VbaFormControl) -> VbaControlState {
+    let c = VbaControlState { def: def.clone(), text: def.value.clone() }
+    if def.kind=="CheckBox" || def.kind=="OptionButton" || def.kind=="ToggleButton" {
+        c.checked = if def.value=="1" || std.text.ascii_upper_str(def.value)=="TRUE" { vba_bool(true) }
+            else if def.value.is_empty() || def.value=="0" || std.text.ascii_upper_str(def.value)=="FALSE" { vba_bool(false) } else { vba_null() }
+        c.text = ""
+    }
+    c
+}
+
+// Reset a form's state from its designer and run UserForm_Initialize.
+priv fn vba_form_load(prog: VbaProgram,mut rt: VbaRuntime,slot: u64) fails { VbaError } {
+    let module = rt.forms[slot].module
+    let .Some(def) = prog.forms.lookup(module) else { return }
+    let state = VbaFormState { module, object: rt.forms[slot].object, name: def.name.clone(), caption: def.caption.clone(),
+        width: def.width, height: def.height, back_color: def.back_color }
+    for c in def.controls { state.controls.push(vba_control_state(c)) }
+    // Control objects made for an earlier load stay valid for this one.
+    let old = std.mem.take(mut rt.forms[slot].controls)
+    for i in 0..std.num.min(old.len(),state.controls.len()) {
+        state.controls[i].handle = old[i].handle
+        state.controls[i].font = old[i].font
+    }
+    state.controls_handle = rt.forms[slot].controls_handle
+    rt.forms[slot] = state
+    // Initialize runs inside the statement that first used the form; it does
+    // not count as a call that keeps a later Show in that statement from waiting.
+    let calls = rt.calls
+    vba_form_raise(prog,mut rt,slot,"USERFORM_INITIALIZE",[])?
+    rt.calls = calls
+}
+
+// A new instance of a form module, loaded.
+priv fn vba_form_new(prog: VbaProgram,mut rt: VbaRuntime,module: u64) -> VbaValue fails { VbaError } {
+    let obj = vba_new_object(mut rt,VbaObject { class: "CLASS", module })?
+    let h = obj.i.to_u64()
+    vba_young(mut rt,h)
+    let m = prog.modules[module]
+    let f = VbaFrame { module, proc: 0, me: h }
+    for id in 0..m.statements.len() {
+        let s = m.statements[id]
+        if s.parent.is_some() || !prog.plans[module].active[id] || !(s.kind=="Dim" || s.kind=="Const") { continue }
+        for v in s.variables {
+            let place = vba_declare(prog,mut rt,mut f,s,v,true)?
+            let .Heap(slot) = place else { continue }
+            rt.objects[h].fields.insert(vba_key_of(v.name),slot)
+        }
+    }
+    rt.forms.push(VbaFormState { module, object: h })
+    let slot = rt.forms.len()-1
+    rt.objects[h].form = slot+1
+    vba_form_load(prog,mut rt,slot)?
+    obj
+}
+
+// The default instance named by the module, loading it when needed.
+priv fn vba_form_default(prog: VbaProgram,mut rt: VbaRuntime,module: u64) -> VbaValue fails { VbaError } {
+    if rt.form_defaults.lookup(module) is .Some(slot) {
+        // A form unloaded while Show waits keeps its instance until that
+        // Show returns.
+        if rt.forms[slot].loaded || rt.form_wait==.Some(slot) { return vba_object(rt.forms[slot].object) }
+        vba_form_load(prog,mut rt,slot)?
+        return vba_object(rt.forms[slot].object)
+    }
+    let obj = vba_form_new(prog,mut rt,module)?
+    if vba_form_slot(rt,obj.i.to_u64()) is .Some(slot) { rt.form_defaults.insert(module,slot) }
+    obj
+}
+
+// A global name that is a form module.
+priv fn vba_form_global(prog: VbaProgram,mut rt: VbaRuntime,key: str) -> Option<VbaValue> fails { VbaError } {
+    if prog.forms.len()==0 { return .None }
+    let .Some(module) = prog.module_index.lookup(key) else { return .None }
+    if !prog.forms.contains(module) { return .None }
+    .Some(vba_form_default(prog,mut rt,module)?)
+}
+
+// A control named in form code without Me.
+priv fn vba_form_control_name(mut rt: VbaRuntime,me: u64,key: str) -> Option<VbaValue> fails { VbaError } {
+    let .Some(slot) = vba_form_slot(rt,me) else { return .None }
+    let .Some(i) = vba_form_find(rt,slot,key) else { return .None }
+    .Some(vba_form_control_object(mut rt,slot,i)?)
+}
+
+priv fn vba_form_find(rt: VbaRuntime,slot: u64,key: str) -> Option<u64> {
+    let cs = rt.forms[slot].controls
+    for i in 0..cs.len() { if vba_key_of(cs[i].def.name)==key { return .Some(i) } }
+    .None
+}
+
+priv fn vba_form_control_object(mut rt: VbaRuntime,slot: u64,i: u64) -> VbaValue fails { VbaError } {
+    let h = rt.forms[slot].controls[i].handle
+    if h!=0 { return vba_object(h) }
+    let obj = vba_new_object(mut rt,VbaObject { class: "FORMCONTROL", module: slot, host: VbaHostRef { row: i } })?
+    rt.forms[slot].controls[i].handle = obj.i.to_u64()
+    obj
+}
+
+// Run an event procedure of the form's module to completion, if the
+// module has one. Arguments with places are passed ByRef.
+priv fn vba_form_raise(prog: VbaProgram,mut rt: VbaRuntime,slot: u64,name: str,args: Vec<VbaArg>) fails { VbaError } {
+    let .Some(p) = vba_find_in(prog,rt.forms[slot].module,name) else { return }
+    let _ = vba_invoke(prog,mut rt,p,rt.forms[slot].object,args)?
+}
+
+priv fn vba_form_event(prog: VbaProgram,rt: VbaRuntime,slot: u64,name: str) -> Option<VbaProc> {
+    vba_find_in(prog,rt.forms[slot].module,name)
+}
+
+// Unload: QueryClose, which may cancel, then Terminate.
+priv fn vba_form_unload(prog: VbaProgram,mut rt: VbaRuntime,slot: u64,mode: i64) fails { VbaError } {
+    if !rt.forms[slot].loaded { return }
+    if vba_form_event(prog,rt,slot,"USERFORM_QUERYCLOSE").is_some() {
+        let mark = rt.stack.len()
+        let cancel = vba_alloc_stack(mut rt,"INTEGER",0)
+        let args: Vec<VbaArg> = [VbaArg { value: vba_int(0), place: .Some(cancel) },VbaArg { value: vba_int(mode) }]
+        vba_form_raise(prog,mut rt,slot,"USERFORM_QUERYCLOSE",args)?
+        let stop = (try vba_truth(vba_slot_get(rt,cancel))).ok() ?? false
+        vba_truncate_stack(mut rt,mark)
+        if stop { return }
+    }
+    vba_form_terminate(prog,mut rt,slot)?
+}
+
+priv fn vba_form_terminate(prog: VbaProgram,mut rt: VbaRuntime,slot: u64) fails { VbaError } {
+    if !rt.forms[slot].loaded { return }
+    rt.forms[slot].loaded = false
+    rt.forms[slot].shown = false
+    vba_form_raise(prog,mut rt,slot,"USERFORM_TERMINATE",[])?
+    let module = rt.forms[slot].module
+    if rt.form_defaults.lookup(module)==.Some(slot) && rt.form_wait!=.Some(slot) { let _ = rt.form_defaults.remove(module) }
+}
+
+// End and a reset unload every form without running more code.
+priv fn vba_forms_close_all(mut rt: VbaRuntime) {
+    for i in 0..rt.forms.len() {
+        rt.forms[i].loaded = false
+        rt.forms[i].shown = false
+    }
+    rt.form_defaults.clear()
+    rt.form_wait = .None
+}
+
+priv fn vba_form_open(rt: VbaRuntime,slot: u64) -> bool {
+    slot<rt.forms.len() && rt.forms[slot].loaded && rt.forms[slot].shown
+}
+
+// Show: raise Activate and, for a modal form in an interactive session,
+// stop the statement until the form closes. Headless runs return at once.
+priv fn vba_form_show(prog: VbaProgram,mut rt: VbaRuntime,slot: u64,modal: bool) fails { VbaError } {
+    if rt.form_wait==.Some(slot) && vba_dialog_answer(mut rt).is_some() {
+        rt.form_wait = .None
+        let module = rt.forms[slot].module
+        if !rt.forms[slot].loaded && rt.form_defaults.lookup(module)==.Some(slot) { let _ = rt.form_defaults.remove(module) }
+        return
+    }
+    let can_wait = vba_dialog_may_ask(rt)
+    if !rt.forms[slot].loaded { vba_form_load(prog,mut rt,slot)? }
+    if rt.forms[slot].shown && modal {
+        fail VbaError { number: 400, description: "Form already displayed; can't show modally" }
+    }
+    rt.forms[slot].shown = true
+    let calls = rt.calls
+    vba_form_raise(prog,mut rt,slot,"USERFORM_ACTIVATE",[])?
+    rt.calls = calls
+    if !modal || !rt.forms[slot].shown || !rt.forms[slot].loaded { return }
+    if !can_wait || !rt.ask {
+        // Nobody can answer: the form closes at once, as if hidden.
+        rt.forms[slot].shown = false
+        rt.dialogs.push(rt.forms[slot].caption.clone())
+        rt.shown.push(VbaDialog { kind: "UserForm", prompt: rt.forms[slot].caption.clone(), title: rt.forms[slot].name.clone() })
+        return
+    }
+    rt.form_wait = .Some(slot)
+    vba_dialog_ask(mut rt,VbaDialog { kind: "UserForm", prompt: rt.forms[slot].caption.clone(), title: rt.forms[slot].name.clone(), buttons: slot.to_i64() })?
+}
+
+// Load and Unload statements.
+priv fn vba_form_statement(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,key: str,args: Vec<VbaArg>) -> bool fails { VbaError } {
+    if key!="UNLOAD" && key!="LOAD" { return false }
+    if args.len()!=1 { return false }
+    let v = args[0].value.clone()
+    if v.tag!=.Object { fail vba_fail(424) }
+    if v.i==0 { fail vba_fail(91) }
+    let .Some(slot) = vba_form_slot(rt,v.i.to_u64()) else { fail vba_fail(if key=="UNLOAD" { 361 } else { 361 }) }
+    if key=="LOAD" {
+        if !rt.forms[slot].loaded { vba_form_load(prog,mut rt,slot)? }
+        return true
+    }
+    vba_form_unload(prog,mut rt,slot,VBA_FORM_CODE)?
+    let _ = f
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Form members
+
+priv fn vba_form_member(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let .Some(slot) = vba_form_slot(rt,h) else { fail vba_fail(438) }
+    if !rt.forms[slot].loaded && key!="SHOW" && key!="HIDE" && rt.form_wait!=.Some(slot) { vba_form_load(prog,mut rt,slot)? }
+    match key {
+        "SHOW" => {
+            let modal = if vba_arg(args,0,"MODAL") is .Some(m) { vba_to_tag(vba_scalar(prog,mut rt,mut f,m)?,.Long)?.i!=0 } else { true }
+            vba_form_show(prog,mut rt,slot,modal)?
+            return vba_empty()
+        },
+        "HIDE" => {
+            rt.forms[slot].shown = false
+            return vba_empty()
+        },
+        "CAPTION" => return vba_str(rt.forms[slot].caption),
+        "NAME" => return vba_str(rt.forms[slot].name),
+        "TAG" => return vba_str(rt.forms[slot].tag),
+        "VISIBLE" => return vba_bool(rt.forms[slot].shown),
+        "INSIDEWIDTH" => return VbaValue { tag: .Single, f: rt.forms[slot].width },
+        "INSIDEHEIGHT" => return VbaValue { tag: .Single, f: rt.forms[slot].height },
+        // Outer size: the client area plus an approximate border and title bar.
+        "WIDTH" => return VbaValue { tag: .Single, f: rt.forms[slot].width+6.0 },
+        "HEIGHT" => return VbaValue { tag: .Single, f: rt.forms[slot].height+28.5 },
+        "LEFT" => return VbaValue { tag: .Single, f: rt.forms[slot].left },
+        "TOP" => return VbaValue { tag: .Single, f: rt.forms[slot].top },
+        "BACKCOLOR" => return vba_long(rt.forms[slot].back_color.to_i64()),
+        "REPAINT" => return vba_empty(),
+        "ACTIVECONTROL" => {
+            let i = rt.forms[slot].focus
+            if i<0 { return vba_nothing() }
+            return vba_form_control_object(mut rt,slot,i.to_u64())?
+        },
+        "CONTROLS" | "" => {
+            let all = vba_form_controls_object(mut rt,slot)?
+            if args.is_empty() { return all }
+            return vba_form_controls_member(prog,mut rt,mut f,slot,"ITEM",args)?
+        },
+        _ => {},
+    }
+    // Me.TextBox1 and UserForm1.TextBox1.
+    if vba_form_find(rt,slot,key) is .Some(i) {
+        let c = vba_form_control_object(mut rt,slot,i)?
+        if args.is_empty() { return c }
+        return vba_apply(prog,mut rt,mut f,c,args)?
+    }
+    fail vba_fail(438)
+}
+
+priv fn vba_form_set(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u64,key: str,args: Vec<VbaArg>,move value: VbaValue) fails { VbaError } {
+    let .Some(slot) = vba_form_slot(rt,h) else { fail vba_fail(438) }
+    if !rt.forms[slot].loaded { vba_form_load(prog,mut rt,slot)? }
+    let v = vba_scalar(prog,mut rt,mut f,value)?
+    match key {
+        "CAPTION" => { rt.forms[slot].caption = vba_text(v)? },
+        "TAG" => { rt.forms[slot].tag = vba_text(v)? },
+        "WIDTH" => { rt.forms[slot].width = std.num.max(vba_num(v)?-6.0,0.0) },
+        "HEIGHT" => { rt.forms[slot].height = std.num.max(vba_num(v)?-28.5,0.0) },
+        "LEFT" => { rt.forms[slot].left = vba_num(v)? },
+        "TOP" => { rt.forms[slot].top = vba_num(v)? },
+        "BACKCOLOR" => { rt.forms[slot].back_color = vba_to_tag(v,.Long)?.i.cast_unsigned() % 4294967296 },
+        "STARTUPPOSITION" => {},
+        _ => {
+            if vba_form_find(rt,slot,key) is .Some(i) {
+                // Me.TextBox1 = x assigns the control's Value.
+                vba_control_set(prog,mut rt,mut f,slot,i,"VALUE",args,v)?
+                return
+            }
+            fail vba_fail(438)
+        },
+    }
+}
+
+priv fn vba_form_controls_object(mut rt: VbaRuntime,slot: u64) -> VbaValue fails { VbaError } {
+    let h = rt.forms[slot].controls_handle
+    if h!=0 { return vba_object(h) }
+    let obj = vba_new_object(mut rt,VbaObject { class: "FORMCONTROLS", module: slot })?
+    rt.forms[slot].controls_handle = obj.i.to_u64()
+    obj
+}
+
+priv fn vba_form_controls_member(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,slot: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    match key {
+        "COUNT" => vba_long(rt.forms[slot].controls.len().to_i64()),
+        "ITEM" | "" => {
+            let .Some(a) = vba_arg(args,0,"INDEX") else { fail vba_fail(450) }
+            let v = vba_scalar(prog,mut rt,mut f,a)?
+            if v.tag==.String {
+                let .Some(i) = vba_form_find(rt,slot,vba_key_of(v.s)) else { fail VbaError { number: -2147024809, description: "Could not find the specified object." } }
+                return vba_form_control_object(mut rt,slot,i)?
+            }
+            let n = vba_to_tag(v,.Long)?.i
+            if n<0 || n.to_u64()>=rt.forms[slot].controls.len() { fail VbaError { number: -2147024809, description: "Could not find the specified object." } }
+            vba_form_control_object(mut rt,slot,n.to_u64())?
+        },
+        _ => fail vba_fail(438),
+    }
+}
+
+priv fn vba_form_items(mut rt: VbaRuntime,slot: u64) -> Vec<VbaValue> fails { VbaError } {
+    let out: Vec<VbaValue> = []
+    for i in 0..rt.forms[slot].controls.len() { out.push(vba_form_control_object(mut rt,slot,i)?) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Control members
+
+priv fn vba_control_is(c: VbaControlState,kinds: [str]) -> bool {
+    for k in kinds { if c.def.kind==k { return true } }
+    false
+}
+
+priv fn vba_control_listy(c: VbaControlState) -> bool { c.def.kind=="ListBox" || c.def.kind=="ComboBox" }
+priv fn vba_control_checky(c: VbaControlState) -> bool { c.def.kind=="CheckBox" || c.def.kind=="OptionButton" || c.def.kind=="ToggleButton" }
+
+// Value as code reads it.
+priv fn vba_control_value(rt: VbaRuntime,slot: u64,i: u64) -> VbaValue {
+    let c = rt.forms[slot].controls[i].clone()
+    if vba_control_checky(c) { return c.checked.clone() }
+    if c.def.kind=="ListBox" {
+        if c.def.multi_select>0 || c.list_index<0 || c.list_index.to_u64()>=c.list.len() { return vba_null() }
+        let row = c.list[c.list_index.to_u64()]
+        if row.is_empty() { return vba_null() }
+        return row[0].clone()
+    }
+    if c.def.kind=="TextBox" || c.def.kind=="ComboBox" { return vba_str(c.text) }
+    if c.def.kind=="Label" || c.def.kind=="CommandButton" || c.def.kind=="Frame" { return vba_str(c.def.caption) }
+    vba_empty()
+}
+
+priv fn vba_control_text(rt: VbaRuntime,slot: u64,i: u64) -> str {
+    let c = rt.forms[slot].controls[i].clone()
+    if c.def.kind=="ListBox" {
+        let v = vba_control_value(rt,slot,i)
+        return if v.tag==.Null { "" } else { (try vba_text(v)).ok() ?? "" }
+    }
+    if vba_control_checky(c) { return "" }
+    c.text.clone()
+}
+
+priv fn vba_control_list_array(mut rt: VbaRuntime,slot: u64,i: u64) -> VbaValue fails { VbaError } {
+    let c = rt.forms[slot].controls[i].clone()
+    let cols: u64 = std.num.max(c.def.column_count,1).to_u64()
+    for row in c.list { if row.len()>cols { cols = row.len() } }
+    if c.list.is_empty() { return vba_null() }
+    let items: Vec<VbaValue> = []
+    for row in c.list { for k in 0..cols { items.push(if k<row.len() { row[k].clone() } else { vba_null() }) } }
+    vba_temp_array(mut rt,VbaArray { lower: [0,0], upper: [(c.list.len()-1).to_i64(),(cols-1).to_i64()], items })?
+}
+
+priv fn vba_row_index(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,args: Vec<VbaArg>,k: u64,name: str) -> Option<i64> fails { VbaError } {
+    let .Some(a) = vba_arg(args,k,name) else { return .None }
+    .Some(vba_to_tag(vba_scalar(prog,mut rt,mut f,a)?,.Long)?.i)
+}
+
+priv fn vba_control_member(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let slot = rt.objects[h].module
+    let i = rt.objects[h].host.row
+    if slot>=rt.forms.len() || i>=rt.forms[slot].controls.len() { fail vba_fail(91) }
+    // A copy: evaluating arguments can run code that changes the control.
+    let c = rt.forms[slot].controls[i].clone()
+    let d = c.def
+    match key {
+        "" | "VALUE" => return vba_control_value(rt,slot,i),
+        "TEXT" => return vba_str(vba_control_text(rt,slot,i)),
+        "NAME" => return vba_str(d.name),
+        "CAPTION" => return vba_str(d.caption),
+        "ENABLED" => return vba_bool(d.enabled),
+        "VISIBLE" => return vba_bool(d.visible),
+        "LOCKED" => return vba_bool(d.locked),
+        "TAG" => return vba_str(d.tag),
+        "CONTROLTIPTEXT" => return vba_str(d.tip),
+        "GROUPNAME" => return vba_str(d.group_name),
+        "TABINDEX" => return vba_int(std.num.max(d.tab_index,0)),
+        "TABSTOP" => return vba_bool(d.tab_stop),
+        "DEFAULT" => return vba_bool(d.default),
+        "CANCEL" => return vba_bool(d.cancel),
+        "LEFT" => return VbaValue { tag: .Single, f: vba_fm_points(d.left) },
+        "TOP" => return VbaValue { tag: .Single, f: vba_fm_points(d.top) },
+        "WIDTH" => return VbaValue { tag: .Single, f: vba_fm_points(d.width) },
+        "HEIGHT" => return VbaValue { tag: .Single, f: vba_fm_points(d.height) },
+        "BACKCOLOR" => return vba_long(d.back_color.to_i64()),
+        "FORECOLOR" => return vba_long(d.fore_color.to_i64()),
+        "MAXLENGTH" => return vba_long(d.max_length.to_i64()),
+        "MULTILINE" => return vba_bool(d.multi_line),
+        "PASSWORDCHAR" => return vba_str(d.password_char),
+        "COLUMNCOUNT" => return vba_long(d.column_count),
+        "MULTISELECT" => return vba_long(d.multi_select.to_i64()),
+        "STYLE" => return vba_long(d.style.to_i64()),
+        "ROWSOURCE" => return vba_str(d.row_source),
+        "CONTROLSOURCE" => return vba_str(d.control_source),
+        "SELSTART" => return vba_long(std.text.char_count(c.text).to_i64()),
+        "SELLENGTH" => return vba_long(0),
+        "SELTEXT" => return vba_str(""),
+        "LINECOUNT" => return vba_long(c.text.split("\n").len().to_i64()),
+        "PARENT" => return vba_object(rt.forms[slot].object),
+        "OBJECT" => return vba_object(h),
+        "FONT" => return vba_control_font(mut rt,slot,i)?,
+        "SETFOCUS" => {
+            rt.forms[slot].focus = i.to_i64()
+            return vba_empty()
+        },
+        _ => {},
+    }
+    if vba_control_listy(c) {
+        match key {
+            "LISTCOUNT" => return vba_long(c.list.len().to_i64()),
+            "LISTINDEX" => return vba_long(c.list_index),
+            "ADDITEM" => {
+                let text = if vba_arg(args,0,"PVARGITEM") is .Some(v) { vba_text(vba_scalar(prog,mut rt,mut f,v)?)? } else { "" }
+                let at = vba_row_index(prog,mut rt,mut f,args,1,"PVARGINDEX")? ?? rt.forms[slot].controls[i].list.len().to_i64()
+                if at<0 || at.to_u64()>rt.forms[slot].controls[i].list.len() { fail VbaError { number: -2147024809, description: "Invalid argument." } }
+                rt.forms[slot].controls[i].list.insert(at.to_u64(),[vba_str(text)]) catch { _ => fail vba_fail(5) }
+                rt.forms[slot].controls[i].selected.insert(std.num.min(at.to_u64(),rt.forms[slot].controls[i].selected.len()),false) catch { _ => fail vba_fail(5) }
+                if rt.forms[slot].controls[i].list_index>=at && rt.forms[slot].controls[i].list_index>=0 { rt.forms[slot].controls[i].list_index += 1 }
+                return vba_empty()
+            },
+            "REMOVEITEM" => {
+                let at = vba_row_index(prog,mut rt,mut f,args,0,"PVARGINDEX")? ?? -1
+                if at<0 || at.to_u64()>=c.list.len() { fail VbaError { number: -2147024809, description: "Invalid argument." } }
+                let _ = try rt.forms[slot].controls[i].list.remove(at.to_u64())
+                if at.to_u64()<rt.forms[slot].controls[i].selected.len() { let _ = try rt.forms[slot].controls[i].selected.remove(at.to_u64()) }
+                let li = rt.forms[slot].controls[i].list_index
+                if li==at { vba_control_select(prog,mut rt,slot,i,-1,true)? }
+                else if li>at { rt.forms[slot].controls[i].list_index = li-1 }
+                return vba_empty()
+            },
+            "CLEAR" => {
+                let had = rt.forms[slot].controls[i].list_index>=0
+                rt.forms[slot].controls[i].list.clear()
+                rt.forms[slot].controls[i].selected.clear()
+                rt.forms[slot].controls[i].list_index = -1
+                if c.def.kind=="ComboBox" {
+                    let changed = !rt.forms[slot].controls[i].text.is_empty()
+                    rt.forms[slot].controls[i].text = ""
+                    if changed { vba_control_raise(prog,mut rt,slot,i,"CHANGE")? }
+                } else if had { vba_control_raise(prog,mut rt,slot,i,"CHANGE")? }
+                return vba_empty()
+            },
+            "LIST" => {
+                let row = vba_row_index(prog,mut rt,mut f,args,0,"PVARGINDEX")?
+                let col = vba_row_index(prog,mut rt,mut f,args,1,"PVARGCOLUMN")? ?? 0
+                let .Some(r) = row else { return vba_control_list_array(mut rt,slot,i)? }
+                if r<0 || r.to_u64()>=c.list.len() || col<0 { fail VbaError { number: 381, description: "Could not get the List property. Invalid property array index." } }
+                let cells = c.list[r.to_u64()]
+                return if col.to_u64()<cells.len() { cells[col.to_u64()].clone() } else { vba_null() }
+            },
+            "COLUMN" => {
+                let col = vba_row_index(prog,mut rt,mut f,args,0,"PVARGCOLUMN")? ?? 0
+                let r = vba_row_index(prog,mut rt,mut f,args,1,"PVARGINDEX")? ?? c.list_index
+                if r<0 || r.to_u64()>=c.list.len() { return vba_null() }
+                let cells = c.list[r.to_u64()]
+                return if col>=0 && col.to_u64()<cells.len() { cells[col.to_u64()].clone() } else { vba_null() }
+            },
+            "SELECTED" => {
+                let r = vba_row_index(prog,mut rt,mut f,args,0,"PVARGINDEX")? ?? -1
+                if r<0 || r.to_u64()>=c.list.len() { fail VbaError { number: 381, description: "Could not get the Selected property. Invalid property array index." } }
+                if c.def.multi_select==0 { return vba_bool(c.list_index==r) }
+                return vba_bool(r.to_u64()<c.selected.len() && c.selected[r.to_u64()])
+            },
+            "TOPINDEX" => return vba_long(0),
+            "LISTROWS" => return vba_long(d.list_rows),
+            _ => {},
+        }
+    }
+    fail vba_fail(438)
+}
+
+priv fn vba_control_raise(prog: VbaProgram,mut rt: VbaRuntime,slot: u64,i: u64,event: str) fails { VbaError } {
+    let name = "${vba_key_of(rt.forms[slot].controls[i].def.name)}_$event"
+    vba_form_raise(prog,mut rt,slot,name,[])?
+}
+
+// Select a list row from code (ListIndex, Value, Text) and raise Change and Click.
+priv fn vba_control_select(prog: VbaProgram,mut rt: VbaRuntime,slot: u64,i: u64,index: i64,events: bool) fails { VbaError } {
+    let c = rt.forms[slot].controls[i].clone()
+    if index< -1 || (index>=0 && index.to_u64()>=c.list.len()) { fail VbaError { number: 380, description: "Could not set the ListIndex property. Invalid property value." } }
+    if c.list_index==index { return }
+    rt.forms[slot].controls[i].list_index = index
+    if c.def.kind=="ComboBox" {
+        let text = if index>=0 && c.list[index.to_u64()].len()>0 { (try vba_text(c.list[index.to_u64()][0])).ok() ?? "" } else { "" }
+        rt.forms[slot].controls[i].text = text
+    }
+    if !events { return }
+    vba_control_raise(prog,mut rt,slot,i,"CHANGE")?
+    if index>=0 { vba_control_raise(prog,mut rt,slot,i,"CLICK")? }
+}
+
+// The row whose first column matches the text, or -1.
+priv fn vba_control_find_row(c: VbaControlState,text: str) -> i64 {
+    for r in 0..c.list.len() {
+        if c.list[r].len()>0 && ((try vba_text(c.list[r][0])).ok() ?? "")==text { return r.to_i64() }
+    }
+    -1
+}
+
+// Set a check box, option button or toggle button; an option button that
+// turns on turns the others in its group off.
+priv fn vba_control_check(prog: VbaProgram,mut rt: VbaRuntime,slot: u64,i: u64,v: VbaValue,events: bool) fails { VbaError } {
+    let was = rt.forms[slot].controls[i].checked.clone()
+    let now = if v.tag==.Null { vba_null() } else { vba_bool(vba_truth(v)?) }
+    if was.tag==now.tag && was.i==now.i && was.tag!=.Null { return }
+    if was.tag==.Null && now.tag==.Null { return }
+    rt.forms[slot].controls[i].checked = now.clone()
+    let kind = rt.forms[slot].controls[i].def.kind.clone()
+    let parent = rt.forms[slot].controls[i].def.parent
+    let group = rt.forms[slot].controls[i].def.group_name.clone()
+    let on = now.tag==.Boolean && now.i!=0
+    if kind=="OptionButton" && on {
+        for k in 0..rt.forms[slot].controls.len() {
+            let o = rt.forms[slot].controls[k]
+            if k==i || o.def.kind!="OptionButton" || o.def.parent!=parent || o.def.group_name!=group { continue }
+            if o.checked.tag==.Boolean && o.checked.i!=0 {
+                rt.forms[slot].controls[k].checked = vba_bool(false)
+                if events { vba_control_raise(prog,mut rt,slot,k,"CHANGE")? }
+            }
+        }
+    }
+    if !events { return }
+    vba_control_raise(prog,mut rt,slot,i,"CHANGE")?
+    if kind!="OptionButton" || on { vba_control_raise(prog,mut rt,slot,i,"CLICK")? }
+}
+
+priv fn vba_control_set_text(prog: VbaProgram,mut rt: VbaRuntime,slot: u64,i: u64,text: str,events: bool) fails { VbaError } {
+    let c = rt.forms[slot].controls[i].clone()
+    let t = text.clone()
+    if c.def.max_length>0 && std.text.char_count(t)>c.def.max_length { t = vba_substr(t,0,c.def.max_length) }
+    if c.text==t { return }
+    rt.forms[slot].controls[i].text = t.clone()
+    if c.def.kind=="ComboBox" { rt.forms[slot].controls[i].list_index = vba_control_find_row(rt.forms[slot].controls[i],t) }
+    if events { vba_control_raise(prog,mut rt,slot,i,"CHANGE")? }
+}
+
+// Fill a list from a worksheet range (RowSource).
+priv fn vba_control_row_source(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,slot: u64,i: u64,source: str) fails { VbaError } {
+    rt.forms[slot].controls[i].def.row_source = source.clone()
+    rt.forms[slot].controls[i].list.clear()
+    rt.forms[slot].controls[i].selected.clear()
+    rt.forms[slot].controls[i].list_index = -1
+    if source.trim().is_empty() { return }
+    let .Some(range) = vba_excel_global(prog,mut rt,"RANGE",[vba_str(source)])? else { fail VbaError { number: 380, description: "Could not set the RowSource property. Invalid property value." } }
+    if range.tag!=.Object { fail vba_fail(380) }
+    let v = vba_member_call(prog,mut rt,mut f,range.i.to_u64(),"VALUE",[])?
+    vba_control_fill(mut rt,slot,i,v)
+}
+
+// Replace a list with an array (1-D: one column; 2-D: rows and columns)
+// or a single value.
+priv fn vba_control_fill(mut rt: VbaRuntime,slot: u64,i: u64,v: VbaValue) {
+    let rows: Vec<Vec<VbaValue>> = []
+    if v.tag==.Array && v.i>=0 && v.i.to_u64()<rt.arrays.len() {
+        let a = rt.arrays[v.i.to_u64()]
+        if a.lower.len()==1 {
+            for item in a.items { rows.push([item.clone()]) }
+        } else if a.lower.len()==2 {
+            let cols = (a.upper[1]-a.lower[1]+1).to_u64()
+            let n = (a.upper[0]-a.lower[0]+1).to_u64()
+            for r in 0..n {
+                let row: Vec<VbaValue> = []
+                for k in 0..cols { row.push(a.items[r*cols+k].clone()) }
+                rows.push(row)
+            }
+        }
+    } else if v.tag!=.Empty && v.tag!=.Null {
+        rows.push([v.clone()])
+    }
+    let n = rows.len()
+    rt.forms[slot].controls[i].list = rows
+    rt.forms[slot].controls[i].selected = Vec.filled(n,false)
+    rt.forms[slot].controls[i].list_index = -1
+}
+
+priv fn vba_control_set(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,slot: u64,i: u64,key: str,args: Vec<VbaArg>,move value: VbaValue) fails { VbaError } {
+    let c = rt.forms[slot].controls[i].clone()
+    if key=="LIST" && args.is_empty() {
+        vba_control_fill(mut rt,slot,i,value)
+        return
+    }
+    if key=="FONT" { fail vba_fail(438) }
+    let v = vba_scalar(prog,mut rt,mut f,value)?
+    match key {
+        "" | "VALUE" => {
+            if vba_control_checky(c) { vba_control_check(prog,mut rt,slot,i,v,true)?
+                return }
+            if c.def.kind=="ListBox" {
+                let row = if v.tag==.Null { -1 } else { vba_control_find_row(c,vba_text(v)?) }
+                if row<0 && v.tag!=.Null { fail VbaError { number: 380, description: "Could not set the Value property. Invalid property value." } }
+                vba_control_select(prog,mut rt,slot,i,row,true)?
+                return
+            }
+            if c.def.kind=="TextBox" || c.def.kind=="ComboBox" {
+                vba_control_set_text(prog,mut rt,slot,i,if v.tag==.Null { "" } else { vba_text(v)? },true)?
+                return
+            }
+            if c.def.kind=="Label" || c.def.kind=="CommandButton" || c.def.kind=="Frame" {
+                rt.forms[slot].controls[i].def.caption = vba_text(v)?
+                return
+            }
+            fail vba_fail(438)
+        },
+        "TEXT" => {
+            if c.def.kind=="ListBox" {
+                let row = vba_control_find_row(c,vba_text(v)?)
+                vba_control_select(prog,mut rt,slot,i,row,true)?
+                return
+            }
+            vba_control_set_text(prog,mut rt,slot,i,vba_text(v)?,true)?
+        },
+        "CAPTION" => { rt.forms[slot].controls[i].def.caption = vba_text(v)? },
+        "ENABLED" => { rt.forms[slot].controls[i].def.enabled = vba_truth(v)? },
+        "VISIBLE" => { rt.forms[slot].controls[i].def.visible = vba_truth(v)? },
+        "LOCKED" => { rt.forms[slot].controls[i].def.locked = vba_truth(v)? },
+        "TAG" => { rt.forms[slot].controls[i].def.tag = vba_text(v)? },
+        "CONTROLTIPTEXT" => { rt.forms[slot].controls[i].def.tip = vba_text(v)? },
+        "GROUPNAME" => { rt.forms[slot].controls[i].def.group_name = vba_text(v)? },
+        "TABINDEX" => { rt.forms[slot].controls[i].def.tab_index = vba_to_tag(v,.Long)?.i },
+        "TABSTOP" => { rt.forms[slot].controls[i].def.tab_stop = vba_truth(v)? },
+        "DEFAULT" => { rt.forms[slot].controls[i].def.default = vba_truth(v)? },
+        "CANCEL" => { rt.forms[slot].controls[i].def.cancel = vba_truth(v)? },
+        "LEFT" => { rt.forms[slot].controls[i].def.left = vba_fm_himetric(vba_num(v)?) },
+        "TOP" => { rt.forms[slot].controls[i].def.top = vba_fm_himetric(vba_num(v)?) },
+        "WIDTH" => { rt.forms[slot].controls[i].def.width = vba_fm_himetric(vba_num(v)?) },
+        "HEIGHT" => { rt.forms[slot].controls[i].def.height = vba_fm_himetric(vba_num(v)?) },
+        "BACKCOLOR" => { rt.forms[slot].controls[i].def.back_color = vba_to_tag(v,.Long)?.i.cast_unsigned() % 4294967296 },
+        "FORECOLOR" => { rt.forms[slot].controls[i].def.fore_color = vba_to_tag(v,.Long)?.i.cast_unsigned() % 4294967296 },
+        "MAXLENGTH" => { rt.forms[slot].controls[i].def.max_length = std.num.max(vba_to_tag(v,.Long)?.i,0).to_u64() },
+        "MULTILINE" => { rt.forms[slot].controls[i].def.multi_line = vba_truth(v)? },
+        "PASSWORDCHAR" => { rt.forms[slot].controls[i].def.password_char = vba_substr(vba_text(v)?,0,1) },
+        "COLUMNCOUNT" => { rt.forms[slot].controls[i].def.column_count = vba_to_tag(v,.Long)?.i },
+        "MULTISELECT" => { rt.forms[slot].controls[i].def.multi_select = std.num.clamp(vba_to_tag(v,.Long)?.i,0,2).to_u64() },
+        "STYLE" => { rt.forms[slot].controls[i].def.style = std.num.clamp(vba_to_tag(v,.Long)?.i,0,2).to_u64() },
+        "SELSTART" | "SELLENGTH" | "SELTEXT" | "TOPINDEX" | "LISTROWS" | "LISTWIDTH" | "COLUMNWIDTHS" | "BOUNDCOLUMN" | "TEXTCOLUMN" | "COLUMNHEADS" | "MATCHENTRY" | "WORDWRAP" | "AUTOSIZE" | "SPECIALEFFECT" | "BORDERSTYLE" | "TEXTALIGN" => {},
+        "ROWSOURCE" => vba_control_row_source(prog,mut rt,mut f,slot,i,vba_text(v)?)?,
+        "CONTROLSOURCE" => { rt.forms[slot].controls[i].def.control_source = vba_text(v)? },
+        "LISTINDEX" => {
+            if !vba_control_listy(c) { fail vba_fail(438) }
+            vba_control_select(prog,mut rt,slot,i,vba_to_tag(v,.Long)?.i,true)?
+        },
+        "LIST" => {
+            if !vba_control_listy(c) { fail vba_fail(438) }
+            let r = vba_row_index(prog,mut rt,mut f,args,0,"PVARGINDEX")? ?? -1
+            let col = vba_row_index(prog,mut rt,mut f,args,1,"PVARGCOLUMN")? ?? 0
+            if r<0 || r.to_u64()>=c.list.len() || col<0 || col>=100 { fail VbaError { number: 381, description: "Could not set the List property. Invalid property array index." } }
+            while rt.forms[slot].controls[i].list[r.to_u64()].len()<=col.to_u64() { rt.forms[slot].controls[i].list[r.to_u64()].push(vba_null()) }
+            rt.forms[slot].controls[i].list[r.to_u64()][col.to_u64()] = v
+        },
+        "SELECTED" => {
+            if !vba_control_listy(c) { fail vba_fail(438) }
+            let r = vba_row_index(prog,mut rt,mut f,args,0,"PVARGINDEX")? ?? -1
+            if r<0 || r.to_u64()>=c.list.len() { fail VbaError { number: 381, description: "Could not set the Selected property. Invalid property array index." } }
+            let on = vba_truth(v)?
+            if c.def.multi_select==0 {
+                if on { vba_control_select(prog,mut rt,slot,i,r,true)? }
+                else if c.list_index==r { vba_control_select(prog,mut rt,slot,i,-1,true)? }
+                return
+            }
+            while rt.forms[slot].controls[i].selected.len()<c.list.len() { rt.forms[slot].controls[i].selected.push(false) }
+            if rt.forms[slot].controls[i].selected[r.to_u64()]!=on {
+                rt.forms[slot].controls[i].selected[r.to_u64()] = on
+                vba_control_raise(prog,mut rt,slot,i,"CHANGE")?
+            }
+        },
+        _ => fail vba_fail(438),
+    }
+}
+
+// Font objects of controls: Name, Size, Bold, Italic, Underline.
+priv fn vba_control_font(mut rt: VbaRuntime,slot: u64,i: u64) -> VbaValue fails { VbaError } {
+    let h = rt.forms[slot].controls[i].font
+    if h!=0 { return vba_object(h) }
+    let obj = vba_new_object(mut rt,VbaObject { class: "FORMFONT", module: slot, host: VbaHostRef { row: i } })?
+    rt.forms[slot].controls[i].font = obj.i.to_u64()
+    obj
+}
+
+priv fn vba_font_member(rt: VbaRuntime,h: u64,key: str) -> VbaValue fails { VbaError } {
+    let d = rt.forms[rt.objects[h].module].controls[rt.objects[h].host.row].def
+    match key {
+        "NAME" | "" => vba_str(d.font_name),
+        "SIZE" => vba_currency_scaled((d.font_size*10000.0).to_i64()),
+        "BOLD" => vba_bool(d.bold),
+        "ITALIC" => vba_bool(d.italic),
+        "UNDERLINE" => vba_bool(d.underline),
+        "STRIKETHROUGH" => vba_bool(false),
+        _ => fail vba_fail(438),
+    }
+}
+
+priv fn vba_font_set(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u64,key: str,move value: VbaValue) fails { VbaError } {
+    let slot = rt.objects[h].module
+    let i = rt.objects[h].host.row
+    let v = vba_scalar(prog,mut rt,mut f,value)?
+    match key {
+        "NAME" | "" => { rt.forms[slot].controls[i].def.font_name = vba_text(v)? },
+        "SIZE" => { rt.forms[slot].controls[i].def.font_size = vba_num(v)? },
+        "BOLD" => { rt.forms[slot].controls[i].def.bold = vba_truth(v)? },
+        "ITALIC" => { rt.forms[slot].controls[i].def.italic = vba_truth(v)? },
+        "UNDERLINE" => { rt.forms[slot].controls[i].def.underline = vba_truth(v)? },
+        "STRIKETHROUGH" => {},
+        _ => fail vba_fail(438),
+    }
+}
+
+// MSForms.ReturnBoolean: the Cancel argument of DblClick events.
+priv fn vba_return_member(rt: VbaRuntime,h: u64,key: str) -> VbaValue fails { VbaError } {
+    if key!="" && key!="VALUE" { fail vba_fail(438) }
+    if rt.objects[h].items.is_empty() { return vba_bool(false) }
+    rt.objects[h].items[0].clone()
+}
+
+priv fn vba_return_set(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u64,key: str,move value: VbaValue) fails { VbaError } {
+    if key!="" && key!="VALUE" { fail vba_fail(438) }
+    let v = vba_bool(vba_truth(vba_scalar(prog,mut rt,mut f,value)?)?)
+    rt.objects[h].items = [v]
+}
+
+priv fn vba_form_type_name(rt: VbaRuntime,h: u64) -> str {
+    let o = rt.objects[h]
+    match o.class {
+        "FORMCONTROL" => rt.forms[o.module].controls[o.host.row].def.kind.clone(),
+        "FORMCONTROLS" => "Controls",
+        "FORMFONT" => "Font",
+        "RETURNBOOLEAN" => "ReturnBoolean",
+        _ => "Object",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// User input while Show waits
+
+// Apply the input to the form and list the event procedures it raises,
+// in order. Nothing runs yet; vba_form_deliver starts them.
+priv fn vba_form_input(prog: VbaProgram,mut rt: VbaRuntime,slot: u64,input: VbaFormInput) -> Vec<VbaFormTask> fails { VbaError } {
+    let tasks: Vec<VbaFormTask> = []
+    if !vba_form_open(rt,slot) { return tasks }
+    let me = rt.forms[slot].object
+    match input {
+        .Close => {
+            if vba_form_event(prog,rt,slot,"USERFORM_QUERYCLOSE") is .Some(p) {
+                let mark = rt.stack.len()
+                let cancel = vba_alloc_stack(mut rt,"INTEGER",0)
+                tasks.push(VbaFormTask { proc: p, me, slot, then: .Close, mark, cancel: .Some(cancel),
+                    args: [VbaArg { value: vba_int(0), place: .Some(cancel) },VbaArg { value: vba_int(VBA_FORM_CONTROL_MENU) }] })
+            } else {
+                tasks.push(VbaFormTask { proc: VbaProc { module: std.u64.MAX, stmt: 0 }, me, slot, then: .Close })
+            }
+        },
+        .Form => vba_form_add(prog,rt,slot,me,"USERFORM_CLICK",mut tasks),
+        .Text { control, text } => {
+            if control>=rt.forms[slot].controls.len() { return tasks }
+            let c = rt.forms[slot].controls[control].clone()
+            if !c.def.enabled || c.def.locked || !(c.def.kind=="TextBox" || c.def.kind=="ComboBox") { return tasks }
+            if c.def.kind=="ComboBox" && c.def.style==2 { return tasks }
+            rt.forms[slot].focus = control.to_i64()
+            let was = c.text.clone()
+            vba_control_set_text(prog,mut rt,slot,control,text,false)?
+            if rt.forms[slot].controls[control].text!=was { vba_form_add(prog,rt,slot,me,"${vba_key_of(c.def.name)}_CHANGE",mut tasks) }
+        },
+        .Click { control } => {
+            if control>=rt.forms[slot].controls.len() { return tasks }
+            let c = rt.forms[slot].controls[control].clone()
+            if !c.def.enabled || !c.def.visible { return tasks }
+            rt.forms[slot].focus = control.to_i64()
+            let base = vba_key_of(c.def.name)
+            if vba_control_checky(c) {
+                if c.def.locked { return tasks }
+                let on = c.checked.tag==.Boolean && c.checked.i!=0
+                if c.def.kind=="OptionButton" && on { vba_form_add(prog,rt,slot,me,"${base}_CLICK",mut tasks)
+                    return tasks }
+                // Other option buttons in the group turn off first.
+                if c.def.kind=="OptionButton" {
+                    for k in 0..rt.forms[slot].controls.len() {
+                        let o = rt.forms[slot].controls[k]
+                        if k==control || o.def.kind!="OptionButton" || o.def.parent!=c.def.parent || o.def.group_name!=c.def.group_name { continue }
+                        if o.checked.tag==.Boolean && o.checked.i!=0 {
+                            let event = "${vba_key_of(o.def.name)}_CHANGE"
+                            rt.forms[slot].controls[k].checked = vba_bool(false)
+                            vba_form_add(prog,rt,slot,me,event,mut tasks)
+                        }
+                    }
+                }
+                rt.forms[slot].controls[control].checked = vba_bool(!on)
+                vba_form_add(prog,rt,slot,me,"${base}_CHANGE",mut tasks)
+                vba_form_add(prog,rt,slot,me,"${base}_CLICK",mut tasks)
+                return tasks
+            }
+            vba_form_add(prog,rt,slot,me,"${base}_CLICK",mut tasks)
+        },
+        .DoubleClick { control } => {
+            if control>=rt.forms[slot].controls.len() { return tasks }
+            let c = rt.forms[slot].controls[control].clone()
+            if !c.def.enabled { return tasks }
+            if vba_form_event(prog,rt,slot,"${vba_key_of(c.def.name)}_DBLCLICK") is .Some(p) {
+                let cancel = vba_new_object(mut rt,VbaObject { class: "RETURNBOOLEAN", items: [vba_bool(false)] })?
+                tasks.push(VbaFormTask { proc: p, me, slot, args: [VbaArg { value: cancel }] })
+            }
+        },
+        .Pick { control, index } => {
+            if control>=rt.forms[slot].controls.len() { return tasks }
+            let c = rt.forms[slot].controls[control].clone()
+            if !c.def.enabled || c.def.locked || !vba_control_listy(c) { return tasks }
+            if index<0 || index.to_u64()>=c.list.len() { return tasks }
+            rt.forms[slot].focus = control.to_i64()
+            let base = vba_key_of(c.def.name)
+            if c.def.kind=="ListBox" && c.def.multi_select>0 {
+                while rt.forms[slot].controls[control].selected.len()<c.list.len() { rt.forms[slot].controls[control].selected.push(false) }
+                let now = !rt.forms[slot].controls[control].selected[index.to_u64()]
+                rt.forms[slot].controls[control].selected[index.to_u64()] = now
+                rt.forms[slot].controls[control].list_index = index
+                vba_form_add(prog,rt,slot,me,"${base}_CHANGE",mut tasks)
+                return tasks
+            }
+            if c.list_index==index { vba_form_add(prog,rt,slot,me,"${base}_CLICK",mut tasks)
+                return tasks }
+            vba_control_select(prog,mut rt,slot,control,index,false)?
+            vba_form_add(prog,rt,slot,me,"${base}_CHANGE",mut tasks)
+            vba_form_add(prog,rt,slot,me,"${base}_CLICK",mut tasks)
+        },
+    }
+    tasks
+}
+
+priv fn vba_form_add(prog: VbaProgram,rt: VbaRuntime,slot: u64,me: u64,name: str,mut tasks: Vec<VbaFormTask>) {
+    if vba_form_event(prog,rt,slot,name) is .Some(p) { tasks.push(VbaFormTask { proc: p, me, slot }) }
+}
+
+// Start the first of `tasks` on top of the waiting session `s`; the rest
+// run as each one finishes (vba_form_resume).
+priv fn vba_form_deliver(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession,mut outer: Vec<VbaOuter>,move tasks: Vec<VbaFormTask>) {
+    if tasks.is_empty() { return }
+    let first = tasks[0].clone()
+    let rest = tasks.slice(1,tasks.len())
+    if first.proc.module==std.u64.MAX {
+        // No QueryClose handler: closing unloads at once.
+        let done = try vba_form_terminate(prog,mut rt,first.slot)
+        if done is .Err(e) { vba_form_fail(prog,mut rt,mut s,mut outer,e) }
+        vba_form_deliver(prog,mut rt,mut s,mut outer,rest)
+        return
+    }
+    let nested = vba_session_start_me(prog,mut rt,first.proc,first.me,first.args)
+    nested.interactive = s.interactive
+    nested.breakpoints = s.breakpoints.clone()
+    let waiting = std.mem.replace(mut s,nested)
+    outer.push(VbaOuter { session: waiting, task: first, rest })
+}
+
+// A runtime error outside any session (Terminate raised by the close box):
+// stop the waiting macro with it.
+priv fn vba_form_fail(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession,mut outer: Vec<VbaOuter>,e: VbaError) {
+    vba_form_stop_all(prog,mut rt,mut s,mut outer)
+    s.outcome.ok = false
+    s.outcome.ended = false
+    s.outcome.error_number = e.number
+    s.outcome.error_description = e.description.clone()
+    s.outcome.error_line = e.line
+}
+
+// Stop the current session and every session waiting under it.
+priv fn vba_form_stop_all(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession,mut outer: Vec<VbaOuter>) {
+    vba_session_stop(prog,mut rt,mut s)
+    while !outer.is_empty() {
+        let .Ok(o) = try outer.pop() else { break }
+        let below = o.session
+        vba_session_stop(prog,mut rt,mut below)
+        s = below
+    }
+    vba_forms_close_all(mut rt)
+    vba_release_temps(mut rt)
+}
+
+// Resume the current session. When an event procedure finishes, finish its
+// task (the close box unloads unless QueryClose set Cancel), start the next
+// queued event, and continue the session that waited once its form closes.
+// An error or End in an event stops everything, as in Excel.
+priv fn vba_form_resume(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession,mut outer: Vec<VbaOuter>,budget: u64) -> VbaStatus {
+    loop {
+        let st = vba_session_resume(prog,mut rt,mut s,budget)
+        if st is .Paused(.Form) {
+            let slot = if s.dialog is .Some(d) { d.buttons.to_u64() } else { std.u64.MAX }
+            if vba_form_open(rt,slot) { return st }
+            vba_session_answer(mut rt,mut s,"0")
+            continue
+        }
+        if !(st is .Done | .Failed) || outer.is_empty() { return st }
+        let out = s.outcome.clone()
+        let .Ok(o) = try outer.pop() else { return st }
+        s = o.session
+        let task = o.task
+        if !out.ok || out.ended {
+            vba_form_stop_all(prog,mut rt,mut s,mut outer)
+            s.outcome = out
+            s.status = .Done
+            return .Done
+        }
+        if task.then==.Close {
+            let cancel = if task.cancel is .Some(place) { (try vba_truth(vba_slot_get(rt,place))).ok() ?? false } else { false }
+            vba_truncate_stack(mut rt,task.mark)
+            if !cancel {
+                let done = try vba_form_terminate(prog,mut rt,task.slot)
+                if done is .Err(e) {
+                    vba_form_fail(prog,mut rt,mut s,mut outer,e)
+                    s.status = .Done
+                    return .Done
+                }
+            }
+        }
+        vba_form_deliver(prog,mut rt,mut s,mut outer,o.rest)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scripted runs
+
+// Run a macro interactively with scripted replies, as a test or a recorded
+// business case would: each line answers the dialog or form the macro
+// waits on. "msgbox 6" and "input Ada" answer MsgBox and InputBox (an
+// empty script answers OK and ""); on a form, "type txtName Ada",
+// "click cmdOK", "pick lstItems 2", "dblclick lstItems", "clickform" and
+// "close" act on it. A form still open when the script runs out is closed.
+priv fn vba_drive(prog: VbaProgram,mut rt: VbaRuntime,name: str,script: Vec<str>) -> VbaOutcome {
+    let s = vba_session_start(prog,mut rt,name,[])
+    s.interactive = true
+    let outer: Vec<VbaOuter> = []
+    let next: u64 = 0
+    let closes: u64 = 0
+    loop {
+        let st = vba_form_resume(prog,mut rt,mut s,mut outer,std.u64.MAX)
+        let .Paused(reason) = st else { break }
+        let line = if next<script.len() { script[next].clone() } else { "" }
+        if next<script.len() { next += 1 }
+        let words = line.split(" ")
+        let verb = std.text.ascii_lower_str(words[0])
+        let rest = if (try line.find(" ")) is .Ok(sp) { line[sp+1..line.len()].clone() } else { "" }
+        match reason {
+            .MsgBox => vba_session_answer(mut rt,mut s,if rest.is_empty() { "1" } else { rest }),
+            .InputBox => vba_session_answer(mut rt,mut s,rest),
+            .Form => {
+                let slot = if s.dialog is .Some(d) { d.buttons.to_u64() } else { 0 }
+                let control: Option<u64> = if words.len()>1 { vba_form_find(rt,slot,vba_key_of(words[1])) } else { .None }
+                let arg = if words.len()>2 && (try line.find(" ")) is .Ok(a) && (try line[a+1..line.len()].find(" ")) is .Ok(b) { line[a+b+2..line.len()].clone() } else { "" }
+                let input: VbaFormInput = match verb {
+                    "type" => if control is .Some(c) { .Text { control: c, text: arg } } else { .Close },
+                    "click" => if control is .Some(c) { .Click { control: c } } else { .Close },
+                    "dblclick" => if control is .Some(c) { .DoubleClick { control: c } } else { .Close },
+                    "pick" => if control is .Some(c) { .Pick { control: c, index: std.text.parse_i64(arg) ?? -1 } } else { .Close },
+                    "clickform" => .Form,
+                    _ => .Close,
+                }
+                if input is .Close {
+                    closes += 1
+                    // A QueryClose that keeps cancelling cannot hold the run forever.
+                    if next>=script.len() && closes>3 {
+                        vba_form_stop_all(prog,mut rt,mut s,mut outer)
+                        break
+                    }
+                }
+                match try vba_form_input(prog,mut rt,slot,input) {
+                    .Ok(tasks) => vba_form_deliver(prog,mut rt,mut s,mut outer,tasks),
+                    .Err(e) => {
+                        vba_form_fail(prog,mut rt,mut s,mut outer,e)
+                        break
+                    },
+                }
+            },
+            _ => vba_session_continue(mut s),
+        }
+    }
+    s.outcome.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Layout for drawing
+
+// A control is drawn when it and every frame holding it are visible.
+priv fn vba_control_shown(rt: VbaRuntime,slot: u64,i: u64) -> bool {
+    let k = i
+    let hops: u64 = 0
+    loop {
+        let d = rt.forms[slot].controls[k].def
+        if !d.visible { return false }
+        let .Some(p) = d.parent else { return true }
+        hops += 1
+        if p>=rt.forms[slot].controls.len() || hops>64 { return true }
+        k = p
+    }
+}
+
+// Where a control sits in the form's client area, in points. Controls in
+// a frame are placed from its inner corner, below the caption band (an
+// approximation of the MS Forms frame border).
+priv fn vba_control_origin(rt: VbaRuntime,slot: u64,i: u64) -> (f64,f64) {
+    let d = rt.forms[slot].controls[i].def
+    let x = vba_fm_points(d.left)
+    let y = vba_fm_points(d.top)
+    let k = d.parent
+    let hops: u64 = 0
+    while k is .Some(p) && p<rt.forms[slot].controls.len() && hops<64 {
+        let f = rt.forms[slot].controls[p].def
+        x += vba_fm_points(f.left)+2.0
+        y += vba_fm_points(f.top)+8.0
+        k = f.parent
+        hops += 1
+    }
+    (x,y)
+}
+
+// The text a list row shows: its columns up to ColumnCount, tab-separated.
+priv fn vba_control_row_text(c: VbaControlState,r: u64) -> str {
+    let cells = c.list[r]
+    let n = if c.def.column_count<=0 { cells.len() } else { std.num.min(cells.len(),c.def.column_count.to_u64()) }
+    let out = ""
+    for k in 0..std.num.max(n,1) {
+        if k>=cells.len() { break }
+        if k>0 { out.push("   ") }
+        out.push((try vba_text(cells[k])).ok() ?? "")
+    }
+    out
+}

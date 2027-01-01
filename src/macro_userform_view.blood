@@ -1,0 +1,179 @@
+namespace sheets
+
+// A UserForm shown by a running macro, drawn as a modal window over the
+// workbook. Controls sit at their designer positions (points map to
+// points); each edit or click goes to the macro as a MacroOp.Form* message.
+
+priv const MACRO_FORM_TITLE: f32 = 30.0
+
+priv fn macro_userform_view(b: Book,s: MacroStyles,mut v: ui.View<Msg>) {
+    let .Some(slot) = macro_form_slot(b.macros) else { return }
+    let .Some(run) = b.macros.run else { return }
+    let form = run.rt.forms[slot]
+    v.key(.Enter,ui.Mods {},.Macro { op: .FormKey(true) })
+    v.key(.Escape,ui.Mods {},.Macro { op: .FormKey(false) })
+    let w = form.width.to_f32()
+    let h = form.height.to_f32()
+    let back = macro_form_color(form.back_color,0xf0f0f0)
+    let window = v.style(ui.Style { bg: color(back),border: color(0x7a8a80),border_w: 1.0,radius: 6.0,clip_children: true })
+    let bar = v.style(ui.Style { bg: color(0xffffff),color: color(0x1b1b1b),font: ui.Font { size_pt: 13.0 },pad: ui.Insets.xy(10.0,6.0),clip_children: true })
+    let close = v.style(ui.Style { bg: color(0xffffff),hover_bg: color(0xe81123),color: color(0x1b1b1b),font: ui.Font { size_pt: 14.0,align: .Center } })
+    v.col("userform",ui.Box { h: .Fill,style: s.backdrop,align: .Center }) { mut v =>
+        v.spacer("top",.Fill,.Fill)
+        v.col("window",ui.Box { w: .Fixed(w+2.0),h: .Fixed(h+MACRO_FORM_TITLE+2.0),style: window }) { mut v =>
+            v.row("titlebar",ui.Box { h: .Fixed(MACRO_FORM_TITLE),style: bar }) { mut v =>
+                v.text_box("caption",form.caption,.Fill,.Fill,bar)
+                v.button_box("close","✕",.Fixed(40.0),.Fill,close,.Macro { op: .FormClose })
+            }
+            v.stack("client",ui.Box { w: .Fixed(w),h: .Fixed(h) }) { mut v =>
+                v.button_box("surface","",.Fill,.Fill,v.style(ui.Style { bg: color(back),hover_bg: color(back) }),.Macro { op: .FormClickForm })
+                for i in 0..form.controls.len() {
+                    if !vba_control_shown(run.rt,slot,i) { continue }
+                    let (x,y) = vba_control_origin(run.rt,slot,i)
+                    v.row("at$i",ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { left: x.to_f32(),top: y.to_f32(),specified: true } }) { mut v =>
+                        macro_form_control(mut v,form.controls[i],i,form.focus==i.to_i64(),back)
+                    }
+                }
+                // A dropped-down combo box list goes over everything else.
+                if run.drop>=0 && run.drop.to_u64()<form.controls.len() {
+                    let i = run.drop.to_u64()
+                    let c = form.controls[i]
+                    let (x,y) = vba_control_origin(run.rt,slot,i)
+                    let top = y+vba_fm_points(c.def.height)
+                    v.row("drop",ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { left: x.to_f32(),top: top.to_f32(),specified: true } }) { mut v =>
+                        macro_form_list(mut v,c,i,vba_fm_points(c.def.width).to_f32(),std.num.min(c.list.len(),std.num.max(c.def.list_rows,1).to_u64()))
+                    }
+                }
+            }
+        }
+        v.spacer("bottom",.Fill,.Fill)
+    }
+}
+
+// MS Forms colors are BGR; system colors (high bit set) use `system`.
+priv fn macro_form_color(c: u64,system: u32) -> u32 {
+    if c>=2147483648 { return system }
+    let r = c & 255
+    let g = (c >> 8) & 255
+    let bl = (c >> 16) & 255
+    ((r << 16) | (g << 8) | bl).to_u32()
+}
+
+priv fn macro_form_font(d: VbaFormControl) -> ui.Font {
+    let size = if d.font_size>0.0 { d.font_size.to_f32() } else { 8.0 }
+    // Forms sizes are small at screen scale; draw them a little larger.
+    let face = if d.bold { ui.FACE_BOLD } else { ui.FACE_REGULAR }
+    ui.Font { size_pt: size*1.25,face }
+}
+
+priv fn macro_form_control(mut v: ui.View<Msg>,c: VbaControlState,i: u64,focused: bool,back: u32) {
+    let d = c.def
+    let w = vba_fm_points(d.width).to_f32()
+    let h = vba_fm_points(d.height).to_f32()
+    let font = macro_form_font(d)
+    let ink = if d.enabled { macro_form_color(d.fore_color,0x1b1b1b) } else { 0x8d8d8d }
+    let plain = ui.Style { color: color(ink),font,clip_children: true }
+    match d.kind {
+        "Label" => {
+            v.text_box("label",d.caption,.Fixed(w),.Fixed(h),v.style(ui.Style { bg: color(macro_form_color(d.back_color,back)),..plain }))
+        },
+        "TextBox" => {
+            let field = v.style(ui.Style { bg: color(if d.enabled { 0xffffff } else { 0xf4f4f4 }),border: color(if focused { 0x0078d4 } else { 0x7a7a7a }),border_w: 1.0,pad: ui.Insets.xy(3.0,1.0),..plain })
+            let shown = if d.password_char.is_empty() { c.text.clone() } else { d.password_char.repeat(std.text.char_count(c.text)) }
+            if d.enabled && !d.locked {
+                v.field("text","",shown,ui.FieldSpec { style: field,w: .Fixed(w),h: .Fixed(h) }) { move t => .Macro { op: .FormText(i,t) } }
+            } else {
+                v.text_box("text",shown,.Fixed(w),.Fixed(h),field)
+            }
+        },
+        "CommandButton" | "ToggleButton" => {
+            let down = d.kind=="ToggleButton" && c.checked.tag==.Boolean && c.checked.i!=0
+            let style = v.style(ui.Style { bg: color(if down { 0xcce4f7 } else { 0xe1e1e1 }),hover_bg: color(0xe5f1fb),pressed_bg: color(0xcce4f7),border: color(if d.default || focused { 0x0078d4 } else { 0xadadad }),border_w: if d.default { 2.0 } else { 1.0 },font: ui.Font { align: .Center,..font },..plain })
+            if d.enabled { v.button_box("button",d.caption,.Fixed(w),.Fixed(h),style,.Macro { op: .FormClick(i) }) }
+            else { v.text_box("button",d.caption,.Fixed(w),.Fixed(h),style) }
+        },
+        "CheckBox" | "OptionButton" => {
+            let on = c.checked.tag==.Boolean && c.checked.i!=0
+            let mark = if d.kind=="OptionButton" { if on { "◉" } else { "○" } } else if c.checked.tag==.Null { "▣" } else if on { "☑" } else { "☐" }
+            let style = v.style(ui.Style { bg: color(macro_form_color(d.back_color,back)),hover_bg: color(0xe5f1fb),..plain })
+            if d.enabled && !d.locked { v.button_box("check","$mark ${d.caption}",.Fixed(w),.Fixed(h),style,.Macro { op: .FormClick(i) }) }
+            else { v.text_box("check","$mark ${d.caption}",.Fixed(w),.Fixed(h),style) }
+        },
+        "ComboBox" => {
+            let field = v.style(ui.Style { bg: color(0xffffff),border: color(if focused { 0x0078d4 } else { 0x7a7a7a }),border_w: 1.0,pad: ui.Insets.xy(3.0,1.0),..plain })
+            let arrow = v.style(ui.Style { bg: color(0xe1e1e1),hover_bg: color(0xe5f1fb),border: color(0x7a7a7a),border_w: 1.0,font: ui.Font { align: .Center,..font },..plain })
+            let text_w = std.num.max(w-h,10.0)
+            v.row("combo",ui.Box { w: .Fixed(w),h: .Fixed(h) }) { mut v =>
+                if d.enabled && !d.locked && d.style!=2 {
+                    v.field("text","",c.text,ui.FieldSpec { style: field,w: .Fixed(text_w),h: .Fixed(h) }) { move t => .Macro { op: .FormText(i,t) } }
+                } else if d.enabled && !d.locked {
+                    v.button_box("text",c.text,.Fixed(text_w),.Fixed(h),field,.Macro { op: .FormDrop(i) })
+                } else {
+                    v.text_box("text",c.text,.Fixed(text_w),.Fixed(h),field)
+                }
+                if d.enabled && !d.locked { v.button_box("arrow","▾",.Fixed(h),.Fixed(h),arrow,.Macro { op: .FormDrop(i) }) }
+                else { v.text_box("arrow","▾",.Fixed(h),.Fixed(h),arrow) }
+            }
+        },
+        "ListBox" => {
+            let rows = std.num.max((h/(font.size_pt+6.0)).to_u64(),1)
+            macro_form_list(mut v,c,i,w,rows)
+        },
+        "Frame" => {
+            let frame = v.style(ui.Style { border: color(0xa0a0a0),border_w: 1.0,clip_children: true })
+            let caption = v.style(ui.Style { bg: color(back),..plain })
+            v.col("frame",ui.Box { w: .Fixed(w),h: .Fixed(h),style: frame,pad: ui.Insets.xy(6.0,0.0) }) { mut v =>
+                if !d.caption.is_empty() { v.text_box("caption",d.caption,.Fixed(std.num.min(w-12.0,d.caption.len().to_f32()*font.size_pt*0.6+8.0)),.Fixed(font.size_pt+4.0),caption) }
+            }
+        },
+        _ => {
+            let other = v.style(ui.Style { bg: color(0xe8e8e8),border: color(0xa0a0a0),border_w: 1.0,color: color(0x6d6d6d),font: ui.Font { size_pt: 11.0,align: .Center } })
+            v.text_box("other",d.kind,.Fixed(w),.Fixed(h),other)
+        },
+    }
+}
+
+// List rows from the top; a list longer than the box shows its first rows.
+priv fn macro_form_list(mut v: ui.View<Msg>,c: VbaControlState,i: u64,w: f32,rows: u64) {
+    let font = macro_form_font(c.def)
+    let row_h = font.size_pt+6.0
+    let frame = v.style(ui.Style { bg: color(0xffffff),border: color(0x7a7a7a),border_w: 1.0,clip_children: true })
+    let item = ui.Style { bg: color(0xffffff),hover_bg: color(0xe5f1fb),color: color(if c.def.enabled { 0x1b1b1b } else { 0x8d8d8d }),font,pad: ui.Insets.xy(3.0,0.0),clip_children: true }
+    let normal = v.style(item)
+    let chosen = v.style(ui.Style { bg: color(0x0078d4),hover_bg: color(0x0078d4),color: color(0xffffff),..item })
+    let height = if c.def.kind=="ListBox" { vba_fm_points(c.def.height).to_f32() } else { rows.to_f32()*row_h+2.0 }
+    v.col("list$i",ui.Box { w: .Fixed(w),h: .Fixed(height),style: frame }) { mut v =>
+        for r in 0..std.num.min(rows,c.list.len()) {
+            let picked = if c.def.kind=="ListBox" && c.def.multi_select>0 { r<c.selected.len() && c.selected[r] } else { c.list_index==r.to_i64() }
+            let text = vba_control_row_text(c,r)
+            if c.def.enabled && !c.def.locked { v.button_box("row$r",text,.Fill,.Fixed(row_h),if picked { chosen } else { normal },.Macro { op: .FormPick(i,r) }) }
+            else { v.text_box("row$r",text,.Fill,.Fixed(row_h),if picked { chosen } else { normal }) }
+        }
+    }
+}
+
+// A password box shows mask characters; turn what the field now holds back
+// into real text: masks keep the old characters, anything else was typed.
+priv fn macro_form_typed(s: MacroSession,i: u64,text: str) -> str {
+    let .Some(slot) = macro_form_slot(s) else { return text.clone() }
+    let .Some(run) = s.run else { return text.clone() }
+    if i>=run.rt.forms[slot].controls.len() { return text.clone() }
+    let c = run.rt.forms[slot].controls[i]
+    let mask = c.def.password_char
+    if mask.is_empty() { return text.clone() }
+    let old: Vec<u32> = []
+    for ch in c.text.chars() { let u: u32 = ch
+        old.push(u) }
+    let m: u32 = 0
+    for ch in mask.chars() { let u: u32 = ch
+        m = u
+        break }
+    let out = ""
+    let k: u64 = 0
+    for ch in text.chars() {
+        let u: u32 = ch
+        std.text.push_scalar(mut out,if u==m && k<old.len() { old[k] } else { u })
+        k += 1
+    }
+    out
+}
