@@ -47,7 +47,8 @@ the Excel column says whether desktop Excel has confirmed it.
 | [x] | GETPIVOTDATA against imported reports, including subtotals and grand totals | Unverified |
 | [x] | Refresh from the source range, with undo; Save writes new records and items and sets refresh on load | Unverified (`--native-pivots`) |
 | [x] | Field list operations: move fields between rows, columns and filters, add, remove and change value fields, Show Values As and layout, with undo; Save rewrites the axes | Unverified |
-| [ ] | A field list pane in the ribbon; the operations are reachable only through `edit_native_pivot` commands so far | Not started |
+| [x] | PivotTable Fields pane: field check boxes, drag or menu moves between Filters, Columns, Rows and Values, Move Up/Down, Value Field Settings (name, summary, Show Values As with base field and item, built-in number format), layout; one undo step each, including the saved definition | Unverified |
+| [ ] | The pane shows three fields per area and four base fields; PivotTables Sheets made are shown read-only; custom number formats (id 164 and up) cannot be chosen | Not started |
 | [ ] | Calculated fields and items, OLAP and Data Model caches, external sources | Left opaque |
 | [ ] | Several subtotal functions per field, custom subtotal captions, "show items with no data" for grouped fields | Not started |
 | [ ] | Report filter rows above the table are not redrawn on Refresh | Not started |
@@ -74,7 +75,25 @@ Excel reapplies its PivotTable style after refresh on load.
 Imported rules the editable rule list cannot hold are now drawn read-only
 from their original XML, which Sheets never rewrites. They take part in
 priority order and Stop If True together with editable rules. Moving cells
-across them stays blocked, as before.
+across main-namespace rules Sheets cannot edit stays blocked, as before.
+
+Excel 2010 rules in the worksheet extension (`<x14:conditionalFormatting>`,
+used for data bars, x14-only icon sets such as 3 Stars, and cross-sheet rule
+formulas) used to be missed when Sheets read the sheet: it looked for the
+prefixed element name, which the XML reader never reports, and then read the
+block as a main-namespace rule with no range, so every cell move on the sheet
+was refused. Sheets now reads each block's `xm:sqref` and `xm:f` values and
+moves them the way it moves ordinary rules. Insert and delete rows or
+columns, Cut and Paste, and Insert or Delete Cells shift the range and the
+formulas, with one Undo step. Saving rewrites only those values and removes
+a block whose cells were all deleted. Sorting leaves the ranges where they
+are, as in Excel. A part of a range that moves becomes a second area of the
+same rule (for example `A2:A4 G1:G2`); that is how Excel fragments ranges
+too, but this case has not been compared with Excel. Moving x14 rule cells
+to another sheet, splitting the first area of a rule whose formulas use
+relative references, and blocks whose range Sheets cannot read still block
+the move. Row and column edits still leave the ranges of unsupported
+main-namespace rules unchanged.
 
 | | Feature | Excel |
 |---|---|---|
@@ -87,6 +106,7 @@ across them stays blocked, as before.
 | [x] | Data bars with thresholds, lengths, negative fill color and automatic or middle axis from the x14 extension | Unverified |
 | [x] | Icon sets (all 3, 4 and 5 icon sets), `gte`, reverse, show icon only, custom x14 icons | Unverified |
 | [x] | x14 conditional formats and unsupported rules round trip unchanged | Unverified in Excel, tested in Sheets |
+| [x] | x14 rule ranges and formulas follow row and column inserts and deletes, Cut and Paste and Insert/Delete Cells; saved and reopened | Unverified |
 | [ ] | Differential font colors, borders and number formats (only the fill is drawn) | Not started |
 | [ ] | Editing imported read-only rules in Manage Rules | Not started |
 

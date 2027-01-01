@@ -51,8 +51,15 @@ priv fn pivot_place_field(mut m: PivotModel, f: u64, axis: str) fails { Invalid 
 
 priv fn pivot_add_value(mut m: PivotModel, f: u64, func: str) fails { Invalid } {
     if f>=m.fields.len() || !pivot_function(func) { fail .File }
-    let name = "${pivot_function_label(func)} of ${m.fields[f].name}"
-    for v in m.values { if v.name==name { fail .File } }
+    // A second copy of a field is named like Excel's: Sum of Sales2.
+    let base = "${pivot_function_label(func)} of ${m.fields[f].name}"
+    let name = base.clone()
+    let n: u64 = 1
+    while (m.values.any { v => std.text.upper(v.name)==std.text.upper(name) }) {
+        n += 1
+        if n>255 { fail .File }
+        name = "$base$n"
+    }
     m.values.push(PivotValueField { name, field: f, func: func.clone() })
     m.setup[f].data = true
     pivot_normalize(mut m)
@@ -104,6 +111,16 @@ priv fn pivot_set_show(mut m: PivotModel, index: u64, show: str, base: str, item
     m.values[index].show = show.clone()
 }
 
+priv fn pivot_set_show_at(mut m: PivotModel, index: u64, show: str, f: u64, item: u64) fails { Invalid } {
+    if index>=m.values.len() || !pivot_show_mode(show) || f>=m.fields.len() { fail .File }
+    if show=="difference" || show=="percent" || show=="percentDiff" || show=="runTotal" {
+        if item!=PIVOT_PREVIOUS && item!=PIVOT_NEXT && item>=m.fields[f].items.len() { fail .File }
+        m.values[index].base_field = f
+        if show!="runTotal" { m.values[index].base_item = item }
+    }
+    m.values[index].show = show.clone()
+}
+
 priv fn pivot_set_layout(mut m: PivotModel, layout: str) fails { Invalid } {
     let (compact,outline) = match layout { "compact" => (true,true), "outline" => (false,true), "tabular" => (false,false), _ => fail .File }
     for i in 0..m.setup.len() {
@@ -146,29 +163,115 @@ priv fn pivot_command(mut m: PivotModel, command: str) fails { Invalid } {
             pivot_set_show(mut m,number-1,words[2],base,item)?
         },
         "layout" => pivot_set_layout(mut m,std.text.lower(rest))?,
+        // showat 1 difference 0 1048828: base field and item by position,
+        // for field names with spaces (Value Field Settings uses it).
+        "showat" => {
+            if number==0 || words.len()!=5 { fail .File }
+            let f = std.num.parse_u64(words[3]) ?? { fail .File }
+            let item = std.num.parse_u64(words[4]) ?? { fail .File }
+            pivot_set_show_at(mut m,number-1,words[2],f,item)?
+        },
+        "up" | "down" => {
+            let .Some(f) = pivot_field_index(m,rest) else { fail .File }
+            pivot_shift_field(mut m,f.to_i64(),verb=="up")?
+        },
+        "data" => pivot_place_data(mut m,std.text.lower(rest))?,
+        "rename" => { if number==0 || words.len()<3 { fail .File }
+            pivot_rename_value(mut m,number-1,rest[words[1].len()..rest.len()].trim())? },
+        "format" => { if number==0 || words.len()!=3 { fail .File }
+            pivot_set_format(mut m,number-1,std.num.parse_u64(words[2]) ?? { fail .File })? },
         _ => fail .File,
     }
+}
+
+// Move a row, column or filter field one place within its area.
+priv fn pivot_shift_field(mut m: PivotModel, key: i64, up: bool) fails { Invalid } {
+    for axis in [0u64,1] {
+        let list = if axis==0 { m.rows.clone() } else { m.cols.clone() }
+        let .Some(at) = list.find_index { x => x==key } else { continue }
+        if up && at==0 || !up && at+1>=list.len() { fail .File }
+        let other = if up { at-1 } else { at+1 }
+        list.swap(at,other)
+        if axis==0 { m.rows = list } else { m.cols = list }
+        pivot_normalize(mut m)
+        return
+    }
+    let at = for i in 0..m.filters.len() { if m.filters[i].field.to_i64()==key { break i } } else { fail .File }
+    if up && at==0 || !up && at+1>=m.filters.len() { fail .File }
+    m.filters.swap(at,if up { at-1 } else { at+1 })
+}
+
+// Put the Values pseudo-field on rows or columns. It only exists while
+// there are several value fields.
+priv fn pivot_place_data(mut m: PivotModel, axis: str) fails { Invalid } {
+    if m.values.len()<2 { fail .File }
+    m.rows.retain { f => f != -2 }
+    m.cols.retain { f => f != -2 }
+    match axis { "row" => m.rows.push(-2), "column" => m.cols.push(-2), _ => fail .File }
+}
+
+// Excel refuses a custom name that repeats a source field or another
+// value field.
+priv fn pivot_rename_value(mut m: PivotModel, index: u64, name: str) fails { Invalid } {
+    if index>=m.values.len() || name.is_empty() || name.len()>255 { fail .File }
+    let wanted = std.text.upper(name)
+    for f in m.fields { if std.text.upper(f.name)==wanted { fail .File } }
+    for i in 0..m.values.len() { if i!=index && std.text.upper(m.values[i].name)==wanted { fail .File } }
+    m.values[index].name = name.clone()
+}
+
+// Built-in number formats only; custom codes need a styles.xml entry.
+priv fn pivot_set_format(mut m: PivotModel, index: u64, id: u64) fails { Invalid } {
+    if index>=m.values.len() || !pivot_value_formats().contains(id) { fail .File }
+    m.values[index].format = id
+}
+
+priv fn pivot_value_formats() -> Vec<u64> { [0,1,2,3,4,7,9,10,14] }
+
+priv fn pivot_format_label(id: u64) -> str {
+    match id { 0 => "General", 1 => "0", 2 => "0.00", 3 => "#,##0", 4 => "#,##0.00", 7 => "Currency", 9 => "0%", 10 => "0.00%", 14 => "Date", _ => "Custom" }
+}
+
+// The PivotTable under the selection, or the first one on the tab.
+priv fn native_pivot_at(p: Page) -> Option<u64> {
+    if p.native_pivots.is_empty() { return .None }
+    for j in 0..p.native_pivots.len() {
+        if contains_cell(p.native_pivots[j].model.location,p.selected) { return .Some(j) }
+    }
+    .Some(0)
 }
 
 // Apply a field list command to the PivotTable under the selection, or the
 // first one on the tab, and lay it out again with one undo step.
 priv fn edit_native_pivot(mut b: Book, command: str) -> bool {
+    edit_native_pivot_all(mut b,[command.clone()])
+}
+
+// Several commands become one layout and one undo step, as Value Field
+// Settings applies its whole dialog when you choose OK.
+priv fn edit_native_pivot_all(mut b: Book, commands: Vec<str>) -> bool {
     let i = b.tab
-    if b.pages[i].native_pivots.is_empty() { b.info = "Select a PivotTable"
+    let .Some(k) = native_pivot_at(b.pages[i]) else { b.info = "Select a PivotTable"
         return false }
     if b.pages[i].locked { b.info = "Report sheet is protected"
         return false }
-    let k = for j in 0..b.pages[i].native_pivots.len() {
-        if contains_cell(b.pages[i].native_pivots[j].model.location,b.pages[i].selected) { break j }
-    } else { 0 }
-    let m = b.pages[i].native_pivots[k].model.clone()
-    if (try pivot_command(mut m,command)).is_err() { b.info = "Check the PivotTable field and setting"
-        return false }
+    let before = b.pages[i].native_pivots[k].clone()
+    let m = before.model.clone()
+    for command in commands {
+        if (try pivot_command(mut m,command)).is_err() { b.info = "Check the PivotTable field and setting"
+            return false }
+    }
     b.pages[i].batch += 1
+    let mark = b.pages[i].undo.len()
     let problem = place_native(mut b.pages[i],mut m)
     if !problem.is_empty() { b.info = problem
         return false }
-    b.pages[i].native_pivots[k] = NativePivot { model: m, refreshed: true, reshaped: true }
+    let after = NativePivot { model: m, refreshed: true, reshaped: true }
+    let corner = line_anchor(after.model.location)
+    let change = LayoutChange.NativePivotChange { k,before: move before,after: after.clone() }
+    b.pages[i].undo.insert(mark,Edit { id: corner,before: "",after: "",layout: boxed_layout(move change),batch: b.pages[i].batch }) ?? {}
+    b.pages[i].native_pivots[k] = move after
+    if !contains_cell(b.pages[i].native_pivots[k].model.location,b.pages[i].selected) { b.pages[i].selected = corner }
     index_native(mut b.pages[i])
     b.pages[i].redo.clear()
     recalc(mut b.pages[i])

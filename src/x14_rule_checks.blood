@@ -1,0 +1,153 @@
+namespace sheets
+
+// A worksheet the way Excel 2010 and later writes a data bar and an
+// x14-only icon set: the data bar has a main-namespace rule linked by id to
+// its extension, the 3 Stars icon set lives only in the extension.
+priv fn x14_rule_workbook() -> Vec<u8> fails { Invalid, zip.Error } {
+    let p = page("Bars")
+    put(mut p,0,"Score")
+    put(mut p,1,"Bar")
+    let scores: Vec<str> = ["1","2","3","4","5"]
+    let bars: Vec<str> = ["-10","0","30","20","10"]
+    for y in 0..5 {
+        put(mut p,(y+1)*16384,scores[y])
+        put(mut p,(y+1)*16384+1,bars[y])
+    }
+    recalc(mut p)
+    let z = zip.Archive.from_bytes(pack([p])?)?
+    let main = "<conditionalFormatting sqref=\"B2:B6\"><cfRule type=\"dataBar\" priority=\"1\"><dataBar><cfvo type=\"min\"/><cfvo type=\"max\"/><color rgb=\"FF638EC6\"/></dataBar><extLst><ext uri=\"{B025F937-C7B1-47D3-B67F-A62EFF666E3E}\" xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\"><x14:id>{00000000-0000-0000-0000-00000000000A}</x14:id></ext></extLst></cfRule></conditionalFormatting>"
+    let bar = "<x14:conditionalFormatting xmlns:xm=\"http://schemas.microsoft.com/office/excel/2006/main\"><x14:cfRule type=\"dataBar\" id=\"{00000000-0000-0000-0000-00000000000A}\"><x14:dataBar minLength=\"0\" maxLength=\"100\" axisPosition=\"automatic\"><x14:cfvo type=\"num\"><xm:f>$$A$$2</xm:f></x14:cfvo><x14:cfvo type=\"autoMax\"/><x14:negativeFillColor rgb=\"FFFF0000\"/><x14:axisColor rgb=\"FF000000\"/></x14:dataBar></x14:cfRule><xm:sqref>B2:B6</xm:sqref></x14:conditionalFormatting>"
+    let stars = "<x14:conditionalFormatting xmlns:xm=\"http://schemas.microsoft.com/office/excel/2006/main\"><x14:cfRule type=\"iconSet\" priority=\"2\" id=\"{00000000-0000-0000-0000-00000000000B}\"><x14:iconSet iconSet=\"3Stars\"><x14:cfvo type=\"percent\"><xm:f>0</xm:f></x14:cfvo><x14:cfvo type=\"num\"><xm:f>$$C$$4</xm:f></x14:cfvo><x14:cfvo type=\"percent\"><xm:f>67</xm:f></x14:cfvo></x14:iconSet></x14:cfRule><xm:sqref>A2:A6</xm:sqref></x14:conditionalFormatting>"
+    let ext = "<extLst><ext uri=\"{78C0D931-6437-407d-A8EE-F0AAD7539E65}\" xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\"><x14:conditionalFormattings>$bar$stars</x14:conditionalFormattings></ext></extLst>"
+    let sheet = xml_part(z,"xl/worksheets/sheet1.xml")?.replace("</sheetData>","</sheetData>$main").replace("</worksheet>","$ext</worksheet>")
+    store_part(mut z,"xl/worksheets/sheet1.xml",sheet)?
+    z.to_bytes()
+}
+
+priv fn x14_book() -> Book fails { Invalid, zip.Error } {
+    let bytes = x14_rule_workbook()?
+    Book { pages: unpack(bytes)?, original_xlsx: bytes.clone() }
+}
+
+// Ranges and formulas of both blocks, e.g. "B2:B6 $A$2 | A2:A6 0 $B$4 67".
+priv fn x14_summary(p: Page) -> str {
+    let out = ""
+    for x in p.x14_rules.blocks {
+        if !out.is_empty() { out.push(" | ") }
+        if x.areas.is_empty() { out.push("-")
+            continue }
+        out.push(x14_areas_text(x.areas))
+        for f in x.formulas { out.push(" $f") }
+    }
+    out
+}
+
+priv fn x14_icon_area(p: Page) -> str {
+    for r in p.shown_rules.rules { if r.kind=="iconSet" { return x14_areas_text(r.areas) } }
+    ""
+}
+
+test "x14 rules load with their ranges and formulas and no longer block moves" {
+    let b = x14_book()?
+    let p = b.pages[0]
+    assert p.x14_rules.blocks.len()==2 && p.opaque_rules.is_empty()
+    assert x14_summary(p)=="B2:B6 $$A$$2 | A2:A6 0 $$C$$4 67"
+    assert p.x14_rules.blocks[1].shown.len()==1 && x14_icon_area(p)=="A2:A6"
+    assert p.rules.len()==1 && p.rules[0].op=="dataBar"
+}
+
+test "Inserting and deleting rows shifts x14 ranges and formulas with one undo" {
+    let b = x14_book()?
+    table_line_case(mut b,"insertRow",4)
+    assert x14_summary(b.pages[0])=="B2:B7 $$A$$2 | A2:A7 0 $$C$$5 67"
+    assert x14_icon_area(b.pages[0])=="A2:A7" && area_text(b.pages[0].rules[0].area)=="B2:B7"
+    table_line_case(mut b,"insertRow",1)
+    assert x14_summary(b.pages[0])=="B3:B8 $$A$$3 | A3:A8 0 $$C$$6 67"
+    table_line_case(mut b,"removeRow",5)
+    assert x14_summary(b.pages[0])=="B3:B7 $$A$$3 | A3:A7 0 $$C$$5 67"
+    // Deleting the cell a threshold names leaves #REF!, as Excel does.
+    table_line_case(mut b,"removeRow",3)
+    assert x14_summary(b.pages[0])=="B3:B6 #REF! | A3:A6 0 $$C$$4 67"
+    assert replay(mut b.pages[0],true)
+    assert x14_summary(b.pages[0])=="B3:B7 $$A$$3 | A3:A7 0 $$C$$5 67"
+    assert replay(mut b.pages[0],true) && replay(mut b.pages[0],true) && replay(mut b.pages[0],true)
+    assert x14_summary(b.pages[0])=="B2:B6 $$A$$2 | A2:A6 0 $$C$$4 67" && x14_icon_area(b.pages[0])=="A2:A6"
+    table_line_case(mut b,"insertCol",1)
+    assert x14_summary(b.pages[0])=="C2:C6 $$B$$2 | B2:B6 0 $$D$$4 67"
+    table_line_case(mut b,"removeCol",1)
+    assert x14_summary(b.pages[0])=="B2:B6 $$A$$2 | A2:A6 0 $$C$$4 67"
+}
+
+test "Cut and Paste moves x14 rules with their cells" {
+    let b = x14_book()?
+    assert cut_cells(mut b,"A2:B6","D10")
+    assert x14_summary(b.pages[0])=="E10:E14 $$D$$10 | D10:D14 0 $$C$$4 67"
+    assert x14_icon_area(b.pages[0])=="D10:D14" && area_text(b.pages[0].rules[0].area)=="E10:E14"
+    assert replay(mut b.pages[0],true)
+    assert x14_summary(b.pages[0])=="B2:B6 $$A$$2 | A2:A6 0 $$C$$4 67"
+    // Part of a range: the rule keeps the cells left behind and follows the
+    // moved ones. Excel lists both areas in the rule's range.
+    assert cut_cells(mut b,"A5:A6","G1")
+    assert x14_summary(b.pages[0])=="B2:B6 $$A$$2 | A2:A4 G1:G2 0 $$C$$4 67"
+    assert x14_icon_area(b.pages[0])=="A2:A4 G1:G2"
+    assert replay(mut b.pages[0],true)
+    // A moved threshold cell takes the reference along.
+    assert cut_cells(mut b,"C4","H8")
+    assert x14_summary(b.pages[0])=="B2:B6 $$A$$2 | A2:A6 0 $$H$$8 67"
+}
+
+test "Sorting under x14 rules keeps their ranges and reorders the values" {
+    let b = x14_book()?
+    navigate(mut b,"A2:B6")
+    grid_tool(mut b,.Desc)
+    assert shown(b.pages[0],16384)=="5" && shown(b.pages[0],16385)=="10"
+    assert x14_summary(b.pages[0])=="B2:B6 $$A$$2 | A2:A6 0 $$C$$4 67"
+    assert !b.pages[0].x14_rules.changed
+}
+
+test "Moved x14 rules save and reopen" {
+    let b = x14_book()?
+    table_line_case(mut b,"insertRow",1)
+    assert cut_cells(mut b,"A6:A7","G1")
+    b.dirty = true
+    let saved = workbook_bytes(b)?
+    let sheet = xml_part(zip.Archive.from_bytes(saved)?,"xl/worksheets/sheet1.xml")?
+    assert sheet.contains("<xm:f>$$A$$3</xm:f>") && sheet.contains("<xm:sqref>B3:B7</xm:sqref>")
+    assert sheet.contains("<xm:sqref>A3:A5 G1:G2</xm:sqref>") && sheet.contains("<xm:f>$$C$$5</xm:f>")
+    assert sheet.contains("negativeFillColor") && sheet.contains("iconSet=\"3Stars\"") && sheet.contains("{00000000-0000-0000-0000-00000000000A}")
+    let again = unpack(saved)?
+    assert x14_summary(again[0])=="B3:B7 $$A$$3 | A3:A5 G1:G2 0 $$C$$5 67"
+    assert again[0].opaque_rules.is_empty() && x14_icon_area(again[0])=="A3:A5 G1:G2"
+    assert area_text(again[0].rules[0].area)=="B3:B7"
+}
+
+test "Deleting every cell of an x14 rule removes it from the saved sheet" {
+    let b = x14_book()?
+    navigate(mut b,"A1")
+    table_line_case(mut b,"removeCol",1)
+    assert x14_summary(b.pages[0])=="A2:A6 #REF! | -"
+    b.dirty = true
+    let sheet = xml_part(zip.Archive.from_bytes(workbook_bytes(b)?)?,"xl/worksheets/sheet1.xml")?
+    assert !sheet.contains("3Stars") && sheet.contains("<xm:sqref>A2:A6</xm:sqref>")
+    table_line_case(mut b,"removeCol",1)
+    b.dirty = true
+    let bare = xml_part(zip.Archive.from_bytes(workbook_bytes(b)?)?,"xl/worksheets/sheet1.xml")?
+    assert !bare.contains("x14:conditionalFormatting") && !bare.contains("<extLst></extLst>")
+}
+
+test "An x14 block with an unreadable range still blocks moves" {
+    let p = page("Rules")
+    read_features(mut p,"<worksheet $X14_MAIN><sheetData/><extLst><ext uri=\"{78C0D931-6437-407d-A8EE-F0AAD7539E65}\"><x14:conditionalFormattings><x14:conditionalFormatting><x14:cfRule type=\"iconSet\" priority=\"1\" id=\"{C}\"><x14:iconSet iconSet=\"3Stars\"/></x14:cfRule><xm:sqref>Other!A1:A3</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst></worksheet>")?
+    assert p.x14_rules.blocks.len()==1 && p.x14_rules.blocks[0].opaque && !p.opaque_rules.is_empty()
+}
+
+
+test "Insert and Delete Cells move an x14 threshold reference with its cell" {
+    let b = x14_book()?
+    navigate(mut b,"C3")
+    shift_cells(mut b,"shiftDown")
+    assert x14_summary(b.pages[0])=="B2:B6 $$A$$2 | A2:A6 0 $$C$$5 67"
+    navigate(mut b,"C3")
+    shift_cells(mut b,"shiftUp")
+    assert x14_summary(b.pages[0])=="B2:B6 $$A$$2 | A2:A6 0 $$C$$4 67"
+}

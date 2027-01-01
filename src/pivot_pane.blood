@@ -1,0 +1,534 @@
+namespace sheets
+
+// PivotTable Fields pane. It opens beside the grid while the selection is
+// inside a PivotTable: every field with a check box, the Filters, Columns,
+// Rows and Values areas, the report layout and Value Field Settings.
+// Imported (Excel-made) reports are edited through the field list commands
+// in pivot_fields.blood. Reports Sheets makes itself follow their source
+// columns, so the pane shows their fields read-only.
+//
+// Every row in the pane has a fixed height so a chip dragged out of the
+// field list or an area can find the area under the pointer from the
+// chip's own rectangle (pivot_drop_target).
+
+priv const PIVOT_PANE_WIDTH: f32 = 250.0
+priv const PIVOT_PANE_ROW: f32 = 24.0
+priv const PIVOT_PANE_HEAD: f32 = 30.0
+priv const PIVOT_PANE_CAPTION: f32 = 20.0
+priv const PIVOT_PANE_LIST: u64 = 5
+priv const PIVOT_PANE_CHIPS: u64 = 3
+
+priv struct PivotValueSettings {
+    index: u64,
+    name: str,
+    func: str,
+    show: str,
+    base: u64 = 0,
+    item: u64 = 0,
+    format: u64 = 0,
+    page: u64 = 0,
+}
+
+priv struct PivotPane {
+    hidden: bool = false,
+    first: u64 = 0,
+    // The chip whose menu is open, as area:index, or empty.
+    menu: str = "",
+    settings: Option<PivotValueSettings> = .None,
+}
+
+priv struct PaneChip { label: str, area: str, index: u64 }
+
+priv struct PaneView {
+    native: bool = true,
+    fields: Vec<str> = [],
+    used: Vec<bool> = [],
+    filters: Vec<PaneChip> = [],
+    cols: Vec<PaneChip> = [],
+    rows: Vec<PaneChip> = [],
+    values: Vec<PaneChip> = [],
+    layout: u64 = 0,
+}
+
+priv fn pivot_chip_label(m: PivotModel, key: i64) -> str {
+    if key<0 { return "Σ Values" }
+    m.fields[key.to_u64()].name.clone()
+}
+
+priv fn native_pane_view(m: PivotModel) -> PaneView {
+    let out = PaneView { layout: m.layout }
+    for f in m.fields { out.fields.push(f.name.clone())
+        out.used.push(false) }
+    for i in 0..m.filters.len() {
+        let f = m.filters[i].field
+        out.filters.push(PaneChip { label: m.fields[f].name.clone(), area: "filter", index: i })
+        out.used[f] = true
+    }
+    for i in 0..m.cols.len() {
+        out.cols.push(PaneChip { label: pivot_chip_label(m,m.cols[i]), area: "column", index: i })
+        if m.cols[i]>=0 { out.used[m.cols[i].to_u64()] = true }
+    }
+    for i in 0..m.rows.len() {
+        out.rows.push(PaneChip { label: pivot_chip_label(m,m.rows[i]), area: "row", index: i })
+        if m.rows[i]>=0 { out.used[m.rows[i].to_u64()] = true }
+    }
+    for i in 0..m.values.len() {
+        out.values.push(PaneChip { label: m.values[i].name.clone(), area: "value", index: i })
+        out.used[m.values[i].field] = true
+    }
+    out
+}
+
+// A Sheets-made report: rows, then columns, then values in source order.
+priv fn report_pane_view(b: Book, spec: Report) -> PaneView {
+    let out = PaneView { native: false }
+    let r = spec.range
+    if spec.tab>=b.pages.len() { return out }
+    for x in r.l..=r.r {
+        out.fields.push(shown(b.pages[spec.tab],r.t*16384+x))
+        out.used.push(true)
+    }
+    let lead = if spec.dates.is_empty() { spec.rows } else { 1 }
+    if spec.dates.is_empty() {
+        for i in 0..std.num.min(spec.rows,out.fields.len()) { out.rows.push(PaneChip { label: out.fields[i].clone(), area: "row", index: i }) }
+    } else {
+        let units = spec.dates.split("+")
+        for i in 0..units.len() { out.rows.push(PaneChip { label: "${out.fields[0]} (${units[i]})", area: "row", index: i }) }
+    }
+    for i in lead..std.num.min(lead+spec.cols,out.fields.len()) { out.cols.push(PaneChip { label: out.fields[i].clone(), area: "column", index: i-lead }) }
+    for i in lead+spec.cols..out.fields.len() { out.values.push(PaneChip { label: "${pivot_label(spec.mode)} of ${out.fields[i]}", area: "value", index: i-lead-spec.cols }) }
+    out
+}
+
+priv fn pivot_pane_view(b: Book) -> Option<PaneView> {
+    if b.pivot_pane.hidden || b.tab>=b.pages.len() { return .None }
+    let p = b.pages[b.tab]
+    if p.report is .Some(spec) {
+        if spec.chart { return .None }
+        let .Some(view) = p.data.pivots.lookup(0) else { return .None }
+        if !contains_cell(view.area,p.selected) { return .None }
+        return .Some(report_pane_view(b,spec))
+    }
+    for n in p.native_pivots {
+        if contains_cell(n.model.location,p.selected) { return .Some(native_pane_view(n.model)) }
+    }
+    .None
+}
+
+priv fn pivot_pane_open(b: Book) -> bool { pivot_pane_view(b).is_some() }
+
+// Pane-relative top of the four areas.
+priv fn pivot_areas_top(fields: u64) -> f32 {
+    let shown = std.num.min(fields,PIVOT_PANE_LIST)
+    let scroll = if fields>PIVOT_PANE_LIST { PIVOT_PANE_CAPTION } else { 0.0 }
+    PIVOT_PANE_HEAD+PIVOT_PANE_CAPTION+shown.to_f32()*PIVOT_PANE_ROW+scroll+PIVOT_PANE_CAPTION
+}
+
+priv fn pivot_area_height() -> f32 { PIVOT_PANE_CAPTION+PIVOT_PANE_CHIPS.to_f32()*PIVOT_PANE_ROW }
+
+// Areas sit two by two: Filters and Columns, then Rows and Values.
+priv fn pivot_area_origin(fields: u64, area: str) -> (f32,f32) {
+    let top = pivot_areas_top(fields)
+    let half = PIVOT_PANE_WIDTH/2.0
+    match area {
+        "filter" => (0.0,top),
+        "column" => (half,top),
+        "row" => (0.0,top+pivot_area_height()),
+        _ => (half,top+pivot_area_height()),
+    }
+}
+
+// Area under a pane-relative point; remove beside the pane, empty for none.
+priv fn pivot_drop_target(fields: u64, x: f32, y: f32) -> str {
+    if x<0.0 || x>=PIVOT_PANE_WIDTH { return "remove" }
+    let top = pivot_areas_top(fields)
+    let h = pivot_area_height()
+    if y<top || y>=top+2.0*h { return "" }
+    let right = x>=PIVOT_PANE_WIDTH/2.0
+    if y<top+h { if right { "column" } else { "filter" } } else if right { "value" } else { "row" }
+}
+
+// A chip at pane offset (cx,cy). A drag handler swallows the pointer click,
+// so a short press sends the click message here; keyboard activation still
+// reaches the button. A real drag ends on the area under the pointer.
+priv fn pivot_chip_drag(ev: ui.DragEvent, area: str, index: u64, cx: f32, cy: f32, fields: u64, click: str) -> Option<Msg> {
+    if !(ev.kind is .End) { return .None }
+    if (ev.x-ev.start_x).abs()<4.0 && (ev.y-ev.start_y).abs()<4.0 { return .Some(.Run { op: click.clone() }) }
+    let target = pivot_drop_target(fields,ev.x-ev.rect.x+cx,ev.y-ev.rect.y+cy)
+    if target.is_empty() { return .None }
+    .Some(.Run { op: "fields:drag:$area:$index:$target" })
+}
+
+priv fn pivot_pane_panel(b: Book, view: PaneView, mut v: ui.View<Msg>) {
+    let base = ui.Style { bg: color(0xf7f8f7), color: color(0x222222), pad: ui.Insets.xy(8.0,2.0), clip_children: true, font: ui.Font { size_pt: 12.0, align: .Left }, hover_bg: color(0xe5f6ed) }
+    let normal = v.style(base)
+    let heading = v.style(ui.Style { font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 13.0, align: .Left }, ..base })
+    let light = v.style(ui.Style { color: color(0x5f6368), font: ui.Font { size_pt: 11.0, align: .Left }, ..base })
+    let chip = v.style(ui.Style { bg: color(0xffffff), border: color(0xc8ccc9), border_w: 1.0, ..base })
+    let marked = v.style(ui.Style { bg: color(0xd4ecdf), color: color(0x075832), ..base })
+    let input = v.style(ui.Style { bg: color(0xffffff), border: color(0x9aa09c), border_w: 1.0, ..base })
+    let styles = PaneStyles { normal, heading, light, chip, marked, input }
+    v.col("pivotFields",ui.Box { w: .Fixed(PIVOT_PANE_WIDTH), h: .Fill, gap: 0.0, style: normal }) { mut v =>
+        v.row("head",ui.Box { h: .Fixed(PIVOT_PANE_HEAD), gap: 0.0 }) { mut v =>
+            v.text_box("title","PivotTable Fields",.Fill,.Fill,heading)
+            v.button_box("close","×",.Fixed(30.0),.Fill,normal,.Run { op: "fields:close" })
+        }
+        if b.pivot_pane.settings is .Some(s) && view.native {
+            value_settings_view(b,s,styles,mut v)
+            return
+        }
+        if !b.pivot_pane.menu.is_empty() && view.native {
+            chip_menu_view(b,view,styles,mut v)
+            return
+        }
+        pane_fields_view(b,view,styles,mut v)
+    }
+}
+
+@derive(Copy)
+priv struct PaneStyles { normal: ui.StyleId, heading: ui.StyleId, light: ui.StyleId, chip: ui.StyleId, marked: ui.StyleId, input: ui.StyleId }
+
+priv fn pane_fields_view(b: Book, view: PaneView, s: PaneStyles, mut v: ui.View<Msg>) {
+    let count = view.fields.len()
+    let first = std.num.min(b.pivot_pane.first,if count>PIVOT_PANE_LIST { count-PIVOT_PANE_LIST } else { 0 })
+    v.text_box("choose","Choose fields to add to report:",.Fill,.Fixed(PIVOT_PANE_CAPTION),s.light)
+    for i in first..std.num.min(first+PIVOT_PANE_LIST,count) {
+        let label = "${if view.used[i] { "☑" } else { "☐" }} ${view.fields[i]}"
+        let cy = PIVOT_PANE_HEAD+PIVOT_PANE_CAPTION+(i-first).to_f32()*PIVOT_PANE_ROW
+        if view.native {
+            v.button_box("field$i",label,.Fill,.Fixed(PIVOT_PANE_ROW),s.normal,.Run { op: "fields:toggle:$i" })
+            v.on_drag { ev => pivot_chip_drag(ev,"list",i,0.0,cy,count,"fields:toggle:$i") }
+        } else { v.text_box("field$i",label,.Fill,.Fixed(PIVOT_PANE_ROW),s.normal) }
+    }
+    if count>PIVOT_PANE_LIST {
+        v.row("scroll",ui.Box { h: .Fixed(PIVOT_PANE_CAPTION), gap: 0.0 }) { mut v =>
+            v.text_box("range","${first+1}–${first+PIVOT_PANE_LIST} of $count",.Fill,.Fill,s.light)
+            if first>0 { v.button_box("fieldsUp","▲",.Fixed(30.0),.Fill,s.normal,.Run { op: "fields:scroll:${first-1}" }) }
+            if first+PIVOT_PANE_LIST<count { v.button_box("fieldsDown","▼",.Fixed(30.0),.Fill,s.normal,.Run { op: "fields:scroll:${first+1}" }) }
+        }
+    }
+    v.text_box("dragHint",if view.native { "Drag fields between areas below:" } else { "Fields follow the source columns." },.Fill,.Fixed(PIVOT_PANE_CAPTION),s.light)
+    for pair in [0u64,1] {
+        v.row("areas$pair",ui.Box { h: .Fixed(pivot_area_height()), gap: 0.0 }) { mut v =>
+            for side in [0u64,1] {
+                let area = if pair==0 { if side==0 { "filter" } else { "column" } } else if side==0 { "row" } else { "value" }
+                let title = match area { "filter" => "▼ Filters", "column" => "▥ Columns", "row" => "▤ Rows", _ => "Σ Values" }
+                let chips = match area { "filter" => view.filters.clone(), "column" => view.cols.clone(), "row" => view.rows.clone(), _ => view.values.clone() }
+                let (ax,ay) = pivot_area_origin(count,area)
+                v.col(area,ui.Box { w: .Fixed(PIVOT_PANE_WIDTH/2.0), h: .Fill, gap: 0.0 }) { mut v =>
+                    v.text_box("title",title,.Fill,.Fixed(PIVOT_PANE_CAPTION),s.heading)
+                    for j in 0..std.num.min(chips.len(),PIVOT_PANE_CHIPS) {
+                        let c = chips[j]
+                        let shown_label = if j+1==PIVOT_PANE_CHIPS && chips.len()>PIVOT_PANE_CHIPS { "${c.label} +${chips.len()-PIVOT_PANE_CHIPS}" } else { "${c.label} ▾" }
+                        if view.native {
+                            v.button_box("chip$j",shown_label,.Fill,.Fixed(PIVOT_PANE_ROW),s.chip,.Run { op: "fields:menu:${c.area}:${c.index}" })
+                            let cy = ay+PIVOT_PANE_CAPTION+j.to_f32()*PIVOT_PANE_ROW
+                            v.on_drag { ev => pivot_chip_drag(ev,c.area,c.index,ax,cy,count,"fields:menu:${c.area}:${c.index}") }
+                        } else { v.text_box("chip$j",c.label,.Fill,.Fixed(PIVOT_PANE_ROW),s.chip) }
+                    }
+                }
+            }
+        }
+    }
+    if !view.native {
+        v.text_box("note","Insert → PivotTable builds a new report",.Fill,.Fixed(PIVOT_PANE_CAPTION),s.light)
+        return
+    }
+    v.row("layout",ui.Box { h: .Fixed(28.0), gap: 0.0 }) { mut v =>
+        let names: Vec<str> = ["compact","outline","tabular"]
+        let labels: Vec<str> = ["Compact","Outline","Tabular"]
+        for n in 0..3 {
+            v.button_box("layout$n",labels[n],.Fill,.Fill,if view.layout==n { s.marked } else { s.normal },.Run { op: "fields:layout:${names[n]}" })
+        }
+    }
+}
+
+priv fn chip_menu_view(b: Book, view: PaneView, s: PaneStyles, mut v: ui.View<Msg>) {
+    let parts = b.pivot_pane.menu.split(":")
+    if parts.len()!=2 { return }
+    let area = parts[0].clone()
+    let index = std.num.parse_u64(parts[1]) ?? 0
+    let chips = match area { "filter" => view.filters.clone(), "column" => view.cols.clone(), "row" => view.rows.clone(), _ => view.values.clone() }
+    if index>=chips.len() { return }
+    v.text_box("menuTitle",chips[index].label,.Fill,.Fixed(PIVOT_PANE_ROW),s.heading)
+    let key = "$area:$index"
+    let items: Vec<(str,str)> = []
+    let data = chips[index].label=="Σ Values"
+    if area!="value" {
+        if index>0 { items.push(("moveUp","Move Up")) }
+        if index+1<chips.len() { items.push(("moveDown","Move Down")) }
+    }
+    if area!="filter" && !data && area!="value" { items.push(("toFilter","Move to Report Filter")) }
+    if area!="row" && (area!="value" || view.values.len()>1) { items.push(("toRow","Move to Row Labels")) }
+    if area!="column" && (area!="value" || view.values.len()>1) { items.push(("toColumn","Move to Column Labels")) }
+    if area!="value" && !data { items.push(("toValue","Move to Values")) }
+    if !data && (area!="value" || view.values.len()>1) { items.push(("remove","Remove Field")) }
+    if area=="value" { items.push(("settings","Value Field Settings…")) }
+    for (name,label) in items {
+        v.button_box(name,label,.Fill,.Fixed(PIVOT_PANE_ROW),s.normal,.Run { op: "fields:$name:$key" })
+    }
+    v.button_box("menuCancel","Cancel",.Fill,.Fixed(PIVOT_PANE_ROW),s.normal,.Run { op: "fields:menuClose" })
+}
+
+priv fn pivot_function_names() -> Vec<str> { ["sum","count","average","max","min","product","countNums","stdDev","stdDevp","var","varp"] }
+
+priv fn pivot_function_caption(func: str) -> str {
+    if func=="countNums" { return "Count Numbers" }
+    pivot_function_label(func)
+}
+
+priv fn pivot_show_names() -> Vec<str> { ["normal","percentOfTotal","percentOfCol","percentOfRow","percent","difference","percentDiff","runTotal","index"] }
+
+priv fn pivot_show_caption(show: str) -> str {
+    match show {
+        "percentOfTotal" => "% of Grand Total", "percentOfCol" => "% of Column Total", "percentOfRow" => "% of Row Total",
+        "percent" => "% Of", "difference" => "Difference From", "percentDiff" => "% Difference From",
+        "runTotal" => "Running Total In", "index" => "Index", _ => "No Calculation",
+    }
+}
+
+priv fn pivot_show_based(show: str) -> bool { show=="difference" || show=="percent" || show=="percentDiff" || show=="runTotal" }
+
+// Item positions in display order, the way baseItem counts them.
+priv fn pivot_base_items(m: PivotModel, f: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if f>=m.fields.len() { return out }
+    let order = m.setup[f].order.clone()
+    if order.is_empty() { for x in 0..m.fields[f].items.len() { order.push(x) } }
+    for x in order { if x<m.fields[f].items.len() { out.push(m.fields[f].items[x].text.clone()) } }
+    out
+}
+
+priv fn value_settings_view(b: Book, s: PivotValueSettings, st: PaneStyles, mut v: ui.View<Msg>) {
+    let p = b.pages[b.tab]
+    let .Some(k) = native_pivot_at(p) else { return }
+    let m = p.native_pivots[k].model
+    if s.index>=m.values.len() { return }
+    let source = m.fields[m.values[s.index].field].name.clone()
+    v.text_box("settingsTitle","Value Field Settings",.Fill,.Fixed(PIVOT_PANE_ROW),st.heading)
+    v.text_box("sourceName","Source Name: $source",.Fill,.Fixed(PIVOT_PANE_CAPTION),st.light)
+    v.field("customName","Custom Name",s.name,ui.FieldSpec { style: st.input, h: .Fixed(28.0) }) { move text => .Setting { key: "pivotValueName", text } }
+    v.row("tabs",ui.Box { h: .Fixed(PIVOT_PANE_ROW), gap: 0.0 }) { mut v =>
+        v.button_box("summarizeTab","Summarize Values By",.Fill,.Fill,if s.page==0 { st.marked } else { st.normal },.Run { op: "fields:set:page:0" })
+        v.button_box("showTab","Show Values As",.Fill,.Fill,if s.page==1 { st.marked } else { st.normal },.Run { op: "fields:set:page:1" })
+    }
+    if s.page==0 {
+        let names = pivot_function_names()
+        for n in 0..names.len() {
+            v.button_box("func$n",pivot_function_caption(names[n]),.Fill,.Fixed(20.0),if s.func==names[n] { st.marked } else { st.normal },.Run { op: "fields:set:func:${names[n]}" })
+        }
+    } else {
+        v.row("showBody",ui.Box { h: .Fixed(9.0*20.0), gap: 0.0 }) { mut v =>
+            v.col("modes",ui.Box { w: .Fixed(PIVOT_PANE_WIDTH/2.0), gap: 0.0 }) { mut v =>
+                let names = pivot_show_names()
+                for n in 0..names.len() {
+                    v.button_box("show$n",pivot_show_caption(names[n]),.Fill,.Fixed(20.0),if s.show==names[n] { st.marked } else { st.normal },.Run { op: "fields:set:show:${names[n]}" })
+                }
+            }
+            if pivot_show_based(s.show) {
+                v.col("bases",ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                    v.text_box("baseField","Base field:",.Fill,.Fixed(20.0),st.light)
+                    for f in 0..std.num.min(m.fields.len(),4) {
+                        v.button_box("base$f",m.fields[f].name,.Fill,.Fixed(20.0),if s.base==f { st.marked } else { st.normal },.Run { op: "fields:set:base:$f" })
+                    }
+                    if s.show!="runTotal" {
+                        v.text_box("baseItem","Base item:",.Fill,.Fixed(20.0),st.light)
+                        let items = pivot_base_items(m,s.base)
+                        v.button_box("itemPrevious","(previous)",.Fill,.Fixed(20.0),if s.item==PIVOT_PREVIOUS { st.marked } else { st.normal },.Run { op: "fields:set:item:$PIVOT_PREVIOUS" })
+                        v.button_box("itemNext","(next)",.Fill,.Fixed(20.0),if s.item==PIVOT_NEXT { st.marked } else { st.normal },.Run { op: "fields:set:item:$PIVOT_NEXT" })
+                        for x in 0..std.num.min(items.len(),2) {
+                            v.button_box("item$x",items[x],.Fill,.Fixed(20.0),if s.item==x { st.marked } else { st.normal },.Run { op: "fields:set:item:$x" })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.button_box("numberFormat","Number Format: ${pivot_format_label(s.format)} ▸",.Fill,.Fixed(PIVOT_PANE_ROW),st.normal,.Run { op: "fields:set:format:next" })
+    v.row("buttons",ui.Box { h: .Fixed(28.0), gap: 0.0 }) { mut v =>
+        v.button_box("settingsOk","OK",.Fill,.Fill,st.marked,.Run { op: "fields:ok" })
+        v.button_box("settingsCancel","Cancel",.Fill,.Fill,st.normal,.Run { op: "fields:cancel" })
+    }
+}
+
+priv fn pivot_numeric_field(m: PivotModel, f: u64) -> bool {
+    let field = m.fields[f]
+    if field.group.is_some() || field.dates || field.raw.is_empty() { return false }
+    for item in field.raw { if item.kind!=1 && item.kind!=5 { return false } }
+    true
+}
+
+// Field name, or empty for the Values pseudo-field.
+priv fn pane_chip_field(m: PivotModel, area: str, index: u64) -> Option<str> {
+    match area {
+        "filter" => if index<m.filters.len() { .Some(m.fields[m.filters[index].field].name.clone()) } else { .None },
+        "row" | "column" => {
+            let list = if area=="row" { m.rows.clone() } else { m.cols.clone() }
+            if index>=list.len() { return .None }
+            if list[index]<0 { .Some("") } else { .Some(m.fields[list[index].to_u64()].name.clone()) }
+        },
+        "value" => if index<m.values.len() { .Some(m.fields[m.values[index].field].name.clone()) } else { .None },
+        "list" => if index<m.fields.len() { .Some(m.fields[index].name.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+// Field list commands for moving a chip to an area, or empty when the move
+// changes nothing.
+priv fn pane_move_commands(m: PivotModel, area: str, index: u64, target: str) -> Vec<str> {
+    let .Some(name) = pane_chip_field(m,area,index) else { return [] }
+    if name.is_empty() {
+        if target=="row" || target=="column" { return ["data $target"] }
+        return []
+    }
+    let f = pivot_field_index(m,name) ?? 0
+    let func = if pivot_numeric_field(m,f) { "sum" } else { "count" }
+    if area=="value" {
+        if target=="value" { return [] }
+        if target=="remove" { return ["drop ${index+1}"] }
+        return ["drop ${index+1}","$target $name"]
+    }
+    match target {
+        "value" => if area=="list" { ["value $name $func"] } else { ["remove $name","value $name $func"] },
+        "remove" => if area=="list" { [] } else { ["remove $name"] },
+        "row" | "column" | "filter" => {
+            if area==target { return [] }
+            ["$target $name"]
+        },
+        _ => [],
+    }
+}
+
+// Checking a field adds numbers to Values and other fields to Rows;
+// clearing it removes the field from every area.
+priv fn pane_toggle_commands(m: PivotModel, f: u64) -> Vec<str> {
+    if f>=m.fields.len() { return [] }
+    let name = m.fields[f].name.clone()
+    let key = f.to_i64()
+    let placed = m.rows.contains(key) || m.cols.contains(key) || m.filters.any { x => x.field==f }
+    let drops: Vec<u64> = []
+    for i in 0..m.values.len() { if m.values[i].field==f { drops.push(i) } }
+    if !placed && drops.is_empty() {
+        return if pivot_numeric_field(m,f) { ["value $name sum"] } else { ["row $name"] }
+    }
+    let out: Vec<str> = []
+    if placed { out.push("remove $name") }
+    for j in 0..drops.len() { out.push("drop ${drops[drops.len()-1-j]+1}") }
+    out
+}
+
+priv fn pane_settings_open(mut b: Book, index: u64) {
+    let p = b.pages[b.tab]
+    let .Some(k) = native_pivot_at(p) else { return }
+    let m = p.native_pivots[k].model
+    if index>=m.values.len() { return }
+    let v = m.values[index]
+    let item = if v.base_item==PIVOT_PREVIOUS || v.base_item==PIVOT_NEXT || v.base_item<m.fields[std.num.min(v.base_field,m.fields.len()-1)].items.len() { v.base_item } else { PIVOT_PREVIOUS }
+    b.pivot_pane.settings = .Some(PivotValueSettings { index, name: v.name.clone(), func: v.func.clone(), show: v.show.clone(), base: std.num.min(v.base_field,m.fields.len()-1), item, format: v.format })
+    b.pivot_pane.menu = ""
+}
+
+priv fn pane_settings_commands(m: PivotModel, s: PivotValueSettings) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.index>=m.values.len() { return out }
+    let v = m.values[s.index]
+    let n = s.index+1
+    if s.func!=v.func { out.push("summary $n ${s.func}") }
+    if s.show!=v.show || pivot_show_based(s.show) && (s.base!=v.base_field || s.show!="runTotal" && s.item!=v.base_item) {
+        out.push(if pivot_show_based(s.show) { "showat $n ${s.show} ${s.base} ${s.item}" } else { "show $n ${s.show}" })
+    }
+    if s.format!=v.format { out.push("format $n ${s.format}") }
+    // Summary renames a default name; a name you typed wins.
+    if s.name.trim()!=v.name && !s.name.trim().is_empty() { out.push("rename $n ${s.name.trim()}") }
+    out
+}
+
+priv fn pane_setting(mut b: Book, what: str, value: str) {
+    let .Some(view) = b.pivot_pane.settings else { return }
+    let s = view.clone()
+    match what {
+        "page" => s.page = std.num.parse_u64(value) ?? 0,
+        "func" => if pivot_function(value) {
+            // Keep a default name in step with the function, like Excel.
+            let p = b.pages[b.tab]
+            if native_pivot_at(p) is .Some(k) && s.index<p.native_pivots[k].model.values.len() {
+                let m = p.native_pivots[k].model
+                let source = m.fields[m.values[s.index].field].name
+                if s.name=="${pivot_function_label(s.func)} of $source" { s.name = "${pivot_function_label(value)} of $source" }
+            }
+            s.func = value.clone()
+        },
+        "show" => if pivot_show_mode(value) { s.show = value.clone() },
+        "base" => { s.base = std.num.parse_u64(value) ?? s.base
+            if s.item!=PIVOT_PREVIOUS && s.item!=PIVOT_NEXT { s.item = PIVOT_PREVIOUS } },
+        "item" => s.item = std.num.parse_u64(value) ?? s.item,
+        "format" => {
+            let all = pivot_value_formats()
+            let at = all.find_index { id => id==s.format } ?? 0
+            s.format = all[(at+1)%all.len()]
+        },
+        _ => {},
+    }
+    b.pivot_pane.settings = .Some(s)
+}
+
+// fields:<verb>:<args> from the pane.
+priv fn pivot_pane_command(mut b: Book, op: str) {
+    let parts = op.split(":")
+    let verb = parts[0].clone()
+    while parts.len()<4 { parts.push("") }
+    match verb {
+        "close" => { b.pivot_pane = PivotPane { hidden: true }
+            return },
+        "open" => { b.pivot_pane.hidden = false
+            if !pivot_pane_open(b) { b.info = "Select a cell in a PivotTable" }
+            return },
+        "scroll" => { b.pivot_pane.first = (std.num.parse_u64(parts[1]) ?? 0)
+            return },
+        "menuClose" => { b.pivot_pane.menu = ""
+            return },
+        "menu" => { b.pivot_pane.menu = "${parts[1]}:${parts[2]}"
+            return },
+        "settings" => { pane_settings_open(mut b,(std.num.parse_u64(parts[2]) ?? 0))
+            return },
+        "set" => { pane_setting(mut b,parts[1],parts[2])
+            return },
+        "cancel" => { b.pivot_pane.settings = .None
+            return },
+        _ => {},
+    }
+    let p = b.pages[b.tab]
+    let .Some(k) = native_pivot_at(p) else { b.info = "Select a PivotTable"
+        return }
+    let m = p.native_pivots[k].model
+    let commands: Vec<str> = match verb {
+        "toggle" => pane_toggle_commands(m,(std.num.parse_u64(parts[1]) ?? 0)),
+        "drag" => pane_move_commands(m,parts[1],(std.num.parse_u64(parts[2]) ?? 0),parts[3]),
+        "layout" => ["layout ${parts[1]}"],
+        "moveUp" | "moveDown" => {
+            let name = pane_chip_field(m,parts[1],(std.num.parse_u64(parts[2]) ?? 0)) ?? ""
+            if name.is_empty() { [] } else { ["${if verb=="moveUp" { "up" } else { "down" }} $name"] }
+        },
+        "toFilter" => pane_move_commands(m,parts[1],(std.num.parse_u64(parts[2]) ?? 0),"filter"),
+        "toRow" => pane_move_commands(m,parts[1],(std.num.parse_u64(parts[2]) ?? 0),"row"),
+        "toColumn" => pane_move_commands(m,parts[1],(std.num.parse_u64(parts[2]) ?? 0),"column"),
+        "toValue" => pane_move_commands(m,parts[1],(std.num.parse_u64(parts[2]) ?? 0),"value"),
+        "remove" => pane_move_commands(m,parts[1],(std.num.parse_u64(parts[2]) ?? 0),"remove"),
+        "ok" => if b.pivot_pane.settings is .Some(s) { pane_settings_commands(m,s) } else { [] },
+        _ => [],
+    }
+    b.pivot_pane.menu = ""
+    if verb=="ok" { b.pivot_pane.settings = .None }
+    if commands.is_empty() {
+        if verb=="toggle" || verb=="remove" || verb=="drag" && parts[3]=="remove" {
+            if m.values.len()==1 && parts[1]=="value" || verb=="toggle" { b.info = "Keep at least one value field" }
+        }
+        return
+    }
+    if verb=="toggle" && m.values.len()>0 && commands.len()>0 {
+        let drops = commands.filter { c => c.starts_with("drop ") }.len()
+        if drops>0 && drops>=m.values.len() { b.info = "Keep at least one value field"
+            return }
+    }
+    let _ = edit_native_pivot_all(mut b,commands)
+}
