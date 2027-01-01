@@ -283,6 +283,7 @@ In implementation order. Each box covers the full item.
 - [x] Protect individual cells, hide protected formulas and respect workbook structure locks.
 - [x] Skip hidden and filtered cells during keyboard navigation and selection.
 - [x] Add duplicate, unique, top, bottom and average conditional formats.
+- [x] Draw imported between, text, date, blank and error rules, three-color scales, data bars with negative values and all icon sets, keeping their XML. Not yet verified in desktop Excel.
 - [x] Add bounded linear Solver constraints with independent HiGHS reference models.
 - [x] Solve bounded integer and binary linear models.
 - [x] Manage scenarios and recalculate one- and two-variable data tables in Excel workbooks.

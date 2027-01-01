@@ -69,16 +69,28 @@ Excel reapplies its PivotTable style after refresh on load.
 
 ### Conditional formatting
 
+Imported rules the editable rule list cannot hold are now drawn read-only
+from their original XML, which Sheets never rewrites. They take part in
+priority order and Stop If True together with editable rules. Moving cells
+across them stays blocked, as before.
+
 | | Feature | Excel |
 |---|---|---|
 | [x] | Cell value greater/less/equal, formula, duplicates, unique, top/bottom, above/below average, stop if true, priority | Existing, see README |
-| [ ] | Between, not between, not equal, greater or equal, less or equal | See below |
-| [ ] | Text contains, begins with, ends with, does not contain | See below |
-| [ ] | Dates occurring, blanks, no blanks, errors, no errors | See below |
-| [ ] | Three-color scales, percentile/percent/number/formula thresholds | See below |
-| [ ] | Data bars with thresholds, negative colors and axis settings (x14) | See below |
-| [ ] | Icon sets beyond 3 arrows, reverse, show icon only, custom x14 icons | See below |
-| [x] | x14 conditional formats round trip (kept in the file) | Unverified |
+| [x] | Between, not between, not equal, greater or equal, less or equal, text comparisons | Unverified (`--rule-imports` covers between) |
+| [x] | Text contains, does not contain, begins with, ends with (Excel's saved formula is evaluated) | Unverified (`--rule-imports` covers contains) |
+| [x] | Dates occurring, blanks, no blanks, errors, no errors (saved formula) | Unverified |
+| [x] | Above/below average by standard deviations, rules over several ranges | Unverified |
+| [x] | Two- and three-color scales with min, max, number, percent, percentile and formula thresholds | Unverified (`--rule-imports` covers percentile) |
+| [x] | Data bars with thresholds, lengths, negative fill color and automatic or middle axis from the x14 extension | Unverified |
+| [x] | Icon sets (all 3, 4 and 5 icon sets), `gte`, reverse, show icon only, custom x14 icons | Unverified |
+| [x] | x14 conditional formats and unsupported rules round trip unchanged | Unverified in Excel, tested in Sheets |
+| [ ] | Differential font colors, borders and number formats (only the fill is drawn) | Not started |
+| [ ] | Editing imported read-only rules in Manage Rules | Not started |
+
+Icons are drawn as text glyphs in Excel's colors, not Excel's bitmaps. The
+standard deviation rule uses the population standard deviation; Excel's
+choice has not been measured.
 
 ### Advanced references
 
