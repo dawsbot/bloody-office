@@ -1,0 +1,228 @@
+namespace sheets
+
+// A postorder arena keeps the tree non-recursive. All spans are half-open
+// indices into the original logical line, including grouping punctuation.
+@derive(Copy, Eq, std.Json)
+priv enum VbaExprKind { Name, Number, String, Date, Constant, Group, Unary, Binary, Member, Call, Named, Omitted, TypeOf }
+
+@derive(Eq, std.Json)
+priv struct VbaExprNode {
+    kind: VbaExprKind,
+    first: u64,
+    end: u64,
+    text: str,
+    children: Vec<u64>,
+}
+
+@derive(std.Json)
+priv struct VbaExpression { nodes: Vec<VbaExprNode>, root: u64 }
+priv struct VbaExpressionError { line: u64, column: u64, message: str }
+priv struct VbaExprCursor { at: u64, end: u64, nodes: Vec<VbaExprNode> = [] }
+
+priv fn vba_expr_error(tokens: Vec<VbaToken>,at: u64,message: str) -> VbaExpressionError {
+    if at<tokens.len() {
+        return VbaExpressionError { line: tokens[at].line, column: tokens[at].column, message: message.clone() }
+    }
+    if tokens.is_empty() { return VbaExpressionError { line: 1, column: 1, message: message.clone() } }
+    let last = tokens[tokens.len()-1]
+    VbaExpressionError { line: last.line, column: last.column+std.text.char_count(last.text), message: message.clone() }
+}
+
+priv fn vba_expr_emit(mut cursor: VbaExprCursor,kind: VbaExprKind,first: u64,text: str,move children: Vec<u64>) -> u64 {
+    let id = cursor.nodes.len()
+    cursor.nodes.push(VbaExprNode { kind, first, end: cursor.at, text: text.clone(), children })
+    id
+}
+
+// https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/operator-precedence
+// All comparison operators bind equally. Not applies to a comparison,
+// unary minus follows powers, and integer division precedes Mod.
+priv fn vba_binding_power(op: str) -> u64 {
+    match op {
+        "IMP" => 1,
+        "EQV" => 2,
+        "XOR" => 3,
+        "OR" => 4,
+        "AND" => 5,
+        "=" | "<>" | "<" | ">" | "<=" | ">=" | "IS" | "LIKE" => 7,
+        "&" => 8,
+        "+" | "-" => 9,
+        "MOD" => 10,
+        "\\" => 11,
+        "*" | "/" => 12,
+        "^" => 14,
+        _ => 0,
+    }
+}
+
+priv fn vba_expr_name(tokens: Vec<VbaToken>,mut cursor: VbaExprCursor) -> u64 fails { VbaExpressionError } {
+    let i = cursor.at
+    if i>=cursor.end || tokens[i].kind!=.Word { fail vba_expr_error(tokens,i,"Expected a name") }
+    cursor.at += 1
+    vba_expr_emit(mut cursor,.Name,i,tokens[i].text,[])
+}
+
+// A leading dot or bang refers to the enclosing With object. Explicit
+// members have children [object,name], implicit members only [name].
+priv fn vba_member_node(tokens: Vec<VbaToken>,mut cursor: VbaExprCursor,base: Option<u64>) -> u64 fails { VbaExpressionError } {
+    let i = cursor.at
+    cursor.at += 1
+    let name = vba_expr_name(tokens,mut cursor)?
+    if base is .Some(object) {
+        let first = cursor.nodes[object].first
+        return vba_expr_emit(mut cursor,.Member,first,tokens[i].text,[object,name])
+    }
+    vba_expr_emit(mut cursor,.Member,i,tokens[i].text,[name])
+}
+
+priv fn vba_qualified_name(tokens: Vec<VbaToken>,mut cursor: VbaExprCursor) -> u64 fails { VbaExpressionError } {
+    let id = vba_expr_name(tokens,mut cursor)?
+    while cursor.at<cursor.end && tokens[cursor.at].text=="." {
+        id = vba_member_node(tokens,mut cursor,.Some(id))?
+    }
+    id
+}
+
+// Parenthesized calls, array subscripts and default properties have the
+// same syntax. Resolving them requires declarations and is deliberately
+// deferred. Empty argument slots are real zero-width AST nodes.
+priv fn vba_call_node(tokens: Vec<VbaToken>,mut cursor: VbaExprCursor,callee: u64,parens: bool,depth: u64) -> u64 fails { VbaExpressionError } {
+    let first = cursor.nodes[callee].first
+    let children: Vec<u64> = [callee]
+    let named = std.Set.new()
+    if parens { cursor.at += 1 }
+    loop {
+        let start = cursor.at
+        let done = start==cursor.end || parens && tokens[start].text==")"
+        if done && children.len()==1 { break }
+        if done || tokens[start].text=="," {
+            if named.len()>0 { fail vba_expr_error(tokens,start,"Expected a named argument") }
+            children.push(vba_expr_emit(mut cursor,.Omitted,start,"",[]))
+        } else if start+1<cursor.end && tokens[start].kind==.Word && tokens[start+1].text==":=" {
+            let arg = tokens[start].text
+            if !named.insert(std.text.ascii_upper_str(arg)) { fail vba_expr_error(tokens,start,"Duplicate named argument") }
+            cursor.at += 2
+            let value = vba_parse_expr(tokens,mut cursor,1,depth+1)?
+            children.push(vba_expr_emit(mut cursor,.Named,start,arg,[value]))
+        } else {
+            if named.len()>0 { fail vba_expr_error(tokens,start,"Positional argument after named argument") }
+            let byval = std.text.ascii_upper_str(tokens[start].text)=="BYVAL"
+            if byval { cursor.at += 1 }
+            let value = vba_parse_expr(tokens,mut cursor,1,depth+1)?
+            if byval { children.push(vba_expr_emit(mut cursor,.Unary,start,"BYVAL",[value])) }
+            else { children.push(value) }
+        }
+        if cursor.at>=cursor.end || tokens[cursor.at].text!="," { break }
+        cursor.at += 1
+    }
+    if parens {
+        if cursor.at==cursor.end || tokens[cursor.at].text!=")" {
+            fail vba_expr_error(tokens,cursor.at,"Expected a comma or closing parenthesis")
+        }
+        cursor.at += 1
+    }
+    vba_expr_emit(mut cursor,.Call,first,if parens { "()" } else { "" },move children)
+}
+
+priv fn vba_postfix(tokens: Vec<VbaToken>,mut cursor: VbaExprCursor,base: u64,implicit: bool,depth: u64) -> u64 fails { VbaExpressionError } {
+    let id = base
+    while cursor.at<cursor.end {
+        let i = cursor.at
+        let op = tokens[i].text
+        if implicit && tokens[i-1].end!=tokens[i].start { break }
+        if op=="." || op=="!" { id = vba_member_node(tokens,mut cursor,.Some(id))? }
+        else if op=="(" { id = vba_call_node(tokens,mut cursor,id,true,depth)? }
+        else { break }
+    }
+    id
+}
+
+priv fn vba_primary(tokens: Vec<VbaToken>,mut cursor: VbaExprCursor,depth: u64) -> u64 fails { VbaExpressionError } {
+    let i = cursor.at
+    if i>=cursor.end { fail vba_expr_error(tokens,i,"Expected an expression") }
+    let token = tokens[i]
+    let op = std.text.ascii_upper_str(token.text)
+    if op=="." || op=="!" { return vba_member_node(tokens,mut cursor,.None)? }
+    cursor.at += 1
+    if op=="(" {
+        let id = vba_parse_expr(tokens,mut cursor,1,depth+1)?
+        if cursor.at==cursor.end || tokens[cursor.at].text!=")" {
+            fail vba_expr_error(tokens,cursor.at,"Expected a closing parenthesis")
+        }
+        cursor.at += 1
+        return vba_expr_emit(mut cursor,.Group,i,"",[id])
+    }
+    if op=="+" || op=="-" || op=="NOT" {
+        let arg = vba_parse_expr(tokens,mut cursor,if op=="NOT" { 6 } else { 13 },depth+1)?
+        return vba_expr_emit(mut cursor,.Unary,i,op,[arg])
+    }
+    if op=="NEW" || op=="ADDRESSOF" {
+        let target = vba_qualified_name(tokens,mut cursor)?
+        return vba_expr_emit(mut cursor,.Unary,i,op,[target])
+    }
+    if op=="TYPEOF" {
+        let subject = vba_parse_expr(tokens,mut cursor,8,depth+1)?
+        if cursor.at==cursor.end || std.text.ascii_upper_str(tokens[cursor.at].text)!="IS" {
+            fail vba_expr_error(tokens,cursor.at,"Expected Is in TypeOf expression")
+        }
+        cursor.at += 1
+        let target = vba_qualified_name(tokens,mut cursor)?
+        return vba_expr_emit(mut cursor,.TypeOf,i,"TYPEOF",[subject,target])
+    }
+    if token.kind==.Word {
+        if op=="TRUE" || op=="FALSE" || op=="NOTHING" || op=="NULL" || op=="EMPTY" {
+            return vba_expr_emit(mut cursor,.Constant,i,op,[])
+        }
+        if vba_binding_power(op)!=0 || op=="THEN" || op=="ELSE" || op=="TO" || op=="STEP" {
+            fail vba_expr_error(tokens,i,"Expected an operand")
+        }
+        return vba_expr_emit(mut cursor,.Name,i,token.text,[])
+    }
+    if token.kind==.Number { return vba_expr_emit(mut cursor,.Number,i,token.text,[]) }
+    if (token.kind==.String || token.kind==.Date) && token.text.len()>=2 {
+        let value = token.text[1..token.text.len()-1].clone()
+        if token.kind==.Date { return vba_expr_emit(mut cursor,.Date,i,value,[]) }
+        return vba_expr_emit(mut cursor,.String,i,value.replace("\"\"","\""),[])
+    }
+    fail vba_expr_error(tokens,i,"Expected an expression")
+}
+
+priv fn vba_parse_expr(tokens: Vec<VbaToken>,mut cursor: VbaExprCursor,minimum: u64,depth: u64) -> u64 fails { VbaExpressionError } {
+    if depth>=96 { fail vba_expr_error(tokens,cursor.at,"Expression nesting limit exceeded") }
+    let start = cursor.at
+    let left = vba_primary(tokens,mut cursor,depth)?
+    if cursor.nodes[left].kind is .Name | .Member | .Group { left = vba_postfix(tokens,mut cursor,left,false,depth)? }
+    while cursor.at<cursor.end {
+        let op = std.text.ascii_upper_str(tokens[cursor.at].text)
+        let power = vba_binding_power(op)
+        if power<minimum { break }
+        cursor.at += 1
+        let right = vba_parse_expr(tokens,mut cursor,power+1,depth+1)?
+        left = vba_expr_emit(mut cursor,.Binary,start,op,[left,right])
+    }
+    left
+}
+
+priv fn vba_expression_range(tokens: Vec<VbaToken>,start: u64,end: u64,implicit: bool) -> VbaExpression fails { VbaExpressionError } {
+    if end>tokens.len() || start>=end { fail vba_expr_error(tokens,start,"Expected an expression") }
+    if end-start>8192 { fail vba_expr_error(tokens,start,"Expression token limit exceeded") }
+    let cursor = VbaExprCursor { at: start, end }
+    let root = if implicit {
+        let callee = if tokens[start].text=="." || tokens[start].text=="!" {
+            vba_member_node(tokens,mut cursor,.None)?
+        } else { vba_expr_name(tokens,mut cursor)? }
+        callee = vba_postfix(tokens,mut cursor,callee,true,0)?
+        if cursor.at==end && cursor.nodes[callee].kind==.Call { callee }
+        else { vba_call_node(tokens,mut cursor,callee,false,0)? }
+    } else { vba_parse_expr(tokens,mut cursor,1,0)? }
+    if cursor.at!=end { fail vba_expr_error(tokens,cursor.at,"Unexpected token after expression") }
+    VbaExpression { nodes: std.mem.take(mut cursor.nodes), root }
+}
+
+priv fn vba_expression(tokens: Vec<VbaToken>,start: u64,end: u64) -> VbaExpression fails { VbaExpressionError } {
+    vba_expression_range(tokens,start,end,false)?
+}
+
+priv fn vba_implicit_call(tokens: Vec<VbaToken>,start: u64,end: u64) -> VbaExpression fails { VbaExpressionError } {
+    vba_expression_range(tokens,start,end,true)?
+}

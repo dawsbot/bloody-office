@@ -1,0 +1,102 @@
+namespace sheets
+
+// Opening a source file for inspection never loads the workbook as the
+// current document. Neither path evaluates expressions or invokes macros.
+priv fn vba_read_file(path: str) -> Vec<VbaSource> needs { std.sys.Fs } fails { VbaImportError } {
+    let name = std.path.file_name(path) ?? path.clone()
+    let lower = std.text.ascii_lower_str(name)
+    let container = lower.ends_with(".xlsm") || lower.ends_with(".xlam") || lower.ends_with(".xlsb") || lower.ends_with(".xltm")
+    let project = lower=="vbaproject.bin"
+    if !container && !project && !lower.ends_with(".bas") && !lower.ends_with(".cls") &&
+        !lower.ends_with(".frm") && !lower.ends_with(".vba") { fail .Unsupported }
+    let limit = if container || project { VBA_FILE_LIMIT } else { 4194304 }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(path,limit) else { fail .Limit }
+    if container { return vba_sources(bytes.into_vec())? }
+    if project { return vba_project_sources(bytes.into_vec())? }
+    let text = if (try vba_decode(bytes.view_of(),65001)) is .Ok(utf) { utf.clone() }
+        else { vba_decode(bytes.view_of(),1252)? }
+    if text.len()>4194304 { fail .Limit }
+    let result: Vec<VbaSource> = [VbaSource { name,text }]
+    result
+}
+
+priv fn vba_import_message(issue: VbaImportError) -> str {
+    match issue {
+        .Missing => "No VBA project found",
+        .Protected => "Project protection prevents inspection",
+        .Unsupported => "Unsupported file type, project structure or text encoding",
+        .Malformed => "Invalid source or damaged VBA project",
+        .Limit => "File cannot be read or exceeds inspection limits",
+    }
+}
+
+priv fn vba_inspect_sources(sources: Vec<VbaSource>) -> VbaInspection {
+    let result = VbaInspection {}
+    for source in sources {
+        let parsed = vba_parse(source.text)
+        let names = vba_bind(parsed)
+        let page = VbaInspectorModule { name: if parsed.name.is_empty() { source.name.clone() } else { parsed.name.clone() },
+            source: source.text.clone(), diagnostics: std.mem.take(mut parsed.lex.diagnostics) }
+        for issue in names.diagnostics { page.diagnostics.push(issue.clone()) }
+        for id in parsed.procedures {
+            let stmt = parsed.statements[id]
+            let line = parsed.lex.lines[stmt.logical].tokens[stmt.first].line
+            page.procedures.push(VbaInspectorProcedure { name: stmt.name.clone(), kind: stmt.kind.clone(), line })
+        }
+        result.modules.push(move page)
+    }
+    if result.modules.is_empty() { result.error = "No source modules found" }
+    result
+}
+
+priv fn vba_inspect_file(path: str) -> VbaInspection needs { std.sys.Fs } {
+    match (try vba_read_file(path)) {
+        .Ok(files) => vba_inspect_sources(files),
+        .Err(issue) => VbaInspection { error: vba_import_message(issue) },
+    }
+}
+
+priv fn vba_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(path) = std.sys.Env.arg(1) else {
+        std.sys.Stdio.eprintln("Usage: Sheets --parse-vba <module.bas|class.cls|form.frm|file.xlsm>")
+        return 2
+    }
+    let files = try vba_read_file(path)
+    if files is .Err(issue) {
+        std.sys.Stdio.eprintln(vba_import_message(issue))
+        return 2
+    }
+    let .Ok(sources) = files else { return 2 }
+    let status: u8 = 0
+    if !(std.sys.Stdio.write_out_or_broken_pipe("[") ?? false) { return 2 }
+    for i in 0..sources.len() {
+        let parsed = vba_parse(sources[i].text)
+        parsed.bindings = .Some(vba_bind(parsed))
+        if parsed.name.is_empty() { parsed.name = sources[i].name.clone() }
+        if !parsed.lex.diagnostics.is_empty() { status = 1 }
+        if i>0 { if !(std.sys.Stdio.write_out_or_broken_pipe(",") ?? false) { return 2 } }
+        if !(std.sys.Stdio.write_out_or_broken_pipe(std.json.encode(parsed)) ?? false) { return 2 }
+    }
+    if !(std.sys.Stdio.write_out_or_broken_pipe("]") ?? false) { return 2 }
+    status
+}
+
+priv fn check_vba_parser() -> bool {
+    let source = "Option Explicit\nSub Example(ByVal n As Long)\nDim i As Long\nFor i = 1 To n\nDebug.Print i\nNext i\nEnd Sub"
+    let m = vba_parse(source)
+    if !m.lex.diagnostics.is_empty() || m.procedures.len()!=1 || m.statements.len()!=7 { return false }
+    let bad = vba_parse("Sub Missing()\nIf a Then\nEnd Sub")
+    m.statements[1].name=="Example" && m.statements[3].mate==.Some(5) && bad.lex.diagnostics.len()==1
+}
+
+test "VBA inspection stays separate from workbook data" {
+    assert check_vba_parser()
+    let sources: Vec<VbaSource> = [
+        VbaSource { name: "A",text: "Sub Foo()\nEnd Sub" },
+        VbaSource { name: "B",text: "Option Explicit\nFunction Bar() As String\nEnd Function" },
+    ]
+    let view = vba_inspect_sources(sources)
+    assert view.modules.len()==2
+    assert view.modules[1].procedures[0].line==2
+    assert view.modules[0].procedures[0].name=="Foo"
+}

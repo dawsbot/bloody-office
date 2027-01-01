@@ -1,0 +1,192 @@
+namespace sheets
+
+priv fn vba_diagnose(mut m: VbaModule,token: VbaToken,message: str) {
+    if m.lex.diagnostics.len()<256 {
+        m.lex.diagnostics.push(VbaDiagnostic { line: token.line,column: token.column,message: message.clone() })
+    }
+}
+
+priv fn vba_closer(kind: str) -> str {
+    match kind {
+        "Function" => "End Function",
+        "Sub" => "End Sub",
+        "Property Get" | "Property Set" | "Property Let" => "End Property",
+        "For" | "For Each" => "Next",
+        "Do" => "Loop",
+        "While" => "Wend",
+        "If" => "End If",
+        "Select Case" => "End Select",
+        "With" => "End With",
+        "Enum" => "End Enum",
+        "Type" => "End Type",
+        _ => "",
+    }
+}
+
+priv fn vba_is_proc(kind: str) -> bool {
+    kind=="Sub" || kind=="Function" || kind.starts_with("Property ")
+}
+
+priv fn vba_parent(stack: Vec<u64>) -> Option<u64> {
+    if stack.is_empty() { .None } else { .Some(stack[stack.len()-1]) }
+}
+
+priv fn vba_missing_end(mut m: VbaModule,id: u64) {
+    let logical = m.statements[id].logical
+    let first = m.statements[id].first
+    let token = m.lex.lines[logical].tokens[first].clone()
+    let close = vba_closer(m.statements[id].kind)
+    vba_diagnose(mut m,token,"Expected $close")
+}
+
+priv fn vba_record_statement(mut m: VbaModule,mut state: VbaStructure,move stmt: VbaStatement,t: Vec<VbaToken>) {
+    let id = m.statements.len()
+    let token = t[stmt.first]
+    let key = stmt.kind.clone()
+    let opening = vba_is_proc(key)
+    if opening {
+        // Recover a subsequent procedure even if the previous one was
+        // incomplete. Its children must not appear in the new scope.
+        while !state.stack.is_empty() {
+            let .Ok(unclosed) = try state.stack.pop() else { break }
+            vba_missing_end(mut m,unclosed)
+        }
+        state.procedure = .Some(id)
+        state.labels.clear()
+        m.procedures.push(id)
+        let symbol = std.text.upper(stmt.name)
+        let signature = if key.starts_with("Property ") { "$key:$symbol" } else { symbol.clone() }
+        if state.directives.is_empty() && state.procedures.contains(signature) {
+            vba_diagnose(mut m,token,"Duplicate procedure ${stmt.name}")
+        }
+        if state.directives.is_empty() { state.procedures.insert(signature,id) }
+    }
+    if stmt.parent.is_none() { stmt.parent = vba_parent(state.stack) }
+    if key=="Directive" {
+        if stmt.name=="#IF" { state.directives.push(id) }
+        else if stmt.name=="#END" && vba_key(t,stmt.first+1,stmt.end)=="IF" {
+            if (try state.directives.pop()) is .Ok(head) {
+                m.statements[head].mate = .Some(id)
+                stmt.mate = .Some(head)
+            } else { vba_diagnose(mut m,token,"Unexpected #End If") }
+        } else if (stmt.name=="#ELSE" || stmt.name=="#ELSEIF") && state.directives.is_empty() {
+            vba_diagnose(mut m,token,"Conditional branch without #If")
+        }
+    }
+    if key=="Option" && stmt.name=="EXPLICIT" { m.explicit = true }
+    if key=="Attribute" && std.text.upper(stmt.name)=="VB_NAME" && stmt.first+3<stmt.end {
+        let raw = t[stmt.first+3].text
+        if t[stmt.first+3].kind==.String && raw.len()>=2 { m.name = raw[1..raw.len()-1].clone() }
+    }
+    if key=="Label" {
+        let symbol = std.text.upper(stmt.name)
+        if state.labels.contains(symbol) { vba_diagnose(mut m,token,"Duplicate label ${stmt.name}") }
+        state.labels.insert(symbol,id)
+    }
+    let parent_kind = if stmt.parent is .Some(p) { m.statements[p].kind.clone() } else { "" }
+    if key=="Member" && !stmt.variables.is_empty() {
+        for field in stmt.variables {
+            if parent_kind=="Type" && field.type_name.is_empty() { vba_diagnose(mut m,token,"A Type member requires a type") }
+            if parent_kind=="Enum" && (!field.type_name.is_empty() || field.array) { vba_diagnose(mut m,token,"Invalid Enum member") }
+        }
+    }
+    if (key=="Case" || key=="Case Else") && parent_kind!="Select Case" { vba_diagnose(mut m,token,"Case outside Select Case") }
+    if (key=="Else" || key=="ElseIf") && parent_kind!="If" && parent_kind!="Inline If" {
+        vba_diagnose(mut m,token,"Unexpected conditional branch")
+    }
+    let close = vba_closer(key)
+    if !close.is_empty() {
+        if state.stack.len()>=256 { vba_diagnose(mut m,token,"Block nesting limit exceeded") }
+        else { state.stack.push(id) }
+    } else if key.starts_with("End ") || key=="Next" || key=="Loop" || key=="Wend" {
+        let n = state.stack.len()
+        while n>0 && vba_closer(m.statements[state.stack[n-1]].kind)!=key { n -= 1 }
+        if n==0 { vba_diagnose(mut m,token,"Unexpected $key") }
+        else {
+            while state.stack.len()>n {
+                let .Ok(unclosed) = try state.stack.pop() else { break }
+                vba_missing_end(mut m,unclosed)
+            }
+            if (try state.stack.pop()) is .Ok(head) {
+                if key=="Next" && !stmt.name.is_empty() && std.text.upper(stmt.name)!=std.text.upper(m.statements[head].name) {
+                    vba_diagnose(mut m,token,"Next variable does not match For")
+                }
+                if key=="Loop" && !stmt.name.is_empty() && !m.statements[head].name.is_empty() {
+                    vba_diagnose(mut m,token,"Do and Loop cannot both specify a condition")
+                }
+                if state.procedure==.Some(head) { state.procedure = .None }
+                stmt.parent = .Some(head)
+                m.statements[head].mate = .Some(id)
+                stmt.mate = .Some(head)
+            }
+        }
+    }
+    m.statements.push(move stmt)
+}
+
+priv fn vba_segment(mut m: VbaModule,mut state: VbaStructure,t: Vec<VbaToken>,logical: u64,
+                    start: u64,end: u64,parent: Option<u64>,depth: u64) {
+    if start>=end { return }
+    if depth>48 { vba_diagnose(mut m,t[start],"Too many nested inline conditions")
+        return }
+    let member = if vba_parent(state.stack) is .Some(p) {
+        m.statements[p].kind=="Type" || m.statements[p].kind=="Enum"
+    } else { false }
+    let stmt = VbaStatement { kind: "Invalid", logical, first: start, end, parent }
+    if (try vba_classify(t,member,mut stmt)) is .Err(issue) {
+        if m.lex.diagnostics.len()<256 {
+            m.lex.diagnostics.push(VbaDiagnostic { line: issue.line, column: issue.column, message: issue.message.clone() })
+        }
+        stmt.kind = "Invalid"
+    }
+    if stmt.kind=="Inline If" {
+        let then = vba_boundary(t,start+1,end,"THEN")
+        let split = vba_boundary(t,then+1,end,"ELSE")
+        let owner = m.statements.len()
+        vba_record_statement(mut m,mut state,move stmt,t)
+        vba_segment(mut m,mut state,t,logical,then+1,split,.Some(owner),depth+1)
+        if split<end {
+            vba_segment(mut m,mut state,t,logical,split,split+1,.Some(owner),depth+1)
+            vba_segment(mut m,mut state,t,logical,split+1,end,.Some(owner),depth+1)
+        }
+        return
+    }
+    if stmt.kind=="Next" && start+2<end {
+        let k = start+2
+        stmt.end = k
+        vba_record_statement(mut m,mut state,move stmt,t)
+        while k<end {
+            if t[k].text!="," || k+1>=end || t[k+1].kind!=.Word { vba_diagnose(mut m,t[k],"Expected another Next variable")
+                break }
+            let extra = VbaStatement { kind: "Next", logical, first: k+1, end: k+2, name: t[k+1].text.clone() }
+            vba_record_statement(mut m,mut state,move extra,t)
+            k += 2
+        }
+        return
+    }
+    vba_record_statement(mut m,mut state,move stmt,t)
+}
+
+priv fn vba_parse(source: str) -> VbaModule {
+    let m = VbaModule { lex: vba_lex(source) }
+    let state = VbaStructure {}
+    for logical in 0..m.lex.lines.len() {
+        let t = m.lex.lines[logical].tokens.clone()
+        let end = t.len()
+        if end>0 && t[end-1].kind==.Comment { end -= 1 }
+        let i: u64 = 0
+        while i<end {
+            if t[i].text==":" { i += 1
+                continue }
+            let next = if t[i].kind==.Label { i+1 } else { vba_boundary(t,i,end,":") }
+            vba_segment(mut m,mut state,t,logical,i,next,.None,0)
+            i = next
+        }
+    }
+    for id in state.stack { vba_missing_end(mut m,id) }
+    for id in state.directives {
+        let token = m.lex.lines[m.statements[id].logical].tokens[m.statements[id].first].clone()
+        vba_diagnose(mut m,token,"Expected #End If")
+    }
+    m
+}

@@ -81,7 +81,9 @@ priv fn ets_seed(history: Vec<f64>,period: u64) -> EtsSeed {
 priv fn ets_validation(n: u64,period: u64) -> u64 {
     if n<=10 { return n }
     let count = n*2/5
-    let cap = if period>5 { period*2 } else { 10 }
+    let cap: u64 = if period>5 { period*2 } else { 10 }
+    let fifth = (n+4)/5
+    if fifth>cap { cap = fifth }
     if count<cap { count } else { cap }
 }
 
@@ -91,6 +93,8 @@ priv fn ets_evaluate(y: Vec<f64>,seed: EtsSeed,params: EtsParams,details: bool) 
     let state = seed.clone()
     let period = state.offsets.len()
     let start = y.len()-ets_validation(y.len(),period)
+    let low = state.trend
+    let high = state.trend
     let sse: f64 = 0.0
     let validation: f64 = 0.0
     let absolute: f64 = 0.0
@@ -117,14 +121,29 @@ priv fn ets_evaluate(y: Vec<f64>,seed: EtsSeed,params: EtsParams,details: bool) 
         }
         state.level = base+params.alpha*error
         state.trend += params.beta*error
+        if details {
+            low = std.f64.min(low,state.trend)
+            high = std.f64.max(high,state.trend)
+        }
         if period>0 { state.offsets[i%period] += params.gamma*error }
+    }
+    // Excel can suppress an unstable trend after fitting. Approximate
+    // that decision using the range of the local slopes relative to the
+    // regression slope. Retain the observed one-step errors for statistics.
+    let selected = params
+    if details && params.beta>0.001 && high-low>5.0*seed.trend.abs() {
+        selected.beta = 0.001
+        state.trend = seed.trend
+        let last = y.len()-1
+        let offset = if period>0 { state.offsets[last%period] } else { 0.0 }
+        state.level = y[last]-offset
     }
     let n = (y.len()-start).to_f64()
     let training = if start==0 { n } else { start.to_f64() }
     let mae = absolute/n
     let mase = if scale==0.0 { 0.0 } else { mae*(training-1.0)/scale }
     let residual = std.f64.sqrt(sse/y.len().to_f64())
-    EtsFit { state, params, residual, rmse: std.f64.sqrt(validation/n), mae, smape: relative/n, mase }
+    EtsFit { state, params: selected, residual, rmse: std.f64.sqrt(validation/n), mae, smape: relative/n, mase }
 }
 
 // Search a bounded set of smoothing coefficients in the additive model's
@@ -132,32 +151,39 @@ priv fn ets_evaluate(y: Vec<f64>,seed: EtsSeed,params: EtsParams,details: bool) 
 // Include both persistent level changes and slowly evolving seasonal effects.
 priv fn ets_candidates(seasonal: bool) -> Vec<EtsParams> {
     let trials: Vec<EtsParams> = []
+    let floor: f64 = if seasonal { 0.001 } else { 0.0 }
     if seasonal {
         for a in [0.751f64,0.126,0.251,0.501] {
-            trials.push(EtsParams { alpha: a,beta: 0.001,gamma: 0.001 })
+            trials.push(EtsParams { alpha: a,beta: 0.001,gamma: floor })
+            trials.push(EtsParams { alpha: a,beta: a-0.001,gamma: floor })
+            trials.push(EtsParams { alpha: 0.002,beta: 0.001,gamma: a-0.001 })
         }
-        for g in [0.125f64,0.25,0.5,0.75] {
-            trials.push(EtsParams { alpha: 0.002,beta: 0.001,gamma: g })
-        }
-        for a in [0.25f64,0.5,0.75,0.9] {
-            trials.push(EtsParams { alpha: a,beta: 0.001,gamma: 0.999-a })
-        }
-        trials.push(EtsParams { alpha: 0.998,beta: 0.099,gamma: 0.001 })
-        for a in [0.5f64,0.75,0.9] {
-            trials.push(EtsParams { alpha: a,beta: a-0.001,gamma: 0.999-a })
-        }
+        trials.push(EtsParams { alpha: 0.251,beta: 0.001,gamma: 0.25 })
+        trials.push(EtsParams { alpha: 0.5,beta: 0.001,gamma: 0.25 })
+        trials.push(EtsParams { alpha: 0.5,beta: 0.25,gamma: 0.25 })
     } else {
-        for a in [0.9f64,0.002,0.1,0.126,0.25,0.5,0.75] {
-            trials.push(EtsParams { alpha: a,beta: 0.001,gamma: 0.0 })
-        }
-        for a in [0.1f64,0.25,0.5,0.75] {
-            trials.push(EtsParams { alpha: a,beta: a-0.001,gamma: 0.0 })
-        }
-        trials.push(EtsParams { alpha: 0.998,beta: 0.899,gamma: 0.0 })
-        trials.push(EtsParams { alpha: 0.998,beta: 0.249,gamma: 0.0 })
-        trials.push(EtsParams { alpha: 0.666667,beta: 0.5,gamma: 0.0 })
-        trials.push(EtsParams { alpha: 0.166667,beta: 0.0833333,gamma: 0.0 })
+        trials.push(EtsParams { alpha: 0.9,beta: 0.001,gamma: floor })
+        trials.push(EtsParams { alpha: 0.002,beta: 0.001,gamma: floor })
+        trials.push(EtsParams { alpha: 0.126,beta: 0.001,gamma: floor })
+        trials.push(EtsParams { alpha: 0.126,beta: 0.125,gamma: floor })
     }
+    // Explore the boundaries beta < alpha and alpha + gamma < 1,
+    // followed by interior points that allow both effects to evolve.
+    for a in [0.1f64,0.25,0.5,0.75,0.9] {
+        let g = if seasonal { 0.999-a } else { 0.0 }
+        if seasonal || a!=0.9 {
+            trials.push(EtsParams { alpha: a,beta: 0.001,gamma: g })
+        }
+        trials.push(EtsParams { alpha: a,beta: a-0.001,gamma: g })
+        trials.push(EtsParams { alpha: 0.998,beta: a-0.001,gamma: floor })
+    }
+    trials.push(EtsParams { alpha: 0.5,beta: 0.25,gamma: floor })
+    let one_sixth: f64 = if seasonal { 0.166667 } else { 0.0 }
+    let one_twelfth: f64 = if seasonal { 0.0833333 } else { 0.0 }
+    trials.push(EtsParams { alpha: 0.666667,beta: 0.5,gamma: one_sixth })
+    trials.push(EtsParams { alpha: 0.666667,beta: 0.166667,gamma: one_sixth })
+    trials.push(EtsParams { alpha: 0.166667,beta: 0.0833333,gamma: one_twelfth })
+    trials.push(EtsParams { alpha: 0.833333,beta: 0.0833333,gamma: one_twelfth })
     trials
 }
 

@@ -1,0 +1,120 @@
+namespace sheets
+
+// Synthetic declarations only. A zero target line means unresolved.
+priv fn vba_target_line(b: VbaBindings,line: u64,kind: str,name: str) -> u64 {
+    for r in b.references {
+        if r.line==line && r.name==name && r.kind==kind {
+            if r.definition is .Some(id) { return b.definitions[id].line }
+            return 0
+        }
+    }
+    std.u64.MAX
+}
+
+priv fn check_vba_binding() -> bool {
+    let m = vba_parse("Option Explicit\nPrivate total As Long\nSub Test(ByVal count As Long)\n total = Adjust(count)\n GoTo finish\nfinish:\nEnd Sub\nFunction Adjust(amount As Long) As Long\n Adjust = amount + total\nEnd Function")
+    let b = vba_bind(m)
+    if !m.lex.diagnostics.is_empty() || !b.diagnostics.is_empty() || b.scopes.len()!=3 { return false }
+    vba_target_line(b,4,"Write","total")==2 && vba_target_line(b,4,"Call","Adjust")==8 &&
+        vba_target_line(b,4,"Read","count")==3 && vba_target_line(b,5,"Label","finish")==6 &&
+        vba_target_line(b,9,"Read","amount")==8 && vba_target_line(b,9,"Write","Adjust")==8
+}
+
+test "VBA binding links forward calls, parameter reads, function results, labels and globals" {
+    assert check_vba_binding()
+}
+
+test "VBA scopes are case-insensitive and procedure-wide and retain physical token positions" {
+    let m = vba_parse("Private score As Long\nSub One()\nIf True Then\n Dim Score%\nEnd If\nscore = _\n  SCORE% + 1\nEnd Sub\nSub Two()\nScore = 2\nEnd Sub")
+    let b = vba_bind(m)
+    assert m.lex.diagnostics.is_empty() && b.diagnostics.is_empty()
+    assert b.scopes.len()==3 && b.scopes[1].parent==.Some(0)
+    assert vba_target_line(b,6,"Write","score")==4
+    assert vba_target_line(b,7,"Read","SCORE%")==4
+    assert vba_target_line(b,10,"Write","Score")==1
+    for r in b.references {
+        let token = m.lex.lines[m.statements[r.statement].logical].tokens[r.token]
+        assert token.line==r.line && token.column==r.column && token.text==r.name
+        if r.line==7 { assert r.column==3 }
+    }
+}
+
+test "VBA duplicate diagnostics do not mutate parser results or leak through other procedures" {
+    let m = vba_parse("Sub A(x As Long)\nDim X, y\nIf True Then\nStatic Y%\nEnd If\nEnd Sub\nSub B()\nDim x, y\nEnd Sub")
+    let b = vba_bind(m)
+    assert m.lex.diagnostics.is_empty()
+    assert b.diagnostics.len()==2
+    assert b.diagnostics[0].line==2 && b.diagnostics[0].column==5
+    assert b.diagnostics[1].line==4
+    let t = vba_bind(vba_parse("Type Point\n x As Long\n X As Double\nEnd Type"))
+    assert t.diagnostics.len()==1
+    let repeated = vba_parse("Sub First()\nagain:\nAgain:\nEnd Sub")
+    let labels = vba_bind(repeated)
+    assert labels.diagnostics.len()==1 && labels.diagnostics[0].line==3
+}
+
+test "VBA jump targets respect procedure boundaries, numeric labels and handler resets" {
+    let m = vba_parse("Sub A(choice As Long)\nOn Error GoTo issue\nOn choice GoTo part, 100\nGoSub other\npart:\n100:\nResume Next\nissue:\nOn Error GoTo 0\nEnd Sub\nSub B()\nother:\npart:\nGoTo part\nEnd Sub")
+    let b = vba_bind(m)
+    assert m.lex.diagnostics.is_empty()
+    assert b.diagnostics.len()==1 && b.diagnostics[0].line==4
+    assert vba_target_line(b,2,"Label","issue")==8
+    assert vba_target_line(b,3,"Read","choice")==1
+    assert vba_target_line(b,3,"Label","part")==5
+    assert vba_target_line(b,3,"Label","100")==6
+    assert vba_target_line(b,4,"Label","other")==0
+    assert vba_target_line(b,14,"Label","part")==13
+}
+
+test "VBA types, With members and qualified enum names use their own namespaces" {
+    let m = vba_parse("Type Point\n X As Long\nEnd Type\nEnum Flags\n Hot = 1\nEnd Enum\nSub Run()\n Dim p As Point, X As Long\n p.X = Flags.Hot\n With p\n  .X = X + Hot\n End With\n External.X = p.X\nEnd Sub")
+    let b = vba_bind(m)
+    assert m.lex.diagnostics.is_empty() && b.diagnostics.is_empty()
+    assert vba_target_line(b,8,"Type","Point")==1
+    assert vba_target_line(b,9,"Write","X")==2
+    assert vba_target_line(b,9,"Member","Hot")==5
+    assert vba_target_line(b,11,"Write","X")==2
+    assert vba_target_line(b,11,"Read","X")==8
+    assert vba_target_line(b,11,"Read","Hot")==5
+    assert vba_target_line(b,13,"Write","X")==0
+    assert vba_target_line(b,13,"Member","X")==2
+}
+
+test "VBA binding follows named arguments, type lengths, array bounds and loop variables" {
+    let m = vba_parse("Const SIZE = 8\nSub Run()\nDim i, buf() As Long, code As String * SIZE\nReDim Preserve buf(1 To SIZE)\nFor i = 1 To SIZE\n  Store value:=buf(i)\nNext i\nErase buf\nEnd Sub\nSub Store(Optional value As Long = SIZE)\nEnd Sub")
+    let b = vba_bind(m)
+    assert m.lex.diagnostics.is_empty() && b.diagnostics.is_empty()
+    assert vba_target_line(b,3,"Read","SIZE")==1
+    assert vba_target_line(b,4,"Resize","buf")==3
+    assert vba_target_line(b,4,"Read","SIZE")==1
+    assert vba_target_line(b,5,"Write","i")==3
+    assert vba_target_line(b,6,"Call","Store")==10
+    assert vba_target_line(b,6,"Argument","value")==10
+    assert vba_target_line(b,6,"Read","i")==3
+    assert vba_target_line(b,7,"Read","i")==3
+    assert vba_target_line(b,8,"Write","buf")==3
+    assert vba_target_line(b,10,"Read","SIZE")==1
+}
+
+test "VBA binding distinguishes property accessors and leaves host symbols unresolved" {
+    let m = vba_parse("Option Explicit\nProperty Get Size() As Long\nSize = ExternalValue\nEnd Property\nProperty Let Size(ByVal n As Long)\nEnd Property\nSub Test()\nSize = Len(Range(\"A1\").Value)\nMsgBox Size\nEnd Sub")
+    let b = vba_bind(m)
+    assert m.lex.diagnostics.is_empty() && b.diagnostics.is_empty()
+    assert vba_target_line(b,3,"Write","Size")==2
+    assert vba_target_line(b,8,"Write","Size")==5
+    assert vba_target_line(b,9,"Read","Size")==2
+    assert vba_target_line(b,8,"Call","Len")==0
+    assert vba_target_line(b,8,"Call","Range")==0
+    assert vba_target_line(b,9,"Call","MsgBox")==0
+    assert vba_target_line(b,3,"Read","ExternalValue")==0
+}
+
+test "VBA conditional declarations remain ambiguous without evaluating directives" {
+    let m = vba_parse("#If EnvFlag Then\nPublic rate As Double\n#Else\nPublic rate As Single\n#End If\nSub Run()\nrate = 2\nEnd Sub")
+    let b = vba_bind(m)
+    assert m.lex.diagnostics.is_empty() && b.diagnostics.is_empty()
+    assert vba_target_line(b,7,"Write","rate")==0
+    let damaged = vba_parse("Sub Incomplete()\n Dim x(,2)\nGoTo handler")
+    let partial = vba_bind(damaged)
+    assert !damaged.lex.diagnostics.is_empty() && partial.diagnostics.is_empty()
+}

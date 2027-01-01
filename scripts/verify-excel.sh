@@ -6,8 +6,12 @@ if [ -z "$host" ]; then
     echo 'Configure the Windows lab with git config --local sheets.excelHost user@host' >&2
     exit 1
 fi
-blood test -k compatibility --show-output
-exec python3 - "$host" <<'PY'
+case "${1:-}" in
+    "") blood test -k compatibility --show-output ;;
+    --forecast) blood test -k "ETS forecast" --show-output ;;
+    *) echo "Usage: $0 [--forecast]" >&2; exit 2 ;;
+esac
+exec python3 - "$host" "${1:-}" <<'PY'
 import base64
 from pathlib import Path
 import subprocess
@@ -19,7 +23,9 @@ def encode(data):
 # Pass data separately from the PowerShell source. Leave no files on the lab PC.
 lines = ['& {', 'try {', '$fixtures = [ordered]@{}']
 native_only = set(Path('tests/native-only.txt').read_text().splitlines())
-for name in Path('tests/formulas.txt').read_text().splitlines():
+names = (['ets_benchmark', 'ets_extended', 'ets_validation'] if sys.argv[2] == '--forecast'
+         else Path('tests/formulas.txt').read_text().splitlines())
+for name in names:
     if name in native_only:
         print(f"{name}.tsv excluded from desktop Excel comparison (native only)", flush=True)
         continue

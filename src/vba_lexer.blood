@@ -1,0 +1,283 @@
+namespace sheets
+
+@derive(Copy, Eq, std.Json)
+priv enum VbaKind { Word, Number, String, Date, Operator, Punctuation, Comment, Directive, Label, Invalid }
+
+@derive(Eq, std.Json)
+priv struct VbaToken {
+    kind: VbaKind,
+    text: str,
+    line: u64,
+    column: u64,
+    start: u64,
+    end: u64,
+}
+
+@derive(Eq, std.Json)
+priv struct VbaDiagnostic { line: u64, column: u64, message: str }
+
+@derive(std.Json)
+priv struct VbaLine { tokens: Vec<VbaToken> = [], line: u64 }
+@derive(std.Json)
+priv struct VbaLex { lines: Vec<VbaLine> = [], diagnostics: Vec<VbaDiagnostic> = [] }
+
+// Token text includes all source delimiters and type suffixes. Byte offsets
+// form a half-open range. Physical lines and Unicode columns start at one.
+// The lexer recognizes source only. No directives or code are evaluated.
+priv struct VbaPart { kind: VbaKind, end: u64, issue: str = "" }
+priv struct VbaScanner {
+    out: VbaLex = VbaLex {},
+    current: VbaLine = VbaLine { line: 1 },
+    total: u64 = 0,
+    continued: u64 = 0,
+    marker: u64 = 0,
+}
+
+priv fn vba_issue(mut scan: VbaScanner,line: u64,column: u64,message: str) {
+    if scan.out.diagnostics.len()<256 {
+        scan.out.diagnostics.push(VbaDiagnostic { line,column,message: message.clone() })
+    }
+}
+
+priv fn vba_space(c: u8) -> bool { c==32 || c==9 || c==12 }
+priv fn vba_word_start(c: u8) -> bool { std.text.is_ascii_alpha(c) || c==95 || c>=128 }
+priv fn vba_word_byte(c: u8) -> bool { vba_word_start(c) || std.text.is_ascii_digit(c) }
+
+priv fn vba_skip_space(s: str,pos: u64) -> u64 {
+    let end = pos
+    while end<s.len() && vba_space(s.byte(end)) { end += 1 }
+    end
+}
+
+// An attached bang before a member name separates the receiver and member.
+// Ampersand and caret can also be infix operators rather than type suffixes.
+priv fn vba_suffix(s: str,at: u64,word: bool) -> u64 {
+    if at==s.len() { return at }
+    let c = s.byte(at)
+    if c==37 || c==35 || c==64 || word && c==36 { return at+1 }
+    if c!=33 && c!=38 && c!=94 { return at }
+    if at+1<s.len() {
+        let next = s.byte(at+1)
+        if vba_word_byte(next) || next==91 || next==34 { return at }
+        if (c==38 || c==94) && next==40 && !word { return at }
+        if c==94 && (next==43 || next==45 || next==46 || next==40) { return at }
+    }
+    at+1
+}
+
+priv fn vba_quoted(s: str,at: u64,bracket: bool) -> VbaPart {
+    let close: u8 = if bracket { 93 } else { 34 }
+    let end = at+1
+    while end<s.len() {
+        let c = s.byte(end)
+        end += 1
+        if c!=close { continue }
+        if end<s.len() && s.byte(end)==close {
+            end += 1
+            continue
+        }
+        return VbaPart { kind: if bracket { .Word } else { .String },end }
+    }
+    VbaPart { kind: .Invalid,end,issue: if bracket { "Unclosed bracketed name" } else { "Unclosed string literal" } }
+}
+
+priv fn vba_lex_word(s: str,at: u64,first: bool,member: bool) -> VbaPart {
+    let end = at+1
+    while end<s.len() && vba_word_byte(s.byte(end)) { end += 1 }
+    if end==at+1 && s.byte(at)==95 {
+        return VbaPart { kind: .Invalid,end,issue: "Expected a space before the continuation marker and a line break after it" }
+    }
+    if !member && std.text.ascii_upper_str(s[at..end].clone())=="REM" && (end==s.len() || vba_space(s.byte(end))) {
+        return VbaPart { kind: .Comment,end: s.len() }
+    }
+    if first {
+        let next = vba_skip_space(s,end)
+        if next<s.len() && s.byte(next)==58 && (next+1==s.len() || s.byte(next+1)!=61) {
+            return VbaPart { kind: .Label,end }
+        }
+    }
+    VbaPart { kind: .Word,end: vba_suffix(s,end,true) }
+}
+
+priv fn vba_hash(s: str,at: u64,first: bool) -> VbaPart {
+    let start = at+1
+    if first {
+        let i = vba_skip_space(s,start)
+        let end = i
+        while end<s.len() && std.text.is_ascii_alpha(s.byte(end)) { end += 1 }
+        let name = std.text.ascii_upper_str(s[i..end].clone())
+        if name=="IF" || name=="ELSE" || name=="ELSEIF" || name=="END" || name=="CONST" {
+            return VbaPart { kind: .Directive,end }
+        }
+    }
+    // File handles in Print #1, ... and Open ... As #f have no closing #.
+    // A comma following a bare file number terminates the handle. Named
+    // month dates may include a comma, as in #January 3, 2024#.
+    let saw_separator = false
+    let named_date = false
+    let end = start
+    while end<s.len() {
+        let c = s.byte(end)
+        if c==35 {
+            if end==start { break }
+            return VbaPart { kind: .Date,end: end+1 }
+        }
+        if vba_space(c) && end>start { named_date = true }
+        if c==34 || c==39 || c==59 || c==41 || c==40 || c==44 && !saw_separator && !named_date { break }
+        if c==58 && (end+1>=s.len() || !std.text.is_ascii_digit(s.byte(end+1))) { break }
+        if c==47 || c==58 || c==45 { saw_separator = true }
+        end += 1
+    }
+    if saw_separator { return VbaPart { kind: .Invalid,end,issue: "Unclosed date literal" } }
+    VbaPart { kind: .Punctuation,end: start }
+}
+
+priv fn vba_base_number(s: str,at: u64) -> VbaPart {
+    let prefix = s.byte(at+1)
+    let hex = prefix==72 || prefix==104
+    let begin = at+if hex || prefix==79 || prefix==111 { 2 } else { 1 }
+    let end = begin
+    let bad = false
+    while end<s.len() {
+        let c = s.byte(end)
+        if !vba_word_byte(c) { break }
+        if hex {
+            if !std.text.is_ascii_digit(c) && !(c>=65 && c<=70) && !(c>=97 && c<=102) { bad = true }
+        } else if c<48 || c>55 { bad = true }
+        end += 1
+    }
+    if bad || end==begin {
+        return VbaPart { kind: .Invalid,end,issue: if hex { "Invalid hexadecimal literal" } else { "Invalid octal literal" } }
+    }
+    VbaPart { kind: .Number,end: vba_suffix(s,end,false) }
+}
+
+priv fn vba_decimal(s: str,at: u64,first: bool) -> VbaPart {
+    let end = at
+    while end<s.len() && std.text.is_ascii_digit(s.byte(end)) { end += 1 }
+    if first && end>at {
+        let next = vba_skip_space(s,end)
+        if next<s.len() && (s.byte(next)==58 || s.byte(next)==39) {
+            return VbaPart { kind: .Label,end }
+        }
+        if next<s.len() && next>end && vba_word_start(s.byte(next)) {
+            let stop = next+1
+            while stop<s.len() && vba_word_byte(s.byte(stop)) { stop += 1 }
+            let word = std.text.ascii_upper_str(s[next..stop].clone())
+            match word {
+                "MOD" | "AND" | "OR" | "XOR" | "EQV" | "IMP" | "LIKE" | "IS" | "_" => {},
+                _ => return VbaPart { kind: .Label,end },
+            }
+        }
+    }
+    if end<s.len() && s.byte(end)==46 {
+        end += 1
+        while end<s.len() && std.text.is_ascii_digit(s.byte(end)) { end += 1 }
+    }
+    if end<s.len() {
+        let c = s.byte(end)
+        if c==69 || c==101 || c==68 || c==100 {
+            end += 1
+            if end<s.len() && (s.byte(end)==43 || s.byte(end)==45) { end += 1 }
+            let begin = end
+            while end<s.len() && std.text.is_ascii_digit(s.byte(end)) { end += 1 }
+            if begin==end { return VbaPart { kind: .Invalid,end,issue: "Expected exponent digits" } }
+        }
+    }
+    VbaPart { kind: .Number,end: vba_suffix(s,end,false) }
+}
+
+priv fn vba_lex_part(s: str,at: u64,tokens: Vec<VbaToken>) -> VbaPart {
+    let c = s.byte(at)
+    let end = at+1
+    let next: u8 = if end<s.len() { s.byte(end) } else { 0 }
+    let first = tokens.is_empty()
+    if c==39 { return VbaPart { kind: .Comment,end: s.len() } }
+    if c==34 || c==91 { return vba_quoted(s,at,c==91) }
+    if c==35 { return vba_hash(s,at,first) }
+    if vba_word_start(c) {
+        let member = !first && (tokens[tokens.len()-1].text=="." || tokens[tokens.len()-1].text=="!")
+        return vba_lex_word(s,at,first,member)
+    }
+    if std.text.is_ascii_digit(c) || c==46 && std.text.is_ascii_digit(next) { return vba_decimal(s,at,first) }
+    let attached = at>0 && !first && !vba_space(s.byte(at-1)) &&
+        (tokens[tokens.len()-1].kind is .Word | .Number | .String | .Date || s.byte(at-1)==41)
+    if c==38 && !attached && (next==72 || next==104 || next==79 || next==111 || std.text.is_ascii_digit(next)) {
+        return vba_base_number(s,at)
+    }
+    if (c==60 || c==62 || c==58) && next==61 || c==60 && next==62 { return VbaPart { kind: .Operator,end: end+1 } }
+    match c {
+        43 | 45 | 42 | 47 | 92 | 94 | 38 | 61 | 60 | 62 => VbaPart { kind: .Operator,end },
+        40 | 41 | 44 | 46 | 33 | 58 | 59 | 63 => VbaPart { kind: .Punctuation,end },
+        _ => VbaPart { kind: .Invalid,end,issue: "Unexpected source character" },
+    }
+}
+
+priv fn vba_finish_line(mut scan: VbaScanner) {
+    if !scan.current.tokens.is_empty() {
+        let tokens = std.mem.take(mut scan.current.tokens)
+        scan.out.lines.push(VbaLine { tokens,line: scan.current.line })
+    }
+    scan.continued = 0
+}
+
+priv fn vba_physical(mut scan: VbaScanner,s: str,base: u64,line: u64) {
+    if scan.continued==0 { scan.current.line = line }
+    if std.text.char_count(s)>1023 { vba_issue(mut scan,line,1024,"Physical line exceeds 1023 characters") }
+    let at: u64 = 0
+    let column: u64 = 1
+    while at<s.len() {
+        let start = vba_skip_space(s,at)
+        column += start-at
+        if start==s.len() { break }
+        if s.byte(start)==95 && start>at && start+1==s.len() && !scan.current.tokens.is_empty() {
+            if scan.continued<24 {
+                scan.continued += 1
+                scan.marker = column
+                return
+            }
+            vba_issue(mut scan,line,column,"Too many line continuations")
+            break
+        }
+        if scan.total>=250000 {
+            vba_issue(mut scan,line,column,"Token limit exceeded")
+            break
+        }
+        let part = vba_lex_part(s,start,scan.current.tokens)
+        if !part.issue.is_empty() { vba_issue(mut scan,line,column,part.issue) }
+        let text = s[start..part.end].clone()
+        scan.current.tokens.push(VbaToken { kind: part.kind,text: text.clone(),line,column,start: base+start,end: base+part.end })
+        scan.total += 1
+        column += std.text.char_count(text)
+        at = part.end
+    }
+    vba_finish_line(mut scan)
+}
+
+priv fn vba_lex(source: str) -> VbaLex {
+    let scan = VbaScanner {}
+    if source.len()>4194304 {
+        vba_issue(mut scan,1,1,"VBA source exceeds 4 MiB")
+        return scan.out
+    }
+    let start: u64 = if source.len()>=3 && source.byte(0)==239 && source.byte(1)==187 && source.byte(2)==191 { 3 } else { 0 }
+    let line: u64 = 1
+    while start<source.len() {
+        let end = start
+        while end<source.len() && source.byte(end)!=10 && source.byte(end)!=13 { end += 1 }
+        vba_physical(mut scan,source[start..end],start,line)
+        if scan.total>=250000 && end<source.len() {
+            vba_issue(mut scan,line,1,"Token limit exceeded")
+            break
+        }
+        if end==source.len() { break }
+        start = end+1
+        if source.byte(end)==13 && start<source.len() && source.byte(start)==10 { start += 1 }
+        line += 1
+    }
+    if scan.continued>0 {
+        vba_issue(mut scan,scan.current.tokens[scan.current.tokens.len()-1].line,scan.marker,"Expected another physical line")
+        vba_finish_line(mut scan)
+    }
+    scan.out
+}

@@ -69,7 +69,7 @@ An unchanged XLSX saves byte for byte. Before overwriting an XLSX, Sheets keeps 
 
 Sheets supports standard dynamic array metadata for SEQUENCE, SORT, FILTER, UNIQUE, TAKE, DROP, CHOOSECOLS, CHOOSEROWS and TRANSPOSE. If a nested formula fails to calculate, unrelated edits and formatting preserve its original array and cached results in the XLSX. Sheets may still display an error or blank results until Excel recalculates. Other metadata layouts or array expressions may not round-trip.
 
-Sheets does not run macros or follow links to other workbooks.
+Use [Developer → Visual Basic](docs/VBA.md) for read-only source inspection. Sheets does not run macros or follow links to other workbooks.
 
 ### Work with your data
 
@@ -144,7 +144,9 @@ In implementation order. Each box covers the full item.
 - [ ] Support arbitrary formula cursor insertion, inline syntax coloring and full multi-area clipboard operations.
 - [ ] Add nested row and column fields, date grouping, slicer synchronization and editing arbitrary imported charts.
 - [ ] Add custom conditional palettes, rule priority editing, additional validation types, individual cell permissions and general Solver constraints.
-- [ ] Support VBA and Power Query.
+- [x] [Inspect and parse VBA source](docs/VBA.md) from the Developer tab or the command line.
+- [ ] Execute VBA and support the Excel object model.
+- [ ] Support Power Query.
 
 ### Working so far
 

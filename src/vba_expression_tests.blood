@@ -1,0 +1,125 @@
+namespace sheets
+
+// Compact synthetic tree snapshots. Every child must precede its parent
+// and its token interval must be contained in the parent's interval.
+priv fn vba_snapshot(tree: VbaExpression) -> str {
+    let rows: Vec<str> = []
+    for i in 0..tree.nodes.len() {
+        let node = tree.nodes[i]
+        if node.end<node.first { return "bad span" }
+        let label = match node.kind {
+            .Group => "group",
+            .Call => "call",
+            .Named => "${node.text}:=",
+            .Omitted => "_",
+            _ => node.text.clone(),
+        }
+        if node.children.is_empty() { rows.push(move label)
+            continue }
+        let row = "($label"
+        for child in node.children {
+            if child>=i || tree.nodes[child].first<node.first || tree.nodes[child].end>node.end { return "bad child" }
+            row.push(" ${rows[child]}")
+        }
+        row.push(")")
+        rows.push(move row)
+    }
+    if tree.root+1!=rows.len() { return "bad root" }
+    rows[tree.root].clone()
+}
+
+priv fn vba_expression_text(source: str,implicit: bool) -> str {
+    let lexed = vba_lex(source)
+    if !lexed.diagnostics.is_empty() || lexed.lines.len()!=1 { return "lex error" }
+    let tokens = lexed.lines[0].tokens
+    let parsed = if implicit { try vba_implicit_call(tokens,0,tokens.len()) } else { try vba_expression(tokens,0,tokens.len()) }
+    let .Ok(tree) = parsed else { return "parse error" }
+    if tree.nodes[tree.root].first!=0 || tree.nodes[tree.root].end!=tokens.len() { return "bad root span" }
+    vba_snapshot(tree)
+}
+
+priv fn check_vba_expression() -> bool {
+    let cases: Vec<Vec<str>> = [
+        ["a + b * c","(+ a (* b c))"],
+        ["-a ^ b + c","(+ (- (^ a b)) c)"],
+        ["k Mod 3 \\ 2 * 4","(MOD k (\\ 3 (* 2 4)))"],
+        ["Not x Is Nothing And y","(AND (NOT (IS x NOTHING)) y)"],
+        ["Cells(2, 3).Value","(. (call Cells 2 3) Value)"],
+        ["f(1,,key:=x+2)","(call f 1 _ (key:= (+ x 2)))"],
+        ["TypeOf obj Is Excel.Range","(TYPEOF obj (. Excel Range))"],
+    ]
+    for row in cases { if vba_expression_text(row[0],false)!=row[1] { return false } }
+    vba_expression_text("record.Save Name:=item, Force:=True",true)=="(call (. record Save) (Name:= item) (Force:= TRUE))"
+}
+
+test "VBA expression parser native smoke" { assert check_vba_expression() }
+
+test "VBA expression syntax preserves literal spelling and source intervals" {
+    let source = "result = fn(\"say \"\"hello\"\"\", #12/31/2025 5:15 PM#, &HFF&, &O17, .25E+2, Empty, Null, False, [A1:B3]) ' tail"
+    let lexed = vba_lex(source)
+    assert lexed.diagnostics.is_empty()
+    let tokens = lexed.lines[0].tokens
+    let tree = vba_expression(tokens,2,tokens.len()-1)?
+    let root = tree.nodes[tree.root]
+    assert root.first==2 && root.end==tokens.len()-1
+    assert root.kind==.Call && root.children.len()==10
+    let string = tree.nodes[root.children[1]]
+    assert string.kind==.String && string.text=="say \"hello\""
+    assert string.first==4 && string.end==5
+    let date = tree.nodes[root.children[2]]
+    assert date.kind==.Date && date.text=="12/31/2025 5:15 PM"
+    assert tree.nodes[root.children[3]].kind==.Number
+    assert tree.nodes[root.children[3]].text=="&HFF&"
+    assert tree.nodes[root.children[4]].text=="&O17"
+    assert tree.nodes[root.children[5]].text==".25E+2"
+    assert tree.nodes[root.children[6]].text=="EMPTY"
+    assert tree.nodes[root.children[7]].text=="NULL"
+    assert tree.nodes[root.children[8]].text=="FALSE"
+    assert tree.nodes[root.children[9]].text=="[A1:B3]"
+}
+
+test "VBA operators bind according to Visual Basic precedence" {
+    assert vba_expression_text("x ^ y ^ z",false)=="(^ (^ x y) z)"
+    assert vba_expression_text("x ^ -y * +z",false)=="(* (^ x (- y)) (+ z))"
+    assert vba_expression_text("a / b * c - d + e",false)=="(+ (- (* (/ a b) c) d) e)"
+    assert vba_expression_text("a + b & c - d Like pat",false)=="(LIKE (& (+ a b) (- c d)) pat)"
+    assert vba_expression_text("Not (a >= b Or x <> y)",false)=="(NOT (group (OR (>= a b) (<> x y))))"
+    assert vba_expression_text("x <= y = z > n",false)=="(> (= (<= x y) z) n)"
+    assert vba_expression_text("a Imp b Eqv c Xor d Or e And Not f = g",false)=="(IMP a (EQV b (XOR c (OR d (AND e (NOT (= f g)))))))"
+    assert vba_expression_text("nOt NoT a Is Nothing",false)=="(NOT (NOT (IS a NOTHING)))"
+    assert vba_expression_text("TypeOf items(1) Is Widget And Ready",false)=="(AND (TYPEOF (call items 1) Widget) Ready)"
+    assert vba_expression_text("New Lib.Widget",false)=="(NEW (. Lib Widget))"
+    assert vba_expression_text("AddressOf Module1.Handler",false)=="(ADDRESSOF (. Module1 Handler))"
+}
+
+test "VBA calls handle array indexing, dictionary access, With members and named arguments" {
+    assert vba_expression_text("obj(1)(2).Child!Key",false)=="(! (. (call (call obj 1) 2) Child) Key)"
+    assert vba_expression_text(".Cells(i, j).End(xlUp).Row",false)=="(. (call (. (call (. Cells) i j) End) xlUp) Row)"
+    assert vba_expression_text("!Field",false)=="(! Field)"
+    assert vba_expression_text("f()",false)=="(call f)"
+    assert vba_expression_text("f(,x,,)",false)=="(call f _ x _ _)"
+    assert vba_expression_text("f(Key:=g(1, 2), Text:=a & b)",false)=="(call f (Key:= (call g 1 2)) (Text:= (& a b)))"
+    assert vba_expression_text("Left$(item$, 2)",false)=="(call Left$ item$ 2)"
+    assert vba_expression_text("Debug.Print x + 1, 2 * y",true)=="(call (. Debug Print) (+ x 1) (* 2 y))"
+    assert vba_expression_text(".Save",true)=="(call (. Save))"
+    assert vba_expression_text("dest(i).Write (x + 1), .Value",true)=="(call (. (call dest i) Write) (group (+ x 1)) (. Value))"
+    assert vba_expression_text("handler ByVal count",true)=="(call handler (BYVAL count))"
+}
+
+test "VBA expression diagnostics locate malformed slices and enforce depth limits" {
+    for invalid in ["x +","f(","g(1", "(x + y", "()", "x y", "x.", "x!.", "TypeOf item", "TypeOf a Is", "New", "f(a:=)", "f(a:=1,A:=2)", "f(a:=1,2)", "f(a:=1,)", "x := 1", "a And Or b"] {
+        assert vba_expression_text(invalid,false)=="parse error"
+    }
+    let lexed = vba_lex("total = f(1, _\n    x + )")
+    let tokens = lexed.lines[0].tokens
+    let assert .Err(e) = try vba_expression(tokens,2,tokens.len())
+    assert e.line==2 && e.column==9 && !e.message.is_empty()
+    let assert .Err(last) = try vba_expression(vba_lex("café +").lines[0].tokens,0,2)
+    assert last.column==7
+    assert (try vba_expression(tokens,0,tokens.len()+1)).is_err()
+    assert (try vba_expression(tokens,2,1)).is_err()
+    assert (try vba_expression([],0,0)).is_err()
+    let deep = "x"
+    for _ in 0..100 { deep = "($deep)" }
+    assert vba_expression_text(deep,false)=="parse error"
+}

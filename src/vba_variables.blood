@@ -1,0 +1,139 @@
+namespace sheets
+
+// An omitted lower bound is deliberately distinct from zero. Option Base
+// and module scope can be applied later without rewriting the syntax tree.
+@derive(std.Json)
+priv struct VbaBound {
+    first: u64, end: u64,
+    lower: Option<VbaExpression> = .None, upper: VbaExpression,
+}
+
+@derive(std.Json)
+priv struct VbaVariable {
+    first: u64, end: u64,
+    name: str, type_name: str = "",
+    array: bool = false, as_new: bool = false, with_events: bool = false,
+    bounds: Vec<VbaBound> = [], default_value: Option<VbaExpression> = .None,
+}
+
+priv fn vba_suffix_type(name: str) -> str {
+    if name.is_empty() { return "" }
+    match name.byte(name.len()-1) {
+        37 => "Integer",
+        38 => "Long",
+        94 => "LongLong",
+        33 => "Single",
+        35 => "Double",
+        64 => "Currency",
+        36 => "String",
+        _ => "",
+    }
+}
+
+priv fn vba_variable_bounds(t: Vec<VbaToken>,first: u64,end: u64,mut variable: VbaVariable) fails { VbaExpressionError } {
+    variable.array = true
+    let i = first
+    while i<end {
+        if variable.bounds.len()>=60 { fail vba_expr_error(t,i,"An array supports at most 60 dimensions") }
+        let next = vba_boundary(t,i,end,",")
+        let marker = vba_boundary(t,i,next,"TO")
+        let lower: Option<VbaExpression> = .None
+        let upper_at = i
+        if marker<next {
+            lower = .Some(vba_expression(t,i,marker)?)
+            upper_at = marker+1
+        }
+        let upper = vba_expression(t,upper_at,next)?
+        variable.bounds.push(VbaBound { first: i, end: next, lower, upper })
+        if next+1==end { fail vba_expr_error(t,next,"Expected an array bound after comma") }
+        i = next+1
+    }
+}
+
+priv fn vba_object_type(t: Vec<VbaToken>,first: u64,type_name: str) fails { VbaExpressionError } {
+    let key = std.text.ascii_upper_str(type_name)
+    let intrinsic = match key {
+        "BOOLEAN" | "BYTE" | "INTEGER" | "LONG" | "LONGLONG" | "LONGPTR" | "SINGLE" | "DOUBLE" |
+        "DATE" | "CURRENCY" | "STRING" | "DECIMAL" | "OBJECT" | "VARIANT" => true,
+        _ => key.starts_with("STRING * "),
+    }
+    if intrinsic { fail vba_expr_error(t,first,"Expected a specific object type") }
+}
+
+priv fn vba_variable(t: Vec<VbaToken>,first: u64,end: u64,kind: str,storage: str) -> VbaVariable fails { VbaExpressionError } {
+    let i = first
+    let events = vba_key(t,i,end)=="WITHEVENTS"
+    if events {
+        if kind!="Dim" || storage=="Static" { fail vba_expr_error(t,i,"WithEvents requires a module variable") }
+        i += 1
+    }
+    let name = vba_name(t,i,end)?
+    let key = std.text.ascii_upper_str(name)
+    if key=="AS" || key=="NEW" || key=="WITHEVENTS" || key=="PRESERVE" || key=="CONST" || key=="DIM" {
+        fail vba_expr_error(t,i,"Expected a variable name")
+    }
+    let variable = VbaVariable { name: name.clone(), first, end, with_events: events, type_name: vba_suffix_type(name) }
+    i += 1
+    if i<end && t[i].text=="(" {
+        if events || kind=="Const" { fail vba_expr_error(t,i,"This declaration cannot be an array") }
+        let close = vba_boundary(t,i+1,end,")")
+        if close==end { fail vba_expr_error(t,i,"Unclosed array bounds") }
+        vba_variable_bounds(t,i+1,close,mut variable)?
+        i = close+1
+    }
+    if kind=="ReDim" && variable.bounds.is_empty() { fail vba_expr_error(t,first,"ReDim requires array bounds") }
+    let eq = vba_boundary(t,i,end,"=")
+    if vba_key(t,i,eq)=="AS" {
+        if !variable.type_name.is_empty() { fail vba_expr_error(t,i,"A type suffix cannot be combined with As") }
+        i += 1
+        if vba_key(t,i,eq)=="NEW" {
+            if events || kind!="Dim" { fail vba_expr_error(t,i,"As New is invalid in this declaration") }
+            variable.as_new = true
+            i += 1
+        }
+        variable.type_name = vba_type_name(t,i,eq)?
+        if variable.type_name.ends_with("()") { fail vba_expr_error(t,i,"Declare array bounds after the variable name") }
+        if variable.as_new || events { vba_object_type(t,i,variable.type_name)? }
+        if std.text.ascii_upper_str(variable.type_name).starts_with("STRING * ") &&
+            !(t[eq-1].kind is .Number | .Word) {
+            fail vba_expr_error(t,eq-1,"Expected a fixed string length")
+        }
+        i = eq
+    } else if events { fail vba_expr_error(t,i,"WithEvents requires As and an object type") }
+    if i!=eq { fail vba_expr_error(t,i,"Unexpected token after variable name") }
+    if eq<end {
+        if kind!="Const" && !(kind=="Member" && !variable.array && variable.type_name.is_empty()) {
+            fail vba_expr_error(t,eq,"Only constants and enum members accept a value")
+        }
+        variable.default_value = .Some(vba_expression(t,eq+1,end)?)
+    } else if kind=="Const" { fail vba_expr_error(t,eq,"Expected a constant value") }
+    if kind=="Member" && variable.array && variable.type_name.is_empty() {
+        fail vba_expr_error(t,eq,"Expected a field type")
+    }
+    variable
+}
+
+// Parse each comma-separated declarator independently. In VBA the As
+// clause in Dim x, y As Long applies only to y. Publish the list only
+// when every declarator parses so recovery can discard a bad statement.
+priv fn vba_variables(t: Vec<VbaToken>,start: u64,mut stmt: VbaStatement) fails { VbaExpressionError } {
+    let end = stmt.end
+    if end>t.len() || start>=end { fail vba_expr_error(t,start,"Expected a declaration") }
+    let variables: Vec<VbaVariable> = []
+    let seen = std.Set.new()
+    let i = start
+    while i<end {
+        let next = vba_boundary(t,i,end,",")
+        let variable = vba_variable(t,i,next,stmt.kind,stmt.storage)?
+        let key = std.text.upper(variable.name)
+        if !vba_suffix_type(key).is_empty() { key = key[0..key.len()-1].clone() }
+        if !seen.insert(key) { fail vba_expr_error(t,i,"Duplicate variable name") }
+        variables.push(move variable)
+        if next<end && stmt.kind=="Member" { fail vba_expr_error(t,next,"Expected one member per statement") }
+        if next+1==end { fail vba_expr_error(t,next,"Expected a declaration after comma") }
+        i = next+1
+    }
+    stmt.name = variables[0].name.clone()
+    stmt.type_name = variables[0].type_name.clone()
+    stmt.variables = move variables
+}

@@ -1,0 +1,187 @@
+namespace sheets
+
+// Read only the MS-CFB streams required for a static source listing.
+// Files never leave memory. Untrusted sector IDs, stream sizes and
+// directory links must be validated before indexing or allocating.
+@derive(Copy, Eq)
+priv enum VbaImportError { Missing, Protected, Unsupported, Malformed, Limit }
+
+priv struct VbaSource { name: str, text: str }
+
+priv const VBA_FILE_LIMIT: u64 = 33554432
+priv const VBA_END: u64 = 4294967294
+priv const VBA_FREE: u64 = 4294967295
+
+@derive(Copy)
+priv struct VbaChain { first: u64, size: u64 }
+
+priv struct VbaContainer {
+    sector: u64,
+    fat: Vec<u64> = [],
+    mini_fat: Vec<u64> = [],
+    mini: Vec<u8> = [],
+    used: std.Set<u64> = std.Set.new(),
+    mini_used: std.Set<u64> = std.Set.new(),
+    streams: Map<str,VbaChain> = Map.new(),
+}
+
+priv fn vba_word(data: [u8],at: u64) -> u64 fails { VbaImportError } {
+    if at>data.len() || data.len()-at<2 { fail .Malformed }
+    std.bytes.load_u16_le(data,at).to_u64()
+}
+
+priv fn vba_dword(data: [u8],at: u64) -> u64 fails { VbaImportError } {
+    if at>data.len() || data.len()-at<4 { fail .Malformed }
+    std.bytes.load_u32_le(data,at).to_u64()
+}
+
+priv fn vba_unicode(data: [u8]) -> str fails { VbaImportError } {
+    if data.len()%2!=0 || data.len()>2048 { fail .Malformed }
+    let units: Vec<u16> = []
+    for i in 0..data.len()/2 {
+        let unit = std.bytes.load_u16_le(data,i*2)
+        if unit==0 { fail .Malformed }
+        units.push(unit)
+    }
+    let .Ok(text) = try std.utf16.utf16_to_utf8_strict(units.view_of()) else { fail .Malformed }
+    text
+}
+
+// MS-CFB 2.3 and 2.4. The header supplies 109 FAT sector numbers.
+// Extra DIFAT sectors reserve their final word for the next link.
+priv fn vba_fat(mut cf: VbaContainer,data: [u8]) fails { VbaImportError } {
+    let count = data.len()/cf.sector-1
+    let expected = vba_dword(data,44)?
+    let extra = vba_dword(data,72)?
+    if expected==0 || expected>count || extra>count { fail .Malformed }
+    let next = vba_dword(data,68)?
+    let ids: Vec<u64> = []
+    let links: Vec<u64> = []
+    let base: u64 = 76
+    let slots: u64 = 109
+    for part in 0..extra+1 {
+        if part>0 {
+            if next>=count || !cf.used.insert(next) { fail .Malformed }
+            links.push(next)
+            base = (next+1)*cf.sector
+            slots = cf.sector/4-1
+            next = vba_dword(data,base+slots*4)?
+        }
+        for i in 0..slots {
+            let id = vba_dword(data,base+i*4)?
+            if id==VBA_FREE { continue }
+            if id>=count || ids.len()>=expected || !cf.used.insert(id) { fail .Malformed }
+            ids.push(id)
+        }
+    }
+    if ids.len()!=expected || next!=VBA_END { fail .Malformed }
+    for id in ids {
+        let at = (id+1)*cf.sector
+        for j in 0..cf.sector/4 {
+            if cf.fat.len()>=count { break }
+            cf.fat.push(vba_dword(data,at+j*4)?)
+        }
+    }
+    if cf.fat.len()!=count { fail .Malformed }
+    for id in ids { if cf.fat[id]!=4294967293 { fail .Malformed } }
+    for id in links { if cf.fat[id]!=4294967292 { fail .Malformed } }
+}
+
+// A stream occupies exactly ceil(size / unit) sectors. The v3 directory
+// alone has no declared length, so impose an independent directory limit.
+priv fn vba_chain(bytes: Vec<u8>,fat: Vec<u64>,mut used: std.Set<u64>,unit: u64,chain: VbaChain,unknown: bool) -> Vec<u8> fails { VbaImportError } {
+    if chain.size>VBA_FILE_LIMIT { fail .Limit }
+    let start: u64 = if unit==64 { 0 } else { unit }
+    let id = chain.first
+    let out: Vec<u8> = []
+    while id!=VBA_END {
+        if id>=fat.len() || !used.insert(id) { fail .Malformed }
+        let at = start+id*unit
+        if at+unit>bytes.len() { fail .Malformed }
+        let n = unit
+        if unknown {
+            if out.len()+unit>524288 { fail .Limit }
+        } else {
+            if out.len()>=chain.size { fail .Malformed }
+            if n>chain.size-out.len() { n = chain.size-out.len() }
+        }
+        out.push_bytes(bytes.view_range(at,at+n))
+        id = fat[id]
+    }
+    if !unknown && out.len()!=chain.size { fail .Malformed }
+    out
+}
+
+priv fn vba_entry(data: Vec<u8>,at: u64,sector: u64) -> VbaChain fails { VbaImportError } {
+    let first = vba_dword(data.view_of(),at+116)?
+    let size = vba_dword(data.view_of(),at+120)?
+    if sector==4096 && vba_dword(data.view_of(),at+124)?!=0 { fail .Limit }
+    VbaChain { first,size }
+}
+
+priv fn vba_entry_name(data: Vec<u8>,at: u64) -> str fails { VbaImportError } {
+    let n = vba_word(data.view_of(),at+64)?
+    if n<4 || n>64 || n%2!=0 || vba_word(data.view_of(),at+n-2)?!=0 { fail .Malformed }
+    let name = vba_unicode(data.view_range(at,at+n-2))?
+    if name.contains("/") || name.contains("\\") { fail .Malformed }
+    std.text.upper(name)
+}
+
+// Walk only entries reachable from the root and the VBA storage. Do not
+// mistake similarly named streams embedded in forms or objects for code.
+priv fn vba_directory(mut cf: VbaContainer,data: Vec<u8>) fails { VbaImportError } {
+    if data.len()<128 || data[66]!=5 || vba_entry_name(data,0)?!="ROOT ENTRY" { fail .Malformed }
+    let seen: std.Set<u64> = std.Set.new()
+    let names: std.Set<str> = std.Set.new()
+    let child = vba_dword(data.view_of(),76)?
+    let stack: Vec<(u64,bool)> = [(child,false)]
+    loop {
+        let .Some((id,nested)) = stack.try_pop() else { break }
+        if id==VBA_FREE { continue }
+        if id==0 || id>=data.len()/128 || !seen.insert(id) { fail .Malformed }
+        let at = id*128
+        stack.push((vba_dword(data.view_of(),at+68)?,nested))
+        stack.push((vba_dword(data.view_of(),at+72)?,nested))
+        let name = vba_entry_name(data,at)?
+        let key = if nested { "VBA/$name" } else { name.clone() }
+        if !names.insert(key.clone()) { fail .Malformed }
+        let kind = data[at+66]
+        if kind==1 {
+            if !nested && name=="VBA" { stack.push((vba_dword(data.view_of(),at+76)?,true)) }
+        } else if kind==2 {
+            if vba_dword(data.view_of(),at+76)?!=VBA_FREE { fail .Malformed }
+            cf.streams.insert(key,vba_entry(data,at,cf.sector)?)
+        } else { fail .Malformed }
+    }
+}
+
+priv fn vba_container(bin: Vec<u8>) -> VbaContainer fails { VbaImportError } {
+    if bin.len()>VBA_FILE_LIMIT { fail .Limit }
+    if bin.len()<512 || bin.slice(0,8)!=[208u8,207,17,224,161,177,26,225] { fail .Malformed }
+    let version = vba_word(bin.view_of(),26)?
+    let shift = vba_word(bin.view_of(),30)?
+    let sector: u64 = if version==3 && shift==9 { 512 }
+        else if version==4 && shift==12 { 4096 } else { fail .Unsupported }
+    if bin.len()%sector!=0 || vba_word(bin.view_of(),28)?!=65534 ||
+        vba_word(bin.view_of(),32)?!=6 || vba_dword(bin.view_of(),56)?!=4096 { fail .Malformed }
+    let cf = VbaContainer { sector }
+    vba_fat(mut cf,bin.view_of())?
+    let dir = VbaChain { first: vba_dword(bin.view_of(),48)?, size: sector*vba_dword(bin.view_of(),40)? }
+    if dir.size>524288 { fail .Limit }
+    if version==3 && dir.size!=0 { fail .Malformed }
+    let entries = vba_chain(bin,cf.fat,mut cf.used,sector,dir,version==3)?
+    vba_directory(mut cf,entries)?
+    let small = VbaChain { first: vba_dword(bin.view_of(),60)?, size: sector*vba_dword(bin.view_of(),64)? }
+    if small.size>2097152 { fail .Limit }
+    let table = vba_chain(bin,cf.fat,mut cf.used,sector,small,false)?
+    for i in 0..table.len()/4 { cf.mini_fat.push(vba_dword(table.view_of(),i*4)?) }
+    let root = vba_entry(entries,0,sector)?
+    cf.mini = vba_chain(bin,cf.fat,mut cf.used,sector,root,false)?
+    cf
+}
+
+priv fn vba_stream(mut cf: VbaContainer,bin: Vec<u8>,name: str) -> Vec<u8> fails { VbaImportError } {
+    let .Ok(chain) = try cf.streams.get(std.text.upper(name)) else { fail .Malformed }
+    if chain.size<4096 { return vba_chain(cf.mini,cf.mini_fat,mut cf.mini_used,64,chain,false)? }
+    vba_chain(bin,cf.fat,mut cf.used,cf.sector,chain,false)?
+}

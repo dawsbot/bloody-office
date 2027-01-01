@@ -1,0 +1,206 @@
+namespace sheets
+
+priv fn vba_parse_condition(t: Vec<VbaToken>,start: u64,mut stmt: VbaStatement) fails { VbaExpressionError } {
+    let end = stmt.end
+    let keyword = vba_key(t,start,end)
+    let at = vba_boundary(t,start+1,end,"THEN")
+    if at==end { fail vba_expr_error(t,start,"Expected Then after condition") }
+    stmt.expressions.push(vba_expression(t,start+1,at)?)
+    stmt.kind = if keyword=="ELSEIF" { "ElseIf" } else { "If" }
+    if at+1==end { return }
+    if keyword=="ELSEIF" { fail vba_expr_error(t,at+1,"A block ElseIf must end with Then") }
+    stmt.kind = "Inline If"
+}
+
+priv fn vba_parse_for(t: Vec<VbaToken>,start: u64,mut stmt: VbaStatement) fails { VbaExpressionError } {
+    let end = stmt.end
+    let each = vba_key(t,start+1,end)=="EACH"
+    let at = if each { start+2 } else { start+1 }
+    stmt.name = vba_name(t,at,end)?
+    if each {
+        stmt.kind = "For Each"
+        if vba_key(t,at+1,end)!="IN" { fail vba_expr_error(t,at+1,"Expected In after loop variable") }
+        stmt.expressions.push(vba_expression(t,at+2,end)?)
+        return
+    }
+    stmt.kind = "For"
+    if vba_key(t,at+1,end)!="=" { fail vba_expr_error(t,at+1,"Expected = after loop variable") }
+    let to = vba_boundary(t,at+2,end,"TO")
+    if to==end { fail vba_expr_error(t,start,"Expected To in For loop") }
+    let step = vba_boundary(t,to+1,end,"STEP")
+    stmt.expressions.push(vba_expression(t,at+2,to)?)
+    stmt.expressions.push(vba_expression(t,to+1,step)?)
+    if step<end { stmt.expressions.push(vba_expression(t,step+1,end)?) }
+}
+
+priv fn vba_case_values(t: Vec<VbaToken>,start: u64,mut stmt: VbaStatement) fails { VbaExpressionError } {
+    let end = stmt.end
+    if start>=end { fail vba_expr_error(t,start,"Expected Case value") }
+    if vba_key(t,start,end)=="ELSE" && start+1==end {
+        stmt.kind = "Case Else"
+        return
+    }
+    stmt.kind = "Case"
+    let i = start
+    while i<end {
+        let next = vba_boundary(t,i,end,",")
+        if vba_key(t,i,next)=="IS" { i += 1 }
+        let op = vba_key(t,i,next)
+        if op=="=" || op=="<" || op==">" || op=="<=" || op==">=" || op=="<>" { i += 1 }
+        let to = vba_boundary(t,i,next,"TO")
+        stmt.expressions.push(vba_expression(t,i,to)?)
+        if to<next { stmt.expressions.push(vba_expression(t,to+1,next)?) }
+        if next+1==end { fail vba_expr_error(t,next,"Missing Case value") }
+        i = next+1
+    }
+}
+
+priv fn vba_assignment(t: Vec<VbaToken>,start: u64,mut stmt: VbaStatement) fails { VbaExpressionError } {
+    let end = stmt.end
+    let op = vba_key(t,start,end)
+    let qualified = op=="SET" || op=="LET" || op=="LSET" || op=="RSET"
+    let i = if qualified { start+1 } else { start }
+    let eq = vba_boundary(t,i,end,"=")
+    if eq<end {
+        // An argument to an unparenthesized procedure call may itself be
+        // a comparison. Only accept an assignable left-hand side.
+        let left = try vba_expression(t,i,eq)
+        if left is .Ok(target) {
+            if !(target.nodes[target.root].kind is .Name | .Call | .Member) {
+                fail vba_expr_error(t,i,"Invalid assignment target")
+            }
+            stmt.kind = if qualified { op.clone() } else { "Assignment" }
+            stmt.expressions.push(target.clone())
+            stmt.expressions.push(vba_expression(t,eq+1,end)?)
+            return
+        }
+    }
+    if qualified { fail vba_expr_error(t,start,"Expected assignment") }
+    stmt.kind = "Call"
+    stmt.expressions.push(vba_implicit_call(t,start,end)?)
+}
+
+priv fn vba_classify(t: Vec<VbaToken>,member: bool,mut stmt: VbaStatement) fails { VbaExpressionError } {
+    let i = stmt.first
+    let end = stmt.end
+    let first = vba_key(t,i,end)
+    if t[i].kind==.Directive {
+        stmt.kind = "Directive"
+        stmt.name = first.clone()
+        return
+    }
+    if t[i].kind==.Label {
+        stmt.kind = "Label"
+        stmt.name = t[i].text.clone()
+        return
+    }
+    if first=="PUBLIC" || first=="PRIVATE" || first=="FRIEND" || first=="GLOBAL" {
+        stmt.visibility = first.clone()
+        i += 1
+    }
+    let qualifier = vba_key(t,i,end)
+    if qualifier=="STATIC" || qualifier=="DECLARE" {
+        stmt.storage = if qualifier=="STATIC" { "Static" } else { "Declare" }
+        i += 1
+        if qualifier=="DECLARE" && vba_key(t,i,end)=="PTRSAFE" { stmt.storage = "Declare PtrSafe"
+            i += 1 }
+    }
+    let key = vba_key(t,i,end)
+    let next = vba_key(t,i+1,end)
+    if key=="SUB" || key=="FUNCTION" || key=="PROPERTY" || key=="EVENT" {
+        stmt.kind = match key {
+            "SUB" => "Sub",
+            "FUNCTION" => "Function",
+            "EVENT" => "Event",
+            _ => match next {
+                "GET" => "Property Get",
+                "LET" => "Property Let",
+                "SET" => "Property Set",
+                _ => fail vba_expr_error(t,i+1,"Expected Get, Let or Set"),
+            },
+        }
+        let at = if key=="PROPERTY" { i+2 } else { i+1 }
+        vba_signature(t,at,mut stmt)?
+        if qualifier=="DECLARE" { stmt.kind = "Declare ${stmt.kind}" }
+        return
+    }
+    if key=="TYPE" || key=="ENUM" {
+        stmt.kind = if key=="TYPE" { "Type" } else { "Enum" }
+        stmt.name = vba_name(t,i+1,end)?
+        if i+2!=end { fail vba_expr_error(t,i+2,"Unexpected declaration suffix") }
+        return
+    }
+    if key=="END" {
+        stmt.kind = match next {
+            "SUB" => "End Sub",
+            "FUNCTION" => "End Function",
+            "PROPERTY" => "End Property",
+            "WITH" => "End With",
+            "SELECT" => "End Select",
+            "IF" => "End If",
+            "TYPE" => "End Type",
+            "ENUM" => "End Enum",
+            "" => "End",
+            _ => fail vba_expr_error(t,i+1,"Unknown End statement"),
+        }
+        if i+2<end { fail vba_expr_error(t,i+2,"Unexpected tokens after End statement") }
+        return
+    }
+    if key=="DIM" || key=="CONST" || key=="REDIM" || member || !stmt.visibility.is_empty() || !stmt.storage.is_empty() {
+        stmt.kind = if member { "Member" } else if key=="CONST" { "Const" } else if key=="REDIM" { "ReDim" } else { "Dim" }
+        if key=="DIM" || key=="CONST" || key=="REDIM" { i += 1 }
+        if key=="REDIM" && next=="PRESERVE" { stmt.storage = "Preserve"
+            i += 1 }
+        vba_variables(t,i,mut stmt)?
+        return
+    }
+    match key {
+        "OPTION" => {
+            stmt.kind = "Option"
+            stmt.name = next.clone()
+            if !((next=="EXPLICIT" && i+2==end) ||
+                (next=="BASE" || next=="COMPARE" || next=="PRIVATE") && i+3==end) {
+                fail vba_expr_error(t,i,"Invalid Option statement")
+            }
+        },
+        "ATTRIBUTE" => {
+            stmt.kind = "Attribute"
+            stmt.name = vba_name(t,i+1,end)?
+        },
+        "IF" | "ELSEIF" => vba_parse_condition(t,i,mut stmt)?,
+        "ELSE" => { stmt.kind = "Else" },
+        "FOR" => vba_parse_for(t,i,mut stmt)?,
+        "NEXT" => {
+            stmt.kind = "Next"
+            if i+1<end { stmt.name = vba_name(t,i+1,end)? }
+        },
+        "WHILE" | "WITH" | "SELECT" => {
+            stmt.kind = if key=="WHILE" { "While" } else if key=="WITH" { "With" } else { "Select Case" }
+            if key=="SELECT" && next!="CASE" { fail vba_expr_error(t,i+1,"Expected Case after Select") }
+            let from = if key=="SELECT" { i+2 } else { i+1 }
+            stmt.expressions.push(vba_expression(t,from,end)?)
+        },
+        "CASE" => vba_case_values(t,i+1,mut stmt)?,
+        "DO" | "LOOP" => {
+            stmt.kind = if key=="DO" { "Do" } else { "Loop" }
+            if i+1<end {
+                if next!="WHILE" && next!="UNTIL" { fail vba_expr_error(t,i+1,"Expected While or Until") }
+                stmt.name = next.clone()
+                stmt.expressions.push(vba_expression(t,i+2,end)?)
+            }
+        },
+        "WEND" => { stmt.kind = "Wend" },
+        "CALL" => {
+            stmt.kind = "Call"
+            stmt.expressions.push(vba_expression(t,i+1,end)?)
+        },
+        "ON" | "GOTO" | "GOSUB" | "RESUME" | "EXIT" | "RETURN" | "STOP" | "ERROR" |
+        "IMPLEMENTS" | "RAISEEVENT" | "ERASE" | "OPEN" | "CLOSE" | "PRINT" | "WRITE" | "INPUT" |
+        "GET" | "PUT" | "LOCK" | "UNLOCK" | "SEEK" | "LINE" | "NAME" | "VERSION" | "BEGIN" |
+        "BEGINPROPERTY" | "ENDPROPERTY" => {
+            stmt.kind = key.clone()
+            if i+1<end { stmt.name = t[i+1].text.clone() }
+        },
+        _ => vba_assignment(t,i,mut stmt)?,
+    }
+}

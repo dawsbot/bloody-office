@@ -1,0 +1,104 @@
+namespace sheets
+
+priv fn vba_variable_fixture(source: str,start: u64,kind: str,storage: str) -> VbaStatement fails { VbaExpressionError } {
+    let lexed = vba_lex(source)
+    if !lexed.diagnostics.is_empty() || lexed.lines.len()!=1 { fail vba_expr_error([],0,"Expected one logical declaration") }
+    let t = lexed.lines[0].tokens
+    let stmt = VbaStatement { kind: kind.clone(), storage: storage.clone(), logical: 0, first: 0, end: t.len() }
+    vba_variables(t,start,mut stmt)?
+    stmt
+}
+
+priv fn check_vba_variables() -> bool {
+    let .Ok(decl) = try vba_variable_fixture("Dim n, values(-2 To last, 5) As Long, cache As New Lib.Store",1,"Dim","") else { return false }
+    if decl.variables.len()!=3 || !decl.variables[0].type_name.is_empty() { return false }
+    if decl.variables[1].bounds.len()!=2 || decl.variables[1].bounds[0].lower.is_none() { return false }
+    if !decl.variables[2].as_new || decl.variables[2].type_name!="Lib.Store" { return false }
+    let .Ok(constant) = try vba_variable_fixture("Private Const Flag As Long = &H10 Or &H20",2,"Const","") else { return false }
+    let .Some(value) = constant.variables[0].default_value else { return false }
+    value.nodes[value.root].text=="OR" && constant.name=="Flag"
+}
+
+test "VBA variable declarations keep names and type clauses separate" {
+    assert check_vba_variables()
+    let stmt = vba_variable_fixture("Global size%, data&, price@, text$, amount!, factor#, address^",1,"Dim","")?
+    let expected = ["Integer","Long","Currency","String","Single","Double","LongLong"]
+    assert stmt.variables.len()==expected.len()
+    for i in 0..expected.len() { assert stmt.variables[i].type_name==expected[i] }
+    let fixed = vba_variable_fixture("Static code As String * 12, labelText As String * MAX_LEN",1,"Dim","Static")?
+    assert fixed.type_name=="String * 12"
+    assert fixed.variables[1].type_name=="String * MAX_LEN"
+    assert fixed.storage=="Static"
+}
+
+test "VBA event variables and qualified object types survive a continued declaration" {
+    let stmt = vba_variable_fixture("Private WithEvents app As Excel.Application, _\n  WithEvents book As Excel.Workbook, list As New Collection",1,"Dim","")?
+    assert stmt.name=="app"
+    assert stmt.variables.len()==3
+    assert stmt.variables[0].first==1 && stmt.variables[0].end==7
+    assert stmt.variables[0].with_events && !stmt.variables[0].as_new
+    assert stmt.variables[1].with_events && stmt.variables[1].type_name=="Excel.Workbook"
+    assert !stmt.variables[2].with_events && stmt.variables[2].as_new
+    assert stmt.variables[2].end==stmt.end
+}
+
+test "VBA array bounds retain subexpressions and omitted lower bounds" {
+    let stmt = vba_variable_fixture("Dim data() As Variant, grid(0 To total - 1, 10, -2 To limits.To) As Double",1,"Dim","")?
+    assert stmt.variables[0].array && stmt.variables[0].bounds.is_empty()
+    let bounds = stmt.variables[1].bounds
+    assert bounds.len()==3
+    let assert .Some(base) = bounds[0].lower
+    assert base.nodes[base.root].text=="0"
+    assert bounds[0].upper.nodes[bounds[0].upper.root].text=="-"
+    assert bounds[1].lower.is_none()
+    assert bounds[1].upper.nodes[bounds[1].upper.root].text=="10"
+    assert bounds[2].upper.nodes[bounds[2].upper.root].kind==.Member
+    let resize = vba_variable_fixture("ReDim Preserve a(1 To UBound(data, 2) + 1), b(fn(a, 4)) As Long",2,"ReDim","Preserve")?
+    assert resize.variables.len()==2
+    assert resize.storage=="Preserve"
+    let limit = resize.variables[0].bounds[0].upper
+    assert limit.nodes[limit.root].text=="+"
+    assert limit.nodes[limit.nodes[limit.root].children[0]].kind==.Call
+    assert resize.variables[1].type_name=="Long"
+}
+
+test "VBA constants, Enum items and Type fields use distinct initializer forms" {
+    let stmt = vba_variable_fixture("Public Const Title = \"one,two\", Max As Long = (2 + 3) * 4, Stamp = #1/1/2025#",2,"Const","")?
+    assert stmt.variables.len()==3
+    let assert .Some(title) = stmt.variables[0].default_value
+    assert title.nodes[title.root].text=="one,two"
+    let assert .Some(maximum) = stmt.variables[1].default_value
+    assert maximum.nodes[maximum.root].text=="*"
+    let assert .Some(stamp) = stmt.variables[2].default_value
+    assert stamp.nodes[stamp.root].kind==.Date
+    let flag = vba_variable_fixture("OpenFlag = &H02",0,"Member","")?
+    assert flag.variables[0].default_value.is_some()
+    assert vba_variable_fixture("CloseFlag",0,"Member","")?.variables[0].default_value.is_none()
+    let field = vba_variable_fixture("Prices(1 To 10) As Currency",0,"Member","")?
+    assert field.variables[0].array && field.type_name=="Currency"
+}
+
+test "invalid VBA declarations return diagnostics without partial variable lists" {
+    for source in ["Dim","Dim As Long","Dim x As","Dim x = 3","Dim x As Integer,","Dim x,,y","Dim a, A","Dim x$, x",
+        "Dim x(1,)", "Dim x(,2)", "Dim x(1 To)", "Dim x(To 4)", "Dim x(1 To 2 To 3)", "Dim x(1",
+        "Dim app As New String","Dim WithEvents a As New X","Dim WithEvents a() As X","Dim WithEvents a",
+        "Dim a As String *","Dim a As String * \"abc\"","Dim z As Excel.","Dim x$ As Integer"] {
+        assert (try vba_variable_fixture(source,1,"Dim","")).is_err()
+    }
+    for source in ["Const x", "Const x As Long", "Const x()", "Const x =", "Const x = 1, y", "Const x As New Y = 1"] {
+        assert (try vba_variable_fixture(source,1,"Const","")).is_err()
+    }
+    for source in ["ReDim x", "ReDim x()", "ReDim x(10) As New Store"] {
+        assert (try vba_variable_fixture(source,1,"ReDim","")).is_err()
+    }
+    let dimensions = "Dim x(1"
+    for _ in 0..59 { dimensions.push(",1") }
+    assert vba_variable_fixture("$dimensions)",1,"Dim","")?.variables[0].bounds.len()==60
+    assert (try vba_variable_fixture("$dimensions,1)",1,"Dim","")).is_err()
+    let lexed = vba_lex("Dim a, _\n   b As")
+    let t = lexed.lines[0].tokens
+    let stmt = VbaStatement { kind: "Dim", logical: 0, first: 0, end: t.len() }
+    let assert .Err(e) = try vba_variables(t,1,mut stmt)
+    assert e.line==2 && e.column==8
+    assert stmt.variables.is_empty() && stmt.name.is_empty()
+}

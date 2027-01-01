@@ -1,0 +1,76 @@
+"""Compare static VBA parse results in the two packaged desktop applications."""
+import argparse
+import base64
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+
+root = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--host', help='Windows lab SSH destination')
+parser.add_argument('--mac', type=Path, default=root/'dist/Sheets.app/Contents/MacOS/BloodySheets')
+args = parser.parse_args()
+cases = [(root/'tests/vba/Invoice.bas', 0), (root/'tests/vba/Incomplete.bas', 1),
+         (root/'build/Inspection.xlsm', 0)]
+script = [r'''& {
+$ErrorActionPreference = 'Stop'
+$dir = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+try {
+    [void][IO.Directory]::CreateDirectory($dir)
+    $exe = Join-Path $HOME 'BloodyOfficeBench\Sheets.exe'
+''']
+if args.host:
+    digest = hashlib.sha256((root/'dist/Sheets.exe').read_bytes()).hexdigest()
+    script.append(f"if ((Get-FileHash $exe).Hash -ne '{digest}') {{ throw 'Wrong executable' }}")
+
+for i, (path, expected) in enumerate(cases):
+    source = path.read_bytes()
+    result = subprocess.run([args.mac, '--parse-vba', path], capture_output=True, timeout=25)
+    if result.returncode != expected or source != path.read_bytes():
+        raise RuntimeError(f'Failed static parse for {path.name}: {result.stderr[:250]!r}')
+    modules = json.loads(result.stdout)
+    names = [m['statements'][index]['name'] for m in modules for index in m['procedures']]
+    errors = [d['line'] for m in modules for d in m['lex']['diagnostics']]
+    if names != [['Total', 'Demo'], ['Broken', 'Later'], ['Answer']][i] or sorted(errors) != [[], [4, 5], []][i]:
+        raise RuntimeError(f'Unexpected parse {names}, diagnostics on lines {errors}')
+    if i == 2 and [m['name'] for m in modules] != ['Example', 'Sheet1']:
+        raise RuntimeError('Expected two synthetic XLSM modules')
+    print(f'Mac verified {path.name} with {len(names)} procedures and {len(errors)} syntax diagnostics')
+    data = base64.b64encode(source).decode()
+    signature = hashlib.sha256(result.stdout).hexdigest()
+    script.append(f'''
+    $inputPath = Join-Path $dir '{path.name}'
+    $out = Join-Path $dir 'result{i}.json'
+    [IO.File]::WriteAllBytes($inputPath,[Convert]::FromBase64String('{data}'))
+    $before = (Get-FileHash $inputPath).Hash
+    $p = Start-Process $exe -ArgumentList '--parse-vba','{path.name}' -WorkingDirectory $dir -PassThru -RedirectStandardOutput $out
+    $handle = $p.Handle
+    if (!$p.WaitForExit(25000)) {{ $p.Kill(); throw 'Parser timed out' }}
+    $p.WaitForExit()
+    if ($p.ExitCode -ne {expected}) {{ throw "Unexpected parser exit $($p.ExitCode)" }}
+    if ($before -ne (Get-FileHash $inputPath).Hash) {{ throw 'Input changed' }}
+    $json = [IO.File]::ReadAllText($out).TrimEnd([char]13,[char]10)
+    $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+    $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace('-','')
+    if ($hash -ne '{signature}') {{ throw 'Parse tree mismatch for {path.name}' }}
+    Write-Output 'Windows verified {path.name}'
+''')
+script.append(r'''
+    Write-Output 'Static VBA verification complete'
+} catch {
+    Write-Output $_.Exception.Message
+    exit 1
+} finally {
+    if (Test-Path $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+}
+}
+
+''')
+if args.host:
+    result = subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=10','--',args.host,
+                             'powershell.exe -NoProfile -NonInteractive -Command -'],
+                            input='\n'.join(script).encode(),stdout=subprocess.PIPE,timeout=100)
+    print(result.stdout.decode(errors='replace'))
+    if result.returncode or b'Static VBA verification complete' not in result.stdout:
+        raise SystemExit('Windows parser verification failed')

@@ -1,0 +1,158 @@
+namespace sheets
+
+// Each statement points into a logical line. The lexer keeps original
+// spelling and physical spans so clients can highlight continued statements.
+// Block and expression trees use indices, avoiding recursive destruction.
+@derive(std.Json)
+priv struct VbaParameter {
+    name: str, type_name: str = "", mode: str = "ByRef",
+    optional: bool = false, variadic: bool = false, array: bool = false,
+    first: u64, end: u64, default_value: Option<VbaExpression> = .None,
+}
+
+@derive(std.Json)
+priv struct VbaStatement {
+    kind: str, name: str = "", logical: u64, first: u64, end: u64,
+    parent: Option<u64> = .None, mate: Option<u64> = .None,
+    visibility: str = "", type_name: str = "", storage: str = "",
+    variables: Vec<VbaVariable> = [],
+    parameters: Vec<VbaParameter> = [], expressions: Vec<VbaExpression> = [],
+}
+
+@derive(std.Json)
+priv struct VbaModule {
+    bindings: Option<VbaBindings> = .None,
+    lex: VbaLex, name: str = "", statements: Vec<VbaStatement> = [],
+    procedures: Vec<u64> = [], explicit: bool = false,
+}
+
+priv struct VbaStructure {
+    stack: Vec<u64> = [], directives: Vec<u64> = [], procedure: Option<u64> = .None,
+    labels: Map<str,u64> = Map.new(), procedures: Map<str,u64> = Map.new(),
+}
+
+priv fn vba_key(t: Vec<VbaToken>,i: u64,end: u64) -> str {
+    if i>=end || i>=t.len() { return "" }
+    std.text.ascii_upper_str(t[i].text)
+}
+
+// Search for a keyword or delimiter outside argument lists. A member named
+// Step or Then is not a loop boundary or conditional keyword.
+priv fn vba_boundary(t: Vec<VbaToken>,start: u64,end: u64,key: str) -> u64 {
+    let depth: u64 = 0
+    for i in start..end {
+        if depth==0 && std.text.ascii_upper_str(t[i].text)==key &&
+            (i==start || t[i-1].text!="." && t[i-1].text!="!") { return i }
+        if t[i].text=="(" { depth += 1 }
+        if t[i].text==")" && depth>0 { depth -= 1 }
+    }
+    end
+}
+
+priv fn vba_name(t: Vec<VbaToken>,i: u64,end: u64) -> str fails { VbaExpressionError } {
+    if i>=end || t[i].kind!=.Word { fail vba_expr_error(t,i,"Expected an identifier") }
+    t[i].text.clone()
+}
+
+priv fn vba_type_name(t: Vec<VbaToken>,start: u64,end: u64) -> str fails { VbaExpressionError } {
+    let text = vba_name(t,start,end)?
+    let i = start+1
+    while i<end && t[i].text=="." {
+        text.push(".")
+        text.push(vba_name(t,i+1,end)?)
+        i += 2
+    }
+    if i+2<=end && t[i].text=="(" && t[i+1].text==")" {
+        text.push("()")
+        i += 2
+    }
+    if i+2==end && t[i].text=="*" && std.text.ascii_upper_str(text)=="STRING" {
+        text.push(" * ${t[i+1].text}")
+        i += 2
+    }
+    if i!=end { fail vba_expr_error(t,i,"Unexpected token in type name") }
+    text
+}
+
+priv fn vba_parameter(t: Vec<VbaToken>,first: u64,end: u64) -> VbaParameter fails { VbaExpressionError } {
+    let i = first
+    let result = VbaParameter { name: "", first, end }
+    if vba_key(t,i,end)=="OPTIONAL" { result.optional = true
+        i += 1 }
+    let mode = vba_key(t,i,end)
+    if mode=="BYREF" || mode=="BYVAL" {
+        result.mode = if mode=="BYVAL" { "ByVal" } else { "ByRef" }
+        i += 1
+    }
+    if vba_key(t,i,end)=="PARAMARRAY" {
+        if i!=first { fail vba_expr_error(t,i,"ParamArray cannot specify Optional, ByVal or ByRef") }
+        result.variadic = true
+        i += 1
+    }
+    result.name = vba_name(t,i,end)?
+    i += 1
+    if i+2<=end && t[i].text=="(" && t[i+1].text==")" {
+        result.array = true
+        i += 2
+    }
+    let eq = vba_boundary(t,i,end,"=")
+    if vba_key(t,i,eq)=="AS" {
+        result.type_name = vba_type_name(t,i+1,eq)?
+        i = eq
+    }
+    if i!=eq { fail vba_expr_error(t,i,"Unexpected parameter qualifier") }
+    if eq<end {
+        if !result.optional { fail vba_expr_error(t,eq,"A default value requires Optional") }
+        result.default_value = .Some(vba_expression(t,eq+1,end)?)
+    }
+    if result.variadic && (!result.array || (!result.type_name.is_empty() && std.text.upper(result.type_name)!="VARIANT")) {
+        fail vba_expr_error(t,first,"ParamArray requires a Variant array")
+    }
+    result
+}
+
+priv fn vba_signature(t: Vec<VbaToken>,start: u64,mut stmt: VbaStatement) fails { VbaExpressionError } {
+    let end = stmt.end
+    stmt.name = vba_name(t,start,end)?
+    let i = start+1
+    if stmt.storage=="Declare" || stmt.storage=="Declare PtrSafe" {
+        if vba_key(t,i,end)!="LIB" || i+1>=end || t[i+1].kind!=.String {
+            fail vba_expr_error(t,i,"Expected a Lib string")
+        }
+        i += 2
+        if vba_key(t,i,end)=="ALIAS" {
+            if i+1>=end || t[i+1].kind!=.String { fail vba_expr_error(t,i,"Expected an Alias string") }
+            i += 2
+        }
+    }
+    if i<end && t[i].text=="(" {
+        i += 1
+        let close = vba_boundary(t,i,end,")")
+        if close>=end { fail vba_expr_error(t,i-1,"Unclosed parameter list") }
+        let optional = false
+        let seen: std.Set<str> = std.Set.new()
+        while i<close {
+            let next = vba_boundary(t,i,close,",")
+            let param = vba_parameter(t,i,next)?
+            if !seen.insert(std.text.upper(param.name)) { fail vba_expr_error(t,i,"Duplicate parameter") }
+            if param.variadic && next<close { fail vba_expr_error(t,i,"ParamArray must be last") }
+            if optional && !param.optional && !param.variadic && !((stmt.kind=="Property Let" || stmt.kind=="Property Set") && next==close) {
+                fail vba_expr_error(t,i,"Required parameter after Optional")
+            }
+            optional = optional || param.optional
+            stmt.parameters.push(move param)
+            if next+1==close { fail vba_expr_error(t,next,"Expected a parameter after comma") }
+            i = next+1
+        }
+        i = close+1
+    }
+    if (stmt.kind=="Property Set" || stmt.kind=="Property Let") && stmt.parameters.is_empty() {
+        fail vba_expr_error(t,start,"A property writer requires a value parameter")
+    }
+    if i<end {
+        if vba_key(t,i,end)!="AS" || (stmt.kind!="Function" && stmt.kind!="Property Get") {
+            fail vba_expr_error(t,i,"Unexpected procedure suffix")
+        }
+        stmt.type_name = vba_type_name(t,i+1,end)?
+    }
+}

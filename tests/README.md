@@ -96,7 +96,17 @@ To check a local directory offline, run `python3 scripts/check-corpus.py /path/t
 
 ## Forecast comparison
 
-The 289 [selected examples](ets.tsv) check the four FORECAST.ETS functions. Separately, the [broader benchmark](ets_benchmark.tsv) retains all 94 Excel results, including mismatches. Run `blood test -k "ETS forecast benchmark" --show-output` to see individual differences. At a tolerance of 1e-9, 40 of 40 seasonal and 52 of 54 nonseasonal predictions agreed. Across all 94 series, the mean absolute error was 0.00830 and the largest was 0.39531. The benchmark is excluded from the passing fixture totals. Parameter fitting and short series can produce substantially different forecasts.
+The 289 [selected examples](ets.tsv) cover all four FORECAST.ETS functions. A separate benchmark covers two development sets of [94](ets_benchmark.tsv) and [100](ets_extended.tsv) forecasts. All 194 one-step results agreed within 1e-9.
+
+For [240 new validation cases](ets_validation.tsv), 225 agreed within 1e-9. The mean absolute difference was 0.448 and the maximum was 28.327. These cases include horizons of one, four and ten steps. The figures below are separate from the primary comparison suite.
+
+| Seasonality | Agreed with Excel | Mean absolute difference |
+|---|---:|---:|
+| Disabled | 77/80 | 0.262 |
+| Specified | 78/80 | 0.205 |
+| Automatic | 70/80 | 0.876 |
+
+Run `blood test -k "ETS forecast" --show-output` for both sets or `./scripts/verify-excel.sh --forecast` to also check the stored reference numbers in Windows Excel.
 
 ## Local data sources
 

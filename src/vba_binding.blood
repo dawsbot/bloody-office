@@ -1,0 +1,377 @@
+namespace sheets
+
+// Optional module-local binding. Every location is an index into the
+// original VbaModule and its logical line, with 1-based physical positions
+// for diagnostics. Neither parsing nor binding runs source or directives.
+@derive(std.Json)
+priv struct VbaScope { kind: str, owner: Option<u64>, parent: Option<u64> }
+
+@derive(std.Json)
+priv struct VbaDefinition {
+    name: str, kind: str, type_name: str,
+    scope: u64, statement: u64, token: u64, line: u64, column: u64,
+}
+
+@derive(std.Json)
+priv struct VbaReference {
+    name: str, kind: str, scope: u64, statement: u64, token: u64,
+    line: u64, column: u64, definition: Option<u64>,
+}
+
+@derive(std.Json)
+priv struct VbaBindings {
+    scopes: Vec<VbaScope> = [],
+    statement_scopes: Vec<u64> = [],
+    definitions: Vec<VbaDefinition> = [],
+    references: Vec<VbaReference> = [],
+    diagnostics: Vec<VbaDiagnostic> = [],
+}
+
+priv struct VbaNames {
+    result: VbaBindings = VbaBindings {},
+    symbols: Map<str,u64> = Map.new(),
+    ambiguous: std.Set<str> = std.Set.new(),
+    guarded: std.Set<u64> = std.Set.new(),
+    with_targets: Map<u64,u64> = Map.new(),
+    conditional_labels: std.Set<u64> = std.Set.new(),
+}
+
+priv fn vba_identifier(name: str) -> str {
+    if name.len()>=2 && name.starts_with("[") && name.ends_with("]") {
+        return std.text.upper(name[1..name.len()-1].clone().replace("]]","]"))
+    }
+    if !vba_suffix_type(name).is_empty() { return std.text.upper(name[0..name.len()-1]) }
+    if !name.is_empty() && std.text.is_ascii_digit(name.byte(0)) {
+        let n: Option<u64> = try std.num.parse_u64(name)
+        if n is .Some(value) { return std.text.show(value) }
+    }
+    std.text.upper(name)
+}
+
+priv fn vba_binding_error(mut names: VbaNames,t: VbaToken,message: str) {
+    if names.result.diagnostics.len()>=256 { return }
+    names.result.diagnostics.push(VbaDiagnostic { line: t.line, column: t.column, message: message.clone() })
+}
+
+priv fn vba_bind_symbol(mut names: VbaNames,key: str,id: u64,token: VbaToken,diagnose: bool) {
+    if names.symbols.lookup(key) is .Some(previous) {
+        let old = names.result.definitions[previous]
+        let current = names.result.definitions[id]
+        if diagnose && !names.guarded.contains(old.statement) && !names.guarded.contains(current.statement) {
+            vba_binding_error(mut names,token,"Duplicate ${current.kind} ${token.text} (first declared on line ${old.line})")
+        }
+        let _ = names.ambiguous.insert(key.clone())
+    } else { names.symbols.insert(key.clone(),id) }
+}
+
+priv fn vba_define(m: VbaModule,mut names: VbaNames,statement: u64,scope: u64,at: u64,
+                   kind: str,space: str,type_name: str) {
+    let s = m.statements[statement]
+    if at>=s.end { return }
+    let token = m.lex.lines[s.logical].tokens[at]
+    let key = vba_identifier(token.text)
+    let id = names.result.definitions.len()
+    names.result.definitions.push(VbaDefinition {
+        name: token.text.clone(), kind: kind.clone(), type_name: type_name.clone(),
+        scope, statement, token: at, line: token.line, column: token.column,
+    })
+    vba_bind_symbol(mut names,"$scope:$space:$key",id,token,true)
+    if kind=="Enum member" { vba_bind_symbol(mut names,"0:enum:$key",id,token,false) }
+}
+
+priv fn vba_definition_at(t: Vec<VbaToken>,name: str,start: u64,end: u64) -> u64 {
+    for i in start..end { if t[i].text==name { return i } }
+    end
+}
+
+// Collect declarations before references so forward calls, labels and
+// procedure-wide declarations inside conditional blocks are visible.
+priv fn vba_bind_declarations(m: VbaModule,mut names: VbaNames) {
+    names.result.scopes.push(VbaScope { kind: "Module", owner: .None, parent: .None })
+    let guards: u64 = 0
+    for i in 0..m.statements.len() {
+        let s = m.statements[i]
+        let t = m.lex.lines[s.logical].tokens
+        let outer: u64 = if s.parent is .Some(p) { names.result.statement_scopes[p] } else { 0 }
+        let kind = s.kind
+        let body = vba_is_proc(kind) || kind.starts_with("Declare ") || kind=="Event" || kind=="Type" || kind=="Enum"
+        let scope = if body { names.result.scopes.len() } else { outer }
+        names.result.statement_scopes.push(scope)
+        if kind=="Directive" {
+            if s.name=="#IF" { guards += 1 }
+            if s.name=="#END" && guards>0 { guards -= 1 }
+            continue
+        }
+        if guards>0 { let _ = names.guarded.insert(i) }
+        if body {
+            names.result.scopes.push(VbaScope { kind: kind.clone(), parent: .Some(outer), owner: .Some(i) })
+            let space = match kind {
+                "Type" | "Enum" => "type",
+                "Property Get" => "get",
+                "Property Let" => "let",
+                "Property Set" => "set",
+                "Event" => "event",
+                _ => "proc",
+            }
+            let at = vba_definition_at(t,s.name,s.first+1,s.end)
+            vba_define(m,mut names,i,outer,at,kind,space,s.type_name)
+            for param in s.parameters {
+                let k = vba_definition_at(t,param.name,param.first,param.end)
+                vba_define(m,mut names,i,scope,k,"Parameter","value",param.type_name)
+            }
+        } else if kind=="Label" {
+            if guards>0 { let _ = names.conditional_labels.insert(scope) }
+            vba_define(m,mut names,i,scope,s.first,"Label","label","")
+        } else if kind=="Dim" || kind=="Const" || kind=="Member" {
+            let label = if kind=="Member" {
+                if names.result.scopes[scope].kind=="Enum" { "Enum member" } else { "Field" }
+            } else if kind=="Dim" { "Variable" } else { "Constant" }
+            for variable in s.variables {
+                let at = variable.first+if variable.with_events { 1 } else { 0 }
+                vba_define(m,mut names,i,scope,at,label,"value",variable.type_name)
+            }
+        }
+    }
+}
+
+priv fn vba_symbol(names: VbaNames,scope: u64,space: str,identifier: str) -> Option<u64> {
+    let key = "$scope:$space:$identifier"
+    if names.ambiguous.contains(key) { return .None }
+    names.symbols.lookup(key)
+}
+
+// Unknown globals can be supplied by another module, host object, library
+// or the standard runtime. Leave these references open, even under Option
+// Explicit. Labels, by contrast, must exist in the current procedure.
+priv fn vba_lookup(names: VbaNames,scope: u64,role: str,name: str) -> Option<u64> {
+    let key = vba_identifier(name)
+    if role=="Type" { return vba_symbol(names,0,"type",key) }
+    if role=="Label" { return vba_symbol(names,scope,"label",key) }
+    if role=="Event" { return vba_symbol(names,0,"event",key) }
+    if names.symbols.contains("$scope:value:$key") { return vba_symbol(names,scope,"value",key) }
+    // Assigning to the current getter's name returns its result. An explicit
+    // Me.Property assignment instead resolves against the module's writer.
+    if names.result.scopes[scope].kind=="Property Get" && vba_symbol(names,0,"get",key) is .Some(getter) &&
+        names.result.scopes[scope].owner==.Some(names.result.definitions[getter].statement) { return .Some(getter) }
+    if names.symbols.contains("0:value:$key") { return vba_symbol(names,0,"value",key) }
+    if names.symbols.contains("0:proc:$key") { return vba_symbol(names,0,"proc",key) }
+    let property = if role=="Set" { "set" } else if role=="Write" { "let" } else { "get" }
+    if names.symbols.contains("0:$property:$key") { return vba_symbol(names,0,property,key) }
+    if names.symbols.contains("0:enum:$key") { return vba_symbol(names,0,"enum",key) }
+    vba_symbol(names,0,"type",key)
+}
+
+priv fn vba_reference(m: VbaModule,mut names: VbaNames,stmt: u64,at: u64,kind: str,definition: Option<u64>) {
+    let s = m.statements[stmt]
+    if at>=s.end { return }
+    let token = m.lex.lines[s.logical].tokens[at]
+    let scope = names.result.statement_scopes[stmt]
+    names.result.references.push(VbaReference {
+        name: token.text.clone(), kind: kind.clone(), scope, statement: stmt, token: at,
+        line: token.line, column: token.column, definition,
+    })
+    if kind=="Label" && scope!=0 && definition.is_none() && !names.guarded.contains(stmt) &&
+        !names.conditional_labels.contains(scope) && m.lex.diagnostics.is_empty() {
+        vba_binding_error(mut names,token,"Undefined label ${token.text}")
+    }
+}
+
+priv fn vba_use(m: VbaModule,mut names: VbaNames,stmt: u64,at: u64,kind: str) -> Option<u64> {
+    let s = m.statements[stmt]
+    if at>=s.end { return .None }
+    let token = m.lex.lines[s.logical].tokens[at]
+    let scope = names.result.statement_scopes[stmt]
+    let definition = vba_lookup(names,scope,kind,token.text)
+    vba_reference(m,mut names,stmt,at,kind,definition)
+    definition
+}
+
+priv fn vba_member_target(names: VbaNames,base: Option<u64>,name: str) -> Option<u64> {
+    let .Some(index) = base else { return .None }
+    let receiver = names.result.definitions[index]
+    let owner = if receiver.kind=="Enum" || receiver.kind=="Type" { index } else {
+        let .Some(ty) = vba_lookup(names,0,"Type",receiver.type_name) else { return .None }
+        ty
+    }
+    let statement = names.result.definitions[owner].statement
+    vba_symbol(names,names.result.statement_scopes[statement],"value",vba_identifier(name))
+}
+
+priv fn vba_implicit_base(m: VbaModule,names: VbaNames,stmt: u64) -> Option<u64> {
+    let parent = m.statements[stmt].parent
+    while parent is .Some(i) {
+        if m.statements[i].kind=="With" { return names.with_targets.lookup(i) }
+        parent = m.statements[i].parent
+    }
+    .None
+}
+
+// Traverse the arena twice, iteratively. Roles flow down to children and
+// resolved objects flow up so a member never captures an unrelated local.
+priv fn vba_bind_tree(m: VbaModule,mut names: VbaNames,stmt: u64,tree: VbaExpression,role: str) -> Option<u64> {
+    let roles: Vec<str> = []
+    let targets: Vec<Option<u64>> = []
+    for _ in tree.nodes { roles.push("Read") }
+    roles[tree.root] = role.clone()
+    let n = tree.nodes.len()
+    while n>0 {
+        n -= 1
+        let node = tree.nodes[n]
+        let children = node.children
+        if node.kind==.Member {
+            roles[children[children.len()-1]] = "Member"
+            if roles[n]=="Type" && children.len()>1 { roles[children[0]] = "Qualifier" }
+        } else if node.kind==.Call {
+            roles[children[0]] = if roles[n]=="Write" || roles[n]=="Set" || roles[n]=="Event" { roles[n].clone() } else { "Call" }
+        } else if node.kind==.Group { roles[children[0]] = roles[n].clone() }
+        else if node.kind==.TypeOf { roles[children[1]] = "Type" }
+        else if node.kind==.Unary && node.text=="NEW" { roles[children[0]] = "Type" }
+        else if node.kind==.Unary && node.text=="ADDRESSOF" { roles[children[0]] = "Call" }
+    }
+    for i in 0..tree.nodes.len() {
+        let node = tree.nodes[i]
+        let children = node.children
+        let found: Option<u64> = .None
+        if node.kind==.Name && roles[i]!="Member" && roles[i]!="Qualifier" {
+            found = vba_use(m,mut names,stmt,node.first,roles[i])
+        } else if node.kind==.Member {
+            let member = tree.nodes[children[children.len()-1]]
+            if children.len()==1 {
+                found = vba_member_target(names,vba_implicit_base(m,names,stmt),member.text)
+            } else {
+                let base = tree.nodes[children[0]]
+                if base.kind==.Name && (std.text.upper(base.text)=="ME" ||
+                    !m.name.is_empty() && std.text.upper(base.text)==std.text.upper(m.name)) {
+                    found = vba_lookup(names,0,roles[i],member.text)
+                } else { found = vba_member_target(names,targets[children[0]],member.text) }
+            }
+            let kind = if roles[i]=="Read" { "Member" } else { roles[i].clone() }
+            vba_reference(m,mut names,stmt,member.first,kind,found)
+        } else if node.kind==.Call || node.kind==.Group || node.kind==.Unary && node.text=="NEW" {
+            found = targets[children[0]]
+            if node.kind==.Call {
+                for j in 1..children.len() {
+                    let arg = tree.nodes[children[j]]
+                    if arg.kind!=.Named { continue }
+                    let param: Option<u64> = .None
+                    if found is .Some(def) {
+                        let target = names.result.definitions[def].statement
+                        let local = names.result.statement_scopes[target]
+                        if names.result.scopes[local].owner==.Some(target) &&
+                            vba_symbol(names,local,"value",vba_identifier(arg.text)) is .Some(p) &&
+                            names.result.definitions[p].kind=="Parameter" { param = .Some(p) }
+                    }
+                    vba_reference(m,mut names,stmt,arg.first,"Argument",param)
+                }
+            }
+        }
+        targets.push(found)
+    }
+    targets[tree.root]
+}
+
+priv fn vba_bind_type(m: VbaModule,mut names: VbaNames,stmt: u64,first: u64,end: u64) {
+    let t = m.lex.lines[m.statements[stmt].logical].tokens
+    let marker = vba_boundary(t,first,end,"AS")
+    if marker==end { return }
+    let at = marker+1
+    if vba_key(t,at,end)=="NEW" { at += 1 }
+    if at>=end { return }
+    let key = vba_key(t,at,end)
+    if key=="STRING" && at+2<end && t[at+1].text=="*" && t[at+2].kind==.Word {
+        let _ = vba_use(m,mut names,stmt,at+2,"Read")
+    }
+    if at+2<end && t[at+1].text=="." {
+        let tail = at
+        while tail+2<end && t[tail+1].text=="." { tail += 2 }
+        if tail==at+2 && !m.name.is_empty() && key==std.text.upper(m.name) {
+            let _ = vba_use(m,mut names,stmt,tail,"Type")
+        } else { vba_reference(m,mut names,stmt,tail,"Type",.None) }
+        return
+    }
+    match key {
+        "BOOLEAN" | "BYTE" | "INTEGER" | "LONG" | "LONGLONG" | "LONGPTR" | "SINGLE" | "DOUBLE" |
+        "DATE" | "CURRENCY" | "STRING" | "DECIMAL" | "OBJECT" | "VARIANT" => {},
+        _ => { let _ = vba_use(m,mut names,stmt,at,"Type") },
+    }
+}
+
+priv fn vba_bind_jumps(m: VbaModule,mut names: VbaNames,id: u64) {
+    let s = m.statements[id]
+    let t = m.lex.lines[s.logical].tokens
+    let first = s.first
+    let at = first+1
+    let kind = vba_key(t,first,s.end)
+    if kind=="ON" {
+        let jump = std.num.min(vba_boundary(t,at,s.end,"GOTO"),vba_boundary(t,at,s.end,"GOSUB"))
+        if jump==s.end { return }
+        if vba_key(t,at,jump)=="ERROR" {
+            if vba_key(t,jump+1,s.end)=="0" || vba_key(t,jump+1,s.end)=="-" { return }
+        } else if s.expressions.is_empty() && (try vba_expression(t,at,jump)) is .Ok(selector) {
+            let _ = vba_bind_tree(m,mut names,id,selector,"Read")
+        }
+        at = jump+1
+    } else if kind=="RESUME" && (vba_key(t,at,s.end)=="NEXT" || vba_key(t,at,s.end)=="0") { return }
+    while at<s.end {
+        if !(t[at].kind is .Word | .Number | .Label) { return }
+        if at+1<s.end && t[at+1].text!="," { return }
+        let _ = vba_use(m,mut names,id,at,"Label")
+        at += 2
+    }
+}
+
+priv fn vba_bind_statement(m: VbaModule,mut names: VbaNames,id: u64) {
+    let s = m.statements[id]
+    if s.kind=="Invalid" || s.kind=="Directive" || s.kind=="Label" { return }
+    let t = m.lex.lines[s.logical].tokens
+    let kind = std.text.ascii_upper_str(s.kind)
+    if !s.type_name.is_empty() && s.variables.is_empty() { vba_bind_type(m,mut names,id,s.first,s.end) }
+    for p in s.parameters {
+        if !p.type_name.is_empty() { vba_bind_type(m,mut names,id,p.first,p.end) }
+        if p.default_value is .Some(expr) { let _ = vba_bind_tree(m,mut names,id,expr,"Read") }
+    }
+    for v in s.variables {
+        if kind=="REDIM" { let _ = vba_use(m,mut names,id,v.first,"Resize") }
+        if !v.type_name.is_empty() { vba_bind_type(m,mut names,id,v.first,v.end) }
+        for dimension in v.bounds {
+            if dimension.lower is .Some(lo) { let _ = vba_bind_tree(m,mut names,id,lo,"Read") }
+            let _ = vba_bind_tree(m,mut names,id,dimension.upper,"Read")
+        }
+        if v.default_value is .Some(value) { let _ = vba_bind_tree(m,mut names,id,value,"Read") }
+    }
+    if kind=="FOR" || kind=="FOR EACH" {
+        let at = s.first+if kind=="FOR" { 1 } else { 2 }
+        let _ = vba_use(m,mut names,id,at,"Write")
+    } else if kind=="NEXT" && !s.name.is_empty() { let _ = vba_use(m,mut names,id,s.end-1,"Read") }
+    else if kind=="GOTO" || kind=="GOSUB" || kind=="RESUME" || kind=="ON" { vba_bind_jumps(m,mut names,id) }
+    else if kind=="RAISEEVENT" && s.expressions.is_empty() {
+        if (try vba_expression(t,s.first+1,s.end)) is .Ok(tree) { let _ = vba_bind_tree(m,mut names,id,tree,"Event") }
+    } else if kind=="ERASE" && s.expressions.is_empty() {
+        let i = s.first+1
+        while i<s.end {
+            let next = vba_boundary(t,i,s.end,",")
+            if (try vba_expression(t,i,next)) is .Ok(tree) { let _ = vba_bind_tree(m,mut names,id,tree,"Write") }
+            i = next+1
+        }
+    }
+    for i in 0..s.expressions.len() {
+        let role = if i>0 { "Read" } else {
+            match kind {
+                "ASSIGNMENT" | "LET" | "LSET" | "RSET" => "Write",
+                "SET" => "Set",
+                "CALL" => "Call",
+                "RAISEEVENT" => "Event",
+                _ => "Read",
+            }
+        }
+        let target = vba_bind_tree(m,mut names,id,s.expressions[i],role)
+        if kind=="WITH" && target is .Some(index) { names.with_targets.insert(id,index) }
+    }
+}
+
+priv fn vba_bind(m: VbaModule) -> VbaBindings {
+    let names = VbaNames {}
+    vba_bind_declarations(m,mut names)
+    for i in 0..m.statements.len() { vba_bind_statement(m,mut names,i) }
+    names.result
+}
