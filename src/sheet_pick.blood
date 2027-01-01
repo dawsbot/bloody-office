@@ -1,0 +1,126 @@
+namespace sheets
+
+// A draft belongs to its original tab. Browse another sheet without
+// changing its selection or writing intermediate drag values to either tab.
+priv fn pick_preview(b: Book, origin: u64) -> str {
+    let p = b.pages[origin]
+    let prefix = p.data.raw.get(p.selected) ?? ""
+    let source = b.pages[b.tab]
+    let ref = ""
+    if !source.highlights.is_empty() {
+        let r = source.highlights[0]
+        ref = if b.gesture is .Some(g) && g.axis==1 { "${column(r.l)}:${column(r.r)}" }
+            else if b.gesture is .Some(g) && g.axis==2 { "${r.t+1}:${r.b+1}" }
+            else if r.l==r.r && r.t==r.b { label(r.t*16384+r.l) } else { area_text(r) }
+    }
+    "${prefix}${sheet_title(source.name)}!$ref"
+}
+
+priv fn sheet_pick(mut b: Book,msg: Msg) -> bool {
+    let tab = b.tab
+    if msg is .Tab { i } {
+        let origin = b.pick_origin ?? tab
+        let p = b.pages[origin]
+        if !p.editing || p.locked || !accepts_ref(p.data.raw.get(p.selected) ?? "") { return false }
+        b.gesture = .None
+        b.context_menu = false
+        b.picker = ""
+        if tab!=origin { b.pages[tab].highlights.clear() }
+        b.tab = i
+        if i==origin { b.pick_origin = .None }
+        else {
+            b.pick_origin = .Some(origin)
+            b.pages[i].highlights.clear()
+        }
+        return true
+    }
+    let .Some(origin) = b.pick_origin else { return false }
+    if msg is .Tick | .Wheel { .. } { return false }
+    if msg is .Press { id, menu, .. } && !menu {
+        let k = if merge_at(b.pages[tab],id) is .Some(m) { m.t*16384+m.l } else { id }
+        b.gesture = .Some(Gesture { start: k })
+        b.pages[tab].highlights = [rect(k,k)]
+        return true
+    }
+    if msg is .Header { column, index, menu, .. } && !menu {
+        b.gesture = .Some(Gesture { start: index, axis: if column { 1 } else { 2 } })
+        b.pages[tab].highlights = [if column { rect(index,1048575*16384+index) } else { rect(index*16384,index*16384+16383) }]
+        return true
+    }
+    if msg is .HeaderDrag { column, index } {
+        if b.gesture is .Some(g) && g.axis!=0 && (g.axis==1)==column {
+            b.pages[tab].highlights = [if column { rect(g.start,1048575*16384+index) } else { rect(g.start*16384,index*16384+16383) }]
+        }
+        return true
+    }
+    if msg is .Drag { id } {
+        if b.gesture is .Some(g) {
+            b.pages[tab].highlights = [if g.axis==1 { rect(g.start,1048575*16384+id%16384) }
+                else if g.axis==2 { rect(g.start*16384,id/16384*16384+16383) }
+                else { rect(g.start,id) }]
+        }
+        return true
+    }
+    if msg is .Release && b.gesture.is_none() { return true }
+    let insert = msg is .Release && b.gesture.is_some()
+    let text = if insert { pick_preview(b,origin) } else { "" }
+    b.pages[tab].highlights.clear()
+    b.gesture = .None
+    b.pick_origin = .None
+    b.tab = origin
+    if insert { draft(mut b,text) }
+    true
+}
+
+priv fn check_sheet_pick() -> bool {
+    let b = Book { pages: [page("Summary"),page("Q1's Sales")] }
+    put(mut b.pages[1],0,"3")
+    put(mut b.pages[1],16385,"7")
+    b.pages[1].locked = true
+    b.pages[1].selected = 8
+    draft(mut b,"=SUM(")
+    let scene = ui.Scene.new<Msg>(1180.0,760.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book, mut view => draw(book,mut view) })
+    let root = ui.key("root")
+    let .Some(tab) = scene.rect_of(root.child("tabs").child("t1")) else { return false }
+    let x = tab.x+tab.w/2.0
+    let y = tab.y+tab.h/2.0
+    let switch: Vec<ui.Input> = [.Down { x, y },.Up { x, y }]
+    for ev in switch {
+        scene.input_with(mut b,ev,{ book, mut view => draw(book,mut view) },
+            { mut book, move msg, move cmds => let _ = sheet_pick(mut book,msg)
+                move cmds })
+        let _ = scene.step_with(b,mut shell,ui.TestText {},{ book, mut view => draw(book,mut view) })
+    }
+    if scene.rect_of(root.child("formula").child("pick")).is_none() { return false }
+    let .Some(grid) = scene.rect_of(root.child("grid")) else { return false }
+    let events: Vec<ui.Input> = [
+        .Down { x: grid.x+70.0, y: grid.y+35.0 },
+        .Move { x: grid.x+180.0, y: grid.y+65.0 },
+        .Up { x: grid.x+180.0, y: grid.y+65.0 },
+    ]
+    for ev in events {
+        scene.input_with(mut b,ev,{ book, mut view => draw(book,mut view) },
+            { mut book, move msg, move cmds => let _ = sheet_pick(mut book,msg)
+                move cmds })
+        let _ = scene.step_with(b,mut shell,ui.TestText {},{ book, mut view => draw(book,mut view) })
+    }
+    if b.tab!=0 || b.pages[1].selected!=8 || !b.pages[1].highlights.is_empty() { return false }
+    let raw = b.pages[0].data.raw.get(0) ?? ""
+    if raw!="=SUM('Q1''s Sales'!A1:B2" { return false }
+    draft(mut b,"${raw})")
+    if shown(b.pages[0],0)!="10" { return false }
+    draft(mut b,"=SUM(")
+    let _ = sheet_pick(mut b,.Tab { i: 1 })
+    let _ = sheet_pick(mut b,.Header { column: true, index: 1, add: false, extend: false, menu: false })
+    let _ = sheet_pick(mut b,.HeaderDrag { column: true, index: 0 })
+    if pick_preview(b,0)!="=SUM('Q1''s Sales'!A:B" { return false }
+    let _ = sheet_pick(mut b,.Collapse)
+    b.tab==0 && b.pick_origin.is_none() && b.pages[0].data.raw.lookup(0)==.Some("=SUM(")
+}
+
+test "pick a range on a protected worksheet and return to the formula" {
+    assert check_sheet_pick()
+}
