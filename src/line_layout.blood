@@ -1,0 +1,132 @@
+namespace sheets
+
+// Ordinary print bounds expand only for insertions within a range. Rules
+// and validation inherit from the preceding line, even just below a range.
+priv fn line_rect(area: Rect,ctx: LineShift,inherit: bool) -> Option<Rect> {
+    let lo = if ctx.row { area.t } else { area.l }
+    let hi = if ctx.row { area.b } else { area.r }
+    let limit: u64 = if ctx.row { 1048575 } else { 16383 }
+    if lo==0 && hi==limit { return .Some(area) }
+    if ctx.remove {
+        if ctx.at>hi { return .Some(area) }
+        if ctx.at==lo && lo==hi { return .None }
+        if ctx.at<lo { lo -= 1 }
+        hi -= 1
+    } else {
+        if ctx.at>hi && (!inherit || ctx.at!=hi+1) { return .Some(area) }
+        if ctx.at<=lo { lo += 1 }
+        if hi<limit { hi += 1 }
+        if lo>hi { return .None }
+    }
+    if ctx.row { .Some(Rect { t: lo,b: hi,..area }) }
+    else { .Some(Rect { l: lo,r: hi,..area }) }
+}
+
+priv struct PrintBounds {
+    areas: Vec<Rect>,
+    rows: Option<Rect>,
+    cols: Option<Rect>,
+    area_dirty: bool,
+    titles_dirty: bool,
+}
+
+@derive(Copy)
+priv struct LineSize {
+    index: u64,
+    before: Option<f32>,
+    after: Option<f32>,
+    edited: bool,
+}
+
+priv fn plan_sizes(ctx: LineShift,sizes: Map<u64,f32>,edited: std.Set<u64>) -> Vec<LineSize> fails { Invalid } {
+    let updates: Vec<LineSize> = []
+    let targets = std.Set.new()
+    let edge: u64 = if ctx.row { 1048575 } else { 16383 }
+    for i in sizes.keys_view() {
+        if i<ctx.at { continue }
+        let _ = targets.insert(i)
+        if ctx.remove && i==ctx.at { continue }
+        if !ctx.remove && i==edge { fail .File }
+        let _ = targets.insert(if ctx.remove { i-1 } else { i+1 })
+    }
+    // An inserted row or column takes its height or width from above or
+    // the left. At the first line Excel uses the sheet default instead.
+    if !ctx.remove { let _ = targets.insert(ctx.at) }
+    for index in targets.items_view() {
+        let before = sizes.lookup(index)
+        let after: Option<f32> = if ctx.remove { sizes.lookup(index+1) } else if index==0 { .None } else { sizes.lookup(index-1) }
+        if before!=after { updates.push(LineSize { index,before,after,edited: edited.contains(index) }) }
+    }
+    updates
+}
+
+priv fn restore_sizes(mut sizes: Map<u64,f32>,mut edited: std.Set<u64>,updates: Vec<LineSize>,undo: bool) {
+    for change in updates {
+        let next = if undo { change.before } else { change.after }
+        if next is .Some(size) { sizes.insert(change.index,size) }
+        else { let _ = sizes.remove(change.index) }
+        if undo && !change.edited { let _ = edited.remove(change.index) }
+        else { let _ = edited.insert(change.index) }
+    }
+}
+
+priv fn restore_print_bounds(mut p: Page,bounds: PrintBounds) {
+    p.setup.areas = bounds.areas.clone()
+    p.setup.rows = bounds.rows
+    p.setup.columns = bounds.cols
+    if bounds.area_dirty { let _ = p.setup.changes.insert("area") }
+    else { let _ = p.setup.changes.remove("area") }
+    if bounds.titles_dirty { let _ = p.setup.changes.insert("repeat") }
+    else { let _ = p.setup.changes.remove("repeat") }
+}
+
+priv fn plan_line_layout(p: Page,ctx: LineShift,mut group: Vec<Edit>) fails { Invalid } {
+    let updates = if ctx.row { plan_sizes(ctx,p.heights,p.resized_rows)? } else { plan_sizes(ctx,p.widths,p.resized_cols)? }
+    if !updates.is_empty() {
+        let layout = LayoutChange.LineSizes { row: ctx.row,updates }
+        group.push(Edit { id: p.selected,before: "",after: "",layout: .Some(move layout) })
+    }
+    let count = if ctx.row { p.frozen/16384 } else { p.frozen%16384 }
+    let limit: u64 = if ctx.row { 1048575 } else { 16383 }
+    if ctx.at<count && (if ctx.remove { count>1 } else { count<limit }) {
+        let step: u64 = if ctx.row { 16384 } else { 1 }
+        let after = if ctx.remove { p.frozen-step } else { p.frozen+step }
+        let layout = LayoutChange.LinePane { before: p.frozen,after,edited: p.freeze_changed }
+        group.push(Edit { id: p.selected,before: "",after: "",layout: .Some(move layout) })
+    }
+    let before = PrintBounds { areas: p.setup.areas.clone(),rows: p.setup.rows,cols: p.setup.columns,
+        area_dirty: p.setup.changes.contains("area"),titles_dirty: p.setup.changes.contains("repeat") }
+    let after = before.clone()
+    if !p.setup.invalid_area {
+        after.areas.clear()
+        for r in before.areas { if line_rect(r,ctx,false) is .Some(area) { after.areas.push(area) } }
+    }
+    if !p.setup.invalid_titles {
+        if ctx.row && before.rows is .Some(r) { after.rows = line_rect(r,ctx,false) }
+        if !ctx.row && before.cols is .Some(r) { after.cols = line_rect(r,ctx,false) }
+    }
+    let areas = after.areas!=before.areas
+    let titles = after.rows!=before.rows || after.cols!=before.cols
+    if areas || titles {
+        after.area_dirty = before.area_dirty || areas
+        after.titles_dirty = before.titles_dirty || titles
+        let layout = LayoutChange.LinePrint { before,after }
+        group.push(Edit { id: p.selected,before: "",after: "",layout: .Some(move layout) })
+    }
+}
+
+// Restore the worksheet defaults by removing only the size attributes.
+// A hard-coded width or height would override a custom sheetFormatPr.
+priv fn default_line_size(text: str,row: bool) -> str fails { Invalid } {
+    let tag = element(text,if row { "row" } else { "col" })?.tag
+    let out = ""
+    let pos: u64 = 0
+    let attrs = tag.attrs(text)
+    while attrs.next(text) is .Some(a) {
+        if !a.named(text,if row { "ht" } else { "width" }) && !a.named(text,if row { "customHeight" } else { "customWidth" }) { continue }
+        out.push(text[pos..a.name_start])
+        pos = a.value_end+1
+    }
+    out.push(text[pos..text.len()])
+    out
+}

@@ -1,0 +1,164 @@
+namespace sheets
+
+priv fn line_feature_fixture() -> Book {
+    let b = line_layout_fixture()
+    let area = rect(32769,98308)
+    b.pages[0].rules.push(Rule { area,op: "expression",formula: "B3>0",priority: 1 })
+    b.pages[0].rules_changed = true
+    b.pages[0].rule_priority = 1
+    b.pages[0].lists.push(Validation { area,kind: "custom",first: "B3>0",prompt_on: true,prompt: "Positive numbers" })
+    b.pages[0].lists_changed = true
+    b
+}
+
+priv fn line_feature_result(p: Page,area: str,formula: str) -> bool {
+    p.rules.len()==1 && area_text(p.rules[0].area)==area && p.rules[0].formula==formula &&
+        p.lists.len()==1 && area_text(p.lists[0].area)==area && p.lists[0].first==formula &&
+        p.lists[0].prompt=="Positive numbers"
+}
+
+test "Validation and conditional formatting follow 28 Excel structural edits" {
+    provide { std.sys.Host } {
+        let bytes = workbook_bytes(line_feature_fixture())?
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("tests/feature-lines.tsv")?.lines() {
+            if line.is_empty() { continue }
+            let fields = line.split("\t")
+            assert fields[2]==fields[4] && fields[3]==fields[5]
+            let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+            table_line_case(mut b,fields[0],std.num.parse_u64(fields[1]) ?? 1)
+            let formula = fields[3][1..fields[3].len()].clone()
+            assert line_feature_result(b.pages[0],fields[2],formula)
+            let restored = unpack(workbook_bytes(b)?)?
+            assert line_feature_result(restored[0],fields[2],formula)
+            count += 1
+        }
+        assert count==28
+    }
+}
+
+priv fn check_line_features() -> bool {
+    let b = line_feature_fixture()
+    table_line_case(mut b,"removeRow",3)
+    if !line_feature_result(b.pages[0],"B3:E6","B3>0") { return false }
+    if !replay(mut b.pages[0],true) || !line_feature_result(b.pages[0],"B3:E7","B3>0") { return false }
+    if !replay(mut b.pages[0],false) || !line_feature_result(b.pages[0],"B3:E6","B3>0") { return false }
+    table_line_case(mut b,"insertCol",1)
+    let .Ok(bytes) = try workbook_bytes(b) else { return false }
+    let .Ok(pages) = try unpack(bytes) else { return false }
+    line_feature_result(pages[0],"C3:F6","C3>0")
+}
+
+test "Excel structural layout round trip" {
+    provide { std.sys.Host } {
+        assert check_line_features()
+        let source = line_feature_fixture()
+        let mixed = page("Mixed")
+        let area = rect(32769,49155)
+        let expr = "AND(B3>0,$$B$$3<100,C4>2)"
+        mixed.rules.push(Rule { area,op: "expression",formula: expr.clone(),priority: 1 })
+        mixed.rule_priority = 1
+        mixed.rules_changed = true
+        mixed.lists.push(Validation { area,kind: "custom",first: expr.clone() })
+        mixed.lists_changed = true
+        source.pages.push(move mixed)
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("tests/feature-lines.tsv")?.lines() {
+            if line.is_empty() { continue }
+            put(mut source.pages[1],count*16384+1,line)
+            count += 1
+        }
+        assert count==28
+        let bytes = workbook_bytes(source)?
+        let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+        table_line_case(mut b,"insertRow",1)
+        table_line_case(mut b,"insertCol",1)
+        b.tab = 2
+        b.pages[2].selected = 49152
+        grid_tool(mut b,.InsertRow)
+        let out = workbook_bytes(b)?
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(target) { std.sys.Fs.write_atomic(target,out)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(source) { out = std.sys.Fs.read(source)? }
+        let pages = unpack(out)?
+        assert line_feature_result(pages[0],"C4:F8","C4>0")
+        assert pages[2].rules.len()==2 && pages[2].lists.len()==2
+        assert pages[0].frozen==49154 && area_text(pages[0].setup.areas[0])=="C4:F8"
+    }
+}
+
+test "Validation edits and structural changes undo and redo in order" {
+    let b = Book { pages: [page("Data")] }
+    b.options = "1"
+    b.validation = ValidationDraft { kind: "whole",second: "9" }
+    apply_validation(mut b,false)
+    table_line_case(mut b,"insertRow",1)
+    assert b.pages[0].lists[0].area.t==1
+    assert replay(mut b.pages[0],true) && b.pages[0].lists[0].area.t==0
+    assert replay(mut b.pages[0],true) && b.pages[0].lists.is_empty()
+    assert replay(mut b.pages[0],false) && b.pages[0].lists[0].area.t==0
+    assert replay(mut b.pages[0],false) && b.pages[0].lists[0].area.t==1
+}
+
+test "Removing the first validation area moves the relative origin and preserves extensions" {
+    let node = "<dataValidations count='1'><dataValidation sqref='B3 D5:E7 F8' type='custom' extra='keep'><formula1>AND(B3&gt;0,$$B$$3&lt;100,C4&gt;2)</formula1><extLst/></dataValidation></dataValidations>"
+    let b = Book { pages: [page("Data")] }
+    read_validations(mut b.pages[0],node)?
+    table_line_case(mut b,"removeRow",3)
+    let out = write_validations(node,b.pages[0])?
+    assert out.contains("D4:E6 F7") && out.contains("extra='keep'") && out.contains("<extLst/>")
+    let p = page("Read")
+    read_validations(mut p,out)?
+    assert p.lists.len()==2 && p.lists[0].first=="AND(D4>0,#REF!<100,E5>2)"
+    assert p.lists[1].origin==.Some(49155)
+}
+
+test "Unsupported conditional format siblings remain intact after movement" {
+    let node = "<conditionalFormatting sqref='B3:E7'><cfRule type='expression' dxfId='7' priority='1'><formula>B3&gt;0</formula></cfRule><cfRule type='unsupported' priority='2'/></conditionalFormatting>"
+    let b = Book { pages: [page("Data")] }
+    read_features(mut b.pages[0],node)?
+    table_line_case(mut b,"insertRow",1)
+    let out = clear_rule_xml(node,b.pages[0])?
+    assert out.contains("B3:E7") && out.contains("unsupported") && out.contains("B4:E8") && out.contains("dxfId='7'")
+    let p = page("Read")
+    read_features(mut p,out)?
+    assert p.rules.len()==1 && p.rules[0].formula=="B4>0"
+}
+
+priv fn mixed_condition_result(p: Page,fields: Vec<str>) -> bool {
+    if fields.len()!=2+p.rules.len()*2 || p.rules.len()!=p.lists.len() { return false }
+    for i in 0..p.rules.len() {
+        let expected = fields[2+i*2]
+        let formula = fields[3+i*2]
+        if area_text(p.rules[i].area)!=expected || p.rules[i].formula!=formula ||
+            area_text(p.lists[i].area)!=expected || p.lists[i].first!=formula ||
+            p.rules[i].priority!=i+1 || p.rules[i].dxf!=.Some(0) { return false }
+    }
+    true
+}
+
+test "Relative and absolute references split validation and conditional formats like Excel" {
+    provide { std.sys.Host } {
+        let source = line_feature_fixture()
+        let area = rect(32769,49155)
+        let formula = "AND(B3>0,$$B$$3<100,C4>2)"
+        source.pages[0].rules[0].area = area
+        source.pages[0].rules[0].formula = formula.clone()
+        source.pages[0].lists[0].area = area
+        source.pages[0].lists[0].first = formula.clone()
+        let bytes = workbook_bytes(source)?
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("tests/line-formulas.tsv")?.lines() {
+            if line.is_empty() { continue }
+            let fields = line.split("\t")
+            let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+            table_line_case(mut b,fields[0],std.num.parse_u64(fields[1]) ?? 1)
+            if !mixed_condition_result(b.pages[0],fields) { std.sys.Stdio.eprintln("Before $line")
+                continue }
+            let restored = unpack(workbook_bytes(b)?)?
+            if !mixed_condition_result(restored[0],fields) { std.sys.Stdio.eprintln("Reopened $line")
+                continue }
+            count += 1
+        }
+        assert count==24
+    }
+}

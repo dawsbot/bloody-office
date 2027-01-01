@@ -1,0 +1,104 @@
+namespace sheets
+
+// Workbook functions start in their own scope. Evaluate chains of calls in
+// a loop, preserving any enclosing binary operations in evaluation order.
+// Other expressions use the usual depth-limited evaluator.
+priv struct PendingOperation { op: str, left: Grid, right: str, scope: Vec<Binding> }
+
+priv fn named_closure(body: str) -> Closure fails { Fault } {
+    let f = lambda_definition(body,0)?
+    f.named = true
+    f
+}
+
+priv fn next_named(sh: Sheet,source: str) -> Option<Closure> fails { Fault } {
+    if !source.ends_with(")") { return .None }
+    let start = source.find("(") ?? 0
+    if start==0 { return .None }
+    let name = std.text.ascii_upper_str(source[0..start].trim())
+    let .Some(body) = formula_target(sh,name) else { return .None }
+    if !is_lambda(body) { return .None }
+    // Reject trailing operators, intersections and second invocations.
+    let blocks = split_args(source,41)?
+    if blocks.len()!=2 || !blocks[1].is_empty() { return .None }
+    .Some(named_closure(body)?)
+}
+
+priv fn named_chain(mut sh: Sheet,first: Closure,values: Vec<Grid>,depth: u64,mut pending: Vec<PendingOperation>) -> Grid fails { Fault } {
+    let f = first.clone()
+    let args = values.clone()
+    for _ in 0..256 {
+        charge(mut sh,1+f.body.len()/16)?
+        let scope: Vec<Binding> = []
+        for i in 0..args.len() {
+            let omitted = args[i].items.is_empty()
+            let data = if omitted { scalar(.Num(0.0)) } else { args[i].clone() }
+            scope.push(Binding { name: f.parameters[i].clone(), data, omitted })
+        }
+        let part = f.body.clone()
+        if std.text.ascii_upper_str(part).starts_with("IF(") && part.ends_with(")") && split_args(part,41)?.len()==2 {
+            let pieces = split_args(part[3..part.len()-1],44)?
+            if pieces.len()<2 || pieces.len()>3 { fail .Syntax }
+            let probe = branch_value(mut sh,pieces[0],depth+2,mut scope)?
+            if probe.items.len()!=1 || probe.array_value {
+                return branch_array(mut sh,"IF",scalar(.Blank),[probe.clone()],1,pieces,depth+2,mut scope)?
+            }
+            let pick: u64 = if array_switch(probe.items[0])? { 1 } else { 2 }
+            if pick==pieces.len() { return scalar(.Bool(false)) }
+            part = pieces[pick].clone()
+            if part.is_empty() { return scalar(.Blank) }
+        }
+        let (cut,size) = infix(part)?
+        let target = part.clone()
+        if cut>0 {
+            let a = part[0..cut].trim()
+            let b = part[cut+size..part.len()].trim()
+            let op = part[cut..cut+size].clone()
+            if next_named(sh,b)?.is_some() {
+                let left = branch_grid(mut sh,a,depth+2,mut scope)?
+                charge(mut sh,left.items.len())?
+                pending.push(PendingOperation { op, left, right: "", scope: [] })
+                target = b.clone()
+            } else if !b.is_empty() && next_named(sh,a)?.is_some() {
+                for binding in scope { charge(mut sh,binding.data.items.len()+1)? }
+                pending.push(PendingOperation { op, left: scalar(.Blank), right: b.clone(), scope: scope.clone() })
+                target = a.clone()
+            } else { return expr(mut sh,part,depth+1,mut scope)? }
+        }
+        let .Some(next) = next_named(sh,target)? else { return expr(mut sh,part,depth+1,mut scope)? }
+        let start = target.find("(") ?? 0
+        let parts = split_args(target[start+1..target.len()-1],44)?
+        if parts.len()!=next.parameters.len() { fail .Value }
+        args.clear()
+        for x in parts { args.push(lambda_argument(mut sh,x,depth+2,mut scope)?) }
+        f = next.clone()
+    }
+    fail .Num
+}
+
+priv fn named_operand(value: Result<Grid,Fault>) -> Grid fails { Fault } {
+    match value {
+        .Ok(g) => g.clone(),
+        .Err(e) => {
+            if e is .Limit | .Cycle { fail e }
+            scalar(.Error(e))
+        },
+    }
+}
+
+priv fn apply_named(mut sh: Sheet,f: Closure,args: Vec<Grid>,depth: u64) -> Grid fails { Fault } {
+    let pending: Vec<PendingOperation> = []
+    let result = named_operand(try named_chain(mut sh,f,args,depth,mut pending))?
+    for i in 0..pending.len() {
+        let frame = pending[pending.len()-1-i]
+        if frame.right.is_empty() {
+            result = named_operand(try combine(mut sh,frame.left,result,frame.op))?
+        } else {
+            let env = frame.scope.clone()
+            let right = branch_grid(mut sh,frame.right,depth+2,mut env)?
+            result = named_operand(try combine(mut sh,result,right,frame.op))?
+        }
+    }
+    if !result.array_value && result.items.len()==1 && result.items[0] is .Error(e) { fail e }
+    result
+}

@@ -1,0 +1,209 @@
+namespace sheets
+
+priv struct ValidationState {
+    lists: Vec<Validation>,
+    removed: std.Set<u64>,
+    changed: bool,
+}
+
+priv fn validation_state(p: Page) -> ValidationState {
+    ValidationState { lists: p.lists.clone(),removed: p.removed_validations.clone(),changed: p.lists_changed }
+}
+
+priv fn restore_validations(mut p: Page,state: ValidationState) {
+    p.lists = state.lists.clone()
+    p.removed_validations = state.removed.clone()
+    p.lists_changed = state.changed
+}
+
+priv fn rename_validations(mut lists: Vec<Validation>,change: SheetRename) {
+    for i in 0..lists.len() {
+        lists[i].first = rename_qualifiers(lists[i].first,change)
+        lists[i].second = rename_qualifiers(lists[i].second,change)
+    }
+}
+
+priv fn line_anchor(area: Rect) -> u64 { area.t*16384+area.l }
+
+// If the original anchor was deleted, translate to the first surviving
+// cell before updating references. Absolute references stay absolute.
+priv fn surviving_anchor(area: Rect,ctx: LineShift,local: bool) -> u64 {
+    let id = line_anchor(area)
+    if !local || !ctx.remove { return id }
+    if ctx.row && ctx.at==area.t { return id+16384 }
+    if !ctx.row && ctx.at==area.l { return id+1 }
+    id
+}
+
+priv fn line_condition(formula: str,ctx: LineShift,local: bool,fields: Vec<RemovedField>,tab: u64,base: u64,cell: u64) -> str {
+    if formula.is_empty() { return "" }
+    let text = translate_formula("=$formula",base,cell)
+    remove_fields(line_formula(text[1..text.len()],ctx,local),fields,tab*TAB_SIZE+cell)
+}
+
+priv fn plan_line_validation(p: Page,tab: u64,ctx: LineShift,local: bool,fields: Vec<RemovedField>,mut group: Vec<Edit>,mut budget: u64) fails { Invalid } {
+    if p.lists.is_empty() { return }
+    let after = ValidationState { lists: [],removed: p.removed_validations.clone(),changed: true }
+    let changed = false
+    let first: Map<u64,u64> = Map.new()
+    let touched: std.Set<u64> = std.Set.new()
+    for old in p.lists {
+        move_charge(mut budget,old.first.len()+old.second.len()+old.choices.len()+old.message.len()+old.prompt.len()+128)?
+        let base = old.origin ?? line_anchor(old.area)
+        let bands = condition_bands(old.area,base,old.first,old.second,ctx,local,fields,tab,mut budget)?
+        if bands.len()!=1 {
+            if !old.fresh { let _ = touched.insert(old.source) }
+            changed = true
+        }
+        for band in bands {
+            move_charge(mut budget,old.choices.len()+old.message.len()+old.prompt.len()+128)?
+            let v = old.clone()
+            v.area = band.area
+            v.first = band.first.clone()
+            v.second = band.second.clone()
+            let cell = line_anchor(v.area)
+            if !old.origin.is_none() { v.origin = .Some(cell) }
+            if !old.fresh {
+                if first.lookup(old.source) is .Some(i) {
+                    let head = after.lists[i]
+                    let src = line_anchor(head.area)
+                    if old.grouped && condition_match(head.first,v.first,src,cell) && condition_match(head.second,v.second,src,cell) {
+                        v.first = head.first.clone()
+                        v.second = head.second.clone()
+                        v.origin = head.origin
+                    } else {
+                        v.fresh = true
+                        v.grouped = false
+                    }
+                } else { first.insert(old.source,after.lists.len()) }
+            }
+            if v.area!=old.area || old.first!=v.first || old.second!=v.second || v.fresh!=old.fresh {
+                if !old.fresh { let _ = touched.insert(old.source) }
+                changed = true
+            }
+            after.lists.push(move v)
+        }
+    }
+    if !changed { return }
+    if p.locked { fail .File }
+    for source in touched.items_view() {
+        if first.lookup(source) is .Some(i) { after.lists[i].relocated = true }
+        else { let _ = after.removed.insert(source) }
+    }
+    let layout = LayoutChange.ValidationChange { before: validation_state(p),after: move after }
+    group.push(Edit { id: p.selected,before: "",after: "",layout: .Some(move layout) })
+}
+
+priv fn plan_line_rules(p: Page,tab: u64,ctx: LineShift,local: bool,fields: Vec<RemovedField>,mut group: Vec<Edit>,mut budget: u64) fails { Invalid } {
+    if p.rules.is_empty() { return }
+    let after = RuleState { rules: [],priority: p.rule_priority,removed: p.removed_rules.clone(),changed: true }
+    let changed = false
+    let split = false
+    for old in p.rules {
+        move_charge(mut budget,old.formula.len()+128)?
+        let bands = condition_bands(old.area,line_anchor(old.area),old.formula,"",ctx,local,fields,tab,mut budget)?
+        if bands.is_empty() {
+            if !old.fresh { let _ = after.removed.insert(area_text(old.original_area ?? old.area)) }
+            changed = true
+            continue
+        }
+        if bands.len()>1 { split = true }
+        for j in 0..bands.len() {
+            let rule = old.clone()
+            rule.area = bands[j].area
+            rule.formula = bands[j].first.clone()
+            if j!=0 {
+                rule.fresh = true
+                rule.source_id = 0
+                rule.original_area = .None
+            }
+            if rule.area!=old.area || old.formula!=rule.formula {
+                if !rule.fresh { rule.original_area = .Some(old.original_area ?? old.area) }
+                changed = true
+            }
+            after.rules.push(move rule)
+        }
+    }
+    // Reuse the existing editable priority slots in order. New slots
+    // follow all imported priorities, avoiding collisions with opaque rules.
+    if split {
+        for i in 0..after.rules.len() {
+            if i>=p.rules.len() {
+                if after.priority>=2147483647 { fail .File }
+                after.priority += 1
+            }
+            let rank = if i<p.rules.len() { p.rules[i].priority } else { after.priority }
+            if rank!=after.rules[i].priority {
+                after.rules[i].priority = rank
+                after.rules[i].changed = true
+            }
+        }
+    }
+    if !changed { return }
+    if p.locked { fail .File }
+    let layout = LayoutChange.RuleChange { before: rule_state(p),after: move after }
+    group.push(Edit { id: p.selected,before: "",after: "",layout: .Some(move layout) })
+}
+
+// Retain imported style references, extension data and alert attributes.
+// Only the relocated range and the existing formula payloads change.
+priv fn patch_condition(node: str,name: str,formula: str) -> str fails { Invalid } {
+    if formula.is_empty() { return node.clone() }
+    let e = element(node,name)?
+    if e.tag.kind is .EmptyTag { fail .File }
+    splice(node,e.tag.end,e.close,escaped_attr(workbook_formula(formula,true)))
+}
+
+priv fn patch_validation(node: str,refs: str,v: Validation) -> str fails { Invalid } {
+    let out = set_text_attr(node,element(node,"dataValidation")?.tag,"sqref",refs)
+    out = patch_condition(out,"formula1",v.first)?
+    patch_condition(out,"formula2",v.second)?
+}
+
+priv fn clear_rule_xml(source: str,p: Page) -> str fails { Invalid } {
+    let moved: Map<u64,u64> = Map.new()
+    for i in 0..p.rules.len() {
+        let rule = p.rules[i]
+        if !rule.fresh && !rule.original_area.is_none() { moved.insert(rule.source_id,i) }
+    }
+    if moved.is_empty() && p.removed_rules.len()==0 { return source.clone() }
+    let positions: Map<u64,u64> = Map.new()
+    let all = elements(source,"cfRule")?
+    for i in 0..all.len() { positions.insert(all[i].tag.start,i+1) }
+    let out = ""
+    let pos: u64 = 0
+    for block in elements(source,"conditionalFormatting")? {
+        let .Ok(area) = try simple_area(attr(block.tag,source,"sqref")) else { continue }
+        let removed = p.removed_rules.contains(area_text(area))
+        let node = source[block.tag.start..block.end].clone()
+        let rules = elements(node,"cfRule")?
+        let extra = ""
+        for j in 0..rules.len() {
+            let e = rules[rules.len()-1-j]
+            let id = positions.get(block.tag.start+e.tag.start) ?? 0
+            let .Some(i) = moved.lookup(id) else {
+                if removed && (try supported_rule(node[e.tag.start..e.end],area)).is_ok() { node = replace_element(node,e,"") }
+                continue
+            }
+            let next = p.rules[i]
+            let patched = patch_condition(node[e.tag.start..e.end].clone(),"formula",next.formula)?
+            if rules.len()==1 {
+                node = replace_element(node,e,patched)
+                node = set_text_attr(node,element(node,"conditionalFormatting")?.tag,"sqref",area_text(next.area))
+            } else {
+                // Unsupported siblings must retain their original sqref.
+                let tag = source[block.tag.start..block.tag.end].clone()
+                let copy = "$tag$patched</conditionalFormatting>"
+                extra.push(set_text_attr(copy,element(copy,"conditionalFormatting")?.tag,"sqref",area_text(next.area)))
+                node = replace_element(node,e,"")
+            }
+        }
+        if (removed || !extra.is_empty()) && elements(node,"cfRule")?.is_empty() { node = "" }
+        out.push(source[pos..block.tag.start])
+        out.push(node)
+        out.push(extra)
+        pos = block.end
+    }
+    out.push(source[pos..source.len()])
+    out
+}

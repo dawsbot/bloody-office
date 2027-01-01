@@ -51,10 +51,9 @@ priv fn vba_record_statement(mut m: VbaModule,mut state: VbaStructure,move stmt:
             let .Ok(unclosed) = try state.stack.pop() else { break }
             vba_missing_end(mut m,unclosed)
         }
-        state.procedure = .Some(id)
         state.labels.clear()
         m.procedures.push(id)
-        let symbol = std.text.upper(stmt.name)
+        let symbol = vba_identifier(stmt.name)
         let signature = if key.starts_with("Property ") { "$key:$symbol" } else { symbol.clone() }
         if state.directives.is_empty() && state.procedures.contains(signature) {
             vba_diagnose(mut m,token,"Duplicate procedure ${stmt.name}")
@@ -62,21 +61,10 @@ priv fn vba_record_statement(mut m: VbaModule,mut state: VbaStructure,move stmt:
         if state.directives.is_empty() { state.procedures.insert(signature,id) }
     }
     if stmt.parent.is_none() { stmt.parent = vba_parent(state.stack) }
-    if key=="Directive" {
-        if stmt.name=="#IF" { state.directives.push(id) }
-        else if stmt.name=="#END" && vba_key(t,stmt.first+1,stmt.end)=="IF" {
-            if (try state.directives.pop()) is .Ok(head) {
-                m.statements[head].mate = .Some(id)
-                stmt.mate = .Some(head)
-            } else { vba_diagnose(mut m,token,"Unexpected #End If") }
-        } else if stmt.name=="#ELSE" || stmt.name=="#ELSEIF" {
-            if vba_parent(state.directives) is .Some(head) {
-                stmt.directive_head = .Some(head)
-                if state.final_branches.contains(head) { vba_diagnose(mut m,token,"Conditional branch after #Else") }
-                if stmt.name=="#ELSE" { let _ = state.final_branches.insert(head) }
-            } else { vba_diagnose(mut m,token,"Conditional branch without #If") }
-        }
+    if !state.forks.is_empty() && (key!="Directive" || stmt.name=="#IF" || stmt.name=="#CONST") {
+        stmt.compiler_arm = .Some(state.forks[state.forks.len()-1].arm)
     }
+    if key=="Directive" { vba_record_directive(mut m,mut state,mut stmt,id,token) }
     if key=="Option" {
         if !m.procedures.is_empty() { vba_diagnose(mut m,token,"Option must precede procedures") }
         else if state.directives.is_empty() && state.options.contains(stmt.name) {
@@ -86,10 +74,10 @@ priv fn vba_record_statement(mut m: VbaModule,mut state: VbaStructure,move stmt:
             if stmt.name=="EXPLICIT" { m.explicit = true }
         }
     }
-    if key=="Attribute" && std.text.upper(stmt.name)=="VB_NAME" && stmt.first+3<stmt.end {
-        let raw = t[stmt.first+3].text
-        if t[stmt.first+3].kind==.String && raw.len()>=2 { m.name = raw[1..raw.len()-1].clone() }
+    if key=="Attribute" && std.text.upper(stmt.name)=="VB_NAME" {
+        m.name = stmt.expressions[0].nodes[0].text.clone()
     }
+    vba_check_context(mut m,stmt,t)
     if key=="Exit" || key=="GoTo" || key=="GoSub" || key=="On Error" || key=="On GoTo" ||
         key=="On GoSub" || key=="Resume" || key=="RaiseEvent" || key=="Error" || key=="Return" || key=="Stop" {
         vba_validate_transfer(mut m,stmt,token)
@@ -98,7 +86,7 @@ priv fn vba_record_statement(mut m: VbaModule,mut state: VbaStructure,move stmt:
         if !stmt.name.is_empty() && std.text.is_ascii_digit(stmt.name.byte(0)) && !vba_line_number(stmt.name) {
             vba_diagnose(mut m,token,"Expected a line number from 0 to 2147483647")
         }
-        let symbol = vba_identifier(stmt.name)
+        let symbol = if stmt.compiler_arm is .Some(arm) { "$arm:${vba_identifier(stmt.name)}" } else { vba_identifier(stmt.name) }
         if state.labels.contains(symbol) { vba_diagnose(mut m,token,"Duplicate label ${stmt.name}") }
         state.labels.insert(symbol,id)
     }
@@ -121,11 +109,15 @@ priv fn vba_record_statement(mut m: VbaModule,mut state: VbaStructure,move stmt:
             }
         }
         let branch = key=="Case" || key=="Case Else" || key=="Else" || key=="ElseIf"
-        if branch && state.directives.is_empty() {
-            if state.final_branches.contains(owner) {
+        if branch {
+            let guard = if stmt.compiler_arm is .Some(arm) { "$owner:$arm" } else { "" }
+            if state.final_branches.contains(owner) || !guard.is_empty() && state.guarded_terminal.contains(guard) {
                 vba_diagnose(mut m,token,"No more branches allowed after Else")
             }
-            if key=="Case Else" || key=="Else" { state.final_branches.insert(owner) }
+            if key=="Case Else" || key=="Else" {
+                if guard.is_empty() { let _ = state.final_branches.insert(owner) }
+                else { let _ = state.guarded_terminal.insert(move guard) }
+            }
         }
     }
     let close = vba_closer(key)
@@ -142,15 +134,15 @@ priv fn vba_record_statement(mut m: VbaModule,mut state: VbaStructure,move stmt:
                 vba_missing_end(mut m,unclosed)
             }
             if (try state.stack.pop()) is .Ok(head) {
-                if key=="Next" && !stmt.name.is_empty() && std.text.upper(stmt.name)!=std.text.upper(m.statements[head].name) {
+                if key=="Next" && !stmt.name.is_empty() && vba_identifier(stmt.name)!=vba_identifier(m.statements[head].name) {
                     vba_diagnose(mut m,token,"Next variable does not match For")
                 }
                 if key=="Loop" && !stmt.name.is_empty() && !m.statements[head].name.is_empty() {
                     vba_diagnose(mut m,token,"Do and Loop cannot both specify a condition")
                 }
-                if state.procedure==.Some(head) { state.procedure = .None }
                 stmt.parent = .Some(head)
-                m.statements[head].mate = .Some(id)
+                if m.statements[head].mate.is_none() { m.statements[head].mate = .Some(id) }
+                else { m.statements[head].alternate_ends.push(id) }
                 stmt.mate = .Some(head)
             }
         }
@@ -246,6 +238,7 @@ priv fn vba_parse(source: str) -> VbaModule {
         if end>0 && t[end-1].kind==.Comment { end -= 1 }
         vba_line_segments(mut m,mut state,t,logical,0,end,.None,0)
     }
+    vba_link_shared_heads(mut m)
     for id in state.stack { vba_missing_end(mut m,id) }
     for id in state.directives {
         let token = m.lex.lines[m.statements[id].logical].tokens[m.statements[id].first].clone()

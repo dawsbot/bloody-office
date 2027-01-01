@@ -30,10 +30,13 @@ case ${1:-} in
     --range-filter) probe='Excel worksheet filter round trip'; runner=verify-range-filter.ps1 ;;
     --filter-lines) probe='Excel filtered table lines round trip'; runner=verify-filter-lines.ps1 ;;
     --implicit) probe='Excel implicit intersection round trip'; runner=verify-implicit.ps1 ;;
+    --comparisons) probe='Excel comparison filters round trip'; runner=verify-comparisons.ps1 ;;
+    --feature-lines) probe='Excel structural layout round trip'; runner=verify-feature-lines.ps1 ;;
+    --ranking) probe='Excel ranking filters round trip'; runner=verify-ranking.ps1 ;;
     --shared) probe='Excel shared formulas round trip'; runner=verify-shared.ps1 ;;
     --charts) probe='Excel chart edits round trip'; runner=verify-charts.ps1 ;;
     --date-groups) probe='Excel date groups round trip'; runner=verify-date-groups.ps1 ;;
-    *) echo "Usage: $0 [--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--names|--what-if|--print|--external-cache|--spans|--shared|--implicit|--filter-lines|--range-filter|--trim|--table-lines|--lines|--sort|--moves|--chart-groups]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--names|--what-if|--print|--external-cache|--spans|--shared|--ranking|--feature-lines|--comparisons|--implicit|--filter-lines|--range-filter|--trim|--table-lines|--lines|--sort|--moves|--chart-groups]" >&2; exit 2 ;;
 esac
 SHEETS_PROBE_OUT="$work/input.xlsx" blood test -k "$probe"
 verify_excel_package() {

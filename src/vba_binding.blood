@@ -28,6 +28,8 @@ priv struct VbaBindings {
 }
 
 priv struct VbaNames {
+    calls: VbaCalls = VbaCalls {},
+    defaults: Map<u64,str> = Map.new(),
     result: VbaBindings = VbaBindings {},
     symbols: Map<str,u64> = Map.new(),
     ambiguous: std.Set<str> = std.Set.new(),
@@ -71,8 +73,11 @@ priv fn vba_define(m: VbaModule,mut names: VbaNames,statement: u64,scope: u64,at
     let token = m.lex.lines[s.logical].tokens[at]
     let key = vba_identifier(token.text)
     let id = names.result.definitions.len()
+    let implied = type_name.is_empty() && !key.is_empty() && (kind=="Variable" || kind=="Parameter" ||
+        kind=="Function" || kind=="Property Get" || kind=="Declare Function")
+    let declared = if implied { names.defaults.get(key.byte(0).to_u64()) ?? "" } else { type_name.clone() }
     names.result.definitions.push(VbaDefinition {
-        name: token.text.clone(), kind: kind.clone(), type_name: type_name.clone(),
+        name: token.text.clone(), kind: kind.clone(), type_name: declared,
         scope, statement, token: at, line: token.line, column: token.column,
     })
     vba_bind_symbol(mut names,"$scope:$space:$key",id,token,true)
@@ -103,6 +108,7 @@ priv fn vba_bind_declarations(m: VbaModule,mut names: VbaNames) {
             continue
         }
         if guards>0 { let _ = names.guarded.insert(i) }
+        if kind=="DefType" && outer==0 { vba_defaults(mut names,s,guards>0) }
         if body {
             names.result.scopes.push(VbaScope { kind: kind.clone(), parent: .Some(outer), owner: .Some(i) })
             let space = match kind {
@@ -114,6 +120,7 @@ priv fn vba_bind_declarations(m: VbaModule,mut names: VbaNames) {
                 _ => "proc",
             }
             let at = vba_definition_at(t,s.name,s.first+1,s.end)
+            vba_index_contract(mut names.calls,"$i",s)
             vba_define(m,mut names,i,outer,at,kind,space,s.type_name)
             for param in s.parameters {
                 let k = vba_definition_at(t,param.name,param.first,param.end)
@@ -265,6 +272,13 @@ priv fn vba_bind_tree(m: VbaModule,mut names: VbaNames,stmt: u64,tree: VbaExpres
                 }
             }
         }
+        let bare = i==tree.root && role=="Call" && (node.kind is .Name | .Member)
+        if (bare || node.kind==.Call) && found is .Some(definition) && names.result.definitions[definition].kind!="Parameter" && roles[i]!="Write" && roles[i]!="Set" &&
+            !names.guarded.contains(stmt) && m.lex.diagnostics.is_empty() && names.result.diagnostics.len()<256 {
+            let owner = names.result.definitions[definition].statement
+            let t = m.lex.lines[m.statements[stmt].logical].tokens
+            if vba_match_arguments(names.calls,"$owner",t,tree,node) is .Some(issue) { names.result.diagnostics.push(issue.clone()) }
+        }
         targets.push(found)
     }
     targets[tree.root]
@@ -298,8 +312,7 @@ priv fn vba_bind_type(m: VbaModule,mut names: VbaNames,stmt: u64,first: u64,end:
 
 priv fn vba_bind_statement(m: VbaModule,mut names: VbaNames,id: u64) {
     let s = m.statements[id]
-    if s.kind=="Invalid" || s.kind=="Directive" || s.kind=="Label" { return }
-    let t = m.lex.lines[s.logical].tokens
+    if s.kind=="Invalid" || s.kind=="Directive" || s.kind=="Label" || s.kind=="Attribute" || s.kind=="DefType" { return }
     let kind = std.text.ascii_upper_str(s.kind)
     if !s.type_name.is_empty() && s.variables.is_empty() { vba_bind_type(m,mut names,id,s.first,s.end) }
     for p in s.parameters {
@@ -320,19 +333,13 @@ priv fn vba_bind_statement(m: VbaModule,mut names: VbaNames,id: u64) {
         let at = s.first+if kind=="FOR" { 1 } else { 2 }
         let _ = vba_use(m,mut names,id,at,"Write")
     } else if kind=="NEXT" && !s.name.is_empty() { let _ = vba_use(m,mut names,id,s.end-1,"Read") }
-    else if kind=="ERASE" && s.expressions.is_empty() {
-        let i = s.first+1
-        while i<s.end {
-            let next = vba_boundary(t,i,s.end,",")
-            if (try vba_expression(t,i,next)) is .Ok(tree) { let _ = vba_bind_tree(m,mut names,id,tree,"Write") }
-            i = next+1
-        }
-    }
     for i in 0..s.expressions.len() {
         let role = if s.file_syntax is .Some(io) && i<io.roles.len() && io.roles[i]=="Destination" { "Write" }
+            else if kind=="ERASE" { "Write" }
             else if i>0 { "Read" } else {
             match kind {
-                "ASSIGNMENT" | "LET" | "LSET" | "RSET" => "Write",
+                "ASSIGNMENT" | "LET" | "LSET" | "RSET" | "MID" => "Write",
+                "IMPLEMENTS" => "Type",
                 "SET" => "Set",
                 "CALL" => "Call",
                 "RAISEEVENT" => "Event",

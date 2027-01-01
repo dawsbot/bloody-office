@@ -1,0 +1,127 @@
+namespace sheets
+
+priv fn comparison_example() -> Book {
+    let b = range_filter_example()
+    filter_command(mut b,"clearAll")
+    navigate(mut b,"B2")
+    b.filter_draft = FilterDraft { first: "E*",second: "*st",both: false }
+    apply_custom_filter(mut b)
+    navigate(mut b,"D2")
+    b.filter_draft = FilterDraft { first: ">=6",second: "<10" }
+    apply_custom_filter(mut b)
+    b
+}
+
+priv fn check_comparison_filters() -> bool {
+    let b = comparison_example()
+    if shown(b.pages[0],5)!="23" { return false }
+    let .Ok(bytes) = try workbook_bytes(b) else { return false }
+    let .Ok(pages) = try unpack(bytes) else { return false }
+    let again = Book { pages: pages.clone(),original_xlsx: bytes.clone() }
+    if shown(again.pages[0],5)!="23" || again.pages[0].filters.len()!=2 { return false }
+    navigate(mut again,"D2")
+    load_filter_draft(mut again)
+    if again.filter_draft.second!="<10" || !again.filter_draft.both { return false }
+    again.filter_draft.first = ">8"
+    apply_custom_filter(mut again)
+    if shown(again.pages[0],5)!="9" { return false }
+    let .Ok(output) = try workbook_bytes(again) else { return false }
+    let .Ok(after) = try unpack(output) else { return false }
+    after[0].filters.len()==2 && shown(after[0],5)=="9"
+}
+
+test "Custom filters combine wildcards with OR and numeric comparisons with AND" {
+    assert check_comparison_filters()
+}
+
+test "Excel comparison filters round trip" {
+    let b = comparison_example()
+    let bytes = workbook_bytes(b)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+    }
+    let pages = unpack(bytes)?
+    assert shown(pages[0],5)=="23"
+    assert pages[0].filters.len()==2
+    assert pages[0].filters[0].tests.len()==2
+    assert pages[0].filters[1].tests[1].op=="<"
+    assert pages[0].data.filtered.len()==3
+}
+
+test "Custom filters open from a header menu and accept both bounds" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = range_filter_example()
+            open_filter_header(mut b,16387)
+            let scene = ui.Scene.new<Msg>(1180.0,720.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let tools = ui.key("root").child("tools")
+            for key in ["customFilter","filterOne","filterTwo","filterApply"] {
+                let events = menu_click(scene,tools.child(key),1180.0)
+                assert !events.is_empty()
+                if key=="filterOne" { events.push(.Commit { text: ">=6" }) }
+                if key=="filterTwo" { events.push(.Commit { text: "<10" }) }
+                for ev in events {
+                    scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                            move cmds })
+                    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                }
+            }
+            assert b.ribbon=="Data" && shown(b.pages[0],5)=="15"
+        }
+    }
+}
+
+priv fn rank_example() -> Book {
+    let b = Book { pages: [page("Ranks")] }
+    put(mut b.pages[0],0,"Counts")
+    let values = ["1","2","3","4","5","5","7","8","9","10","11"]
+    for i in 0..values.len() { put(mut b.pages[0],(i+1)*16384,values[i]) }
+    put(mut b.pages[0],2,"=SUBTOTAL(102,A2:A12)")
+    put(mut b.pages[0],3,"=SUBTOTAL(109,A2:A12)")
+    recalc(mut b.pages[0])
+    navigate(mut b,"A1:A12")
+    toggle_range_filter(mut b)
+    navigate(mut b,"A1")
+    b
+}
+
+priv fn check_ranking() -> bool {
+    let b = rank_example()
+    let choices = ["1","2","10","15","25","50","90","100"]
+    let counts = ["1","2","10","11","11","11","11","11","1","2","10","11","11","11","11","11","1","1","1","1","2","5","9","11","1","1","1","1","2","6","9","11"]
+    let totals = ["11","21","64","65","65","65","65","65","1","3","54","65","65","65","65","65","11","11","11","11","21","45","62","65","1","1","1","1","3","20","44","65"]
+    for mode in 1..=4 {
+        for i in 0..choices.len() {
+            b.filter_draft = FilterDraft { mode,first: choices[i].clone() }
+            apply_custom_filter(mut b)
+            let j = 8*(mode-1)+i
+            if shown(b.pages[0],2)!=counts[j] || shown(b.pages[0],3)!=totals[j] { return false }
+        }
+    }
+    true
+}
+
+test "Rank AutoFilters include ties for top and bottom items and percentages" {
+    assert check_ranking()
+}
+
+test "Excel ranking filters round trip" {
+    let b = rank_example()
+    b.filter_draft = FilterDraft { first: "50",mode: 4 }
+    apply_custom_filter(mut b)
+    let bytes = workbook_bytes(b)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+    }
+    let pages = unpack(bytes)?
+    assert shown(pages[0],2)=="6" && shown(pages[0],3)=="20"
+    assert pages[0].filters.len()==1
+    let assert .Some(rank) = pages[0].filters[0].rank
+    assert rank.percent && rank.bottom && rank.n==50
+}

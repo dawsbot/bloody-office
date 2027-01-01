@@ -1,0 +1,148 @@
+namespace sheets
+
+// The two literal tests are kept separately from the visible-value list.
+// Keep the original text so punctuation and leading zeros survive a save.
+priv struct FilterTest {
+    op: str = "=",
+    value: str = "",
+    rule: Criterion,
+}
+
+priv struct FilterDraft {
+    mode: u64 = 0,
+    first: str = "",
+    second: str = "",
+    both: bool = true,
+}
+
+priv fn make_filter_test(op: str,value: str) -> FilterTest {
+    FilterTest { op: op.clone(),value: value.clone(),rule: criterion(.Text("$op$value")) }
+}
+
+priv fn parse_filter_test(input: str) -> FilterTest {
+    for op in ["<>",">=","<=",">","<","="] {
+        if input.starts_with(op) { return make_filter_test(op,input[op.len()..input.len()].clone()) }
+    }
+    make_filter_test("=",input)
+}
+
+priv fn filter_matches(predicate: FilterTest,a: Atom) -> bool {
+    let rule = predicate.rule
+    if rule.value is .Text(t) && t.is_empty() {
+        let empty = a is .Blank || a==.Text("")
+        return if rule.op=="<>" { !empty } else { rule.op=="=" && empty }
+    }
+    if a is .Blank || a==.Text("") { return false }
+    if !rule.pattern.is_empty() {
+        if !(a is .Text(_)) { return rule.op=="<>" }
+        let sh = blank()
+        return satisfies(mut sh,rule,a) ?? false
+    }
+    if (a is .Num(_))!=(rule.value is .Num(_)) { return rule.op=="<>" }
+    relation(compare(a,rule.value),rule.op) ?? false
+}
+
+priv fn same_tests(a: ColumnFilter,b: ColumnFilter) -> bool {
+    if a.rank!=b.rank { return false }
+    if a.tests.len()!=b.tests.len() || a.both!=b.both { return false }
+    for i in 0..a.tests.len() {
+        if a.tests[i].op!=b.tests[i].op || a.tests[i].value!=b.tests[i].value { return false }
+    }
+    true
+}
+
+priv fn filter_operator(text: str,xml_name: bool) -> str fails { Invalid } {
+    let names = ["equal","notEqual","greaterThan","greaterThanOrEqual","lessThan","lessThanOrEqual"]
+    let symbols = ["=","<>",">",">=","<","<="]
+    for i in 0..symbols.len() {
+        if xml_name && text==symbols[i] { return names[i].clone() }
+        if !xml_name && text==names[i] { return symbols[i].clone() }
+    }
+    if !xml_name && text.is_empty() { return "=" }
+    fail .File
+}
+
+priv fn read_custom_filter(body: str,r: Rect,col: u64) -> ColumnFilter fails { Invalid } {
+    let item = element(body,"customFilters")?
+    if body.contains("extLst") || item.tag.local_start!=item.tag.name_start || item.tag.attr_count>1 { fail .File }
+    let f = column_filter(r,col,[])
+    let join = attr(item.tag,body,"and")
+    f.both = join=="1" || join=="true"
+    for part in elements(body,"customFilter")? {
+        if part.tag.attr_count>2 || part.tag.attr_qualified(body,"val").is_none() { fail .File }
+        let op = filter_operator(attr(part.tag,body,"operator"),false)?
+        f.tests.push(make_filter_test(op,attr(part.tag,body,"val")))
+    }
+    if f.tests.is_empty() || f.tests.len()>2 { fail .File }
+    f
+}
+
+priv fn custom_filter_xml(f: ColumnFilter) -> str fails { Invalid } {
+    let out = if f.both && f.tests.len()==2 { "<customFilters and='1'>" } else { "<customFilters>" }
+    for predicate in f.tests {
+        let op = filter_operator(predicate.op,true)?
+        out.push("<customFilter operator='$op' val='${escaped_attr(predicate.value)}'/>")
+    }
+    "$out</customFilters>"
+}
+
+priv fn load_filter_draft(mut b: Book) {
+    let d = FilterDraft {}
+    if choice_area(b) is .Some(r) {
+        let p = b.pages[b.tab]
+        for f in p.filters {
+            if f.top!=r.t || f.col!=p.selected%16384 { continue }
+            if f.rank is .Some(rank) {
+                d.first = "${rank.n}"
+                d.mode = filter_rank_mode(rank)
+                continue
+            }
+            if f.tests.is_empty() { continue }
+            d.first = "${f.tests[0].op}${f.tests[0].value}"
+            if f.tests.len()==2 {
+                d.second = "${f.tests[1].op}${f.tests[1].value}"
+                d.both = f.both
+            }
+        }
+    }
+    b.filter_draft = move d
+}
+
+priv fn apply_custom_filter(mut b: Book) {
+    let i = b.tab
+    let d = b.filter_draft
+    if b.pages[i].locked || b.pages[i].report.is_some() { b.info = "Select an editable data range"
+        return }
+    if d.first.is_empty() || d.first.len()>255 || d.second.len()>255 { b.info = "Enter a filter, up to 255 bytes per condition"
+        return }
+    let r = filter_region(b)
+    let col = b.pages[i].selected%16384
+    let f = column_filter(r,col,[])
+    if d.mode>0 {
+        let n = std.num.parse_u64(d.first) ?? 0
+        let percent = d.mode>2
+        if n==0 || n>500 || percent && n>100 {
+            b.info = if percent { "Enter a percentage from 1 to 100" } else { "Enter a count from 1 to 500" }
+            return
+        }
+        f.rank = .Some(FilterRank { n,percent,bottom: d.mode%2==0 })
+    } else {
+        f.tests.push(parse_filter_test(d.first))
+        if !d.second.is_empty() { f.tests.push(parse_filter_test(d.second)) }
+        f.both = d.both
+    }
+    if choice_area(b).is_none() && !start_range_filter(mut b,r) { b.info = "Select a column inside the filter range"
+        return }
+    let rules: Vec<ColumnFilter> = []
+    for rule in b.pages[i].filters {
+        if rule.top!=r.t || rule.col!=col { rules.push(rule.clone()) }
+    }
+    rules.push(move f)
+    b.pages[i].filters = move rules
+    reapply_filters(mut b.pages[i])
+    sync_filters(mut b)
+    recalc_links(mut b.pages,false)
+    b.ribbon = "Data"
+    b.ribbon_page = 0
+    b.info = "Filtered column ${column(col)}"
+}

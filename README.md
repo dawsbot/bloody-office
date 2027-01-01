@@ -44,7 +44,9 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[26,002 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. Use `=@C1:C5` for the cell in column C on the formula’s row. Some Excel files store implicit intersection without an explicit operator. Sheets recognizes direct multi-cell ranges, SEQUENCE and selected INDEX formulas in legacy cells. Ambiguous legacy expressions can still differ.
+**[26,708 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. Use a space to intersect ranges, as in `=SUM(A1:B4 B2:C5)`. Parenthesized unions can include multiple areas, as in `=INDEX((A1:B4,D1:E4),2,1,2)`.
+
+Use `=@C1:C5` for the cell in column C on the formula’s row. Some Excel files store implicit intersection without an explicit operator. Sheets recognizes direct multi-cell ranges, SEQUENCE and selected INDEX formulas in legacy cells. Ambiguous legacy expressions can still differ.
 
 The [function inventory](tests/functions.md) lists the supported and missing functions separately.
 
@@ -114,6 +116,8 @@ Use **Duplicate Values**, **Unique Values** or **Top/Bottom Rules** in Condition
 
 In **Home → Conditional Formatting**, choose **Colors** to use a preset or enter a custom `#RRGGBB` value. For an existing rule, open **Manage Rules**, choose the rule, pick colors and use **Apply Colors**. Move rules up or down to change priority. **Stop If True** skips later rules when a comparison or formula matches. Theme and indexed colors may display differently from Excel.
 
+For **Custom Filter**, click a worksheet or table header arrow. Enter a comparison such as `>=10` or a wildcard such as `East*`. Add an optional second test and choose And or Or. Click Compare to switch to Top or Bottom by count or percentage. Ranking includes ties. Select Reapply after changing data.
+
 For **Text to Columns**, select one column of text. Open Data → Text to Columns, choose a delimiter or fixed widths and check the preview. You can change the destination. Review occupied cells before confirming replacement. Formula inputs and outputs are rejected.
 
 For **Remove Duplicates**, select the records and choose Data → Remove Duplicates. Set the header option and select which columns define a match. The first matching record stays. Use Undo to restore the removed records. Use ordinary ranges or complete tables without active filters or hidden rows.
@@ -136,6 +140,8 @@ For **Scenario Manager** under Data → What-If Analysis, select up to 32 numeri
 
 For **Goal Seek**, select a formula cell, open **Data → What-If Analysis**, enter the address of one numeric input, set lower and upper bounds and enter a target. A failed search leaves the inputs untouched. **Minimize** and **Maximize** accept up to eight comma-separated input cells with shared bounds. Choose **Constraints** for bounded linear optimization. Enter up to 32 linear comparisons after expanding ranges, for example `D1:E1<=F1:G1, A1:B1>=0`. For integer or binary inputs add rules such as `A1=integer, B1=binary`. The search stops at 1,024 branch nodes without applying a partial solution. The solver checks sample points for linearity and validates the final result. For continuous nonlinear rules switch Linear to Nonlinear in Constraints. The 96-iteration local search can miss a global optimum. Unconstrained optimization is also local.
 
+Use a space to intersect ranges, as in `=SUM(A1:B4 B2:C5)`. Parenthesized unions can include multiple areas, as in `=INDEX((A1:B4,D1:E4),2,1,2)`.
+
 Use `=@C1:C5` for the cell in column C on the formula’s row. Some Excel files store implicit intersection without an explicit operator. Sheets recognizes direct multi-cell ranges, SEQUENCE and selected INDEX formulas in legacy cells. Ambiguous legacy expressions can still differ.
 
 The [function inventory](tests/functions.md) covers all 533 entries, including aliases and dot methods. Coverage includes partial implementations. See [external data and registered math](docs/EXTERNAL_DATA.md) for the HTTPS cache, image support, live TSV feeds and restricted calls. [Offline language tools](docs/OFFLINE_LANGUAGE.md) use language profiles and a workbook translation table.
@@ -146,7 +152,7 @@ The [function inventory](tests/functions.md) covers all 533 entries, including a
 
 `STOCKHISTORY` reads a workbook table named `StockPrices` with Symbol, Date, Close, Open, High, Low and Volume columns. Supply one row per symbol and trading date. For example, `=STOCKHISTORY("DEMO",DATE(2024,1,2),DATE(2024,1,8),1,1,0,2,3,4,1,5)` groups the data by week. Daily and monthly intervals are also supported. This uses [Microsoft's property order](https://support.microsoft.com/en-us/excel/functions/stockhistory-function) and requires local data. It does not retrieve prices from Microsoft.
 
-`LAMBDA` supports immediate invocation, local functions in `LET`, omitted arguments, `MAP`, `BYROW`, `BYCOL`, `SCAN`, `REDUCE` and `MAKEARRAY`. Workbook-defined recursive functions remain unsupported. `NOW` and random functions use a calculation snapshot. `INFO` reports the Sheets version and a subset of workbook properties.
+`LAMBDA` supports immediate invocation, local functions in `LET`, omitted arguments, `MAP`, `BYROW`, `BYCOL`, `SCAN`, `REDUCE` and `MAKEARRAY`. Named recursive functions support up to 256 calls along a chain of direct calls, scalar IF branches and simple arithmetic. Other nested expressions can hit depth or calculation limits earlier. `NOW` and random functions use a calculation snapshot. `INFO` reports the Sheets version and a subset of workbook properties.
 
 Set `SHEETS_LANGUAGE=ja-JP` for Japanese width conversion with `ASC`, `DBCS` and `JIS`. `FORMATNUMBER` keeps numeric values and supplies a preferred display format when cells use General. Explicit cell formats take precedence.
 
@@ -178,6 +184,9 @@ In implementation order. Each box covers the full item.
 - [x] Highlight the current formula argument, select and resize headers, and summarize selected values.
 - [x] Add Find, Replace, Go To, AutoSum, directional fill and numeric series.
 - [x] Sort records with multiple keys, ordered ties and one Undo.
+- [x] Add bounded recursive named LAMBDA calls, reference intersections and unions.
+- [x] Filter by numeric comparisons, wildcard text, rank and percentage.
+- [x] Retarget supported validation rules, conditional formats, print settings and frozen panes on row and column changes.
 - [x] Open filters on column headers and save worksheet value filters with selected rows.
 - [x] Remove duplicate table records and preserve totals.
 - [x] Evaluate explicit implicit intersection with `@` and read supported legacy formulas.
@@ -261,7 +270,7 @@ In implementation order. Each box covers the full item.
 
 ### Check against desktop Excel
 
-Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 26,002 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 26,708 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 

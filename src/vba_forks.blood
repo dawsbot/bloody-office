@@ -1,0 +1,114 @@
+namespace sheets
+
+// Parse all explicit compiler arms from the same enclosing block stack.
+// Store only a baseline and one joined stack, never all platform paths.
+priv struct VbaFork {
+    head: u64,arm: u64,
+    baseline: Vec<u64>,
+    joined: Option<Vec<u64>> = .None,
+    conflict: bool = false,
+}
+
+priv fn vba_arm_compatible(m: VbaModule,head: u64,first: Vec<u64>,other: Vec<u64>) -> bool {
+    if first.len()!=other.len() { return false }
+    for j in 0..first.len() {
+        if first[j]==other[j] { continue }
+        // A block entered before the directive must survive in every arm,
+        // or be closed in every arm. Only fresh openers may share a body.
+        if first[j]<head || other[j]<head || m.statements[first[j]].kind!=m.statements[other[j]].kind { return false }
+    }
+    true
+}
+
+priv fn vba_arm_end(mut m: VbaModule,mut state: VbaStructure,id: u64,last: bool,token: VbaToken) {
+    if state.directives.len()>256 { return }
+    let .Ok(fork) = try state.forks.pop() else { return }
+    if fork.joined is .Some(joined) {
+        if !vba_arm_compatible(m,fork.head,joined,state.stack) {
+            if !fork.conflict { vba_diagnose(mut m,token,"Conditional branches leave incompatible open blocks") }
+            fork.conflict = true
+        } else if !fork.conflict {
+            for j in 0..joined.len() {
+                let alternative = state.stack[j]
+                if alternative!=joined[j] { m.statements[alternative].shared_head = .Some(joined[j]) }
+            }
+        }
+    } else { fork.joined = .Some(state.stack.clone()) }
+    if last && !fork.conflict {
+        if fork.joined is .Some(first) { state.stack = first.clone() }
+    } else {
+        state.stack = fork.baseline.clone()
+        if !last { fork.arm = id
+            state.forks.push(move fork) }
+    }
+}
+
+priv fn vba_record_directive(mut m: VbaModule,mut state: VbaStructure,mut stmt: VbaStatement,id: u64,token: VbaToken) {
+    if stmt.name=="#IF" {
+        state.directives.push(id)
+        if state.directives.len()<=256 { state.forks.push(VbaFork { head: id,arm: id,baseline: state.stack.clone() }) }
+        else if state.directives.len()==257 { vba_diagnose(mut m,token,"Compiler directive nesting limit exceeded") }
+    } else if stmt.name=="#END" {
+        if vba_parent(state.directives) is .Some(head) {
+            vba_arm_end(mut m,mut state,id,true,token)
+            let .Ok(_) = try state.directives.pop() else { return }
+            m.statements[head].mate = .Some(id)
+            stmt.parent = m.statements[head].parent
+            stmt.mate = .Some(head)
+        } else { vba_diagnose(mut m,token,"Unexpected #End If") }
+    } else if stmt.name=="#ELSE" || stmt.name=="#ELSEIF" {
+        if vba_parent(state.directives) is .Some(head) {
+            stmt.directive_head = .Some(head)
+            stmt.parent = m.statements[head].parent
+            if state.final_branches.contains(head) { vba_diagnose(mut m,token,"Conditional branch after #Else") }
+            if stmt.name=="#ELSE" { let _ = state.final_branches.insert(head) }
+            vba_arm_end(mut m,mut state,id,false,token)
+        } else { vba_diagnose(mut m,token,"Conditional branch without #If") }
+    }
+}
+
+// Shared heads always point to an earlier syntactic representative. A
+// single pass also handles nested alternatives without expanding a graph.
+priv fn vba_link_shared_heads(mut m: VbaModule) {
+    for i in 0..m.statements.len() {
+        if m.statements[i].shared_head is .Some(earlier) {
+            let closing = m.statements[earlier].mate
+            m.statements[i].mate = closing
+        }
+    }
+}
+
+test "VBA alternative procedure headers share one body without choosing a compiler platform" {
+    let src = "#If VBA7 Then\nFunction Identity(ByVal arg As LongPtr) As LongPtr\n#ElseIf Win32 Then\nFunction Identity(ByVal arg As Long) As Long\n#Else\nFunction Identity(ByVal arg As Integer) As Integer\n#End If\nIdentity = arg\nEnd Function"
+    let m = vba_parse(src)
+    assert m.lex.diagnostics.is_empty() && m.procedures.len()==3
+    for i in [1u64,3,5] {
+        assert m.statements[i].mate==.Some(8) && m.statements[i].parent.is_none()
+        assert m.statements[i].compiler_arm==.Some(i-1)
+    }
+    assert m.statements[3].shared_head==.Some(1) && m.statements[5].shared_head==.Some(1)
+    assert m.statements[7].parent==.Some(1) && m.statements[7].compiler_arm.is_none()
+    assert m.statements[8].mate==.Some(1)
+    let b = vba_bind(m)
+    assert b.diagnostics.is_empty()
+}
+
+test "VBA conditional blocks can share a terminator or supply one per compiler arm" {
+    let m = vba_parse("Sub Main()\n#If Win64 Then\nIf large Then\n#Else\n#If Mac Then\nIf other Then\n#Else\nIf small Then\n#End If\n#End If\nStop\nEnd If\nEnd Sub")
+    assert m.lex.diagnostics.is_empty()
+    assert m.statements[2].mate==.Some(11) && m.statements[5].mate==.Some(11) && m.statements[7].mate==.Some(11)
+    assert m.statements[7].shared_head==.Some(5) && m.statements[5].shared_head==.Some(2)
+    assert m.statements[4].compiler_arm==.Some(3) && m.statements[10].parent==.Some(2)
+    let split = vba_parse("Sub T()\nIf run Then\n#If Debug Then\nDone: End If\n#Else\nDone: End If\n#End If\nStop\nEnd Sub")
+    assert split.lex.diagnostics.is_empty()
+    assert split.statements[1].mate==.Some(4) && split.statements[1].alternate_ends==[7]
+    assert split.statements[7].mate==.Some(1) && split.statements[9].parent==.Some(0)
+}
+
+test "VBA compiler branch mismatches diagnose at the join and recover the surrounding procedure" {
+    let m = vba_parse("Sub T()\n#If Mac Then\nWith x\n#Else\nDo\n#End If\nStop\nEnd Sub\nSub Good()\nEnd Sub")
+    assert m.lex.diagnostics.len()==1 && m.lex.diagnostics[0].line==6
+    assert m.statements[6].parent==.Some(0) && m.procedures.len()==2
+    let nested = vba_parse("${std.text.repeat("#If Debug Then\n",257)}Dim depthValue As Long\n${std.text.repeat("#End If\n",257)}")
+    assert nested.lex.diagnostics.len()==1 && nested.lex.diagnostics[0].line==257
+}

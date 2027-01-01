@@ -1,0 +1,71 @@
+namespace sheets
+
+// Check contextual grammar without enforcing a whole-module requirement.
+// Individual statements remain useful snippets in the inspector.
+priv fn vba_check_context(mut m: VbaModule,stmt: VbaStatement,t: Vec<VbaToken>) {
+    let kind = stmt.kind
+    if kind=="Invalid" { return }
+    let token = t[stmt.first]
+    if kind=="Wend" && stmt.end>stmt.first+1 {
+        vba_diagnose(mut m,t[stmt.first+1],"Unexpected text after Wend")
+    }
+    if stmt.parent.is_some() {
+        if kind=="Type" || kind=="Enum" || kind=="Event" || kind=="IMPLEMENTS" ||
+            kind=="DefType" || kind.starts_with("Declare ") || !stmt.visibility.is_empty() {
+            vba_diagnose(mut m,token,"Declaration requires module scope")
+        } else if kind=="Dim" {
+            for variable in stmt.variables {
+                if variable.with_events { vba_diagnose(mut m,t[variable.first],"WithEvents requires module scope") }
+            }
+        }
+    }
+    if kind=="For" || kind=="For Each" {
+        let key = vba_identifier(stmt.name)
+        let parent = stmt.parent
+        while parent is .Some(id) {
+            let outer = m.statements[id]
+            if (outer.kind=="For" || outer.kind=="For Each") && vba_identifier(outer.name)==key {
+                vba_diagnose(mut m,token,"Loop variable is already in use")
+                break
+            }
+            parent = outer.parent
+        }
+    }
+    for tree in stmt.expressions {
+        for node in tree.nodes {
+            if node.kind!=.Member || node.children.len()!=1 { continue }
+            let parent = stmt.parent
+            while parent is .Some(id) {
+                if m.statements[id].kind=="With" { return }
+                parent = m.statements[id].parent
+            }
+            vba_diagnose(mut m,t[node.first],"Implicit member requires an enclosing With")
+            return
+        }
+    }
+}
+
+test "VBA nested With supports implicit members in conditions, arguments and child receivers" {
+    let m = vba_parse("Sub T()\nWith data\nWith .Rows(1)\nIf .Visible Then Save .Value, key:=!Code\nEnd With\nEnd With\nEnd Sub")
+    assert m.lex.diagnostics.is_empty()
+    let bad = vba_parse("Sub T()\nx = 1 + _\n    .Amount\nEnd Sub")
+    assert bad.lex.diagnostics.len()==1 && bad.lex.diagnostics[0].line==3 && bad.lex.diagnostics[0].column==5
+}
+
+test "VBA nested For names use canonical identifiers and malformed Wend retains block matching" {
+    let m = vba_parse("Sub T()\nFor i% = 1 To 5\nFor Each I In data\nNext i, I\nWhile enabled\nWend extra\nEnd Sub")
+    assert m.lex.diagnostics.len()==2 && m.lex.diagnostics[0].line==3 && m.lex.diagnostics[1].line==6
+    assert m.statements[1].mate==.Some(4) && m.statements[5].mate==.Some(6)
+}
+
+test "VBA module declarations cannot be nested in a procedure" {
+    for decl in ["Dim WithEvents x As Excel.Application","DefDbl A-Z","Declare Sub Test Lib \"unused\"","Private x As String","Event Changed()","Implements IFoo"] {
+        let m = vba_parse("Sub Test()\n$decl\nEnd Sub")
+        assert m.lex.diagnostics.len()==1 && m.lex.diagnostics[0].line==2
+    }
+}
+
+test "VBA terminal runtime branches are tracked independently per compiler arm" {
+    let m = vba_parse("Sub Main()\nSelect Case choice\n#If Mac Then\nCase Else\nCase 1\n#Else\nCase 2\nCase Else\n#End If\nEnd Select\nEnd Sub")
+    assert m.lex.diagnostics.len()==1 && m.lex.diagnostics[0].line==5
+}

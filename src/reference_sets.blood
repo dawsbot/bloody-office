@@ -1,0 +1,148 @@
+namespace sheets
+
+priv fn group_areas(group: InspectedReference) -> Vec<Rect> {
+    let areas: Vec<Rect> = [group.first]
+    for area in group.more { areas.push(area) }
+    areas
+}
+
+priv fn add_reference(mut group: InspectedReference,area: Rect) {
+    if group.count==0 { group.first = area }
+    else { group.more.push(area) }
+    group.count += 1
+}
+
+// The space operator binds less tightly than a colon. Ignore whitespace
+// inside strings, quoted worksheet names, table selectors and nested calls.
+priv fn intersection_operands(s: str) -> Vec<str> fails { Fault } {
+    let terms: Vec<str> = []
+    if !s.contains(" ") || s.starts_with("@") || s.starts_with("-") || s.starts_with("+") || s.ends_with("%") { return terms }
+    let (cut,_) = infix(s)?
+    if cut!=0 { return terms }
+    for token in split_args(s,32)? {
+        if token.is_empty() { continue }
+        if !terms.is_empty() {
+            let i = terms.len()-1
+            if terms[i].ends_with(":") || terms[i].ends_with(":.") || token.starts_with(":") || token.starts_with(".:") {
+                terms[i].push(token)
+                continue
+            }
+            if token.starts_with("(") && !terms[i].contains(":") &&
+                " ${function_names()} ".contains(" ${std.text.ascii_upper_str(terms[i])} ") {
+                terms[i].push(token)
+                continue
+            }
+        }
+        terms.push(token.clone())
+    }
+    terms
+}
+
+priv fn intersect_groups(mut sh: Sheet,left: InspectedReference,right: InspectedReference) -> InspectedReference fails { Fault } {
+    if left.count==0 || right.count==0 { fail .Value }
+    charge(mut sh,left.count*right.count)?
+    let group = InspectedReference { count: 0 }
+    let targets = group_areas(right)
+    for a in group_areas(left) {
+        for b in targets {
+            if !intersects(a,b) { continue }
+            if group.count>=65536 { fail .Limit }
+            add_reference(mut group,Rect { t: std.num.max(a.t,b.t),l: std.num.max(a.l,b.l),
+                b: std.num.min(a.b,b.b),r: std.num.min(a.r,b.r) })
+        }
+    }
+    if group.count==0 { fail .Null }
+    group
+}
+
+// Parenthesized comma groups retain duplicates and source order. In
+// particular, SUM counts overlapping members once per occurrence.
+priv fn reference_operation(mut sh: Sheet,s: str,depth: u64,mut env: Vec<Binding>) -> Option<InspectedReference> fails { Fault } {
+    if depth>80 { fail .Limit }
+    if s.contains(" ") {
+        let terms = intersection_operands(s)?
+        if terms.len()>1 {
+            let group = inspected_reference(mut sh,terms[0],depth+1,mut env)?
+            for i in 1..terms.len() {
+                let right = inspected_reference(mut sh,terms[i],depth+1,mut env)?
+                group = intersect_groups(mut sh,group,right)?
+            }
+            return .Some(move group)
+        }
+    }
+    if s.len()>2 && s.starts_with("(") && s.ends_with(")") && s.contains(",") {
+        let body = s[1..s.len()-1].trim()
+        let .Ok(parts) = try split_args(body,44) else { return .None }
+        if parts.len()==1 { return reference_operation(mut sh,body,depth+1,mut env)? }
+        if parts.len()>1 {
+            let group = InspectedReference { count: 0 }
+            for part in parts {
+                let item = inspected_reference(mut sh,part,depth+1,mut env)?
+                if item.count==0 { fail .Value }
+                if item.count+group.count>65536 { fail .Limit }
+                charge(mut sh,item.count)?
+                for area in group_areas(item) { add_reference(mut group,area) }
+            }
+            return .Some(move group)
+        }
+    }
+    .None
+}
+
+priv fn union_address(first: Rect,others: Vec<Rect>) -> str fails { Fault } {
+    let text = absolute_cell(first.l,first.t%1048576)
+    for area in others {
+        let t = area.t%1048576
+        let b = area.b%1048576
+        text.push(",")
+        if t==0 && b==1048575 { text.push("$$${column(area.l)}:$$${column(area.r)}") }
+        else if area.l==0 && area.r==16383 { text.push("$$${t+1}:$$${b+1}") }
+        else {
+            text.push(absolute_cell(area.l,t))
+            if area.l!=area.r || t!=b { text.push(":${absolute_cell(area.r,b)}") }
+        }
+        if text.len()>32767 { fail .Value }
+    }
+    text
+}
+
+test "Reference groups and intersections" { provide { std.sys.Host } { check_cases("tests/reference_sets.tsv",706)? } }
+
+test "intersections preserve dependency edges and escaped sheet names through XLSX" {
+    let pages: Vec<Page> = [page("Bob's Data"),page("Summary")]
+    put(mut pages[0],0,"5")
+    put(mut pages[0],16384,"7")
+    put(mut pages[0],32768,"11")
+    put(mut pages[0],1,"3")
+    put(mut pages[0],16385,"4")
+    put(mut pages[1],0,"=SUM('Bob''s Data'!A:A 'Bob''s Data'!2:3)")
+    put(mut pages[1],1,"=SUM(('Bob''s Data'!A1:A3,'Bob''s Data'!B1:B3) 'Bob''s Data'!2:3)")
+    put(mut pages[1],2,"=SUM(A1:A2 B1:B2)")
+    for i in 0..2 { recalc(mut pages[i]) }
+    recalc_links(mut pages,false)
+    assert shown(pages[1],0)=="18" && shown(pages[1],1)=="22"
+    assert shown(pages[1],2)=="#NULL!"
+    let result = unpack(pack(pages)?)?
+    assert shown(result[1],0)=="18" && shown(result[1],1)=="22"
+    result[0].selected = 16384
+    edit(mut result[0],"20")
+    recalc_links(mut result,false)
+    assert shown(result[1],0)=="31" && shown(result[1],1)=="35"
+}
+
+test "whole-axis intersections track distant values without scanning empty cells" {
+    let p = page("Sets")
+    put(mut p,0,"=SUM(B:C C:D)")
+    put(mut p,1,"1")
+    put(mut p,2,"3")
+    put(mut p,3,"8")
+    put(mut p,4,"=SUM((B:B,D:D) 2:1048576)")
+    recalc(mut p)
+    assert shown(p,0)=="3" && shown(p,4)=="0"
+    p.selected = 1048575*16384+2
+    edit(mut p,"40")
+    assert shown(p,0)=="43" && shown(p,4)=="0"
+    p.selected = 1048575*16384+3
+    edit(mut p,"7")
+    assert shown(p,0)=="43" && shown(p,4)=="7"
+}

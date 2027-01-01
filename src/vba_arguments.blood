@@ -1,0 +1,62 @@
+namespace sheets
+
+// Pre-index local and project signatures. Validation then visits each
+// supplied argument once, even for large generated modules.
+@derive(Copy)
+priv struct VbaCallContract {
+    required: u64 = 0,
+    total: u64,
+    variadic: bool = false,
+}
+
+priv struct VbaCalls {
+    contracts: Map<str,VbaCallContract> = Map.new(),
+    parameters: Map<str,u64> = Map.new(),
+}
+
+priv fn vba_index_contract(mut calls: VbaCalls,target: str,s: VbaStatement) {
+    if s.compiler_arm.is_some() || !(s.kind=="Sub" || s.kind=="Function" || s.kind.starts_with("Declare ")) { return }
+    let contract = VbaCallContract { total: s.parameters.len() }
+    for i in 0..s.parameters.len() {
+        let p = s.parameters[i]
+        if !p.optional && !p.variadic { contract.required += 1 }
+        if p.variadic { contract.variadic = true }
+        calls.parameters.insert("$target:${vba_identifier(p.name)}",i)
+    }
+    calls.contracts.insert(target.clone(),move contract)
+}
+
+priv fn vba_argument_problem(t: Vec<VbaToken>,at: u64,message: str) -> VbaDiagnostic {
+    VbaDiagnostic { line: t[at].line,column: t[at].column,message: message.clone() }
+}
+
+// Skip unresolved receivers, property/index access and nested default
+// member calls. No evaluation of optional defaults or argument values.
+priv fn vba_match_arguments(calls: VbaCalls,target: str,t: Vec<VbaToken>,tree: VbaExpression,call: VbaExprNode) -> Option<VbaDiagnostic> {
+    let .Some(contract) = calls.contracts.lookup(target) else { return .None }
+    let supplied = std.Set.new()
+    let required = contract.required
+    if call.kind==.Call {
+        let callee = tree.nodes[call.children[0]]
+        if !(callee.kind is .Name | .Member) { return .None }
+        for j in 1..call.children.len() {
+            let arg = tree.nodes[call.children[j]]
+            let slot = j-1
+            if arg.kind==.Named {
+                let .Some(index) = calls.parameters.lookup("$target:${vba_identifier(arg.text)}") else {
+                    return .Some(vba_argument_problem(t,arg.first,"Unknown named argument ${arg.text}"))
+                }
+                slot = index
+            }
+            if slot>=contract.total && !contract.variadic {
+                let at = std.num.min(arg.first,call.end-1)
+                return .Some(vba_argument_problem(t,at,"Too many arguments"))
+            }
+            if arg.kind==.Omitted { continue }
+            if !supplied.insert(slot) { return .Some(vba_argument_problem(t,arg.first,"Parameter supplied more than once")) }
+            if slot<contract.required { required -= 1 }
+        }
+    }
+    if required>0 { return .Some(vba_argument_problem(t,call.first,"Missing required argument")) }
+    .None
+}

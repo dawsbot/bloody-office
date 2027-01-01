@@ -1,0 +1,121 @@
+namespace sheets
+
+// Exported modules store module, procedure and designer attributes as
+// dotted paths followed by one or more literals. They are inert metadata.
+priv fn vba_attribute(t: Vec<VbaToken>,first: u64,mut stmt: VbaStatement) fails { VbaExpressionError } {
+    let i = first
+    let end = stmt.end
+    stmt.kind = "Attribute"
+    stmt.name = vba_name(t,i,end)?
+    i += 1
+    while vba_key(t,i,end)=="." {
+        stmt.name.push(".")
+        stmt.name.push(vba_name(t,i+1,end)?)
+        i += 2
+    }
+    if vba_key(t,i,end)!="=" { fail vba_expr_error(t,i,"Expected = after attribute name") }
+    i += 1
+    loop {
+        let next = vba_boundary(t,i,end,",")
+        let expr = vba_expression(t,i,next)?
+        let root = expr.nodes[expr.root]
+        let signed = root.kind==.Unary && (root.text=="-" || root.text=="+") && expr.nodes[root.children[0]].kind==.Number
+        if !signed && !(root.kind is .Number | .String | .Constant | .Date) {
+            fail vba_expr_error(t,i,"Expected a literal attribute value")
+        }
+        stmt.expressions.push(move expr)
+        if next==end { break }
+        i = next+1
+    }
+    if std.text.upper(stmt.name)=="VB_NAME" && (stmt.expressions.len()!=1 || stmt.expressions[0].nodes[0].kind!=.String) {
+        fail vba_expr_error(t,first,"VB_Name requires a single string")
+    }
+}
+
+@derive(std.Json)
+priv struct VbaDefaultRange { first: u64,end: u64,low: str,high: str }
+
+priv fn vba_default_keyword(key: str) -> str {
+    match key {
+        "DEFBOOL" => "Boolean",
+        "DEFBYTE" => "Byte",
+        "DEFCUR" => "Currency",
+        "DEFDATE" => "Date",
+        "DEFDBL" => "Double",
+        "DEFDEC" => "Decimal",
+        "DEFINT" => "Integer",
+        "DEFLNG" => "Long",
+        "DEFLNGLNG" => "LongLong",
+        "DEFLNGPTR" => "LongPtr",
+        "DEFOBJ" => "Object",
+        "DEFSNG" => "Single",
+        "DEFSTR" => "String",
+        "DEFVAR" => "Variant",
+        _ => "",
+    }
+}
+
+priv fn vba_default_letter(t: Vec<VbaToken>,i: u64,end: u64) -> str fails { VbaExpressionError } {
+    let key = vba_key(t,i,end)
+    if key.len()!=1 || !std.text.is_ascii_upper(key.byte(0)) { fail vba_expr_error(t,i,"Expected a letter A through Z") }
+    key
+}
+
+priv fn vba_default_declaration(t: Vec<VbaToken>,first: u64,mut stmt: VbaStatement) fails { VbaExpressionError } {
+    stmt.kind = "DefType"
+    stmt.name = t[first].text.clone()
+    stmt.type_name = vba_default_keyword(vba_key(t,first,stmt.end))
+    let i = first+1
+    loop {
+        let next = vba_boundary(t,i,stmt.end,",")
+        let low = vba_default_letter(t,i,next)?
+        let high = low.clone()
+        if i+1<next {
+            if t[i+1].text!="-" || i+3!=next { fail vba_expr_error(t,i+1,"Expected a letter range such as A-C") }
+            high = vba_default_letter(t,i+2,next)?
+            if high.byte(0)<low.byte(0) { fail vba_expr_error(t,i+2,"Expected letters in ascending order") }
+        }
+        stmt.default_ranges.push(VbaDefaultRange { first: i,end: next,low,high })
+        if next==stmt.end { break }
+        i = next+1
+    }
+}
+
+// Explicit As clauses and identifier type suffixes always win. A guarded
+// declaration leaves a letter unresolved instead of choosing a host branch.
+priv fn vba_defaults(mut names: VbaNames,s: VbaStatement,guarded: bool) {
+    for item in s.default_ranges {
+        for key in item.low.byte(0).to_u64()..=item.high.byte(0).to_u64() {
+            if guarded { let _ = names.defaults.remove(key) }
+            else { names.defaults.insert(key,s.type_name.clone()) }
+        }
+    }
+}
+
+test "VBA exported attributes preserve qualified metadata, string lists and negative dispatch identifiers" {
+    let m = vba_parse("Attribute VB_Name = \"Receipt\"\nAttribute VB_Ext_KEY = \"Tool\", \"A\"\"B\"\nFunction Count() As Long\nAttribute Count.VB_UserMemId = -4\nAttribute Count.VB_ProcData.VB_Invoke_Func = \" \\n14\"\nEnd Function")
+    assert m.lex.diagnostics.is_empty() && m.name=="Receipt"
+    assert m.statements[1].expressions.len()==2
+    assert m.statements[1].expressions[1].nodes[0].text=="A\"B"
+    assert m.statements[3].name=="Count.VB_UserMemId"
+    assert m.statements[3].expressions[0].nodes[1].kind==.Unary
+    assert m.statements[4].name=="Count.VB_ProcData.VB_Invoke_Func"
+    assert vba_bind(m).references.is_empty()
+}
+
+test "VBA DefType lists and ranges assign types to declarations without overriding explicit suffixes" {
+    let m = vba_parse("DefInt a-c, I\nDefStr D\n#If Mac Then\nDefLng C\n#End If\nDim amount, balance As Double, code, description, item$$\nFunction Add(i, j As Long)\nEnd Function")
+    assert m.lex.diagnostics.is_empty()
+    assert m.statements[0].default_ranges.len()==2 && m.statements[0].default_ranges[0].high=="C"
+    let b = vba_bind(m)
+    let expected = ["Integer","Double","","String","String","Integer","Integer","Long"]
+    assert b.definitions.len()==expected.len()
+    for i in 0..expected.len() { assert b.definitions[i].type_name==expected[i] }
+}
+
+test "VBA rejects incomplete attributes, nonliteral metadata and malformed letter declarations" {
+    for line in ["Attribute X", "Attribute A.B = Before()", "Attribute VB_Name = 1", "Attribute X = 0,", "DefInt", "DefInt A-", "DefStr AB", "DefObj F-A", "DefLng A,"] {
+        let m = vba_parse("$line\nSub Later()\nEnd Sub")
+        assert m.lex.diagnostics.len()==1 && m.procedures.len()==1
+    }
+}
