@@ -1,0 +1,94 @@
+namespace sheets
+
+// Desktop Excel encodes the three abbreviated range operators as future
+// functions. Keep the qualifier inside each function's argument.
+priv fn trim_xml_write(text: str,start: u64,colon: u64) -> Option<(str,u64)> {
+    if colon+1>=text.len() || text.byte(colon)!=58 { return .None }
+    if text.byte(colon-1)!=46 && text.byte(colon+1)!=46 { return .None }
+    let end = colon+1
+    while end<text.len() && reference_char(text.byte(end)) { end += 1 }
+    if end<text.len() && text.byte(end)==33 { return .None }
+    let (pair,mode) = trim_notation(text[start..colon],text[colon+1..end])
+    let parts = std.text.ascii_upper_str(pair).replace("$","").split(":")
+    if parts.len()!=2 || (try reference_area(parts[0],parts[1])).is_err() { return .None }
+    let suffix = if mode==1 { "LEADING" } else if mode==2 { "TRAILING" } else { "ALL" }
+    .Some(("_xlfn._TRO_${suffix}",end))
+}
+
+priv fn trim_xml_read(text: str,token: str,open: u64) -> Option<(str,u64)> {
+    let op = match token {
+        "_XLFN._TRO_LEADING" => ".:",
+        "_XLFN._TRO_TRAILING" => ":.",
+        "_XLFN._TRO_ALL" => ".:.",
+        _ => return .None,
+    }
+    let end = open+1
+    let quoted = false
+    while end<text.len() {
+        let c = text.byte(end)
+        if c==39 { quoted = !quoted }
+        if !quoted && c==41 { break }
+        end += 1
+    }
+    if end>=text.len() { return .None }
+    let .Ok(parts) = try split_args(text[open+1..end],58) else { return .None }
+    if parts.len()!=2 { return .None }
+    let .Ok(left) = try split_args(parts[0],33) else { return .None }
+    if left.is_empty() { return .None }
+    let a = std.text.ascii_upper_str(left[left.len()-1]).replace("$","")
+    let b = std.text.ascii_upper_str(parts[1]).replace("$","")
+    if (try reference_area(a,b)).is_err() { return .None }
+    .Some(("${parts[0]}${op}${parts[1]}",end+1))
+}
+
+test "trim tokens round trip with qualified ranges, literals and anchors" {
+    let raw = "SUM('Q1''s (Sales)'!$$A1.:.$$D4,Other!B.:C,D:.E,2.:.4,\"A1.:.C3\")"
+    let encoded = workbook_formula(raw,true)
+    assert encoded=="SUM(_xlfn._TRO_ALL('Q1''s (Sales)'!$$A1:$$D4),_xlfn._TRO_LEADING(Other!B:C),_xlfn._TRO_TRAILING(D:E),_xlfn._TRO_ALL(2:4),\"A1.:.C3\")"
+    assert workbook_formula(encoded,false)==raw
+    assert translate_formula("=SUM(A1.:.B2,C.:D,2:.4,$$A1.:.$$B2)",0,16385)=="=SUM(B2.:.C3,D.:E,3:.5,$$A2.:.$$B3)"
+    assert dynamic_source("=A1.:.D10") && !dynamic_source("=SUM(A1.:.D10)")
+}
+
+test "Excel trim references round trip" {
+    let p = page("Trim")
+    for i in 1..4 {
+        put(mut p,i*16384+1,"${i*10}")
+        put(mut p,i*16384+2,"$i")
+    }
+    put(mut p,5,"=SUM(A1.:.D7)")
+    put(mut p,16389,"=ROWS(A1.:D7)")
+    put(mut p,32773,"=ROWS(A1:.D7)")
+    put(mut p,49157,"=COLUMNS(A1.:.D7)")
+    put(mut p,65541,"=ROWS(B.:.B)")
+    put(mut p,81925,"=SUM(TRIMRANGE(A1:D7))")
+    put(mut p,7,"=A1.:.D7")
+    put(mut p,10,"=TRIMRANGE(A1:D7)")
+    recalc(mut p)
+    assert shown(p,5)=="66" && shown(p,16389)=="6" && shown(p,32773)=="4"
+    assert shown(p,49157)=="2" && shown(p,65541)=="3" && shown(p,81925)=="66"
+    assert shown(p,32775)=="30" && shown(p,32779)=="3"
+    let saved = pack([p])?
+    let external = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,saved)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) {
+            saved = std.sys.Fs.read(path)?
+            external = true
+        }
+    }
+    let pages = unpack(saved)?
+    assert pages.len()==1 && pages[0].name=="Trim"
+    assert pages[0].data.raw.lookup(5)==.Some("=SUM(A1.:.D7)")
+    assert pages[0].data.raw.lookup(7)==.Some("=A1.:.D7")
+    if !external {
+        pages[0].selected = 81921
+        edit(mut pages[0],"40")
+    }
+    assert shown(pages[0],5)=="106" && shown(pages[0],32773)=="6" && shown(pages[0],65541)=="5"
+    assert shown(pages[0],65543)=="40" && shown(pages[0],65546)=="40"
+    pages[0].selected = 98305
+    edit(mut pages[0],"50")
+    assert shown(pages[0],5)=="156" && shown(pages[0],81925)=="156" && shown(pages[0],65541)=="6"
+    assert shown(pages[0],81927)=="50" && shown(pages[0],81930)=="50"
+}

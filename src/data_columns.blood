@@ -1,0 +1,150 @@
+namespace sheets
+
+@derive(Eq)
+priv struct SplitCollision { id: u64,old: str,next: str }
+
+priv struct SplitSettings {
+    fixed: bool = false,
+    comma: bool = true,
+    tab: bool = false,
+    space: bool = false,
+    semi: bool = false,
+    merge: bool = false,
+    quote: u32 = 34,
+    other: str = "",
+    breaks: str = "",
+    dest: str = "",
+    row: u64 = 0,
+    col: u64 = 0,
+    pending: Vec<SplitCollision> = [],
+}
+
+priv fn split_target(settings: SplitSettings,r: Rect) -> u64 fails { Fault } {
+    if settings.dest.trim().is_empty() { return r.t*16384+r.l }
+    address(std.text.ascii_upper_str(settings.dest.trim().replace("$","")))?
+}
+
+priv fn split_delimiter(s: SplitSettings,c: u32) -> bool {
+    c==44 && s.comma || c==9 && s.tab || c==32 && s.space || c==59 && s.semi ||
+        !s.other.is_empty() && c==std.text.decode_char(s.other,0).c
+}
+
+priv fn fixed_fields(text: str,breaks: str) -> Vec<str> fails { Fault } {
+    let points = std.text.split_whitespace(breaks.replace(","," "))
+    if points.is_empty() || points.len()>=16384 { fail .Value }
+    let fields: Vec<str> = []
+    let previous: u64 = 0
+    let start: u64 = 0
+    for point in points {
+        let n = std.num.parse_u64(point) ?? 0
+        if n<=previous || n>32767 { fail .Value }
+        let end = start+text_byte_offset(text[start..text.len()],n-previous)
+        fields.push(text[start..end].clone())
+        previous = n
+        start = end
+    }
+    fields.push(text[start..text.len()].clone())
+    fields
+}
+
+priv fn column_fields(text: str,s: SplitSettings) -> Vec<str> fails { Fault } {
+    if s.fixed { return fixed_fields(text,s.breaks)? }
+    if !s.comma && !s.tab && !s.space && !s.semi && s.other.is_empty() { fail .Value }
+    if std.text.char_count(s.other)>1 || s.quote!=0 && split_delimiter(s,s.quote) { fail .Value }
+    let fields: Vec<str> = []
+    let field = ""
+    let quoted = false
+    let closed = false
+    let delimiter = false
+    let i: u64 = 0
+    while i<text.len() {
+        let ch = std.text.decode_char(text,i)
+        i += ch.len
+        let c = ch.c
+        if quoted {
+            if c!=s.quote { std.text.push_scalar(mut field,c) }
+            else if i<text.len() && text.byte(i).to_u32()==c {
+                std.text.push_scalar(mut field,c)
+                i += 1
+            } else { quoted = false
+                closed = true }
+        } else if split_delimiter(s,c) {
+            if !delimiter || !s.merge {
+                fields.push(move field)
+                field = ""
+                if fields.len()>=16384 { fail .Num }
+            }
+            closed = false
+            delimiter = true
+        } else {
+            if closed { fail .Value }
+            if field.is_empty() && c==s.quote && s.quote!=0 { quoted = true }
+            else { std.text.push_scalar(mut field,c) }
+            delimiter = false
+        }
+    }
+    if quoted { fail .Value }
+    fields.push(move field)
+    fields
+}
+
+priv fn split_preview_error(s: SplitSettings) -> str {
+    if s.fixed { "Enter increasing character positions, for example 3,8" }
+    else { "Check the delimiter and text qualifiers" }
+}
+
+// Stage every cell before writing. Confirm only the exact collisions shown
+// in the previous attempt, never a changed or newly selected destination.
+priv fn split_apply(mut b: Book) -> str {
+    let tab = b.tab
+    let r = selection(b.pages[tab])
+    let prior = std.mem.take(mut b.split_columns.pending)
+    let s = b.split_columns.clone()
+    if r.l!=r.r || !b.pages[tab].extra_ranges.is_empty() { return "Select one column to split" }
+    if b.pages[tab].locked { return "Protected sheet" }
+    let .Ok(dest) = try split_target(s,r) else { return "Enter a destination cell such as C2" }
+    let count = r.b-r.t+1
+    if count>200000 || dest/16384+count>1048576 { return "Check the row count and destination" }
+    let width: u64 = 1
+    let edits: Vec<Edit> = []
+    let conflicts: Vec<SplitCollision> = []
+    let bytes: u64 = 0
+    for j in 0..count {
+        let id = (r.t+j)*16384+r.l
+        let raw = b.pages[tab].data.raw.get(id) ?? ""
+        if raw.starts_with("=") || b.pages[tab].data.spills.contains(id) { return "Paste formulas as values before splitting" }
+        if raw.is_empty() { continue }
+        bytes += raw.len()
+        if bytes>16777216 { return "Choose a smaller range to split" }
+        let .Ok(values) = try column_fields(raw,s) else { return "${label(id)}: ${split_preview_error(s)}" }
+        width = std.num.max(width,values.len())
+        if width*count>200000 || dest%16384+width>16384 { return "Destination is too large" }
+        for i in 0..values.len() {
+            let dst = dest+j*16384+i
+            let before = b.pages[tab].data.raw.get(dst) ?? ""
+            let after = values[i]
+            if before==after { continue }
+            if after.starts_with("=") { return "Splitting would create a formula at ${label(dst)}" }
+            if dst!=id && !before.is_empty() { conflicts.push(SplitCollision { id: dst,old: before.clone(),next: after.clone() }) }
+            edits.push(Edit { id: dst,before,after: after.clone() })
+        }
+    }
+    if edits.is_empty() { return "No data to split with these settings" }
+    let area = rect(dest,dest+(count-1)*16384+width-1)
+    let blocked = fill_destination(b,AutoFill { area,source: r,vertical: false,reverse: false,tab })
+    if !blocked.is_empty() { return blocked }
+    let status = validate_changes(b,tab,edits)
+    if !status.error.is_empty() { return status.error.clone() }
+    if !conflicts.is_empty() && conflicts!=prior {
+        let message = "Replace ${conflicts.len()} occupied cells starting at ${label(conflicts[0].id)}?"
+        b.split_columns.pending = move conflicts
+        return message
+    }
+    apply_clip_edits(mut b,tab,edits,0,0,false)
+    recalc_links(mut b.pages,false)
+    set_fill_selection(mut b.pages[tab],area)
+    b.ribbon = "Data"
+    b.ribbon_page = 0
+    if !status.notice.is_empty() { return status.notice.clone() }
+    "Split into $width columns"
+}

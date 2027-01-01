@@ -1,0 +1,216 @@
+namespace sheets
+
+priv struct TableDelta { index: u64,before: TableRef,after: TableRef }
+priv struct RemovedField { table: str,area: Rect,name: str }
+
+priv fn table_line_block(def: TableRef,row: bool,at: u64,remove: bool) -> str {
+    let r = local_area(def.area)
+    if (if row { r.b } else { r.r })<at { return "" }
+    if def.headers!=1 || def.opaque_filter || def.fixed_layout { return "Cannot move this table layout" }
+    if !def.criteria.is_empty() { return "Clear table filters first" }
+    if !remove {
+        if (row && r.b==1048575) || (!row && r.r==16383) { return "No room to move the table" }
+        return ""
+    }
+    if row && at==r.t { return "Cannot delete a table header row" }
+    if row && at>r.t && at<=r.b-def.totals && r.t+1==r.b-def.totals { return "Keep at least one data row in the table" }
+    if !row && at==r.l && r.l==r.r { return "Keep at least one table column" }
+    ""
+}
+
+priv fn removed_fields(b: Book,ctx: LineShift) -> Vec<RemovedField> {
+    let out: Vec<RemovedField> = []
+    if ctx.row || !ctx.remove { return out }
+    for def in b.pages[0].data.tables {
+        if def.area.t/1048576!=b.tab || ctx.at<def.area.l || ctx.at>def.area.r { continue }
+        for key in def.columns.keys_view() {
+            if def.columns.lookup(key)==.Some(ctx.at) {
+                out.push(RemovedField { table: def.name.clone(),area: def.area,name: key.clone() })
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn external_table_token(text: str,left: u64) -> bool {
+    if left==0 { return false }
+    if text.byte(left-1)==93 { return true }
+    if text.byte(left-1)!=33 || left==1 { return false }
+    let pos = left-1
+    if text.byte(pos-1)==39 {
+        pos -= 1
+        while pos>0 {
+            pos -= 1
+            if text.byte(pos)==91 { return true }
+            if text.byte(pos)!=39 { continue }
+            if pos==0 || text.byte(pos-1)!=39 { break }
+            pos -= 1
+        }
+        return false
+    }
+    while pos>0 && reference_char(text.byte(pos-1)) { pos -= 1 }
+    pos>0 && text.byte(pos-1)==93
+}
+
+// A deleted field invalidates the entire selector, including a range
+// endpoint. Removing an interior field leaves both endpoints intact.
+priv fn remove_fields(text: str,fields: Vec<RemovedField>,source: u64) -> str {
+    if fields.is_empty() || !text.contains("[") { return text.clone() }
+    let start: u64 = 0
+    let i: u64 = 0
+    let out = ""
+    while i<text.len() {
+        let c = text.byte(i)
+        if c==34 || c==39 { i = move_quote(text,i)
+            continue }
+        if c!=91 { i += 1
+            continue }
+        let open = i
+        let .Ok(end) = try structured_end(text,i) else { break }
+        i = end
+        let left = open
+        while left>0 && reference_char(text.byte(left-1)) { left -= 1 }
+        if external_table_token(text,left) { continue }
+        let owner = std.text.upper(text[left..open])
+        let selector = text[open..end].clone()
+        let .Ok(sel) = try structured_selection(selector) else { continue }
+        if sel.fields.is_empty() { continue }
+        let invalid = false
+        for removed in fields {
+            if owner!=removed.table && !(owner.is_empty() && contains_cell(removed.area,source)) { continue }
+            for col in sel.fields {
+                if std.text.upper(field_decode(selector[col.start..col.end]))==removed.name { invalid = true }
+            }
+            break
+        }
+        if invalid {
+            out.push(text[start..left])
+            out.push("#REF!")
+            start = i
+        }
+    }
+    out.push(text[start..text.len()])
+    out
+}
+
+priv fn shifted_table_col(x: u64,ctx: LineShift) -> u64 {
+    if x<ctx.at { return x }
+    if ctx.remove { return x-1 }
+    x+1
+}
+
+priv fn inserted_title(def: TableRef) -> str {
+    let n: u64 = 1
+    while def.columns.contains("COLUMN$n") { n += 1 }
+    "Column$n"
+}
+
+// Column provenance uses positions in the originally loaded XML. Maintaining
+// it across repeated edits keeps custom column IDs and metadata attached to
+// their fields, even after a middle column has been inserted or removed.
+priv fn shift_table_columns(mut def: TableRef,ctx: LineShift,mut inserts: Map<u64,str>) {
+    let r = local_area(def.area)
+    let old = std.mem.take(mut def.columns)
+    let origin = std.mem.take(mut def.origin_columns)
+    for x in r.l..=r.r {
+        if ctx.remove && x==ctx.at { continue }
+        if !ctx.remove && x==ctx.at && x>r.l { def.origin_columns.push(std.u64.MAX) }
+        def.origin_columns.push(origin.get(x-r.l) ?? std.u64.MAX)
+    }
+    for field in old.keys_view() {
+        let x = old.get(field) ?? 0
+        if ctx.remove && x==ctx.at { continue }
+        def.columns.insert(field.clone(),shifted_table_col(x,ctx))
+    }
+    if !ctx.remove && ctx.at>r.l {
+        let title = inserted_title(def)
+        def.columns.insert(std.text.upper(title),ctx.at)
+        inserts.insert(r.t*16384+ctx.at,title)
+    }
+    if ctx.at<r.l || ctx.at==r.l && !ctx.remove { def.area.l = shifted_table_col(r.l,ctx) }
+    def.area.r = shifted_table_col(r.r,ctx)
+}
+
+priv fn plan_table_lines(b: Book,ctx: LineShift,fields: Vec<RemovedField>,mut result: LineEdits,mut budget: u64) fails { Invalid } {
+    let changes: Vec<TableDelta> = []
+    for index in 0..b.pages[0].data.tables.len() {
+        let before = b.pages[0].data.tables[index]
+        let tab = before.area.t/1048576
+        let local = tab==b.tab
+        let r = local_area(before.area)
+        let moving = local && ctx.at<=(if ctx.row { r.b } else { r.r })
+        if !moving && before.calculated.is_empty() { continue }
+        let after = before.clone()
+        let changed = moving
+        if moving {
+            if !ctx.row { shift_table_columns(mut after,ctx,mut result.inserts) }
+            else if ctx.remove {
+                if ctx.at<r.t { after.area.t -= 1 }
+                if ctx.at==r.b && before.totals>0 {
+                    after.totals = 0
+                    after.added_total = false
+                }
+                after.area.b -= 1
+            } else {
+                if ctx.at<=r.t { after.area.t += 1 }
+                after.area.b += 1
+            }
+        }
+        after.calculated.clear()
+        for x in before.calculated.keys_view() {
+            if moving && !ctx.row && ctx.remove && x==ctx.at { continue }
+            let y = (r.t+before.headers)*16384+x
+            let raw = before.calculated.get(x) ?? ""
+            move_charge(mut budget,raw.len()+1)?
+            let input = if moving && ctx.row && ctx.remove && ctx.at==r.t+1 { translate_formula(raw,y,y+16384) } else { raw.clone() }
+            let formula = remove_fields(line_formula(input,ctx,local),fields,tab*TAB_SIZE+y)
+            let dest = if moving && !ctx.row { shifted_table_col(x,ctx) } else { x }
+            if moving && ctx.row && !ctx.remove && ctx.at>r.t {
+                if ctx.at==r.t+1 { formula = translate_formula(formula,y+16384,y) }
+                let id = ctx.at*16384+dest
+                result.inserts.insert(id,translate_formula(formula,y,id))
+            }
+            if formula!=raw { changed = true }
+            after.calculated.insert(dest,formula)
+        }
+        if !changed { continue }
+        if b.pages[0].locked || b.pages[tab].locked || before.fixed_layout { fail .File }
+        after.edited = true
+        changes.push(TableDelta { index,before: before.clone(),after })
+    }
+    if !changes.is_empty() {
+        let layout = LayoutChange.TableChanges { changes }
+        result.groups[0].push(Edit { id: b.pages[0].selected,before: "",after: "",layout: .Some(move layout) })
+    }
+}
+
+// Filters and table resizing may change a definition outside cell history.
+// Reject a stale undo rather than overwrite the subsequent metadata.
+priv fn table_matches(current: TableRef,snapshot: TableRef) -> bool {
+    if current.name!=snapshot.name || current.area!=snapshot.area || current.style!=snapshot.style ||
+        current.totals!=snapshot.totals || current.headers!=snapshot.headers || current.origin_columns!=snapshot.origin_columns ||
+        current.columns.len()!=snapshot.columns.len() || current.calculated.len()!=snapshot.calculated.len() ||
+        current.criteria.len()!=snapshot.criteria.len() { return false }
+    for key in current.columns.keys_view() { if current.columns.lookup(key)!=snapshot.columns.lookup(key) { return false } }
+    for x in current.calculated.keys_view() { if current.calculated.lookup(x)!=snapshot.calculated.lookup(x) { return false } }
+    for i in 0..current.criteria.len() {
+        let a = current.criteria[i]
+        let b = snapshot.criteria[i]
+        if a.col!=b.col || a.top!=b.top || a.bottom!=b.bottom || a.values!=b.values { return false }
+    }
+    true
+}
+
+priv fn rename_template(mut table: TableRef,change: SheetRename) {
+    let cols = table.calculated.keys_view().to_vec()
+    for x in cols {
+        let before = table.calculated.get(x) ?? ""
+        table.calculated.insert(x,rename_qualifiers(before,change))
+    }
+}
+
+priv fn move_table_bounds(mut table: TableRef,from: u64,to: u64) {
+    let r = table.area
+    table.area = table_bounds(moved_index(r.t/1048576,from,to),local_area(r))
+}

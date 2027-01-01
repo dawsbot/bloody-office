@@ -25,10 +25,12 @@ case ${1:-} in
     --chart-groups) probe='Excel chart groups round trip'; runner=verify-chart-groups.ps1 ;;
     --sort) probe='Excel custom sort round trip'; runner=verify-sort.ps1 ;;
     --lines) probe='Excel structural edits round trip'; runner=verify-lines.ps1 ;;
+    --table-lines) probe='Excel table lines round trip'; runner=verify-table-lines.ps1 ;;
+    --trim) probe='Excel trim references round trip'; runner=verify-trim.ps1 ;;
     --shared) probe='Excel shared formulas round trip'; runner=verify-shared.ps1 ;;
     --charts) probe='Excel chart edits round trip'; runner=verify-charts.ps1 ;;
     --date-groups) probe='Excel date groups round trip'; runner=verify-date-groups.ps1 ;;
-    *) echo "Usage: $0 [--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--names|--what-if|--print|--external-cache|--spans|--shared|--lines|--sort|--moves|--chart-groups]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--names|--what-if|--print|--external-cache|--spans|--shared|--trim|--table-lines|--lines|--sort|--moves|--chart-groups]" >&2; exit 2 ;;
 esac
 SHEETS_PROBE_OUT="$work/input.xlsx" blood test -k "$probe"
 verify_excel_package() {
@@ -59,7 +61,7 @@ if result.returncode or not saved.exists():
 PY
 }
 verify_excel_package 0
-if [ "$runner" = verify-charts.ps1 ] || [ "$runner" = verify-shared.ps1 ]; then
+if [ "$runner" = verify-table-lines.ps1 ] || [ "$runner" = verify-charts.ps1 ] || [ "$runner" = verify-shared.ps1 ]; then
     SHEETS_PROBE_IN="$work/saved.xlsx" SHEETS_EDIT_OUT="$work/input.xlsx" blood test -k "$probe"
     verify_excel_package 1
     export SHEETS_EDITED=1

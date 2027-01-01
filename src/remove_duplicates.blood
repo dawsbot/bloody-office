@@ -1,0 +1,145 @@
+namespace sheets
+
+priv struct DuplicateSettings {
+    tab: u64 = 0,
+    area: Rect = Rect { l: 0,r: 0,t: 0,b: 0 },
+    headers: bool = false,
+    keys: std.Set<u64> = std.Set.new(),
+    first: u64 = 0,
+}
+
+// Expand a single selection to the surrounding populated block. Limit the
+// visited cells and the bounding rectangle, even on a sparse diagonal.
+priv fn duplicate_region(p: Page,seed: u64) -> Option<Rect> {
+    let area = rect(seed,seed)
+    if !occupied(p,seed) { return .None }
+    let seen = std.Set.new()
+    let _ = seen.insert(seed)
+    let queue: Vec<u64> = [seed]
+    let i: u64 = 0
+    while i<queue.len() {
+        let row = queue[i]/16384
+        let col = queue[i]%16384
+        for y in row-std.num.min(row,1)..=std.num.min(row+1,1048575) {
+            for x in col-std.num.min(col,1)..=std.num.min(col+1,16383) {
+                let id = y*16384+x
+                if !occupied(p,id) || !seen.insert(id) { continue }
+                area.t = std.num.min(y,area.t)
+                area.b = std.num.max(y,area.b)
+                area.l = std.num.min(x,area.l)
+                area.r = std.num.max(x,area.r)
+                if (area.r-area.l+1)*(area.b-area.t+1)>200000 { return .None }
+                queue.push(id)
+            }
+        }
+        i += 1
+    }
+    .Some(area)
+}
+
+priv fn duplicate_headers(p: Page,r: Rect) -> bool {
+    if r.b==r.t { return false }
+    for x in r.l..=r.r {
+        let id = r.t*16384+x
+        if value_at(p,id) is .Text(_) && (p.bold.contains(id) || value_at(p,id+16384) is .Num(_) | .Bool(_)) { return true }
+    }
+    false
+}
+
+priv fn duplicate_open(mut b: Book) {
+    let tab = b.tab
+    let r = selection(b.pages[tab])
+    b.clip_notice = true
+    if !b.pages[tab].extra_ranges.is_empty() { b.info = "Select one contiguous range"
+        return }
+    if r.t==r.b && r.l==r.r {
+        let .Some(block) = duplicate_region(b.pages[tab],r.t*16384+r.l) else {
+            b.info = "Select a data range of up to 200,000 cells"
+            return
+        }
+        r = block
+    }
+    if r.b==r.t || (r.b-r.t+1)*(r.r-r.l+1)>200000 { b.info = "Select at least two rows and up to 200,000 cells"
+        return }
+    let settings = DuplicateSettings { tab,area: r,headers: duplicate_headers(b.pages[tab],r) }
+    for col in r.l..=r.r { let _ = settings.keys.insert(col) }
+    b.duplicates = move settings
+    set_fill_selection(mut b.pages[tab],r)
+    b.ribbon = "Remove Duplicates"
+    b.ribbon_page = 0
+    b.context_menu = false
+    b.info = "Keep the first row for each distinct combination of checked values"
+}
+
+priv fn duplicate_keep(p: Page,s: DuplicateSettings) -> Vec<u64> fails { Fault } {
+    let retained: Vec<u64> = []
+    let seen = std.Set.new()
+    let bytes: u64 = 0
+    let start = s.area.t+(if s.headers { 1 } else { 0 })
+    for y in start..=s.area.b {
+        let key = ""
+        for col in s.area.l..=s.area.r {
+            if !s.keys.contains(col) { continue }
+            let value = std.text.upper(formatted(p,y*16384+col))
+            // Length prefix keeps adjacent keys distinct even if a cell
+            // itself contains delimiters, newlines or embedded NULs.
+            key.push("${value.len()}:$value")
+        }
+        bytes += key.len()
+        if bytes>33554432 { fail .Num }
+        if seen.insert(move key) { retained.push(y) }
+    }
+    retained
+}
+
+priv fn duplicate_edits(p: Page,r: Rect,retained: Vec<u64>) -> Vec<Edit> {
+    let edits: Vec<Edit> = []
+    for j in 0..r.b-r.t+1 {
+        if j<retained.len() && r.t+j==retained[j] { continue }
+        for col in r.l..=r.r {
+            let dst = (r.t+j)*16384+col
+            let before = p.data.raw.get(dst) ?? ""
+            let old = look_at(p,dst)
+            let after = ""
+            let look = CellLook { permission: old.permission }
+            if j<retained.len() {
+                let src = retained[j]*16384+col
+                after = translate_formula(p.data.raw.get(src) ?? "",src,dst)
+                look = look_at(p,src)
+            }
+            let looks: Option<LookChange> = if look==old { .None } else { .Some(LookChange { before: old,after: look }) }
+            if before!=after || looks.is_some() { edits.push(Edit { id: dst,before,after,looks }) }
+        }
+    }
+    edits
+}
+
+priv fn remove_duplicates(mut b: Book) -> str {
+    let s = b.duplicates.clone()
+    let tab = b.tab
+    if s.tab!=tab || selection(b.pages[tab])!=s.area || !b.pages[tab].extra_ranges.is_empty() { return "Selection changed. Reopen Remove Duplicates." }
+    if s.keys.is_empty() { return "Select at least one comparison column" }
+    let r = s.area
+    if s.headers { r.t += 1 }
+    if r.b<=r.t { return "Select at least two data rows" }
+    if b.pages[tab].report is .Some(spec) && !spec.chart { return "Cannot edit a PivotTable" }
+    for def in b.pages[0].data.tables {
+        if def.area.t/1048576==tab && intersects(local_area(def.area),r) { return "Select a range outside an Excel table" }
+    }
+    let blocked = fill_destination(b,AutoFill { source: r,area: r,tab,vertical: true,reverse: false })
+    if !blocked.is_empty() { return blocked }
+    for row in r.t..=r.b { if row_hidden(b.pages[tab],row) { return "Unhide the rows and clear filters first" } }
+    let .Ok(rows) = try duplicate_keep(b.pages[tab],s) else { return "Choose a smaller range" }
+    let count = r.b-r.t+1-rows.len()
+    if count==0 { return "No duplicate values found" }
+    let edits = duplicate_edits(b.pages[tab],r,rows)
+    let status = validate_changes(b,tab,edits)
+    if !status.error.is_empty() { return status.error.clone() }
+    apply_clip_edits(mut b,tab,edits,0,0,false)
+    recalc_links(mut b.pages,false)
+    set_fill_selection(mut b.pages[tab],Rect { b: r.b-count,..s.area })
+    b.ribbon = "Data"
+    b.ribbon_page = 0
+    if !status.notice.is_empty() { return status.notice.clone() }
+    "Removed $count duplicate rows. ${rows.len()} unique rows remain."
+}

@@ -1,0 +1,191 @@
+namespace sheets
+
+priv fn table_line_fixture(totals: bool) -> Book {
+    let b = Book { pages: [page("Data"),page("Report")],range_name: "Orders" }
+    let headers = ["Code","Units","Price","Total"]
+    for j in 0..4 {
+        put(mut b.pages[0],2*16384+j+1,headers[j])
+        let start = (3+j)*16384
+        put(mut b.pages[0],start+1,"item${j+4}")
+        put(mut b.pages[0],start+2,"${j+4}")
+        put(mut b.pages[0],start+3,"2")
+    }
+    navigate(mut b,"B3:E7")
+    let _ = define_selection(mut b,true)
+    b.pages[0].selected = 3*16384+4
+    put(mut b.pages[0],3*16384+4,"=[@Units]*[@Price]")
+    table_tool(mut b,"calculate")
+    if totals { table_tool(mut b,"total") }
+    let fields = ["[Units]","[Total]","[[Units]:[Total]]","[[Code]:[Price]]","[[Units]:[Price]]","[[#Totals],[Total]]"]
+    for j in 0..fields.len() { put(mut b.pages[1],j*16384,"=SUM(Orders${fields[j]})") }
+    recalc(mut b.pages[0])
+    recalc(mut b.pages[1])
+    recalc_links(mut b.pages,false)
+    b
+}
+
+priv fn table_line_case(mut b: Book,action: str,line: u64) {
+    b.tab = 0
+    b.pages[0].selected = if action.ends_with("Row") { (line-1)*16384 } else { line-1 }
+    let tool = match action {
+        "insertRow" => Tool.InsertRow,
+        "removeRow" => Tool.RemoveRow,
+        "insertCol" => Tool.InsertCol,
+        _ => Tool.RemoveCol,
+    }
+    grid_tool(mut b,tool)
+}
+
+priv fn table_case_result(pages: Vec<Page>,fields: Vec<str>) -> str {
+    if pages[0].data.tables.is_empty() { return "Missing table" }
+    let def = pages[0].data.tables[0]
+    let r = local_area(def.area)
+    let bounds = area_text(r).replace("$","")
+    let titles: Vec<str> = []
+    for j in r.l..=r.r { titles.push(shown(pages[0],r.t*16384+j)) }
+    let names = std.text.join(titles,",")
+    if bounds!=fields[3] || (def.totals==1)!=(fields[4]=="True") || names!=fields[5] { return "$bounds $names" }
+    let formula = pages[0].data.raw.get((r.t+1)*16384+r.r) ?? ""
+    if formula!=fields[6] { return "First row $formula" }
+    for j in 0..6 {
+        let got = shown(pages[1],j*16384)
+        if got!=fields[j+7] { return "Field $j got $got" }
+    }
+    ""
+}
+
+test "Excel table structural edits match 50 layouts and 300 structured reference values" {
+    provide { std.sys.Host } {
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("tests/table-lines.tsv")?.lines() {
+            if line.is_empty() { continue }
+            let fields = line.split("\t")
+            let b = table_line_fixture(fields[0]=="True")
+            table_line_case(mut b,fields[1],std.num.parse_u64(fields[2]) ?? 1)
+            let error = table_case_result(b.pages,fields)
+            if !error.is_empty() { std.sys.Stdio.eprintln("$line $error")
+                continue }
+            let pages = unpack(workbook_bytes(b)?)?
+            let reopened = table_case_result(pages,fields)
+            if !reopened.is_empty() { std.sys.Stdio.eprintln("$line reopened $reopened")
+                continue }
+            count += 1
+        }
+        assert count==50
+    }
+}
+
+priv fn table_line_edit(mut b: Book) {
+    table_line_case(mut b,"insertRow",5)
+    table_line_case(mut b,"insertCol",4)
+    table_line_case(mut b,"removeRow",7)
+    table_line_case(mut b,"removeCol",2)
+}
+
+priv fn table_line_result(pages: Vec<Page>) -> bool {
+    if pages.len()!=2 || pages[0].data.tables.len()!=1 { return false }
+    let def = pages[0].data.tables[0]
+    if def.totals!=1 || def.area!=rect(2*16384+1,7*16384+4) || def.columns.lookup("COLUMN1")!=.Some(2) || !def.calculated.contains(4) { return false }
+    let answers = ["16","32","54","#REF!","22","32"]
+    for j in 0..answers.len() { if shown(pages[1],j*16384)!=answers[j] { return false } }
+    (pages[0].data.raw.get(4*16384+4) ?? "").starts_with("=")
+}
+
+priv fn check_table_lines() -> bool {
+    let .Ok(bytes) = try workbook_bytes(table_line_fixture(true)) else { return false }
+    let .Ok(pages) = try unpack(bytes) else { return false }
+    let b = Book { pages: move pages,original_xlsx: bytes.clone() }
+    table_line_edit(mut b)
+    if !table_line_result(b.pages) { return false }
+    let .Ok(saved) = try workbook_bytes(b) else { return false }
+    let .Ok(next) = try unpack(saved) else { return false }
+    table_line_result(next)
+}
+
+test "Excel table lines round trip" {
+    assert check_table_lines()
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) {
+            let b = table_line_fixture(true)
+            let id: u64 = 2
+            for line in std.sys.Fs.read_text("tests/table-lines.tsv")?.lines() {
+                if line.is_empty() { continue }
+                put(mut b.pages[1],id,line)
+                id += 16384
+            }
+            std.sys.Fs.write_atomic(path,workbook_bytes(b)?)?
+        }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) {
+            let bytes = std.sys.Fs.read(path)?
+            let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+            if std.sys.Env.var("SHEETS_EDITED").is_some() {
+                assert table_line_result(b.pages)
+                return
+            }
+            assert shown(b.pages[1],16384)=="44"
+            table_line_edit(mut b)
+            assert table_line_result(b.pages)
+            let saved = workbook_bytes(b)?
+            assert table_line_result(unpack(saved)?)
+            if std.sys.Env.var("SHEETS_EDIT_OUT") is .Some(target) { std.sys.Fs.write_atomic(target,saved)? }
+        }
+    }
+}
+
+test "Table geometry follows worksheet moves and grouped undo including deleted selectors" {
+    let b = table_line_fixture(false)
+    b.pages[0].data.names.insert(":SALES","Orders[Price]")
+    table_line_case(mut b,"removeCol",4)
+    assert b.pages[0].data.tables[0].columns.len()==3
+    assert b.pages[0].data.names.lookup(":SALES")==.Some("#REF!")
+    assert shown(b.pages[1],16384)=="#REF!"
+    assert move_worksheet(mut b,1)
+    assert replay_move(mut b,true)
+    assert b.pages[0].data.tables[0].area.t/1048576==1
+    assert b.pages[0].data.tables[0].columns.lookup("PRICE")==.Some(3)
+    assert b.pages[0].data.names.lookup(":SALES")==.Some("Orders[Price]")
+    assert shown(b.pages[0],16384)=="44"
+    assert replay_move(mut b,false)
+    assert b.pages[0].data.tables[0].columns.len()==3 && shown(b.pages[0],16384)=="#REF!"
+    b.pages[0].data.tables[0].style = "TableStyleMedium4"
+    assert replay_move(mut b,true)
+    assert b.pages[0].data.tables[0].columns.len()==3 && b.pages[0].data.tables[0].style=="TableStyleMedium4"
+}
+
+test "Table column metadata retains its original IDs across repeated structural edits" {
+    let bytes = workbook_bytes(table_line_fixture(true))?
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+    let path = b.pages[0].data.tables[0].path.clone()
+    table_line_edit(mut b)
+    let text = xml_part(zip.Archive.from_bytes(workbook_bytes(b)?)?,path)?
+    let cols = elements(text,"tableColumn")?
+    assert cols.len()==4
+    assert attr(cols[0].tag,text,"id")=="2"
+    assert attr(cols[1].tag,text,"id")=="5"
+    assert attr(cols[2].tag,text,"id")=="3"
+    assert attr(cols[3].tag,text,"id")=="4" && attr(cols[3].tag,text,"totalsRowFunction")=="sum"
+    assert attr(element(text,"autoFilter")?.tag,text,"ref")=="B3:E7"
+    for _ in 0..4 {
+        if !replay_move(mut b,true) { assert replay(mut b.pages[0],true)
+            recalc_links(mut b.pages,false) }
+    }
+    assert b.pages[0].data.tables[0].columns.contains("CODE")
+    assert shown(b.pages[1],16384)=="44"
+}
+
+test "Deleting structured columns skips external workbooks, escaped strings and unrelated tables" {
+    let fields: Vec<RemovedField> = [RemovedField { table: "ORDERS",area: rect(0,16385),name: "Q#TY" }]
+    let s = "=SUM(Orders[Q'#ty]) + [@Q'#ty] + Other[Q'#ty] + \"Orders[Q'#ty]\""
+    assert remove_fields(s,fields,1)=="=SUM(#REF!) + #REF! + Other[Q'#ty] + \"Orders[Q'#ty]\""
+    let external = "=[1]Data!Orders[Q'#ty]+'[1]New Data'!Orders[Q'#ty]"
+    assert remove_fields(external,fields,1)==external
+}
+
+test "Table header deletion and unsupported layouts leave all tabs unchanged" {
+    let b = table_line_fixture(false)
+    table_line_case(mut b,"removeRow",3)
+    assert b.pages[0].undo.is_empty() && b.pages[0].data.tables[0].area.t==2
+    b.pages[0].data.tables[0].fixed_layout = true
+    table_line_case(mut b,"removeCol",3)
+    assert b.pages[0].undo.is_empty() && shown(b.pages[1],16384)=="44"
+}

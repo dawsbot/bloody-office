@@ -1,0 +1,108 @@
+namespace sheets
+
+// Inspect occupied cells only, but keep the whole input as a dependency.
+// A later edit at either edge can extend a previously much smaller range.
+priv fn trimmed_area(mut sh: Sheet,area: Rect,rows: u64,cols: u64,depth: u64) -> Rect fails { Fault } {
+    if rows==0 && cols==0 { return area }
+    let top = area.b+1
+    let left = area.r+1
+    let bottom = area.t
+    let right = area.l
+    for id in total_ids(mut sh,area)? {
+        match (try cell(mut sh,id,depth)) {
+            .Ok(.Blank) => continue,
+            .Err(e) => { if e is .Limit | .Cycle { fail e } },
+            _ => {},
+        }
+        top = std.num.min(top,id/16384)
+        bottom = std.num.max(bottom,id/16384)
+        left = std.num.min(left,id%16384)
+        right = std.num.max(right,id%16384)
+    }
+    if top>bottom { fail .Ref }
+    Rect {
+        t: if rows%2==1 { top } else { area.t },
+        b: if rows>=2 { bottom } else { area.b },
+        l: if cols%2==1 { left } else { area.l },
+        r: if cols>=2 { right } else { area.r },
+    }
+}
+
+priv fn trim_arguments(args: Vec<Grid>) -> (u64,u64) fails { Fault } {
+    if args.len()>3 { fail .Syntax }
+    let rows = reshape_option(args,1,3.0)?
+    let cols = reshape_option(args,2,3.0)?
+    if rows<0.0 || rows>3.0 || std.f64.trunc(rows)!=rows ||
+        cols<0.0 || cols>3.0 || std.f64.trunc(cols)!=cols { fail .Value }
+    (rows.to_u64(),cols.to_u64())
+}
+
+priv fn trim_call_area(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Option<Rect> fails { Fault } {
+    if parts.is_empty() || parts.len()>3 { fail .Syntax }
+    let source = try endpoint_area(mut sh,parts[0],depth+1,mut env)
+    let .Ok(area) = source else {
+        if source is .Err(e) && e is .Limit | .Cycle { fail e }
+        return .None
+    }
+    let (rows,cols) = trim_arguments(shape_options(mut sh,parts,depth,mut env)?)?
+    .Some(trimmed_area(mut sh,area,rows,cols,depth)?)
+}
+
+priv fn trim_notation(left: str,right: str) -> (str,u64) {
+    let a = left.len()
+    let b: u64 = 0
+    let flags: u64 = 0
+    if left.ends_with(".") { a -= 1
+        flags += 1 }
+    if right.starts_with(".") { b += 1
+        flags += 2 }
+    ("${left[0..a]}:${right[b..right.len()]}",flags)
+}
+
+priv fn trim_operator_area(mut sh: Sheet,ends: Vec<str>,depth: u64) -> Option<Rect> fails { Fault } {
+    if ends.len()!=2 || !ends[0].ends_with(".") && !ends[1].starts_with(".") { return .None }
+    let (text,flags) = trim_notation(ends[0],ends[1])
+    let area = subtotal_area(sh,text)?
+    .Some(trimmed_area(mut sh,area,flags,flags,depth)?)
+}
+
+priv fn trim_source(mut sh: Sheet,part: str,depth: u64,mut env: Vec<Binding>) -> Option<Rect> fails { Fault } {
+    if part.contains(".:") || part.contains(":.") {
+        if trim_operator_area(mut sh,split_args(part,58)?,depth)? is .Some(area) { return .Some(area) }
+    }
+    if part.ends_with(")") && (try part.find("(")) is .Ok(i) {
+        let name = std.text.ascii_upper_str(part[0..i].trim()).replace("_XLFN.","")
+        if name=="TRIMRANGE" && (try split_args(part[i+1..part.len()-1],44)) is .Ok(parts) {
+            return trim_call_area(mut sh,parts,depth,mut env)?
+        }
+        if (name=="TAKE" || name=="DROP") && (try split_args(part[i+1..part.len()-1],44)) is .Ok(parts) &&
+            !parts.is_empty() && (try subtotal_area(sh,parts[0])) is .Ok(area) {
+            return .Some(sliced_area(mut sh,name,area,parts,depth,mut env)?)
+        }
+    }
+    .None
+}
+
+test "Trim reference operators" { provide { std.sys.Host } { check_cases("tests/trim_references.tsv",421)? } }
+
+test "trim references preserve highlights and operator boundaries when editing" {
+    for op in [".:",":.",".:."] {
+        let spans: Vec<ReferenceSpan> = []
+        let raw = "=SUM('Q1 Sales'!B2${op}D8)"
+        let ranges = scan_draft(raw,"Q1 Sales",mut spans)
+        assert ranges.len()==1 && ranges[0]==rect(16385,114691)
+        assert spans.len()==1 && raw[spans[0].start..spans[0].end]=="'Q1 Sales'!B2${op}D8"
+        assert formula_ranges(raw,"Other").is_empty()
+        assert cycle_address(raw)=="=SUM('Q1 Sales'!$$B$$2${op}$$D$$8)"
+        assert cycle_address("=SUM(B${op}D)")=="=SUM($$B${op}$$D)"
+        assert cycle_address("=COUNT(2${op}4)")=="=COUNT($$2${op}$$4)"
+        assert accepts_ref("=SUM(A1$op")
+        let pending = formula_ranges("=SUM(A1$op","Sheet1")
+        assert pending.len()==1 && pending[0]==rect(0,0)
+        let ctx = MoveRefs { origin: 0,target: 0,from: "DATA",from_title: "Data!",into: "Data!",cells: Map.new() }
+        ctx.cells.insert(0,16386)
+        ctx.cells.insert(1,16387)
+        let budget: u64 = 500
+        assert move_formula("=SUM($$A1${op}B$$1)",ctx,0,0,mut budget)?=="=SUM($$C2${op}D$$2)"
+    }
+}
