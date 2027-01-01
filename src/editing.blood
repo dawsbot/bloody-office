@@ -2,12 +2,26 @@ namespace sheets
 
 @derive(Copy)
 priv struct Edge { end: f32, index: u64 }
-priv struct Gesture { start: u64, prefix: str = "", fill: bool = false, focus: bool = false }
+priv struct Gesture { start: u64, axis: u64 = 0, prefix: str = "", fill: bool = false, focus: bool = false }
 
 priv fn grid_hit(cols: Vec<Edge>, rows: Vec<Edge>, e: ui.InputEvent) -> ui.Reply<Msg> {
     if e.kind is .Cancel { return .Send(.CancelDrag) }
     if e.kind is .Up { .. } { return .Send(.Release) }
-    if e.x<47.0 || e.y<27.0 { return .Pass }
+    if e.x<0.0 || e.y<0.0 || e.x<47.0 && e.y<27.0 { return .Pass }
+    if e.x<47.0 || e.y<27.0 {
+        let col = e.y<27.0
+        let edges = if col { cols.clone() } else { rows.clone() }
+        for edge in edges {
+            if (if col { e.x } else { e.y })>=edge.end { continue }
+            if e.kind is .Down { button, .. } {
+                return .Send(.Header { column: col, index: edge.index, add: e.mods.cmd || e.mods.ctrl,
+                    extend: e.mods.shift, menu: button==.Right })
+            }
+            if e.kind is .Move { return .Send(.HeaderDrag { column: col, index: edge.index }) }
+            break
+        }
+        return .Pass
+    }
     for col in cols {
         if e.x>=col.end { continue }
         for row in rows {
@@ -207,8 +221,47 @@ priv fn draft(mut b: Book, text: str) {
     b.dirty = true
 }
 
+priv fn select_header(mut b: Book, col: bool, index: u64, add: bool, extend: bool, menu: bool) {
+    let i = b.tab
+    let p = b.pages[i]
+    let current = p.selected
+    let raw = p.data.raw.get(current) ?? ""
+    let inserting = !menu && !p.locked && p.editing && accepts_ref(raw)
+    let r = selection(p)
+    let first = if extend && !inserting { if col { current%16384 } else { current/16384 } } else { index }
+    b.context_menu = menu
+    if !inserting {
+        b.pages[i].editing = false
+        b.pages[i].highlights.clear()
+        if add { b.pages[i].extra_ranges.push(r) } else { b.pages[i].extra_ranges.clear() }
+    }
+    b.gesture = .Some(Gesture { start: first, axis: if col { 1 } else { 2 }, prefix: if inserting { raw.clone() } else { "" } })
+    drag_header(mut b,col,index)
+    if menu { b.gesture = .None }
+}
+
+priv fn drag_header(mut b: Book, col: bool, index: u64) {
+    let .Some(g) = b.gesture else { return }
+    if g.axis==0 || (g.axis==1)!=col { return }
+    let i = b.tab
+    if !g.prefix.is_empty() {
+        let lo = std.num.min(g.start,index)
+        let hi = std.num.max(g.start,index)
+        let ref = if col { "${column(lo)}:${column(hi)}" } else { "${lo+1}:${hi+1}" }
+        let text = "${g.prefix}$ref"
+        if text!=(b.pages[i].data.raw.get(b.pages[i].selected) ?? "") { draft(mut b,text) }
+        return
+    }
+    b.pages[i].selected = if col { g.start } else { g.start*16384 }
+    b.pages[i].anchor = .Some(if col { 1048575*16384+index } else { index*16384+16383 })
+}
+
 priv fn drag_to(mut b: Book, id: u64) {
     let .Some(g) = b.gesture else { return }
+    if g.axis!=0 {
+        drag_header(mut b,g.axis==1,if g.axis==1 { id%16384 } else { id/16384 })
+        return
+    }
     let i = b.tab
     if !g.prefix.is_empty() {
         let ref = if g.start==id { label(id) } else { area_text(rect(g.start,id)) }
@@ -316,6 +369,19 @@ test "headless grid routes a captured pointer drag across cells" {
             }
             assert area_text(selection(b.pages[0]))=="A1:B2"
             assert b.gesture.is_none()
+            let header_events: Vec<ui.Input> = [
+                .Down { x: grid.x+70.0, y: grid.y+12.0 },
+                .Move { x: grid.x+180.0, y: grid.y+12.0 },
+                .Up { x: grid.x+180.0, y: grid.y+12.0 },
+            ]
+            for ev in header_events {
+                scene.input_with(mut b,ev,{ book, mut view => draw(book,mut view) },
+                    { mut book, move msg, move cmds => on(mut book,move msg,mut cmds)
+                        move cmds })
+                let _ = scene.step_with(b,mut shell,ui.TestText {},{ book, mut view => draw(book,mut view) })
+            }
+            assert area_text(selection(b.pages[0]))=="A1:B1048576"
+            assert b.gesture.is_none()
         }
     }
 }
@@ -373,4 +439,34 @@ test "headless formula bar accepts dragged range and matching preview" {
             assert scene.focused()==root.child("formula").child("input")
         }
     }
+}
+
+priv fn check_headers() -> bool {
+    let b = Book { pages: [page("Grid")] }
+    let cmds = ui.Cmds.new<Msg>()
+    select_header(mut b,true,3,false,false,false)
+    drag_header(mut b,true,1)
+    release_grid(mut b,mut cmds)
+    if area_text(selection(b.pages[0]))!="B1:D1048576" { return false }
+    select_header(mut b,false,2,true,false,false)
+    drag_to(mut b,65540)
+    release_grid(mut b,mut cmds)
+    if area_text(selection(b.pages[0]))!="A3:XFD5" || b.pages[0].extra_ranges.len()!=1 { return false }
+    select_header(mut b,false,6,false,true,false)
+    if area_text(selection(b.pages[0]))!="A3:XFD7" || b.dirty { return false }
+    navigate(mut b,"A1")
+    draft(mut b,"=SUM(")
+    select_header(mut b,true,1,false,false,false)
+    drag_header(mut b,true,3)
+    release_grid(mut b,mut cmds)
+    if (b.pages[0].data.raw.get(0) ?? "")!="=SUM(B:D" { return false }
+    draft(mut b,"=SUM(")
+    select_header(mut b,false,4,false,false,false)
+    drag_header(mut b,false,2)
+    release_grid(mut b,mut cmds)
+    (b.pages[0].data.raw.get(0) ?? "")=="=SUM(3:5"
+}
+
+test "drag row and column headers to select or insert whole-axis formula references" {
+    assert check_headers()
 }
