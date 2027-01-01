@@ -21,7 +21,7 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 87 | 23 | 32 |
+| Ribbon commands (below) | 87 | 25 | 31 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
 
@@ -46,6 +46,10 @@ shortcuts.
 A later change added Create from Selection, Zoom to Selection, Workbook
 Statistics and Consolidate. Two rows were split, so the totals differ.
 Before it the ribbon counts were 85 / 21 / 34.
+
+A later change added the Review Comments commands and Split. The Window
+row was split, so the totals differ. Before it the ribbon counts were
+87 / 23 / 32.
 
 ## File (Backstage)
 
@@ -192,7 +196,7 @@ Before it the ribbon counts were 85 / 21 / 34.
 | Proofing | Spelling, Thesaurus | missing | |
 | Accessibility | Check Accessibility | missing | |
 | Language | Translate | missing | |
-| Comments | New Comment, Delete, Previous, Next, Show Comments | missing | Threaded comments |
+| Comments | New Comment, Delete, Previous, Next, Show Comments | partial | Built on notes. New Comment opens the note editor, Delete removes every note in the selection in one undo step, Previous and Next walk notes row by row, and Show Comments toggles a pane listing the sheet's notes in that order. Threaded replies are missing |
 | Notes | New, Edit, Delete, Previous, Next, Show or Hide | yes | |
 | Protect | Protect Sheet, Unprotect Sheet | yes | |
 | Protect | Protect Workbook | partial | Workbook structure locks are respected, not set |
@@ -212,7 +216,8 @@ Before it the ribbon counts were 85 / 21 / 34.
 | Zoom | Zoom In, Zoom Out, 100% | yes | |
 | Zoom | Zoom to Selection | partial | Fits the selection to the grid and scrolls it to the top; zoom stays within Sheets' 60-200% range (Excel allows 10-400%) |
 | Window | Freeze Panes, Freeze Top Row, Freeze First Column | yes | |
-| Window | New Window, Arrange All, Split, Hide, View Side by Side | missing | |
+| Window | Split | partial | Splits above and left of the active cell and toggles off; replaces Freeze Panes and the reverse. The top and left panes keep their rows and columns but do not scroll on their own, and the split is not saved |
+| Window | New Window, Arrange All, Hide, View Side by Side | missing | |
 | Macros | View Macros | yes | |
 | Macros | Record Macro | missing | |
 
