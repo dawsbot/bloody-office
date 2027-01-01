@@ -2,6 +2,7 @@
 from pathlib import Path
 from random import Random
 from statistics import median, mean, variance, pvariance, stdev, pstdev
+from calendar import monthrange
 from datetime import date
 import math
 from math import prod, trunc, floor
@@ -138,5 +139,36 @@ for code, operation in enumerate((mean, len, len, max, min, prod, stdev, pstdev,
         formula = f"=SUBTOTAL({mode},C1:C4,C5)"
         assert formula not in cases and formula not in seen
         cases[formula] = operation(values)
-assert len(cases) == 6282
+# Civil dates and month-end clipping, computed with Python's calendar.
+epoch = date(1899,12,30)
+for serial, parts in [(0,(1900,1,0)), (1,(1900,1,1)), (59,(1900,2,28)), (60,(1900,2,29)), (61,(1900,3,1))]:
+    for name, part in zip(("YEAR","MONTH","DAY"), parts):
+        cases[f"={name}({serial})"] = part
+for name in ("YEAR","MONTH","DAY","WEEKDAY"):
+    cases[f"={name}(-1)"] = "#NUM!"
+    cases[f"={name}(2958466)"] = "#NUM!"
+for day in (date(1904,2,29),date(1999,12,31),date(2000,1,31),date(2023,1,31),
+            date(2024,2,29),date(2024,3,31),date(2024,8,30),date(2100,2,28)):
+    serial = (day-epoch).days
+    for name, part in zip(("YEAR","MONTH","DAY"), (day.year,day.month,day.day)):
+        cases[f"={name}({serial}.75)"] = part
+    cases[f"=WEEKDAY({serial})"] = day.isoweekday()%7+1
+    for mode in (1,2,3,11,12,13,14,15,16,17):
+        start = {1:6,2:0,3:0}.get(mode,mode-11)
+        cases[f"=WEEKDAY({serial},{mode})"] = (day.weekday()-start)%7 + (mode!=3)
+    for offset in (-13,-1,0,1,2,12,24):
+        y, m = divmod(day.year*12+day.month-1+offset,12)
+        last = monthrange(y,m+1)[1]
+        for name, d in (("EDATE",min(day.day,last)),("EOMONTH",last)):
+            cases[f"={name}({serial},{offset})"] = (date(y,m+1,d)-epoch).days
+for name in ("EDATE","EOMONTH"):
+    for n, offset in ((-1,0),(1,-1),(2958465,1),(2958466,0)):
+        cases[f"={name}({n},{offset})"] = "#NUM!"
+for serial, months, shifted, end in ((0,0,0,31),(0,1,31,59),(31,1,59,59),(60,0,59,59),(60,1,89,91),
+                                    (61,-1,32,59),(61,1.75,92,121)):
+    cases[f"=EDATE({serial},{months})"] = shifted
+    cases[f"=EOMONTH({serial},{months})"] = end
+for mode in (0,4,18):
+    cases[f"=WEEKDAY(61,{mode})"] = "#NUM!"
+assert len(cases) == 6554
 (tests/"coverage.tsv").write_text("".join(f"{f}\t{v}\n" for f,v in cases.items()))

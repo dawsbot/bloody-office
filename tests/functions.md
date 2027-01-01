@@ -1,6 +1,6 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 107 functions. 107 appear in the 7,050 formula fixtures.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 113 functions. 113 appear in the 7,322 formula fixtures.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.
 
@@ -132,7 +132,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `DATEDIF` | Missing | 0 |
 | `DATEVALUE` | Missing | 0 |
 | `DAVERAGE` | Missing | 0 |
-| `DAY` | Missing | 0 |
+| `DAY` | Implemented | 15 |
 | `DAYS` | Missing | 0 |
 | `DAYS360` | Missing | 0 |
 | `DB` | Missing | 0 |
@@ -163,11 +163,11 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `DURATION` | Missing | 0 |
 | `DVAR` | Missing | 0 |
 | `DVARP` | Missing | 0 |
-| `EDATE` | Missing | 0 |
+| `EDATE` | Implemented | 67 |
 | `EFFECT` | Missing | 0 |
 | `ENCODEURL` | Missing | 0 |
 | `ENTITY` | Missing | 0 |
-| `EOMONTH` | Missing | 0 |
+| `EOMONTH` | Implemented | 67 |
 | `ERF` | Missing | 0 |
 | `ERF.PRECISE` | Missing | 0 |
 | `ERFC` | Missing | 0 |
@@ -334,7 +334,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `MODE` | Missing | 0 |
 | `MODE.MULT` | Missing | 0 |
 | `MODE.SNGL` | Missing | 0 |
-| `MONTH` | Missing | 0 |
+| `MONTH` | Implemented | 15 |
 | `MROUND` | Missing | 0 |
 | `MULTINOMIAL` | Missing | 0 |
 | `MUNIT` | Missing | 0 |
@@ -521,7 +521,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `VLOOKUP` | Implemented | 31 |
 | `VSTACK` | Missing | 0 |
 | `WEBSERVICE` | Missing | 0 |
-| `WEEKDAY` | Missing | 0 |
+| `WEEKDAY` | Implemented | 93 |
 | `WEEKNUM` | Missing | 0 |
 | `WEIBULL` | Missing | 0 |
 | `WEIBULL.DIST` | Missing | 0 |
@@ -534,7 +534,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `XMATCH` | Implemented | 1 |
 | `XNPV` | Missing | 0 |
 | `XOR` | Missing | 0 |
-| `YEAR` | Missing | 0 |
+| `YEAR` | Implemented | 15 |
 | `YEARFRAC` | Missing | 0 |
 | `YIELD` | Missing | 0 |
 | `YIELDDISC` | Missing | 0 |
