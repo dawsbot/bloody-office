@@ -49,6 +49,10 @@ try {
             throw 'Nested array or unrelated edits lost'
         }
         Write-Output 'Verified eight spills including an unsupported nested formula and formatted result'
+        if (!$data.Rows.Item(19).Hidden -or $data.Range('AU1').Value2 -ne 60 -or $data.Range('AV1').Value2 -ne 40) {
+            throw "SUBTOTAL mismatch $($data.Range('AU1').Text) and $($data.Range('AV1').Text)"
+        }
+        Write-Output 'Verified hidden rows and nested SUBTOTAL results'
         $totals = @(110,25,8,1,40,8,110,11)
         for ($j=0; $j -lt $totals.Count; $j++) {
             $probe = $data.Cells.Item(1,39+$j)

@@ -1,0 +1,131 @@
+namespace sheets
+
+priv fn row_hidden(p: Page, row: u64) -> bool {
+    p.data.filtered.contains(row) || p.data.manual_hidden.contains(row)
+}
+
+priv fn subtotal_area(sh: Sheet, part: str) -> Rect fails { Fault } {
+    if part.ends_with("]") { return table_area(sh,part)? }
+    let (base,ref) = resolve_reference(sh,part)?
+    let ends = std.text.ascii_upper_str(ref).replace("$","").split(":")
+    if ends.len()==1 {
+        let id = base+address(ends[0])?
+        return rect(id,id)
+    }
+    if ends.len()!=2 { fail .Ref }
+    let r = reference_area(ends[0].trim(),ends[1].trim())?
+    r.t += base/16384
+    r.b += base/16384
+    r
+}
+
+priv fn nested_subtotal(sh: Sheet,id: u64) -> bool {
+    let raw = if sh.sources.is_empty() { sh.raw.get(id) ?? "" } else { sh.sources[id/TAB_SIZE].get(id%TAB_SIZE) ?? "" }
+    if !raw.starts_with("=") { return false }
+    let text = std.text.ascii_upper_str(raw)
+    let quote: u8 = 0
+    let i: u64 = 1
+    while i<text.len() {
+        let c = text.byte(i)
+        if quote!=0 {
+            if c==quote { quote = 0 }
+        } else if c==34 || c==39 || c==91 { quote = if c==91 { 93 } else { c } }
+        else if c==83 && !reference_char(text.byte(i-1)) && text[i..text.len()].starts_with("SUBTOTAL(") { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn subtotal(mut sh: Sheet, parts: Vec<str>, code: f64, depth: u64) -> Grid fails { Fault } {
+    if !code.is_finite() || code<1.0 || code>111.0 || code>11.0 && code<101.0 { fail .Value }
+    let op = code.to_u64()%100
+    let n: f64 = 0.0
+    let count: f64 = 0.0
+    let sum: f64 = 0.0
+    let product: f64 = 1.0
+    let mean: f64 = 0.0
+    let m2: f64 = 0.0
+    let extreme: f64 = 0.0
+    for j in 1..parts.len() {
+        let area = subtotal_area(sh,parts[j])?
+        let ids = total_ids(mut sh,area)?
+        for id in ids {
+            let row = id/16384
+            if sh.filtered.contains(row) || code>=101.0 && sh.manual_hidden.contains(row) || nested_subtotal(sh,id) { continue }
+            let a: Atom = match (try cell(mut sh,id,depth)) {
+                .Ok(v) => v.clone(),
+                .Err(e) => {
+                    if e is .Cycle | .Limit || op!=2 && op!=3 { fail e }
+                    .Text("")
+                },
+            }
+            if !(a is .Blank) { count += 1.0 }
+            let .Num(x) = a else { continue }
+            if n==0.0 || op==4 && x>extreme || op==5 && x<extreme { extreme = x }
+            n += 1.0
+            sum += x
+            if op==6 { product *= x }
+            // Welford's update avoids subtracting nearly equal sums of squares.
+            let delta = x-mean
+            mean += delta/n
+            m2 += delta*(x-mean)
+        }
+    }
+    let result = match op {
+        1 => { if n==0.0 { fail .DivZero }
+            sum/n },
+        2 => n,
+        3 => count,
+        4 | 5 => extreme,
+        6 => if n==0.0 { 0.0 } else { product },
+        9 => sum,
+        _ => {
+            let divisor = if op==7 || op==10 { n-1.0 } else { n }
+            if divisor<=0.0 { fail .DivZero }
+            if op<=8 { std.f64.sqrt(m2/divisor) } else { m2/divisor }
+        },
+    }
+    scalar(.Num(result))
+}
+
+priv fn check_subtotals() -> bool {
+    let b = Book { pages: [page("Sales")] }
+    let p = page("Sales")
+    put(mut p,0,"Team")
+    put(mut p,1,"Value")
+    put(mut p,16384,"West")
+    put(mut p,16385,"10")
+    put(mut p,32768,"East")
+    put(mut p,32769,"=1/0")
+    put(mut p,49152,"West")
+    put(mut p,49153,"30")
+    put(mut p,65537,"=SUBTOTAL(9,B2:B4)")
+    put(mut p,2,"=SUBTOTAL(9,B2:B5)")
+    put(mut p,3,"=SUBTOTAL(109,B2:B5)")
+    put(mut p,4,"=SUBTOTAL(2,B2:B5)")
+    put(mut p,5,"=SUBTOTAL(3,B2:B5)")
+    put(mut p,6,"=SUBTOTAL(7,B2)")
+    put(mut p,7,"=SUBTOTAL(12,B2)")
+    put(mut p,8,"=SUBTOTAL(10,B2,B4)")
+    let _ = p.data.manual_hidden.insert(3)
+    recalc(mut p)
+    if shown(p,2)!="#DIV/0!" || shown(p,4)!="2" || shown(p,5)!="3" || shown(p,6)!="#DIV/0!" ||
+        shown(p,7)!="#VALUE!" || shown(p,8)!="200" { return false }
+    p.selected = 16384
+    b.pages[0] = move p
+    grid_tool(mut b,.Filter)
+    if shown(b.pages[0],2)!="40" || shown(b.pages[0],3)!="10" { return false }
+    grid_tool(mut b,.Unfilter)
+    if !row_hidden(b.pages[0],3) || shown(b.pages[0],3)!="#DIV/0!" { return false }
+    let q = page("Summary")
+    put(mut q,0,"=SUBTOTAL(109,Sales!B:B)")
+    recalc(mut q)
+    b.pages.push(move q)
+    filter_area(mut b.pages[0],rect(0,49153),0,"West")
+    recalc_links(mut b.pages,false)
+    shown(b.pages[1],0)=="10"
+}
+
+test "SUBTOTAL handles filtering, manual hiding, nested totals, error cells and linked sheets" {
+    assert check_subtotals()
+}

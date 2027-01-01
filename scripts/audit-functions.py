@@ -32,7 +32,7 @@ for fixture in ("excel","independent","coverage"):
 print(len(catalog), len(implemented), len(cases), len(formulas), implemented-catalog, cases.keys()-implemented)
 out = ["# Excel function coverage","",
        f"[Microsoft alphabetical index]({url}) covers {len(catalog)} entries including aliases and entity methods. The dispatcher recognizes {len(implemented)} functions. {len(cases)} appear in the {len(formulas):,} formula fixtures.",
-       "", "Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL currently supports codes 9 and 109 for direct ranges.",
+       "", "Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.",
        "", "Regenerate with `python3 scripts/audit-functions.py`.", "",
        "| Function | Dispatcher | Fixture formulas |","|---|---|---:|"]
 for name in sorted(catalog|implemented):

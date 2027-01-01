@@ -1,8 +1,8 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 107 functions. 107 appear in the 7,028 formula fixtures.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 107 functions. 107 appear in the 7,050 formula fixtures.
 
-Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL currently supports codes 9 and 109 for direct ranges.
+Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.
 
 Regenerate with `python3 scripts/audit-functions.py`.
 
@@ -459,7 +459,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `STEYX` | Missing | 0 |
 | `STOCKHISTORY` | Missing | 0 |
 | `SUBSTITUTE` | Implemented | 12 |
-| `SUBTOTAL` | Implemented | 1 |
+| `SUBTOTAL` | Implemented | 23 |
 | `SUM` | Implemented | 798 |
 | `SUMIF` | Implemented | 195 |
 | `SUMIFS` | Implemented | 25 |

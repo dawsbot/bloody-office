@@ -1,7 +1,7 @@
 """Generate deterministic scalar checks using Python's independent calculations."""
 from pathlib import Path
 from random import Random
-from statistics import median
+from statistics import median, mean, variance, pvariance, stdev, pstdev
 from datetime import date
 import math
 from math import prod, trunc, floor
@@ -132,5 +132,11 @@ for formula, expected in [
 ]:
     assert "="+formula not in cases and "="+formula not in seen
     cases["="+formula] = expected
-assert len(cases) == 6260
+values = [100, 250, 75, 40, 60]
+for code, operation in enumerate((mean, len, len, max, min, prod, stdev, pstdev, sum, variance, pvariance), 1):
+    for mode in (code, code+100):
+        formula = f"=SUBTOTAL({mode},C1:C4,C5)"
+        assert formula not in cases and formula not in seen
+        cases[formula] = operation(values)
+assert len(cases) == 6282
 (tests/"coverage.tsv").write_text("".join(f"{f}\t{v}\n" for f,v in cases.items()))
