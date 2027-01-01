@@ -71,7 +71,7 @@ shortcuts.
 | Font | Fill Color, Font Color | yes | |
 | Alignment | Top, Middle, Bottom | yes | |
 | Alignment | Left, Center, Right | yes | |
-| Alignment | Orientation | partial | All five angles save as textRotation; vertical, up and down text draw stacked, angled text draws level |
+| Alignment | Orientation | partial | All five angles save as textRotation; vertical, up and down text draw stacked. The ui package cannot rotate glyphs on the desktop, so angled text (1-89 and 91-179 degrees) draws each character upright along the slanted baseline, and the row grows to fit |
 | Alignment | Increase and decrease indent | yes | Levels 0 to 15, saved as the alignment indent |
 | Alignment | Wrap Text | yes | |
 | Alignment | Merge & Center, Merge Across, Merge Cells, Unmerge | yes | |
@@ -113,7 +113,7 @@ shortcuts.
 | Charts | Recommended Charts | missing | |
 | Charts | Maps, Waterfall, Histogram, Treemap, Sunburst, Funnel | missing | |
 | Charts | PivotChart | partial | Chart view of a PivotTable |
-| Sparklines | Line, Column, Win/Loss | partial | New. **Insert → Sparklines** uses the selection as the data range and puts one sparkline per row just right of it (below a single column). **Clear Sparklines** removes those in the selection. Saved and read as x14 sparklineGroups; markers, axis and custom colors are not edited, and row or column inserts do not move them |
+| Sparklines | Line, Column, Win/Loss | partial | **Insert → Sparklines** uses the selection as the data range and puts one sparkline per row just right of it (below a single column). **Clear Sparklines** removes those in the selection. Both undo in one step. Saved and read as x14 sparklineGroups. Sparklines and their data ranges move with row and column inserts and deletes, Insert and Delete Cells, and cut and paste (also to another sheet); one whose cell or whole data range is deleted is removed. Data on another sheet is drawn. High, low, first, last, negative and marker points, the axis and plain rgb colors from the file are drawn and kept; the Sparkline tab to edit them, theme colors, axis scaling, line weight and empty-cell options are missing |
 | Filters | Slicer | partial | One linked PivotTable slicer |
 | Filters | Timeline | missing | |
 | Links | Link | yes | |
