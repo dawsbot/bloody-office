@@ -1,6 +1,6 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 87 functions. 77 appear in the 6,008 formula fixtures.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 107 functions. 107 appear in the 7,028 formula fixtures.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL currently supports codes 9 and 109 for direct ranges.
 
@@ -20,7 +20,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `ABS` | Implemented | 20 |
 | `ACCRINT` | Missing | 0 |
 | `ACCRINTM` | Missing | 0 |
-| `ACOS` | Missing | 0 |
+| `ACOS` | Implemented | 51 |
 | `ACOSH` | Missing | 0 |
 | `ACOT` | Missing | 0 |
 | `ACOTH` | Missing | 0 |
@@ -28,15 +28,15 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `AGGREGATE` | Missing | 0 |
 | `AMORDEGRC` | Missing | 0 |
 | `AMORLINC` | Missing | 0 |
-| `AND` | Implemented | 182 |
+| `AND` | Implemented | 183 |
 | `ARABIC` | Missing | 0 |
 | `AREAS` | Missing | 0 |
 | `ARRAYTOTEXT` | Missing | 0 |
 | `ASC` | Missing | 0 |
-| `ASIN` | Missing | 0 |
+| `ASIN` | Implemented | 51 |
 | `ASINH` | Missing | 0 |
-| `ATAN` | Missing | 0 |
-| `ATAN2` | Missing | 0 |
+| `ATAN` | Implemented | 50 |
+| `ATAN2` | Implemented | 52 |
 | `ATANH` | Missing | 0 |
 | `AVEDEV` | Missing | 0 |
 | `AVERAGE` | Implemented | 213 |
@@ -87,19 +87,19 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `CLEAN` | Implemented | 12 |
 | `CODE` | Missing | 0 |
 | `COLUMN` | Missing | 0 |
-| `COLUMNS` | Implemented | 0 |
+| `COLUMNS` | Implemented | 1 |
 | `COMBIN` | Missing | 0 |
 | `COMBINA` | Missing | 0 |
 | `COMPLEX` | Missing | 0 |
-| `CONCAT` | Implemented | 0 |
-| `CONCATENATE` | Implemented | 0 |
+| `CONCAT` | Implemented | 1 |
+| `CONCATENATE` | Implemented | 1 |
 | `CONFIDENCE` | Missing | 0 |
 | `CONFIDENCE.NORM` | Missing | 0 |
 | `CONFIDENCE.T` | Missing | 0 |
 | `CONVERT` | Missing | 0 |
 | `CORREL` | Missing | 0 |
-| `COS` | Missing | 0 |
-| `COSH` | Missing | 0 |
+| `COS` | Implemented | 50 |
+| `COSH` | Implemented | 50 |
 | `COT` | Missing | 0 |
 | `COTH` | Missing | 0 |
 | `COUNT` | Implemented | 18 |
@@ -128,7 +128,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `CUBEVALUE` | Missing | 0 |
 | `CUMIPMT` | Missing | 0 |
 | `CUMPRINC` | Missing | 0 |
-| `DATE` | Implemented | 216 |
+| `DATE` | Implemented | 217 |
 | `DATEDIF` | Missing | 0 |
 | `DATEVALUE` | Missing | 0 |
 | `DAVERAGE` | Missing | 0 |
@@ -144,7 +144,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `DEC2HEX` | Missing | 0 |
 | `DEC2OCT` | Missing | 0 |
 | `DECIMAL` | Missing | 0 |
-| `DEGREES` | Missing | 0 |
+| `DEGREES` | Implemented | 50 |
 | `DELTA` | Missing | 0 |
 | `DETECTLANGUAGE` | Missing | 0 |
 | `DEVSQ` | Missing | 0 |
@@ -174,9 +174,9 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `ERFC.PRECISE` | Missing | 0 |
 | `ERROR.TYPE` | Missing | 0 |
 | `EUROCONVERT` | Missing | 0 |
-| `EVEN` | Missing | 0 |
+| `EVEN` | Implemented | 50 |
 | `EXACT` | Implemented | 12 |
-| `EXP` | Missing | 0 |
+| `EXP` | Implemented | 50 |
 | `EXPAND` | Missing | 0 |
 | `EXPON.DIST` | Missing | 0 |
 | `EXPONDIST` | Missing | 0 |
@@ -237,7 +237,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `HYPERLINK` | Missing | 0 |
 | `HYPGEOM.DIST` | Missing | 0 |
 | `HYPGEOMDIST` | Missing | 0 |
-| `IF` | Implemented | 532 |
+| `IF` | Implemented | 533 |
 | `IFERROR` | Implemented | 212 |
 | `IFNA` | Implemented | 32 |
 | `IFS` | Implemented | 25 |
@@ -268,9 +268,9 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `IMSUM` | Missing | 0 |
 | `IMTAN` | Missing | 0 |
 | `INDEX` | Implemented | 298 |
-| `INDIRECT` | Implemented | 0 |
+| `INDIRECT` | Implemented | 1 |
 | `INFO` | Missing | 0 |
-| `INT` | Implemented | 190 |
+| `INT` | Implemented | 191 |
 | `INTERCEPT` | Missing | 0 |
 | `INTRATE` | Missing | 0 |
 | `IPMT` | Missing | 0 |
@@ -302,9 +302,9 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `LENB` | Missing | 0 |
 | `LET` | Implemented | 182 |
 | `LINEST` | Missing | 0 |
-| `LN` | Missing | 0 |
-| `LOG` | Missing | 0 |
-| `LOG10` | Missing | 0 |
+| `LN` | Implemented | 51 |
+| `LOG` | Implemented | 53 |
+| `LOG10` | Implemented | 51 |
 | `LOGEST` | Missing | 0 |
 | `LOGINV` | Missing | 0 |
 | `LOGNORM.DIST` | Missing | 0 |
@@ -325,7 +325,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `MIDB` | Missing | 0 |
 | `MIN` | Implemented | 200 |
 | `MINA` | Missing | 0 |
-| `MINIFS` | Implemented | 0 |
+| `MINIFS` | Implemented | 1 |
 | `MINUTE` | Missing | 0 |
 | `MINVERSE` | Missing | 0 |
 | `MIRR` | Missing | 0 |
@@ -361,12 +361,12 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `OCT2BIN` | Missing | 0 |
 | `OCT2DEC` | Missing | 0 |
 | `OCT2HEX` | Missing | 0 |
-| `ODD` | Missing | 0 |
+| `ODD` | Implemented | 50 |
 | `ODDFPRICE` | Missing | 0 |
 | `ODDFYIELD` | Missing | 0 |
 | `ODDLPRICE` | Missing | 0 |
 | `ODDLYIELD` | Missing | 0 |
-| `OFFSET` | Implemented | 0 |
+| `OFFSET` | Implemented | 1 |
 | `OR` | Implemented | 181 |
 | `PDURATION` | Missing | 0 |
 | `PEARSON` | Missing | 0 |
@@ -381,7 +381,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `PERMUTATIONA` | Missing | 0 |
 | `PHI` | Missing | 0 |
 | `PHONETIC` | Missing | 0 |
-| `PI` | Missing | 0 |
+| `PI` | Implemented | 50 |
 | `PIVOTBY` | Missing | 0 |
 | `PMT` | Missing | 0 |
 | `POISSON` | Missing | 0 |
@@ -399,7 +399,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `QUARTILE.EXC` | Missing | 0 |
 | `QUARTILE.INC` | Missing | 0 |
 | `QUOTIENT` | Implemented | 180 |
-| `RADIANS` | Missing | 0 |
+| `RADIANS` | Implemented | 50 |
 | `RAND` | Missing | 0 |
 | `RANDARRAY` | Missing | 0 |
 | `RANDBETWEEN` | Missing | 0 |
@@ -438,8 +438,8 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `SHEET` | Missing | 0 |
 | `SHEETS` | Missing | 0 |
 | `SIGN` | Implemented | 10 |
-| `SIN` | Missing | 0 |
-| `SINH` | Missing | 0 |
+| `SIN` | Implemented | 50 |
+| `SINH` | Implemented | 50 |
 | `SKEW` | Missing | 0 |
 | `SKEW.P` | Missing | 0 |
 | `SLN` | Missing | 0 |
@@ -448,7 +448,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `SORT` | Implemented | 1 |
 | `SORTBY` | Missing | 0 |
 | `SQRT` | Implemented | 10 |
-| `SQRTPI` | Missing | 0 |
+| `SQRTPI` | Implemented | 51 |
 | `STANDARDIZE` | Missing | 0 |
 | `STDEV` | Missing | 0 |
 | `STDEV.P` | Missing | 0 |
@@ -459,8 +459,8 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `STEYX` | Missing | 0 |
 | `STOCKHISTORY` | Missing | 0 |
 | `SUBSTITUTE` | Implemented | 12 |
-| `SUBTOTAL` | Implemented | 0 |
-| `SUM` | Implemented | 797 |
+| `SUBTOTAL` | Implemented | 1 |
+| `SUM` | Implemented | 798 |
 | `SUMIF` | Implemented | 195 |
 | `SUMIFS` | Implemented | 25 |
 | `SUMPRODUCT` | Implemented | 24 |
@@ -478,13 +478,13 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `T.INV.2T` | Missing | 0 |
 | `T.TEST` | Missing | 0 |
 | `TAKE` | Implemented | 100 |
-| `TAN` | Missing | 0 |
-| `TANH` | Missing | 0 |
+| `TAN` | Implemented | 50 |
+| `TANH` | Implemented | 50 |
 | `TBILLEQ` | Missing | 0 |
 | `TBILLPRICE` | Missing | 0 |
 | `TBILLYIELD` | Missing | 0 |
 | `TDIST` | Missing | 0 |
-| `TEXT` | Implemented | 0 |
+| `TEXT` | Implemented | 1 |
 | `TEXTAFTER` | Missing | 0 |
 | `TEXTBEFORE` | Missing | 0 |
 | `TEXTJOIN` | Implemented | 12 |
@@ -493,7 +493,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `TIMEVALUE` | Missing | 0 |
 | `TINV` | Missing | 0 |
 | `TOCOL` | Missing | 0 |
-| `TODAY` | Implemented | 0 |
+| `TODAY` | Implemented | 1 |
 | `TOROW` | Missing | 0 |
 | `TRANSLATE` | Missing | 0 |
 | `TRANSPOSE` | Implemented | 100 |
@@ -531,7 +531,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `WRAPROWS` | Missing | 0 |
 | `XIRR` | Missing | 0 |
 | `XLOOKUP` | Implemented | 1 |
-| `XMATCH` | Implemented | 0 |
+| `XMATCH` | Implemented | 1 |
 | `XNPV` | Missing | 0 |
 | `XOR` | Missing | 0 |
 | `YEAR` | Missing | 0 |

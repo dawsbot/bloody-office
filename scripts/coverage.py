@@ -3,6 +3,7 @@ from pathlib import Path
 from random import Random
 from statistics import median
 from datetime import date
+import math
 from math import prod, trunc, floor
 
 root = Path(__file__).resolve().parents[1]
@@ -96,5 +97,40 @@ for i in range(100):
     ]:
         assert "="+formula not in cases and "="+formula not in seen
         cases["="+formula] = expected
-assert len(cases) == 5240
+for i in range(1, 51):
+    x = (i-25)/25
+    y = (i-23)/10
+    j = i+1
+    sign = -1 if y<0 else 1
+    for formula, expected in [
+        (f"PI()*{i}", math.pi*i),
+        (f"SIN({x})", math.sin(x)), (f"COS({x})", math.cos(x)),
+        (f"TAN({x})", math.tan(x)), (f"ASIN({x})", math.asin(x)),
+        (f"ACOS({x})", math.acos(x)), (f"ATAN({y})", math.atan(y)),
+        (f"ATAN2({x},{y})", math.atan2(y,x)),
+        (f"SINH({y})", math.sinh(y)), (f"COSH({y})", math.cosh(y)),
+        (f"TANH({y})", math.tanh(y)), (f"DEGREES({x})", math.degrees(x)),
+        (f"RADIANS({i})", math.radians(i)), (f"EXP({y})", math.exp(y)),
+        (f"LN({j})", math.log(j)), (f"LOG10({j})", math.log10(j)),
+        (f"LOG({j},2)", math.log2(j)), (f"SQRTPI({i})", math.sqrt(math.pi*i)),
+        (f"EVEN({y})", sign*2*math.ceil(abs(y)/2)),
+        (f"ODD({y})", sign*(2*math.ceil((abs(y)-1)/2)+1)),
+    ]:
+        assert "="+formula not in cases and "="+formula not in seen
+        cases["="+formula] = expected
+for formula, expected in [
+    ("COLUMNS(A1:D4)", 4), ('CONCAT(A1,":",B2)', "East:Closed"),
+    ('CONCATENATE(A3,"-",B4)', "West-Open"), ('INDIRECT("C3")', 75),
+    ('MINIFS(C1:C5,A1:A5,"East")', 60), ("SUM(OFFSET(C1,1,0,2,1))", 325),
+    ("SUBTOTAL(109,C1:C5)", 525), ('TEXT(0.235,"0.0%")', "23.5%"),
+    ("IF(AND(TODAY()>DATE(2020,1,1),INT(TODAY())=TODAY()),1,0)", 1),
+    ('XMATCH("East",A1:A5,0,-1)', 5),
+    ("ATAN2(0,0)", "#DIV/0!"), ("LOG(2,1)", "#DIV/0!"),
+    ("LOG(1,-1)", "#NUM!"), ("ASIN(2)", "#NUM!"), ("ACOS(-2)", "#NUM!"),
+    ("SQRTPI(-1)", "#NUM!"), ("LN(0)", "#NUM!"), ("LOG10(-1)", "#NUM!"),
+    ("LOG(1000)", 3), ("ATAN2(-1,0)", math.pi),
+]:
+    assert "="+formula not in cases and "="+formula not in seen
+    cases["="+formula] = expected
+assert len(cases) == 6260
 (tests/"coverage.tsv").write_text("".join(f"{f}\t{v}\n" for f,v in cases.items()))
