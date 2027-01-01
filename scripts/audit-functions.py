@@ -33,6 +33,7 @@ if native_only - set(fixtures):
     raise ValueError("Unknown native fixture")
 cases = Counter()
 desktop = Counter()
+standalone = Counter()
 compared = 0
 formulas = set()
 for fixture in (root/"tests/formulas.txt").read_text().splitlines():
@@ -48,6 +49,12 @@ for fixture in (root/"tests/formulas.txt").read_text().splitlines():
         if fixture not in native_only:
             desktop.update(calls)
             compared += 1
+            # Count only unwrapped calls with no nested expressions, no
+            # alternate Excel result and a non-error expected value.
+            parts = line.split("\t")
+            single = re.fullmatch(r"=([A-Z][A-Z0-9.]*)\([^()]*\)", text)
+            if single and len(parts) == 2 and parts[1] and not parts[1].startswith("#"):
+                standalone[single[1]] += 1
 print(len(catalog), len(implemented), len(cases), len(formulas), implemented-catalog, cases.keys()-implemented)
 if cases.keys()-implemented or implemented-catalog:
     raise ValueError("Unknown fixture or catalog entries")
@@ -55,10 +62,11 @@ if implemented-set(cases):
     raise ValueError(f"Missing fixture calls: {implemented-set(cases)}")
 out = ["# Excel function coverage","",
        f"[Microsoft alphabetical index]({url}) covers {len(catalog)} entries including aliases and entity methods. Sheets recognizes {len(implemented)} entries. {len(cases)} appear in {len(formulas):,} native formula cases. Of these, {len(desktop)} entries appear in {compared:,} formulas in the Windows Excel comparison suite.",
-       "", "Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.",
+       "", f"**{len(standalone)} entries** have at least one standalone Excel comparison with a shared, non-error expected value. This stricter count requires exactly one function call with no other parentheses outside quoted strings. It excludes rows with different expected results for Excel and Sheets.",
+       "", "The native and Excel case counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.",
        "", "Regenerate with `python3 scripts/audit-functions.py`.", "",
-       "| Function | Dispatcher | Native cases | Excel cases |","|---|---|---:|---:|"]
+       "| Function | Dispatcher | Native cases | Excel cases | Standalone value cases |","|---|---|---:|---:|---:|"]
 for name in sorted(catalog|implemented):
     status = "Implemented" if name in implemented else "Missing"
-    out.append(f"| `{name}` | {status} | {cases[name]} | {desktop[name]} |")
+    out.append(f"| `{name}` | {status} | {cases[name]} | {desktop[name]} | {standalone[name]} |")
 (root/"tests/functions.md").write_text("\n".join(out)+"\n")

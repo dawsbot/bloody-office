@@ -48,6 +48,10 @@ Local and project binding diagnostics flag missing required arguments, excessive
 
 Explicit Call targets must be names, members or invocations. Erase has one expression per array target, each recorded as a write. Implements records a qualified interface name and type reference. Mid and MidB assignments record the destination, starting position, optional length and replacement as separate expressions. This analysis checks their syntax only. It does not determine argument types, verify that a variable is an array, or confirm an interface contract.
 
+Loop statements expose `loop_syntax`. For a numeric For loop, `control_token` indexes the logical line and `initial`, `limit` and optional `step` index the statement’s expressions. A missing Step is distinct from Step 1. For Each uses `collection`. Do, Loop and While record the condition index, `condition_kind` (While or Until) and `position` (Before or After). An untested loop has no condition. Each variable in a comma-separated Next gets a separate closer.
+
+An Exit statement’s `exit_block` identifies the nearest matching enclosing loop or procedure. For example, Exit For inside a Do nested in a For links to that For. Invalid exits have no target. The [loop fixture](../tests/vba/Loops.bas) demonstrates nested exits and multiple Next variables.
+
 For Select Case, each Case statement has a `case_clauses` array. Each clause records its token span, kind (Value, Comparison or Range), comparison operator if present and index into the statement’s expressions. A range has an additional `upper` expression index. Case Else remains its own statement. The inspector checks clause structure without evaluating calls, testing overlaps or deciding which branch will run.
 
 The parser tracks nested single-line If statements, colon-separated branches and block endings. It checks Option values, Exit scope, event calls and local label references. It reports implicit member access outside With, nested reuse of For control variables, malformed Wend endings, repeated terminal branches in the same compiler arm and module-only declarations inside procedures. Standalone statement snippets remain accepted for inspection. For statements such as On Error GoTo, Resume and computed GoSub, the targets array contains token indices into the logical line. Control transfers and handlers are never executed.
@@ -60,6 +64,6 @@ SHEETS_VBA_FIXTURE=build/Inspection.xlsm blood test -k "VBA CLI fixture generati
 python3 scripts/verify-vba.py --host "$(git config sheets.excelHost)"
 ```
 
-The last check compares both packaged apps against the same six exported modules and a generated two-module container. It checks procedure names, cross-module links, syntax diagnostic locations, input file integrity and identical JSON output. It never launches Excel.
+The last check compares both packaged apps against the same seven exported modules and a generated two-module container. It checks procedure names, loop and Exit targets, cross-module links, syntax diagnostic locations, input file integrity and identical JSON output. It never launches Excel.
 
 The grammar follows the Microsoft references for [Sub](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/sub-statement), [Property Get](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/property-get-statement), [Declare](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/declare-statement) and [conditional statements](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/ifthenelse-statement).

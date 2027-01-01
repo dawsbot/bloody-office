@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[33,930 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. Use a space to intersect ranges, as in `=SUM(A1:B4 B2:C5)`. Parenthesized unions can include multiple areas, as in `=INDEX((A1:B4,D1:E4),2,1,2)`.
+**[34,015 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. Use a space to intersect ranges, as in `=SUM(A1:B4 B2:C5)`. Parenthesized unions can include multiple areas, as in `=INDEX((A1:B4,D1:E4),2,1,2)`.
 
 Use `=@C1:C5` for the cell in column C on the formula’s row. Some Excel files store implicit intersection without an explicit operator. Sheets recognizes direct multi-cell ranges, SEQUENCE and selected INDEX formulas in legacy cells. Ambiguous legacy expressions can still differ.
 
@@ -171,7 +171,7 @@ Use a space to intersect ranges, as in `=SUM(A1:B4 B2:C5)`. Parenthesized unions
 
 Use `=@C1:C5` for the cell in column C on the formula’s row. Some Excel files store implicit intersection without an explicit operator. Sheets recognizes direct multi-cell ranges, SEQUENCE and selected INDEX formulas in legacy cells. Ambiguous legacy expressions can still differ.
 
-The [function inventory](tests/functions.md) covers all 533 entries, including aliases and dot methods. Coverage includes partial implementations. See [external data and registered math](docs/EXTERNAL_DATA.md) for the HTTPS cache, image support, live TSV feeds and restricted calls. [Offline language tools](docs/OFFLINE_LANGUAGE.md) use language profiles and a workbook translation table.
+The [function inventory](tests/functions.md) covers all 533 entries, including aliases and dot methods. The Windows Excel comparisons exercise 512 entries. Of those, 484 have a standalone call with a shared non-error expected result. The other comparisons include nested calls and error scenarios. Coverage includes partial implementations. See [external data and registered math](docs/EXTERNAL_DATA.md) for the HTTPS cache, image support, live TSV feeds and restricted calls. [Offline language tools](docs/OFFLINE_LANGUAGE.md) use language profiles and a workbook translation table.
 
 **Forecasting is approximate.** `FORECAST.ETS` and its confidence, seasonality and statistics helpers use additive smoothing. See the [forecast comparison](tests/README.md#forecast-comparison) before relying on the results.
 
@@ -320,7 +320,7 @@ In implementation order. Each box covers the full item.
 
 ### Check against desktop Excel
 
-Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 33,930 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 34,015 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 
