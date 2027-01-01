@@ -1,0 +1,83 @@
+namespace sheets
+
+priv struct LineFilters {
+    rules: Vec<ColumnFilter>,
+    saved: std.Set<u64>,
+    filtered: std.Set<u64>,
+}
+
+priv fn move_table_criteria(before: TableRef,mut after: TableRef,ctx: LineShift) {
+    if before.criteria.is_empty() { return }
+    let area = local_area(after.area)
+    area.b -= after.totals
+    after.criteria.clear()
+    for rule in before.criteria {
+        if !ctx.row && ctx.remove && rule.col==ctx.at {
+            after.filter_edited = true
+            continue
+        }
+        let col = if ctx.row { rule.col } else { shifted_table_col(rule.col,ctx) }
+        if col-area.l!=rule.col-before.area.l { after.filter_edited = true }
+        after.criteria.push(column_filter(area,col,rule.values))
+    }
+}
+
+// Excel carries the current row visibility across structural changes.
+// Newly inserted blanks remain visible until Reapply. Deleting an active
+// filter column can reveal rows that no other condition excludes.
+priv fn plan_filter_lines(b: Book,ctx: LineShift,changes: Vec<TableDelta>,mut result: LineEdits) {
+    let affected = for d in changes {
+        if !d.before.criteria.is_empty() && d.before.area.t/1048576==b.tab && d.before.area!=d.after.area { break true }
+    } else { false }
+    if !affected { return }
+    let p = b.pages[b.tab]
+    let before = LineFilters { rules: p.filters.clone(),saved: p.saved_filtered.clone(),filtered: p.data.filtered.clone() }
+    let after = LineFilters { rules: [],saved: std.Set.new(),filtered: p.data.filtered.clone() }
+    for f in p.filters {
+        let owned = for d in changes {
+            if d.before.area.t/1048576!=b.tab || d.before.criteria.is_empty() { continue }
+            if d.before.area.t%1048576==f.top && d.before.area.l<=f.col && f.col<=d.before.area.r { break true }
+        } else { false }
+        if !owned { after.rules.push(f.clone()) }
+    }
+    for d in changes {
+        if d.before.area.t/1048576!=b.tab { continue }
+        for f in d.after.criteria { after.rules.push(f.clone()) }
+    }
+    for y in p.saved_filtered.items_view() {
+        let affected_row = false
+        let keep = false
+        for d in changes {
+            if d.before.area.t/1048576!=b.tab || d.before.criteria.is_empty() { continue }
+            let r = local_area(d.before.area)
+            if y<=r.t || y>r.b-d.before.totals { continue }
+            affected_row = true
+            if ctx.row || d.after.criteria.len()==d.before.criteria.len() { keep = true
+                break }
+            for f in d.before.criteria {
+                if f.col!=ctx.at && excludes(p,f,y) { keep = true
+                    break }
+            }
+        }
+        let dest = y
+        if affected_row {
+            let _ = after.filtered.remove(y)
+            if !keep || ctx.row && ctx.remove && y==ctx.at { continue }
+            if ctx.row && y>=ctx.at { dest = if ctx.remove { y-1 } else { y+1 } }
+        }
+        let _ = after.saved.insert(dest)
+    }
+    for y in after.saved.items_view() { let _ = after.filtered.insert(y) }
+    let layout = LayoutChange.LineFilters { before,after }
+    result.groups[b.tab].push(Edit { id: p.selected,before: "",after: "",layout: .Some(move layout) })
+    result.table_filters = true
+}
+
+priv fn restore_line_filters(mut p: Page,state: LineFilters) {
+    for y in p.saved_filtered.items_view() { let _ = p.visibility_edits.insert(y) }
+    for y in state.saved.items_view() { let _ = p.visibility_edits.insert(y) }
+    p.saved_filtered = state.saved.clone()
+    p.data.filtered = state.filtered.clone()
+    p.filters = state.rules.clone()
+    p.refresh_cache = true
+}

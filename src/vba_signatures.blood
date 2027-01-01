@@ -1,0 +1,63 @@
+namespace sheets
+
+// These are source strings and token indices only. Parsing an exported
+// module must never load a library or resolve a symbol in a process.
+@derive(std.Json)
+priv struct VbaExternalDecl {
+    library: str, library_token: u64,
+    alias: Option<str> = .None, alias_token: Option<u64> = .None,
+    ptr_safe: bool,
+}
+
+priv fn vba_decl_string(t: Vec<VbaToken>,at: u64,end: u64,part: str) -> str fails { VbaExpressionError } {
+    if at>=end || t[at].kind!=.String || t[at].text.len()<2 { fail vba_expr_error(t,at,"Expected a $part string") }
+    let literal = t[at].text
+    literal[1..literal.len()-1].clone().replace("\"\"","\"")
+}
+
+priv fn vba_external_decl(t: Vec<VbaToken>,mut stmt: VbaStatement,at: u64) -> u64 fails { VbaExpressionError } {
+    let end = stmt.end
+    if vba_key(t,at,end)!="LIB" { fail vba_expr_error(t,at,"Expected Lib after Declare name") }
+    let library = vba_decl_string(t,at+1,end,"Lib")?
+    let item = VbaExternalDecl { library,library_token: at+1,ptr_safe: stmt.storage=="Declare PtrSafe" }
+    let i = at+2
+    if vba_key(t,i,end)=="ALIAS" {
+        item.alias = .Some(vba_decl_string(t,i+1,end,"Alias")?)
+        item.alias_token = .Some(i+1)
+        i += 2
+    }
+    stmt.external_decl = .Some(move item)
+    i
+}
+
+test "VBA Declare retains literal source data, line positions and typed suffixes without opening a library" {
+    let m = vba_parse("Private Declare PtrSafe Function Sample& Lib \"example.ignore\" _\n Alias \"#123\" (ByVal token As LongPtr, ByRef data As Any)\nDeclare Sub Demo Lib \"not\"\"loaded\" ()")
+    assert m.lex.diagnostics.is_empty() && m.procedures.is_empty()
+    let assert .Some(info) = m.statements[0].external_decl
+    assert info.ptr_safe && info.library=="example.ignore" && info.alias==.Some("#123")
+    assert m.statements[0].type_name=="Long" && m.statements[0].parameters[1].type_name=="Any"
+    assert m.lex.lines[0].tokens[info.library_token].line==1
+    let assert .Some(alias) = info.alias_token
+    assert m.lex.lines[0].tokens[alias].line==2
+    let assert .Some(other) = m.statements[1].external_decl
+    assert !other.ptr_safe && other.alias.is_none() && other.library=="not\"loaded"
+}
+
+test "VBA procedure and parameter suffixes survive name binding, optional defaults and ParamArray" {
+    let m = vba_parse("Function TextOf$$(ByRef data() As Double, Optional n% = 1)\nTextOf$$ = CStr(data(n))\nEnd Function\nSub Values(ParamArray args() As Variant)\nEnd Sub")
+    assert m.lex.diagnostics.is_empty()
+    let fn_decl = m.statements[0]
+    assert fn_decl.type_name=="String" && fn_decl.parameters[0].array
+    assert fn_decl.parameters[1].type_name=="Integer" && fn_decl.parameters[1].default_value.is_some()
+    assert m.statements[3].parameters[0].variadic
+    let bindings = vba_bind(m)
+    assert bindings.definitions[0].type_name=="String" && bindings.definitions[2].type_name=="Integer"
+}
+
+test "VBA diagnoses bad external signatures, suffix collisions and property writer arguments" {
+    for bad in ["Declare PtrSafe x As Long","Declare Event Changed Lib \"x\"","Declare Sub Test Lib \"x\" Alias 42", "Sub S(x&, X)", "Sub S(Optional ByRef ByVal x)","Function F$$() As String","Sub S$$(x)","Sub S(x% As Integer)", "Property Let X(Optional value As String = \"x\")", "Property Set Item(ParamArray args())", "Sub S(x As Long())"] {
+        let m = vba_parse("$bad\nSub Later()\nEnd Sub")
+        assert m.lex.diagnostics.len()==1 && m.lex.diagnostics[0].line==1
+        assert m.statements[0].kind=="Invalid" && m.statements[1].name=="Later"
+    }
+}

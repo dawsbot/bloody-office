@@ -2,6 +2,7 @@ namespace sheets
 
 priv struct DuplicateSettings {
     tab: u64 = 0,
+    table: Option<u64> = .None,
     area: Rect = Rect { l: 0,r: 0,t: 0,b: 0 },
     headers: bool = false,
     keys: std.Set<u64> = std.Set.new(),
@@ -52,7 +53,9 @@ priv fn duplicate_open(mut b: Book) {
     b.clip_notice = true
     if !b.pages[tab].extra_ranges.is_empty() { b.info = "Select one contiguous range"
         return }
-    if r.t==r.b && r.l==r.r {
+    let table = duplicate_table(b,r)
+    if table is .Some(index) { r = duplicate_table_range(b.pages[0].data.tables[index]) }
+    else if r.t==r.b && r.l==r.r {
         let .Some(block) = duplicate_region(b.pages[tab],r.t*16384+r.l) else {
             b.info = "Select a data range of up to 200,000 cells"
             return
@@ -61,7 +64,7 @@ priv fn duplicate_open(mut b: Book) {
     }
     if r.b==r.t || (r.b-r.t+1)*(r.r-r.l+1)>200000 { b.info = "Select at least two rows and up to 200,000 cells"
         return }
-    let settings = DuplicateSettings { tab,area: r,headers: duplicate_headers(b.pages[tab],r) }
+    let settings = DuplicateSettings { tab,table,area: r,headers: table.is_some() || duplicate_headers(b.pages[tab],r) }
     for col in r.l..=r.r { let _ = settings.keys.insert(col) }
     b.duplicates = move settings
     set_fill_selection(mut b.pages[tab],r)
@@ -123,23 +126,38 @@ priv fn remove_duplicates(mut b: Book) -> str {
     if s.headers { r.t += 1 }
     if r.b<=r.t { return "Select at least two data rows" }
     if b.pages[tab].report is .Some(spec) && !spec.chart { return "Cannot edit a PivotTable" }
-    for def in b.pages[0].data.tables {
-        if def.area.t/1048576==tab && intersects(local_area(def.area),r) { return "Select a range outside an Excel table" }
+    let footprint = r
+    let index = duplicate_table(b,s.area)
+    if index!=s.table { return "Table changed. Reopen Remove Duplicates." }
+    if index is .Some(i) {
+        let def = b.pages[0].data.tables[i]
+        if !s.headers || s.area!=duplicate_table_range(def) || def.fixed_layout || def.opaque_filter || def.headers!=1 { return "Cannot resize this table layout" }
+        if !def.criteria.is_empty() { return "Clear table filters first" }
+        if b.pages[0].locked { return "Protected workbook metadata" }
+        footprint.b += def.totals
+    } else {
+        for def in b.pages[0].data.tables {
+            if def.area.t/1048576==tab && intersects(local_area(def.area),r) { return "Select the complete table" }
+        }
     }
-    let blocked = fill_destination(b,AutoFill { source: r,area: r,tab,vertical: true,reverse: false })
+    let blocked = fill_destination(b,AutoFill { source: r,area: footprint,tab,vertical: true,reverse: false })
     if !blocked.is_empty() { return blocked }
-    for row in r.t..=r.b { if row_hidden(b.pages[tab],row) { return "Unhide the rows and clear filters first" } }
+    for filter in b.pages[tab].filters {
+        if filter.top<=footprint.b && filter.bottom>=r.t { return "Clear filters first" }
+    }
+    for row in r.t..=footprint.b { if row_hidden(b.pages[tab],row) { return "Unhide the rows and clear filters first" } }
     let .Ok(rows) = try duplicate_keep(b.pages[tab],s) else { return "Choose a smaller range" }
     let count = r.b-r.t+1-rows.len()
     if count==0 { return "No duplicate values found" }
-    let edits = duplicate_edits(b.pages[tab],r,rows)
-    let status = validate_changes(b,tab,edits)
+    let unique = rows.len()
+    if footprint.b>r.b { rows.push(footprint.b) }
+    let edits = duplicate_edits(b.pages[tab],footprint,rows)
+    let status = duplicate_commit(mut b,index,count,move edits)
     if !status.error.is_empty() { return status.error.clone() }
-    apply_clip_edits(mut b,tab,edits,0,0,false)
     recalc_links(mut b.pages,false)
     set_fill_selection(mut b.pages[tab],Rect { b: r.b-count,..s.area })
     b.ribbon = "Data"
     b.ribbon_page = 0
     if !status.notice.is_empty() { return status.notice.clone() }
-    "Removed $count duplicate rows. ${rows.len()} unique rows remain."
+    "Removed $count duplicate rows. $unique unique rows remain."
 }

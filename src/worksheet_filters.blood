@@ -1,0 +1,176 @@
+namespace sheets
+
+// A worksheet can have one standalone filter plus one for each table.
+// Unknown criteria stay in the original package with their hidden rows.
+priv fn read_worksheet_filter(mut p: Page,text: str) {
+    if !text.contains("autoFilter") { return }
+    p.opaque_range = true
+    let .Ok(auto) = try element(text,"autoFilter") else { return }
+    let .Ok(area) = try simple_area(attr(auto.tag,text,"ref")) else { return }
+    if area.t>=area.b || area.b-area.t>200000 || auto.tag.local_start!=auto.tag.name_start { return }
+    let def = TableRef { area,name: "",headers: 1,totals: 0,columns: Map.new() }
+    let .Ok(criteria) = try table_criteria(text,def) else { return }
+    def.criteria = criteria.clone()
+    p.range_filter = .Some(move def)
+    p.opaque_range = false
+}
+
+priv fn range_allowed(b: Book,r: Rect) -> bool {
+    if r.b<=r.t || r.b-r.t>200000 || b.pages[b.tab].report.is_some() || b.pages[b.tab].opaque_range { return false }
+    for def in b.pages[0].data.tables {
+        if def.area.t/1048576==b.tab && intersects(local_area(def.area),r) { return false }
+    }
+    true
+}
+
+priv fn start_range_filter(mut b: Book,r: Rect) -> bool {
+    if !range_allowed(b,r) || b.pages[b.tab].range_filter.is_some() { return false }
+    b.pages[b.tab].range_filter = .Some(TableRef { name: "",headers: 1,totals: 0,area: r,columns: Map.new() })
+    b.pages[b.tab].range_changed = true
+    b.dirty = true
+    true
+}
+
+priv fn toggle_range_filter(mut b: Book) {
+    let tab = b.tab
+    let p = b.pages[tab]
+    if p.locked || p.opaque_range { b.info = "Cannot change this worksheet filter"
+        return }
+    if p.range_filter is .Some(def) {
+        let keep: Vec<ColumnFilter> = []
+        for f in p.filters {
+            if f.top!=def.area.t || f.col<def.area.l || f.col>def.area.r { keep.push(f.clone()) }
+        }
+        b.pages[tab].filters = move keep
+        reapply_filters(mut b.pages[tab])
+        sync_filters(mut b)
+        recalc_links(mut b.pages,false)
+        b.pages[tab].range_filter = .None
+        b.pages[tab].range_changed = true
+        b.info = "Filter removed"
+        b.dirty = true
+        return
+    }
+    let r = selection(p)
+    if r.t==r.b && r.l==r.r { r = rect(0,last(p)) }
+    if !start_range_filter(mut b,r) { b.info = "Select a range with headers outside a table"
+        return }
+    b.info = "Filter ${area_text(r)}"
+}
+
+priv fn sync_range_filter(mut p: Page,mut hidden: std.Set<u64>) -> bool {
+    let .Some(def) = p.range_filter else { return false }
+    let r = def.area
+    let rules: Vec<ColumnFilter> = []
+    for f in p.filters {
+        if f.top!=r.t || f.col<r.l || f.col>r.r { continue }
+        rules.push(f.clone())
+        for y in r.t+1..=r.b {
+            if excludes(p,f,y) { let _ = hidden.insert(y) }
+        }
+    }
+    let same = rules.len()==def.criteria.len()
+    if same {
+        for i in 0..rules.len() {
+            if rules[i].col!=def.criteria[i].col || rules[i].values!=def.criteria[i].values { same = false }
+        }
+    }
+    if same { return false }
+    let next = def.clone()
+    next.criteria = move rules
+    p.range_filter = .Some(move next)
+    p.range_changed = true
+    true
+}
+
+priv fn patch_filter_sheet(text: str,p: Page) -> str fails { Invalid } {
+    let out = text.clone()
+    let active = false
+    if p.range_filter is .Some(def) {
+        let source = "<autoFilter ref='${area_text(def.area)}'/>"
+        if (try element(text,"autoFilter")) is .Ok(old) {
+            if attr(old.tag,text,"ref")==area_text(def.area) { source = text[old.tag.start..old.end].clone() }
+        }
+        let node = filter_xml(source,def)?
+        if (try element(text,"autoFilter")) is .Ok(old) { out = replace_element(text,old,node) }
+        else { out = insert_xml(text,"worksheet",["sortState","dataConsolidate","customSheetViews","mergeCells","phoneticPr","conditionalFormatting","dataValidations","hyperlinks","printOptions","pageMargins","pageSetup","headerFooter","rowBreaks","colBreaks","customProperties","cellWatches","ignoredErrors","smartTags","drawing","legacyDrawing","legacyDrawingHF","picture","oleObjects","controls","webPublishItems","tableParts","extLst"],node)? }
+        active = !def.criteria.is_empty()
+    } else if (try element(text,"autoFilter")) is .Ok(old) { out = replace_element(text,old,"") }
+    if (try element(out,"sheetPr")) is .Ok(prop) { out = set_attr(out,prop.tag,"filterMode",if active { 1 } else { 0 }) }
+    else if active {
+        let root = element(out,"worksheet")?
+        out = splice(out,root.tag.end,root.tag.end,"<sheetPr filterMode='1'/>")
+    }
+    out
+}
+
+priv fn save_worksheet_filters(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
+    let path = "xl/workbook.xml"
+    let wb = ""
+    for i in 0..pages.len() {
+        let p = pages[i]
+        if !p.range_changed { continue }
+        let sheet = patch_filter_sheet(xml_part(z,paths[i])?,p)?
+        store_part(mut z,paths[i],sheet)?
+        if wb.is_empty() { wb = xml_part(z,path)? }
+        for e in elements(wb,"definedName")? {
+            if attr(e.tag,wb,"localSheetId")=="$i" && std.text.upper(attr(e.tag,wb,"name"))=="_XLNM._FILTERDATABASE" {
+                wb = replace_element(wb,e,"")
+                break
+            }
+        }
+        if p.range_filter is .Some(def) {
+            let target = escaped_attr(definition_target(p.name,def.area))
+            let node = "<definedName name='_xlnm._FilterDatabase' localSheetId='$i' hidden='1'>$target</definedName>"
+            if !elements(wb,"definedNames")?.is_empty() { wb = append_xml(wb,"definedNames",node)? }
+            else { wb = insert_xml(wb,"workbook",["calcPr","oleSize","customWorkbookViews","pivotCaches","smartTagPr","extLst"],"<definedNames>$node</definedNames>")? }
+        }
+    }
+    if !wb.is_empty() { store_part(mut z,path,wb)? }
+}
+
+priv fn header_buttons(b: Book,rows: Vec<u64>,cols: Vec<u64>) -> std.Set<u64> {
+    let p = b.pages[b.tab]
+    let buttons = std.Set.new()
+    if p.editing || p.locked { return buttons }
+    let areas: Vec<Rect> = []
+    if p.range_filter is .Some(def) { areas.push(def.area) }
+    for def in b.pages[0].data.tables {
+        if def.headers==1 && !def.opaque_filter && def.area.t/1048576==b.tab { areas.push(local_area(def.area)) }
+    }
+    for r in areas {
+        if !rows.contains(r.t) || row_height(p,r.t)<16.0 { continue }
+        for col in cols {
+            let id = r.t*16384+col
+            if col>=r.l && col<=r.r && display_size(p,true,col)>=34.0 && merge_at(p,id).is_none() {
+                let _ = buttons.insert(id)
+            }
+        }
+    }
+    buttons
+}
+
+priv fn filter_arrow(mut v: ui.View<Msg>,p: Page,k: u64,h: f32) {
+    let active = false
+    for f in p.filters { if k==f.top*16384+f.col { active = true } }
+    let y = (h-14.0)/2.0
+    let bg = if active { 0x107c41u32 } else { 0xe4e9edu32 }
+    let ink = if active { 0xffffffu32 } else { 0x414a52u32 }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(-4.0,y,14.0,14.0),pin_x: .End,fill: ui.Color.from_rgb(bg,1.0) })
+    for j in 0..4 {
+        let step = j.to_f32()
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(-7.0-step,y+5.0+step,8.0-2.0*step,1.0),pin_x: .End,fill: ui.Color.from_rgb(ink,1.0) })
+    }
+    if active { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(-10.0,y+9.0,2.0,2.0),pin_x: .End,fill: ui.Color.from_rgb(ink,1.0) }) }
+}
+
+priv fn open_filter_header(mut b: Book,id: u64) {
+    if !header_buttons(b,[id/16384],[id%16384]).contains(id) { return }
+    b.gesture = .None
+    b.context_menu = false
+    b.pages[b.tab].selected = id
+    b.pages[b.tab].anchor = .None
+    b.pages[b.tab].extra_ranges.clear()
+    b.picker = "filter"
+    b.choice_index = 0
+}

@@ -1,0 +1,147 @@
+namespace sheets
+
+// Find the end of the prefix operand without consuming an adjacent binary
+// operator. Ignore delimiters inside strings, sheet names and table fields.
+priv fn implicit_end(text: str,start: u64,call: bool) -> u64 {
+    let depth: u64 = 0
+    let i = start
+    while i<text.len() {
+        let c = text.byte(i)
+        if c==34 || c==39 || c==91 {
+            i = move_quote(text,i)
+            continue
+        }
+        if c==40 || c==123 { depth += 1 }
+        else if c==41 || c==125 {
+            if depth==0 { break }
+            depth -= 1
+            if call && depth==0 { return i+1 }
+        } else if depth==0 && (c==44 || c==59 || c==37 || c==38 || c==42 || c==47 || c==94 ||
+            c==60 || c==61 || c==62 || (c==43 || c==45) && i>start) { break }
+        i += 1
+    }
+    if depth>0 || call { return start }
+    i
+}
+
+priv fn implicit_xml(text: str,writing: bool,depth: u64) -> str {
+    if depth>80 { return text.clone() }
+    let upper = if writing { "" } else { std.text.ascii_upper_str(text) }
+    let marker = "_XLFN.SINGLE("
+    let out = ""
+    let last: u64 = 0
+    let i: u64 = 0
+    while i<text.len() {
+        let c = text.byte(i)
+        if c==34 || c==39 || c==91 {
+            i = move_quote(text,i)
+            continue
+        }
+        if writing && c==64 {
+            let end = implicit_end(text,i+1,false)
+            if end>i+1 {
+                out.push(text[last..i])
+                let inner = implicit_xml(text[i+1..end].clone(),true,depth+1)
+                out.push("_xlfn.SINGLE($inner)")
+                i = end
+                last = end
+                continue
+            }
+        } else if !writing && c==95 && (i==0 || !reference_char(text.byte(i-1))) &&
+            upper[i..upper.len()].starts_with(marker) {
+            let begin = i+marker.len()
+            let end = implicit_end(text,begin-1,true)
+            if end>begin+1 {
+                out.push(text[last..i])
+                out.push("@")
+                let body = implicit_xml(text[begin..end-1].clone(),false,depth+1)
+                if (try infix(body)) is .Ok((cut,_)) && cut>0 { out.push("($body)") }
+                else { out.push(body) }
+                i = end
+                last = end
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(text[last..text.len()])
+    out
+}
+
+// Excel sometimes omits SINGLE when the entire cell uses legacy scalar
+// semantics. Restrict inference to explicit multi-cell references and
+// unambiguous array-producing formulas, excluding CSE and spill anchors.
+priv fn legacy_intersection(body: str) -> bool {
+    let q = std.text.ascii_upper_str(body)
+    if q.starts_with("SEQUENCE(") && q.ends_with(")") && (try infix(q)) is .Ok((0,_)) { return true }
+    if q.starts_with("INDEX(") && q.ends_with(")") &&
+       (try split_args(q[6..q.len()-1],44)) is .Ok(parts) && parts.len()>=2 &&
+       (parts[1]=="0" || parts.len()>=3 && parts[2]=="0") { return true }
+    if !q.contains(":") || q.contains("(") || q.contains("[") { return false }
+    let .Ok(qualified) = try split_args(q,33) else { return false }
+    if qualified.is_empty() || qualified.len()>2 { return false }
+    if qualified.len()==2 && (try infix(q)) is .Ok((cut,_)) && cut!=0 { return false }
+    let endpoints = qualified[qualified.len()-1].replace("$","").split(":")
+    if endpoints.len()!=2 { return false }
+    let .Ok(area) = try reference_area(endpoints[0].trim(),endpoints[1].trim()) else { return false }
+    area.l!=area.r || area.t!=area.b
+}
+
+test "implicit operators preserve nested functions, literals and table selectors" {
+    let body = "SUM(@A1:A5*2,@SEQUENCE(4),@(B1:B3+1),@'Q1''s Data'!C:C,Orders[@Price],\"a@b\")"
+    let encoded = workbook_formula(body,true)
+    assert encoded=="SUM(_xlfn.SINGLE(A1:A5)*2,_xlfn.SINGLE(_xlfn.SEQUENCE(4)),_xlfn.SINGLE((B1:B3+1)),_xlfn.SINGLE('Q1''s Data'!C:C),Orders[[#This Row],[Price]],\"a@b\")"
+    assert workbook_formula(encoded,false)==body
+    assert workbook_formula(encoded,true)==encoded
+    let nested = "IF(@A1:A5>0,@INDEX(B:B,@C1:C5),@D1#)"
+    assert workbook_formula(workbook_formula(nested,true),false)==nested
+    assert workbook_formula("_xlfn.SINGLE(C2:C4+1)",false)=="@(C2:C4+1)"
+    assert accepts_ref("=SUM(@")
+}
+
+test "implicit intersections read only the selected row or column" {
+    let pages: Vec<Page> = [page("Input"),page("Other")]
+    put(mut pages[0],1,"7")
+    put(mut pages[0],32768,"15")
+    put(mut pages[0],32769,"=@Input!A:A")
+    put(mut pages[0],49153,"=@1:1")
+    put(mut pages[1],32771,"=@Input!A:A")
+    for i in 0..2 { recalc(mut pages[i]) }
+    recalc_links(mut pages,false)
+    assert shown(pages[0],32769)=="15" && shown(pages[0],49153)=="7" && shown(pages[1],32771)=="15"
+    pages[0].selected = 32768
+    edit(mut pages[0],"21")
+    recalc_links(mut pages,false)
+    assert shown(pages[0],32769)=="21" && shown(pages[1],32771)=="21"
+    let sh = blank()
+    sh.fuel = 100
+    sh.raw.insert(32768,"=B3")
+    sh.raw.insert(16384,"12")
+    sh.raw.insert(16385,"=@A:A")
+    sh.raw.insert(16386,"=@A1:B3")
+    assert result(mut sh,16385)=="12" && result(mut sh,16386)=="#VALUE!"
+}
+
+test "Excel implicit intersection round trip" {
+    let p = page("Intersection")
+    let formulas = ["=@C1:C5","=@SEQUENCE(3)","=SUM(@C1:C5)","=@INDEX(C1:C5,0)","=@(C1:C5+1)"]
+    for y in 0..formulas.len() {
+        put(mut p,16384*y+2,"${y+1}")
+        put(mut p,16384*y+5,formulas[y].clone())
+    }
+    recalc(mut p)
+    let saved = pack([p])?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,saved)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { saved = std.sys.Fs.read(path)? }
+    }
+    let pages = unpack(saved)?
+    let values = ["1","1","3","4","2"]
+    for y in 0..formulas.len() {
+        assert pages[0].data.raw.lookup(16384*y+5)==.Some(formulas[y].clone())
+        assert shown(pages[0],16384*y+5)==values[y]
+    }
+    pages[0].selected = 2
+    edit(mut pages[0],"10")
+    assert shown(pages[0],5)=="10" && shown(pages[0],65541)=="11"
+}

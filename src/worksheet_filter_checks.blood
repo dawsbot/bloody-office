@@ -1,0 +1,99 @@
+namespace sheets
+
+priv fn range_filter_example() -> Book {
+    let b = Book { pages: [page("Region's totals")] }
+    let rows = ["Office,Status,Sales","East,Open,6","North,Open,3","West,Closed,10","East,Closed,8","West,Open,9","East,,4"]
+    for i in 0..rows.len() {
+        let cells = rows[i].split(",")
+        for j in 0..cells.len() { put(mut b.pages[0],(i+1)*16384+j+1,cells[j]) }
+    }
+    put(mut b.pages[0],5,"=SUBTOTAL(109,D3:D8)")
+    recalc(mut b.pages[0])
+    navigate(mut b,"B2:D8")
+    view_command(mut b,"autoFilter")
+    navigate(mut b,"B2")
+    update_filter(mut b.pages[0],rect(16385,114691),1,["East","West"])
+    update_filter(mut b.pages[0],rect(16385,114691),2,["Open",""])
+    sync_filters(mut b)
+    b
+}
+
+priv fn check_range_filter() -> bool {
+    let b = range_filter_example()
+    if !b.dirty || b.pages[0].saved_filtered.len()!=3 || shown(b.pages[0],5)!="19" { return false }
+    let .Ok(bytes) = try workbook_bytes(b) else { return false }
+    let .Ok(pages) = try unpack(bytes) else { return false }
+    let again = Book { pages: pages.clone(),original_xlsx: bytes.clone() }
+    if again.pages[0].filters.len()!=2 || shown(again.pages[0],5)!="19" { return false }
+    navigate(mut again,"C2")
+    filter_command(mut again,"clearColumn")
+    if shown(again.pages[0],5)!="37" { return false }
+    let .Ok(saved) = try workbook_bytes(again) else { return false }
+    let .Ok(after) = try unpack(saved) else { return false }
+    if after[0].filters.len()!=1 || shown(after[0],5)!="37" { return false }
+    toggle_range_filter(mut again)
+    let .Ok(clean) = try workbook_bytes(again) else { return false }
+    let .Ok(final) = try unpack(clean) else { return false }
+    final[0].range_filter.is_none() && final[0].filters.is_empty() && final[0].data.manual_hidden.is_empty() && shown(final[0],5)=="40"
+}
+
+test "Worksheet AutoFilter preserves blank criteria and removes filters without leaving hidden rows" {
+    assert check_range_filter()
+}
+
+test "Worksheet AutoFilter protects unsupported predicates" {
+    let p = page("Locked")
+    read_worksheet_filter(mut p,"<worksheet><autoFilter ref='A1:B4'><filterColumn colId='1'><top10 val='3'/></filterColumn></autoFilter></worksheet>")
+    assert p.opaque_range && p.range_filter.is_none()
+    let b = Book { pages: [p] }
+    navigate(mut b,"A1:B4")
+    toggle_range_filter(mut b)
+    assert !b.dirty
+}
+
+test "Excel worksheet filter round trip" {
+    let b = range_filter_example()
+    let bytes = workbook_bytes(b)?
+    let edited = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+        edited = std.sys.Env.var("SHEETS_EDITED").is_some()
+    }
+    let pages = unpack(bytes)?
+    let again = Book { pages: pages.clone(),original_xlsx: bytes.clone() }
+    assert pages[0].filters.len()==(if edited { 1 } else { 2 })
+    assert shown(pages[0],5)==(if edited { "37" } else { "19" })
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_EDIT_OUT") is .Some(path) {
+            navigate(mut again,"C2")
+            filter_command(mut again,"clearColumn")
+            std.sys.Fs.write_atomic(path,workbook_bytes(again)?)?
+        }
+    }
+}
+
+test "Clicking a worksheet filter arrow opens choices for that header" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = range_filter_example()
+            b.dirty = false
+            let scene = ui.Scene.new<Msg>(1180.0,720.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let grid = ui.key("root").child("grid")
+            let assert .Some(a) = scene.rect_of(grid.child("r1").child("c2"))
+            let x = a.x+a.w-12.0
+            let y = a.y+a.h/2.0
+            let events: Vec<ui.Input> = [.Down { x,y },.Up { x,y }]
+            for ev in events {
+                scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                    { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                        move cmds })
+                let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            }
+            assert b.pages[0].selected==16386 && b.picker=="filter" && !b.dirty
+        }
+    }
+}

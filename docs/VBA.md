@@ -38,6 +38,10 @@ For [#Const](https://learn.microsoft.com/en-us/office/vba/language/reference/use
 
 For file statements the optional `file_syntax` object records access mode, sharing mode, separator token indices and one role per expression. The parser distinguishes an omitted record number from a supplied expression. Input targets are write references and handle expressions are reads. The inspector never opens paths mentioned by a statement. The grammar uses Microsoft’s [Open](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/open-statement), [Get](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/get-statement), [Input #](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/inputstatement) and [Print #](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/printstatement) references.
 
+Declare statements include `external_decl` with the Lib and optional Alias string values, their token indices and the PtrSafe flag. These fields are inert and do not verify whether the library, symbol or calling convention exists. Type suffixes on function names and parameters supply the declared type. The parser checks duplicate parameter names after removing suffixes and requires a non-optional final value parameter for Property Let and Property Set.
+
+For Select Case, each Case statement has a `case_clauses` array. Each clause records its token span, kind (Value, Comparison or Range), comparison operator if present and index into the statement’s expressions. A range has an additional `upper` expression index. Case Else remains its own statement. The inspector checks clause structure without evaluating calls, testing overlaps or deciding which branch will run.
+
 The parser tracks nested single-line If statements, colon-separated branches and block endings. It checks Option values, Exit scope, event calls and local label references. For statements such as On Error GoTo, Resume and computed GoSub, the targets array contains token indices into the logical line. Control transfers and handlers are never executed.
 
 ## Verification

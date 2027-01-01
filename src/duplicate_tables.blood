@@ -1,0 +1,128 @@
+namespace sheets
+
+priv fn duplicate_table_range(def: TableRef) -> Rect {
+    let r = local_area(def.area)
+    r.b -= def.totals
+    r
+}
+
+priv fn duplicate_table(b: Book,r: Rect) -> Option<u64> {
+    for i in 0..b.pages[0].data.tables.len() {
+        let def = b.pages[0].data.tables[i]
+        if def.area.t/1048576!=b.tab || def.headers!=1 || def.area.b-def.area.t<def.totals+1 { continue }
+        let full = local_area(def.area)
+        if r.t==r.b && r.l==r.r && contains_cell(full,r.t*16384+r.l) { return .Some(i) }
+        let range = duplicate_table_range(def)
+        if r==full || r==range || r==(Rect { t: range.t+1,..range }) { return .Some(i) }
+    }
+    .None
+}
+
+// The root page owns workbook table definitions. When the data lives on
+// another tab, join both histories so Undo cannot restore only the cells.
+priv fn duplicate_commit(mut b: Book,index: Option<u64>,count: u64,move edits: Vec<Edit>) -> ValidationResult {
+    let tab = b.tab
+    let .Some(i) = index else {
+        let status = validate_changes(b,tab,edits)
+        if status.error.is_empty() { apply_clip_edits(mut b,tab,edits,0,0,false) }
+        return status
+    }
+    let before = b.pages[0].data.tables[i].clone()
+    let after = before.clone()
+    after.area.b -= count
+    after.edited = true
+    let status = ValidationResult {}
+    if !b.pages[tab].lists.is_empty() {
+        let sh = validation_sheet(b)
+        sh.tables[i] = after.clone()
+        validation_stage(mut sh,tab,edits)
+        status = validation_batch(mut sh,b.pages[tab],tab,edits)
+        if !status.error.is_empty() { return status }
+    }
+    let delta = TableDelta { index: i,before,after }
+    let change = LayoutChange.TableChanges { changes: [move delta] }
+    let metadata = Edit { id: b.pages[0].selected,before: "",after: "",layout: .Some(move change) }
+    if tab==0 {
+        edits.push(move metadata)
+        apply_clip_edits(mut b,tab,edits,0,0,false)
+    } else {
+        let group = std.sync.next_unique_id()
+        if group==0 { group = std.sync.next_unique_id() }
+        apply_clip_edits(mut b,tab,edits,group,2,false)
+        apply_clip_edits(mut b,0,[move metadata],group,2,false)
+    }
+    status
+}
+
+priv fn duplicate_orders(tab: u64,totals: bool) -> Book {
+    let b = Book { pages: [page("First"),page("Second")],tab,range_name: "Orders" }
+    let rows: Vec<Vec<str>> = [["City","Qty"],["East","3"],["EAST","4"],["West","6"]]
+    for j in 0..rows.len() {
+        for x in 0..rows[j].len() { put(mut b.pages[tab],j*16384+x,rows[j][x]) }
+    }
+    navigate(mut b,"A1:B4")
+    let _ = define_selection(mut b,true)
+    navigate(mut b,"B2")
+    if totals { table_tool(mut b,"total") }
+    put(mut b.pages[1-tab],2,"=SUM(Orders[Qty])")
+    recalc(mut b.pages[1-tab])
+    recalc_links(mut b.pages,false)
+    b
+}
+
+test "Remove Duplicates shrinks table boundaries with linked formulas, totals and grouped undo on either sheet" {
+    for tab in 0..2 {
+        for totals in [false,true] {
+            let b = duplicate_orders(tab,totals)
+            let original = workbook_bytes(b)?
+            b.pages = unpack(original)?
+            b.original_xlsx = move original
+            b.tab = tab
+            b.pages[tab].selected = 16385
+            assert shown(b.pages[1-tab],2)=="13"
+            let initial = b.pages[0].data.tables[0].area.b
+            duplicate_open(mut b)
+            assert b.duplicates.table==.Some(0) && b.duplicates.area==rect(0,49153)
+            duplicate_action(mut b,"toggle",1)
+            duplicate_action(mut b,"apply",0)
+            assert b.pages[0].data.tables[0].area.b==initial-1 && shown(b.pages[1-tab],2)=="9"
+            if totals { assert shown(b.pages[tab],49153)=="9" && !occupied(b.pages[tab],65537) }
+            let reopened = unpack(workbook_bytes(b)?)?
+            assert reopened[0].data.tables[0].area.b==initial-1 && shown(reopened[1-tab],2)=="9"
+            if totals { assert shown(reopened[tab],49153)=="9" }
+            if tab==0 { assert replay(mut b.pages[0],true)
+                recalc_links(mut b.pages,false) }
+            else { assert replay_move(mut b,true) }
+            assert b.pages[0].data.tables[0].area.b==initial && shown(b.pages[1-tab],2)=="13"
+            if tab==0 { assert replay(mut b.pages[0],false)
+                recalc_links(mut b.pages,false) }
+            else { b.tab = 0
+                assert replay_move(mut b,false) }
+            assert b.pages[0].data.tables[0].area.b==initial-1 && shown(b.pages[1-tab],2)=="9"
+        }
+    }
+}
+
+test "Remove Duplicates refuses partial tables, fixed layouts, filters and stale table history" {
+    let b = duplicate_orders(0,false)
+    navigate(mut b,"A2:A4")
+    duplicate_open(mut b)
+    duplicate_action(mut b,"apply",0)
+    assert shown(b.pages[0],32768)=="EAST"
+    navigate(mut b,"B2")
+    duplicate_open(mut b)
+    duplicate_action(mut b,"toggle",1)
+    b.pages[0].data.tables[0].fixed_layout = true
+    duplicate_action(mut b,"apply",0)
+    assert shown(b.pages[0],32768)=="EAST"
+    b.pages[0].data.tables[0].fixed_layout = false
+    b.pages[0].data.tables[0].criteria.push(column_filter(rect(0,49153),0,["East"]))
+    duplicate_action(mut b,"apply",0)
+    assert shown(b.pages[0],32768)=="EAST"
+    b.pages[0].data.tables[0].criteria.clear()
+    duplicate_action(mut b,"apply",0)
+    assert shown(b.pages[0],32768)=="West"
+    b.pages[0].data.tables[0].style = "TableStyleLight1"
+    assert replay_move(mut b,true)
+    assert shown(b.pages[0],32768)=="West"
+}

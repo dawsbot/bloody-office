@@ -1,0 +1,69 @@
+namespace sheets
+
+// Keep the original expression list so the reference binder still visits
+// both range endpoints and every nested call. Clause spans cover the
+// optional Is, comparison operator, and To separator.
+@derive(std.Json)
+priv struct VbaCaseClause {
+    first: u64, end: u64, kind: str, comparison: str = "",
+    value: u64, upper: Option<u64> = .None,
+}
+
+priv fn vba_case_values(t: Vec<VbaToken>,start: u64,mut stmt: VbaStatement) fails { VbaExpressionError } {
+    let end = stmt.end
+    if start>=end { fail vba_expr_error(t,start,"Expected Case value") }
+    if vba_key(t,start,end)=="ELSE" {
+        if start+1!=end { fail vba_expr_error(t,start+1,"Unexpected text after Case Else") }
+        stmt.kind = "Case Else"
+        return
+    }
+    stmt.kind = "Case"
+    let i = start
+    while i<end {
+        let first = i
+        let next = vba_boundary(t,i,end,",")
+        let explicit = vba_key(t,i,next)=="IS"
+        if explicit { i += 1 }
+        let op = vba_key(t,i,next)
+        let relation = op=="=" || op=="<" || op==">" || op=="<=" || op==">=" || op=="<>"
+        if explicit && !relation { fail vba_expr_error(t,i,"Expected comparison operator after Case Is") }
+        if relation { i += 1 }
+        let to = vba_boundary(t,i,next,"TO")
+        if relation && to<next { fail vba_expr_error(t,to,"A Case comparison cannot include a To range") }
+        let value = stmt.expressions.len()
+        stmt.expressions.push(vba_expression(t,i,to)?)
+        if to<next { stmt.expressions.push(vba_expression(t,to+1,next)?) }
+        let clause = VbaCaseClause {
+            first,end: next,value,
+            kind: if relation { "Comparison" } else if to<next { "Range" } else { "Value" },
+            comparison: if relation { op.clone() } else { "" },
+            upper: if to<next { .Some(value+1) } else { .None },
+        }
+        stmt.case_clauses.push(move clause)
+        if next+1==end { fail vba_expr_error(t,next,"Missing Case value") }
+        i = next+1
+    }
+}
+
+test "VBA Select Case retains mixed value, comparison and range clauses with nested calls and Choose" {
+    let m = vba_parse("Sub Match(n)\nSelect Case Choose(n, 1, 2, 3)\nCase Is <= -1, 0, low To Max(3, hi), _\n    <> obj.To: Debug.Print n\nCase Else: Stop\nEnd Select\nEnd Sub")
+    assert m.lex.diagnostics.is_empty()
+    assert m.statements[1].mate==.Some(6)
+    let stmt = m.statements[2]
+    assert stmt.case_clauses.len()==4 && stmt.expressions.len()==5
+    assert stmt.case_clauses[0].comparison=="<=" && stmt.case_clauses[0].first==1
+    assert stmt.case_clauses[1].kind=="Value" && stmt.case_clauses[1].value==1
+    assert stmt.case_clauses[2].kind=="Range" && stmt.case_clauses[2].upper==.Some(3)
+    assert stmt.expressions[3].nodes[stmt.expressions[3].root].kind==.Call
+    assert stmt.case_clauses[3].comparison=="<>" && stmt.case_clauses[3].value==4
+    assert m.lex.lines[stmt.logical].tokens[stmt.case_clauses[3].first].line==4
+    assert m.statements[4].kind=="Case Else"
+}
+
+test "VBA Select Case rejects malformed predicates and misplaced body text while recovering the following procedure" {
+    for bad in ["Case Is 4","Case Is","Case > 1 To 4","Case 1 To","Case Else, 3","Case 1,","Case Is =","Case 1,,3","Debug.Print 3"] {
+        let m = vba_parse("Sub Main()\nSelect Case value\n$bad\nCase 2\nEnd Select\nEnd Sub\nSub After()\nEnd Sub")
+        assert m.lex.diagnostics.len()==1
+        assert m.lex.diagnostics[0].line==3 && m.procedures.len()==2
+    }
+}
