@@ -49,6 +49,10 @@ try {
             throw 'Nested array or unrelated edits lost'
         }
         Write-Output 'Verified eight spills including an unsupported nested formula and formatted result'
+        if (!$data.Columns.Item(36).Hidden -or $data.Columns.Item(37).Hidden -or !$data.Columns.Item(38).Hidden) {
+            throw 'Column visibility mismatch'
+        }
+        Write-Output 'Verified hidden columns with visible neighbor'
         if (!$data.Rows.Item(19).Hidden -or !$data.Rows.Item(24).Hidden -or $data.Range('AU1').Value2 -ne 60 -or $data.Range('AV1').Value2 -ne 40) {
             throw "SUBTOTAL mismatch $($data.Range('AU1').Text) and $($data.Range('AV1').Text)"
         }
