@@ -2,7 +2,7 @@ namespace sheets
 
 @derive(Copy)
 priv enum Tool {
-    Asc, Desc, Filter, Unfilter, FillDown, FillRight, InsertRow, RemoveRow, InsertCol, RemoveCol,
+    Asc, Desc, Filter, Unfilter, FillDown, FillRight, FillUp, FillLeft, SeriesDown, SeriesRight, InsertRow, RemoveRow, InsertCol, RemoveCol,
     Wider, Narrower, Taller, Shorter, Pivot, Chart, Refresh,
 }
 
@@ -99,7 +99,7 @@ priv fn replay(mut p: Page, undo: bool) -> bool {
     true
 }
 
-priv fn sort_or_fill(mut p: Page, tool: Tool, area: Rect) {
+priv fn sort_or_fill(mut p: Page, tool: Tool, area: Rect, seeds: u64) {
     let order: Vec<u64> = []
     for y in area.t..=area.b { order.push(y) }
     let sort = tool is .Asc | .Desc
@@ -121,17 +121,20 @@ priv fn sort_or_fill(mut p: Page, tool: Tool, area: Rect) {
     let looks: Vec<CellLook> = []
     for y in area.t..=area.b {
         for x in area.l..=area.r {
-            let row = if tool is .FillDown { area.t } else { order[y-area.t] }
-            let col = if tool is .FillRight { area.l } else { x }
-            let src = row*16384+col
+            let row = if tool is .FillDown { area.t } else if tool is .FillUp { area.b } else { order[y-area.t] }
+            let col = if tool is .FillRight { area.l } else if tool is .FillLeft { area.r } else { x }
             let dst = y*16384+x
+            let src = row*16384+col
+            let series = tool is .SeriesDown | .SeriesRight
+            let step: u64 = if tool is .SeriesDown { 16384 } else { 1 }
+            let distance = if tool is .SeriesDown { y-area.t } else { x-area.l }
+            if series { src = dst-(distance-distance%seeds)*step }
             let raw = p.data.raw.get(src) ?? ""
             let text = translate_formula(raw,src,dst)
-            if !sort && !raw.starts_with("=") {
-                let distance = if tool is .FillDown { y-area.t } else { x-area.l }
-                let step: u64 = if tool is .FillDown { 16384 } else { 1 }
-                if distance>0 && (try std.num.parse_f64(raw)) is .Ok(first) &&
-                    (try std.num.parse_f64(p.data.raw.get(src+step) ?? "")) is .Ok(second) {
+            if series && seeds==2 && distance>=seeds {
+                let start = dst-distance*step
+                if (try std.num.parse_f64(p.data.raw.get(start) ?? "")) is .Ok(first) &&
+                    (try std.num.parse_f64(p.data.raw.get(start+step) ?? "")) is .Ok(second) {
                     text = display(.Num(first+(second-first)*distance.to_f64()))
                 }
             }
@@ -180,6 +183,10 @@ priv fn shift_line(mut p: Page, tool: Tool) -> bool {
 }
 
 priv fn grid_tool(mut b: Book, tool: Tool) {
+    grid_tool_seed(mut b,tool,2)
+}
+
+priv fn grid_tool_seed(mut b: Book, tool: Tool, seeds: u64) {
     if tool is .Pivot | .Chart { insert_report(mut b,tool is .Chart)
         return }
     if tool is .Refresh { refresh_report(mut b)
@@ -215,6 +222,20 @@ priv fn grid_tool(mut b: Book, tool: Tool) {
         b.pages[i].heights.insert(row,std.num.clamp(old+(if tool is .Taller { 6.0 } else { -6.0 }),20.0,140.0))
         return
     }
+    if tool is .FillDown | .FillRight | .FillUp | .FillLeft {
+        if r.t==r.b && (tool is .FillDown | .FillUp) {
+            if tool is .FillDown && r.t>0 { r.t -= 1 }
+            else if tool is .FillUp && r.b<1048575 { r.b += 1 }
+            else { b.info = "No adjacent source row"
+                return }
+        }
+        if r.l==r.r && (tool is .FillRight | .FillLeft) {
+            if tool is .FillRight && r.l>0 { r.l -= 1 }
+            else if tool is .FillLeft && r.r<16383 { r.r += 1 }
+            else { b.info = "No adjacent source column"
+                return }
+        }
+    }
     if (r.r-r.l+1)*(r.b-r.t+1)>200000 { b.info = "Select up to 200,000 cells"
         return }
     let structural = tool is .InsertRow | .RemoveRow | .InsertCol | .RemoveCol
@@ -238,7 +259,7 @@ priv fn grid_tool(mut b: Book, tool: Tool) {
         if !shift_line(mut b.pages[i],tool) { b.info = "No room to insert"
             return }
     } else {
-        sort_or_fill(mut b.pages[i],tool,r)
+        sort_or_fill(mut b.pages[i],tool,r,seeds)
     }
     b.pages[i].redo.clear()
     recalc(mut b.pages[i])
@@ -278,7 +299,7 @@ test "fill and structural edits translate relative and absolute references" {
     p.anchor = .Some(0)
     p.selected = 32769
     let b = Book { pages: [p] }
-    grid_tool(mut b,.FillDown)
+    grid_tool(mut b,.SeriesDown)
     assert shown(b.pages[0],32768)=="6"
     assert shown(b.pages[0],32769)=="8"
     b.pages[0].selected = 0
@@ -308,4 +329,44 @@ test "resized columns and rows persist on new and imported workbooks" {
     assert pages[0].heights.get(10)?==20.0
     assert (pages[0].widths.get(1)?-89.0).abs()<0.001
     assert shown(pages[0],0)=="Studio budget"
+}
+
+priv fn check_fill() -> bool {
+    let b = Book { pages: [page("Fill")] }
+    put(mut b.pages[0],0,"2")
+    put(mut b.pages[0],16384,"4")
+    put(mut b.pages[0],1,"=A1+1")
+    navigate(mut b,"A1:B3")
+    grid_tool(mut b,.FillDown)
+    if shown(b.pages[0],32768)!="2" || shown(b.pages[0],32769)!="3" { return false }
+    if !replay(mut b.pages[0],true) || shown(b.pages[0],16384)!="4" { return false }
+    navigate(mut b,"A1:A2")
+    let cmds = ui.Cmds.new<Msg>()
+    press_grid(mut b,16384,false,false,false,true)
+    drag_to(mut b,49152)
+    release_grid(mut b,mut cmds)
+    if shown(b.pages[0],49152)!="8" { return false }
+    navigate(mut b,"B2")
+    grid_tool(mut b,.FillDown)
+    if shown(b.pages[0],16385)!="5" { return false }
+    navigate(mut b,"C2")
+    grid_tool(mut b,.FillRight)
+    if shown(b.pages[0],16386)!="6" { return false }
+    navigate(mut b,"C1:C2")
+    grid_tool(mut b,.FillUp)
+    if (b.pages[0].data.raw.get(2) ?? "")!="=B1+1" { return false }
+    navigate(mut b,"B1:C1")
+    grid_tool(mut b,.FillLeft)
+    if (b.pages[0].data.raw.get(1) ?? "")!="=A1+1" { return false }
+    put(mut b.pages[0],3,"North")
+    put(mut b.pages[0],4,"South")
+    navigate(mut b,"D1:E1")
+    press_grid(mut b,4,false,false,false,true)
+    drag_to(mut b,6)
+    release_grid(mut b,mut cmds)
+    shown(b.pages[0],4)=="South" && shown(b.pages[0],5)=="North" && shown(b.pages[0],6)=="South"
+}
+
+test "directional fill copies adjacent sources while drag extends numeric seeds" {
+    assert check_fill()
 }

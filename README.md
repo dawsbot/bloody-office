@@ -74,7 +74,7 @@ Use **Formulas → Show Formulas** to switch between expressions and results. **
 |---|---|
 | Home → Number Format | Select cells and choose Number, Currency, Percent or Date. Apply a custom mask like `000000`, `#,##0.00`, `0.0%` or `dd/mm/yyyy`. Formulas still use the numeric value. |
 | Data | Select whole records without the header. Sort uses the active cell’s column. Filter by value keeps row 1 and matching rows visible for the current session. Show all clears it. |
-| Data | Select a source and destination together. Fill down or right copies formulas with adjusted references or extends a series from two numbers. |
+| Home → Cells → Fill | Fill Down, Right, Up or Left copies the source edge with adjusted formula references. Series Down and Series Right extend two numbers. Dragging the fill handle extends a two-number series or repeats the selected pattern. |
 | Insert → Table or Formulas → Name Manager | Select a rectangle, enter a name and choose **Set table** or **Set name**. Repeat with the same name to resize. **Go to** selects the named rectangle. |
 | Home → Alignment | Toggle thin cell borders, align left, center or right, or merge and unmerge. Merging requires all cells except the upper left to be empty. |
 | View | Select B2 and choose **Freeze panes** to keep row 1 and column A visible. A2 freezes just row 1. B1 freezes just column A. Choose **Unfreeze** to reset. |
