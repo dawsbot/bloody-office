@@ -99,6 +99,7 @@ choice has not been measured.
 | | Feature | Excel |
 |---|---|---|
 | [x] | 3-D references in aggregate functions | Verified (`--spans`) |
+| [x] | Quoted, one-cell and named sheet spans in SUMIF, COUNTIF, AVERAGEIF and the *IFS functions return `#VALUE!` like the unquoted form (they returned `#REF!`) | Unverified for these forms |
 | [x] | Structured references with special items and `#This Row` | Existing (`structured.tsv`, `--table-lines`) |
 | [x] | Spilled range references (`A1#`, ANCHORARRAY) | Existing (`--trim` covers saved spills) |
 | [x] | External workbook references read from the saved cache | Verified (`--external-cache`) |
