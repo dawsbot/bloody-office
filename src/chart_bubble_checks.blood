@@ -1,0 +1,134 @@
+namespace sheets
+
+priv fn bubble_example() -> Book {
+    let b = Book { pages: [grouped_charts().pages[0].clone()] }
+    navigate(mut b,"A1:C5")
+    select_report(mut b,true,8)
+    b
+}
+
+priv fn edit_bubble(mut b: Book) {
+    b.tab = 1
+    select_design(mut b,0)
+    choose_series(mut b,0)
+    b.series_name = "=Production!C1"
+    b.series_x = "Production!A2:A4"
+    b.series_y = "Production!C2:C4"
+    b.series_sizes = "Production!D2:D4"
+    apply_series(mut b)
+}
+
+priv fn check_bubble_chart() -> bool {
+    let b = bubble_example()
+    if b.pages.len()!=2 { return false }
+    let .Ok(bytes) = try workbook_bytes(b) else { return false }
+    let .Ok(pages) = try unpack(bytes) else { return false }
+    let .Some(spec) = pages[1].report else { return false }
+    if spec.mode!=8 || spec.range.r!=2 || pages[1].charts[0].series.len()!=1 { return false }
+    let c = Book { pages,original_xlsx: bytes }
+    edit_bubble(mut c)
+    if !c.dirty || !replay(mut c.pages[1],true) || has_chart_edits(c.pages[1]) || !replay(mut c.pages[1],false) { return false }
+    let .Some(data) = chart_sample(c) else { return false }
+    if point_value(data,2,2)!=9.0 || point_value(data,2,1)!=12.0 { return false }
+    let .Ok(saved) = try workbook_bytes(c) else { return false }
+    let .Ok(opened) = try unpack(saved) else { return false }
+    let trace = opened[1].charts[0].series[0]
+    trace.sizes=="'Production'!$$D$$2:$$D$$4" && trace.name=="London" && trace.linked
+}
+
+test "Excel bubble chart round trip" {
+    let bytes = workbook_bytes(bubble_example())?
+    let edited = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+        edited = std.sys.Env.var("SHEETS_EDITED").is_some()
+    }
+    let pages = unpack(bytes)?
+    assert pages.len()==2 && shown(pages[0],16387)=="4"
+    let c = pages[1].charts[0]
+    assert c.preview_mode==8 && c.series.len()==1 && !c.reorder
+    let z = chart_vector(pages,1,c.series[0].sizes)?
+    assert z.count==(if edited { 3 } else { 4 }) && z.tab==(if edited { 0 } else { 1 })
+    assert c.series[0].name==(if edited { "London" } else { "Paris" })
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_EDIT_OUT") is .Some(path) {
+            let b = Book { pages,original_xlsx: bytes }
+            edit_bubble(mut b)
+            assert b.dirty
+            std.sys.Fs.write_atomic(path,workbook_bytes(b)?)?
+        }
+    }
+}
+
+test "Bubble charts round trip source links, sizes, renames and undo" {
+    assert check_bubble_chart()
+    let bytes = workbook_bytes(bubble_example())?
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes,tab: 1 }
+    select_design(mut b,0)
+    choose_series(mut b,0)
+    b.series_sizes = "Production!D2:D4"
+    apply_series(mut b)
+    assert !b.dirty
+    b.chart_source.text = "Production!B1:D5"
+    edit_chart(mut b,"chartApplySource")
+    assert b.dirty
+    let guess = source_guess(b.pages,1,b.pages[1].charts[0])?
+    assert guess.text=="'Production'!$$B$$1:$$D$$5"
+    assert replay(mut b.pages[1],true)
+    b.tab = 0
+    assert rename_worksheet(mut b,"New Plant")
+    assert replay(mut b.pages[1],false)
+    let data = workbook_bytes(b)?
+    let pages = unpack(data)?
+    let c = pages[1].charts[0]
+    assert c.series[0].sizes=="'New Plant'!$$D$$2:$$D$$5"
+    let z = zip.Archive.from_bytes(data)?
+    let text = xml_part(z,c.path)?
+    let node = element(text,"bubbleSize")?
+    let part = text[node.tag.start..node.end]
+    assert part.contains("<c:v>16</c:v>") && part.contains("<c:v>4</c:v>")
+}
+
+test "Bubble chart creation requires numeric X values and exactly three columns" {
+    let b = Book { pages: [grouped_charts().pages[0].clone()] }
+    navigate(mut b,"A1:B5")
+    select_report(mut b,true,8)
+    assert b.pages.len()==1
+    navigate(mut b,"A1:C5")
+    put(mut b.pages[0],16384,"not a number")
+    recalc(mut b.pages[0])
+    select_report(mut b,true,8)
+    assert b.pages.len()==1
+}
+
+test "Bubble chart ribbon edits the size vector with native pointer events" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let bytes = workbook_bytes(bubble_example())?
+            let b = Book { pages: unpack(bytes)?,original_xlsx: bytes }
+            b.tab = 1
+            select_design(mut b,0)
+            b.ribbon = "Chart Design"
+            navigate(mut b,"A1:B3")
+            let scene = ui.Scene.new<Msg>(1470.0,780.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let tools = ui.key("root").child("tools")
+            for key in ["selectData","bubbleSizes","type","applySeries"] {
+                let events: Vec<ui.Input> = if key=="type" { [.Key { key: .Char('a'),mods: ui.Mods { cmd: true } },.Commit { text: "Production!D2:D5" }] }
+                    else { menu_click(scene,tools.child(key),1470.0) }
+                assert !events.is_empty()
+                for ev in events {
+                    scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                            move cmds })
+                    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                }
+                if key=="type" { assert b.series_sizes=="Production!D2:D5" }
+            }
+            assert b.ribbon=="Chart Design" && b.pages[1].charts[0].series[0].sizes=="'Production'!$$D$$2:$$D$$5"
+        }
+    }
+}

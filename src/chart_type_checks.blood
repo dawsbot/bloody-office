@@ -1,0 +1,128 @@
+namespace sheets
+
+priv fn change_types(mut b: Book,reverse: bool) fails { Invalid } {
+    let types = if reverse { ["Bar","Line","Column","Area"] } else { ["Line","Area","Bar","Column"] }
+    let tabs: Vec<u64> = [1,2,4,5]
+    for i in 0..tabs.len() {
+        let tab = tabs[i]
+        b.tab = tab
+        select_design(mut b,0)
+        let n = b.pages[tab].undo.len()
+        edit_chart(mut b,"chartType${types[i]}")
+        if b.pages[tab].undo.len()!=n+1 || chart_family(b.pages[tab].charts[0])!=types[i] { fail .File }
+    }
+}
+
+priv fn type_sample() -> Book fails { Invalid } {
+    let bytes = workbook_bytes(chart_source_book()?)?
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes }
+    change_types(mut b,false)?
+    b
+}
+
+priv fn check_chart_type() -> bool {
+    let .Ok(b) = try type_sample() else { return false }
+    if !replay(mut b.pages[1],true) || chart_family(b.pages[1].charts[0])!="Bar" { return false }
+    if !replay(mut b.pages[1],false) || chart_family(b.pages[1].charts[0])!="Line" { return false }
+    let .Ok(bytes) = try workbook_bytes(b) else { return false }
+    let .Ok(pages) = try unpack(bytes) else { return false }
+    let c = Book { pages,original_xlsx: bytes }
+    if (try change_types(mut c,true)).is_err() { return false }
+    let .Ok(final) = try workbook_bytes(c) else { return false }
+    let .Ok(reopened) = try unpack(final) else { return false }
+    chart_family(reopened[1].charts[0])=="Bar" && reopened[2].charts[0].series[1].name==b.pages[2].charts[0].series[1].name
+}
+
+test "Excel chart type round trip" {
+    let bytes = workbook_bytes(type_sample()?)?
+    let edited = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+        edited = std.sys.Env.var("SHEETS_EDITED").is_some()
+    }
+    let pages = unpack(bytes)?
+    assert pages.len()==7 && shown(pages[0],9)=="36"
+    let families = if edited { ["Bar","Line","","Column","Area",""] } else { ["Line","Area","","Bar","Column",""] }
+    for tab in 1..=6 {
+        let c = pages[tab].charts[0]
+        assert c.series.len()==(if tab==6 { 1 } else { 3 })
+        assert c.series[0].linked && c.series[0].name=="Paris"
+        assert chart_family(c)==families[tab-1]
+    }
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_EDIT_OUT") is .Some(path) {
+            let book = Book { pages,original_xlsx: bytes }
+            change_types(mut book,true)?
+            std.sys.Fs.write_atomic(path,workbook_bytes(book)?)?
+        }
+    }
+}
+
+test "Chart type edits leave series, drawings and worksheets unchanged and rotate axes" {
+    assert check_chart_type()
+    let b = type_sample()?
+    let before = zip.Archive.from_bytes(b.original_xlsx)?
+    let after = zip.Archive.from_bytes(workbook_bytes(b)?)?
+    for tab in 1..=6 {
+        let path = b.pages[tab].charts[0].path
+        let old = xml_part(before,path)?
+        let new = xml_part(after,path)?
+        let src = elements(old,"ser")?
+        let dst = elements(new,"ser")?
+        for i in 0..src.len() {
+            assert old[src[i].tag.start..src[i].end]==new[dst[i].tag.start..dst[i].end]
+        }
+        if tab==1 || tab==4 {
+            let side = elements(new,"axPos")?[0]
+            assert attr(side.tag,new,"val")==(if tab==1 { "b" } else { "l" })
+        }
+        let drawing = "xl/drawings/drawing$tab.xml"
+        assert xml_part(before,drawing)?==xml_part(after,drawing)?
+    }
+    for n in 1..=7 {
+        let path = "xl/worksheets/sheet$n.xml"
+        assert xml_part(before,path)?==xml_part(after,path)?
+    }
+}
+
+test "Chart type conversion rejects unsupported charts and preserves nested extension tags" {
+    let b = type_sample()?
+    b.dirty = false
+    for tab in [3u64,6] {
+        b.tab = tab
+        edit_chart(mut b,"chartTypeLine")
+        assert !b.dirty
+    }
+    let ext = "<c:extLst><c:ext><x:marker/></c:ext></c:extLst>"
+    let src = "<c:grouping/><c:ser><c:marker><c:symbol/></c:marker><c:val/>$ext</c:ser><c:marker/>"
+    assert type_body(src)?=="<c:ser><c:val/>$ext</c:ser>"
+}
+
+test "Chart type picker handles pointer events on imported charts" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = chart_source_book()?
+            b.tab = 1
+            select_design(mut b,0)
+            b.ribbon = "Chart Design"
+            navigate(mut b,"A1:B3")
+            let scene = ui.Scene.new<Msg>(1470.0,780.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let tools = ui.key("root").child("tools")
+            for key in ["chartTypes","chartTypeArea"] {
+                let events = menu_click(scene,tools.child(key),1470.0)
+                assert !events.is_empty()
+                for ev in events {
+                    scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                            move cmds })
+                    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                }
+            }
+            assert b.ribbon=="Chart Design" && chart_family(b.pages[1].charts[0])=="Area"
+        }
+    }
+}

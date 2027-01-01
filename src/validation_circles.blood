@@ -1,0 +1,134 @@
+namespace sheets
+
+// Excel draws at most 255 transient circles. A scan is a snapshot and
+// never modifies cell styles, stored drawing parts or the undo stack.
+priv struct ValidationScan {
+    cells: std.Set<u64> = std.Set.new(),
+    clipped: bool = false,
+    budget: u64 = 10000000,
+    steps: u64 = 200000,
+}
+
+priv fn inspect_validation(mut scan: ValidationScan,mut sh: Sheet,rule: Validation,tab: u64,id: u64) -> bool fails { Invalid } {
+    if scan.steps==0 { fail .File }
+    scan.steps -= 1
+    move_charge(mut scan.budget,1+rule.first.len()+rule.second.len()+rule.choices.len())?
+    let result = try validation_check(mut sh,rule,tab,id)
+    if sh.exhausted || result is .Err(.Limit) { fail .File }
+    if result is .Ok(true) || scan.cells.contains(id) { return true }
+    if scan.cells.len()==255 {
+        scan.clipped = true
+        return false
+    }
+    let _ = scan.cells.insert(id)
+    true
+}
+
+priv fn scan_validation(b: Book) -> ValidationScan fails { Invalid } {
+    let scan = ValidationScan {}
+    let tab = b.tab
+    let p = b.pages[tab]
+    if p.lists.is_empty() { return scan }
+    let sh = validation_sheet(b)
+    for i in 0..b.pages.len() {
+        sh.saved_values.push(b.pages[i].data.cache.clone())
+        for id in b.pages[i].data.spills.keys_view() {
+            if b.pages[i].data.spills.lookup(id) is .Some(a) { sh.saved_values[i].insert(id,a.clone()) }
+        }
+    }
+    let populated: Vec<u64> = []
+    let indexed = false
+    for rule in p.lists {
+        if rule.kind=="none" { continue }
+        let a = rule.area
+        if rule.blank && (a.b-a.t+1)*(a.r-a.l+1)>4096 {
+            // Ignore-blank rules on entire rows or columns only require
+            // checking populated cells and spilled array results.
+            if !indexed {
+                move_charge(mut scan.budget,4*(p.data.raw.len()+p.data.spills.len()))?
+                populated = p.data.raw.keys_view().to_vec()
+                for id in p.data.spills.keys_view() { populated.push(id) }
+                populated.sort()
+                indexed = true
+            }
+            let low = validation_lower_index(populated,line_anchor(a))
+            let high = validation_lower_index(populated,a.b*16384+a.r+1)
+            move_charge(mut scan.budget,high-low)?
+            for n in low..high {
+                let id = populated[n]
+                if contains_cell(a,id) && !inspect_validation(mut scan,mut sh,rule,tab,id)? { return scan }
+            }
+        } else {
+            for y in a.t..=a.b {
+                for x in a.l..=a.r {
+                    if !inspect_validation(mut scan,mut sh,rule,tab,y*16384+x)? { return scan }
+                }
+            }
+        }
+    }
+    scan
+}
+
+priv fn circle_command(mut b: Book,op: str) {
+    let tab = b.tab
+    b.clip_notice = true
+    if op=="validation:clearCircles" {
+        b.pages[tab].circles.clear()
+        b.info = "Validation circles cleared"
+        return
+    }
+    if op=="validation:nextCircle" {
+        let ids = b.pages[tab].circles.items_view().to_vec()
+        if ids.is_empty() { b.info = "Use Circle Invalid Data first"
+            return }
+        ids.sort()
+        let next = validation_lower_index(ids,b.pages[tab].selected+1)%ids.len()
+        navigate(mut b,label(ids[next]))
+        validation_open(mut b)
+        b.info = "Circled cell ${next+1} of ${ids.len()} · ${label(ids[next])}"
+        return
+    }
+    let .Ok(scan) = try scan_validation(b) else {
+        b.info = "Validation scan exceeds calculation limits. Existing circles kept."
+        return
+    }
+    let count = scan.cells.len()
+    b.pages[tab].circles = move scan.cells
+    b.info = if scan.clipped { "More than 255 invalid cells · First 255 circled" }
+        else if count==0 { "No invalid cells found" }
+        else if count==1 { "1 invalid cell circled" }
+        else { "$count invalid cells circled" }
+    if b.pages[tab].opaque_validation { b.info.push(" · Unsupported rules skipped") }
+}
+
+priv fn circle_buttons(mut buttons: RibbonStrip,normal: ui.StyleId,visible: bool) {
+    ribbon_button(mut buttons,"invalid","Circle Invalid Data",normal,.Run { op: "validation:circle" })
+    if visible { ribbon_button(mut buttons,"nextInvalid","Next Invalid",normal,.Run { op: "validation:nextCircle" }) }
+    ribbon_button(mut buttons,"clearCircles","Clear Validation Circles",normal,.Run { op: "validation:clearCircles" })
+}
+
+// One-pixel horizontal slices keep the outline elliptical in wide columns.
+// Bound the paint work even for oversized or highly zoomed cells.
+priv fn paint_validation_circle(mut v: ui.View<Msg>,w: f32,h: f32) {
+    let ink = ui.Color.from_rgb(0xd42020,1.0)
+    if w<7.0 || h<7.0 { return }
+    if h>64.0 {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(1.0,1.0,w-2.0,h-2.0),fill: ui.Color.clear(),border_color: ink,border_w: 2.0,radius: std.num.min(w,h)*0.5 })
+        return
+    }
+    let radius = (w-4.0)*0.5
+    let steps = ((h-2.0)*0.5).to_u64()
+    let dy = (h-2.0)*0.5/steps.to_f32()
+    let previous: f32 = 0.0
+    for i in 0..steps {
+        let y = 1.0-(i+1).to_f64()/steps.to_f64()
+        let x = std.f64.sqrt(1.0-y*y).to_f32()*radius
+        let span = x-previous+1.8
+        for top in [1.0+dy*i.to_f32(),h-1.0-dy*(i+1).to_f32()] {
+            for left in [w*0.5-x-0.9,w*0.5+previous-0.9] {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left,top,span,dy+0.1),fill: ink })
+            }
+        }
+        previous = x
+    }
+}

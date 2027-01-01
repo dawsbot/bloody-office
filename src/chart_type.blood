@@ -1,0 +1,95 @@
+namespace sheets
+
+// Limit conversion to a single plot with one pair of category/value axes.
+// Point overrides and chart-specific decorations can be illegal in another
+// family. Keep these charts unchanged, including their original metadata.
+priv fn compatible_chart(text: str,c: ChartDetails) -> bool {
+    if c.preview_mode!=0 && c.preview_mode!=1 && c.preview_mode!=6 { return false }
+    for key in ["dropLines","hiLowLines","upDownBars","serLines","pictureOptions","dPt","dLblPos","pivotSource","errBars","filtered"] {
+        if text.contains(key) { return false }
+    }
+    let .Ok(ids) = try elements(text,"axId") else { return false }
+    ids.len()==4 && (try main_axis(text,false)).is_ok() && (try main_axis(text,true)).is_ok()
+}
+
+priv fn chart_family(c: ChartDetails) -> str {
+    if c.preview_mode==0 { if c.bars.direction=="bar" { "Bar" } else { "Column" } }
+    else if c.preview_mode==1 { "Line" } else if c.preview_mode==6 { "Area" } else { "" }
+}
+
+priv fn set_chart_type(mut c: ChartDetails,action: str) -> bool {
+    if action=="chartType${chart_family(c)}" { return false }
+    c.preview_mode = match action {
+        "chartTypeColumn" | "chartTypeBar" => 0,
+        "chartTypeLine" => 1,
+        "chartTypeArea" => 6,
+        _ => return false,
+    }
+    c.type_changed = true
+    c.bars = if c.preview_mode==0 { ChartBars { direction: if action=="chartTypeColumn" { "col" } else { "bar" },grouping: "clustered",changed: true } }
+        else { ChartBars {} }
+    true
+}
+
+priv fn check_chart_edit(b: Book,c: ChartDetails) fails { Invalid } {
+    let .Ok(z) = try zip.Archive.from_bytes_with(b.original_xlsx,xlsx_limits()) else { fail .File }
+    let text = apply_chart_details(xml_part(z,c.path)?,c)?
+    let _ = store_series(text,c,b.pages)?
+}
+
+// Remove only direct family-specific settings, leaving unrelated XML,
+// series order, links, caches, formatting, and extension payloads in place.
+priv fn type_body(body: str) -> str fails { Invalid } {
+    let scan = xml.Scanner.new()
+    scan.push(body)
+    scan.finish()
+    let depth: u64 = 0
+    let hidden: u64 = 0
+    let at: u64 = 0
+    let out = std.bytes.Bytes.new()
+    let series = false
+    loop {
+        let .Ok(step) = try scan.next() else { fail .File }
+        let .Token { token: t } = step else { break }
+        if t.kind is .StartTag | .EmptyTag {
+            let key = body[t.local_start..t.name_end]
+            if depth==0 { series = key=="ser" }
+            let skip = depth==0 && (key=="barDir" || key=="grouping" || key=="gapWidth" || key=="overlap" || key=="marker" || key=="smooth")
+                || depth==1 && series && (key=="invertIfNegative" || key=="marker" || key=="smooth")
+            if skip && hidden==0 {
+                out.push_str(body[at..t.start])
+                if t.kind is .EmptyTag { at = t.end } else { hidden = depth+1 }
+            }
+            if t.kind is .StartTag { depth += 1 }
+        } else if t.kind is .EndTag {
+            if depth==0 { fail .File }
+            if depth==hidden {
+                at = t.end
+                hidden = 0
+            }
+            depth -= 1
+        }
+    }
+    if depth!=0 { fail .File }
+    out.push_str(body[at..body.len()])
+    let .Ok(result) = try out.to_str() else { fail .File }
+    result
+}
+
+priv fn chart_type_xml(source: str,c: ChartDetails) -> str fails { Invalid } {
+    let group = label_group(source)?
+    let tag = group.tag
+    let old = source[tag.local_start..tag.name_end]
+    let kind = match c.preview_mode { 0 => "barChart",1 => "lineChart",6 => "areaChart",_ => fail .File }
+    if old==kind { return source.clone() }
+    let from_bar = old=="barChart" && read_bars(source)?.direction=="bar"
+    let header = if kind=="barChart" {
+        "<c:barDir xmlns:c='$CHART_NS' val='${c.bars.direction}'/><c:grouping xmlns:c='$CHART_NS' val='clustered'/>"
+    } else { "<c:grouping xmlns:c='$CHART_NS' val='standard'/>" }
+    let prefix = source[tag.name_start..tag.local_start]
+    let start = splice(source[tag.start..tag.end],tag.local_start-tag.start,tag.name_end-tag.start,kind)
+    let content = type_body(source[tag.end..group.close])?
+    let result = replace_element(source,group,"$start$header$content</$prefix$kind>")
+    if from_bar!=(c.bars.direction=="bar") { return rotate_axes(result)? }
+    result
+}

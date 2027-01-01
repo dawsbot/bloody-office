@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[32,637 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. Use a space to intersect ranges, as in `=SUM(A1:B4 B2:C5)`. Parenthesized unions can include multiple areas, as in `=INDEX((A1:B4,D1:E4),2,1,2)`.
+**[33,200 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. Use a space to intersect ranges, as in `=SUM(A1:B4 B2:C5)`. Parenthesized unions can include multiple areas, as in `=INDEX((A1:B4,D1:E4),2,1,2)`.
 
 Use `=@C1:C5` for the cell in column C on the formula’s row. Some Excel files store implicit intersection without an explicit operator. Sheets recognizes direct multi-cell ranges, SEQUENCE and selected INDEX formulas in legacy cells. Ambiguous legacy expressions can still differ.
 
@@ -138,6 +138,8 @@ For a **workbook name**, select the data cells, for example B2:B4, and name them
 For a **PivotTable**, select up to 13 columns with unique headers. Arrange row fields first, then column fields, then numeric values. In **Insert → PivotTable** choose the number of **Rows** fields, then **Columns**, then Sum, Count, Average, Min or Max. For example, with Region, Rep, Product and Sales, choose two row fields and one column field to compare sales by product for each rep. Nested reports repeat labels, omit subtotals and support up to 200,000 output cells. **Refresh** updates the report after source edits and checks for occupied cells before expanding. Use **Add slicer** on a new single-category pivot to create a native Excel slicer. **Slice by value** changes the report totals and GETPIVOTDATA results. Single and multiple selections persist in Excel for supported single-category reports with one linked slicer. Refresh the cache in Excel first if the set of imported categories changes.
 
 For date grouping, put a date-formatted column first, followed by numeric measures. In Insert → PivotTable → Dates choose years, quarters, months or a combination before creating the report.
+
+For a bubble chart, select three numeric columns with labels for X, Y and size. Choose **Insert → Charts → Bubble**. The preview uses positive sizes and shows up to 12 points. Imported bubble series require equal-length ranges. **Chart Design → Change Chart Type** converts supported 2D column, bar, line and area plots. Complex series overrides can prevent conversion. For imported 3D bar, column, line, area, pie and radar charts you can change sources while preserving chart type and series count. The preview is two-dimensional.
 
 For an imported chart, choose **Chart Design → Change Data Range**. Enter a rectangle such as `Sales!A1:D5` or choose **Use Selection**, choose rows or columns and apply. The top and left edges provide names and categories. Under Select Data enter a literal series name or a reference like `=Sales!B1`. Changing the number of series requires a supported layout.
 
@@ -239,6 +241,8 @@ In implementation order. Each box covers the full item.
 - [x] Change category and value ranges on supported imported series and refresh the chart caches.
 - [x] Add Find All, search order, wildcard matching and grouped workbook replacements.
 - [x] Extend 3D references with 199 Excel-verified combinations.
+- [x] Add bubble charts, switch standard 2D chart types and edit imported 3D and radar source ranges.
+- [x] Circle invalid data and move supported validation and conditional formats with Cut.
 - [x] Edit supported chart data ranges, linked series names and row or column orientation.
 - [ ] Edit arbitrary imported chart types, series and layouts.
 - [x] Navigate selected ranges, cancel pending edits and fill a selection with Ctrl+Enter or Command+Enter.
@@ -277,19 +281,20 @@ In implementation order. Each box covers the full item.
 - Split text with TEXTBEFORE, TEXTAFTER and TEXTSPLIT. Uneven TEXTSPLIT rows and stacked arrays put `#N/A` in missing cells. You can provide a pad value to TEXTSPLIT or replace individual errors with IFNA and IFERROR. Engineering functions cover base conversions, bitwise operations and complex arithmetic with i or j.
 - Array tools include HSTACK, VSTACK, EXPAND, TOCOL, TOROW, WRAPROWS, WRAPCOLS, TRIMRANGE and SORTBY. For multi-key SORTBY, specify the sort order for every key. Use MMULT, MINVERSE, MDETERM and MUNIT for matrix calculations.
 - Statistics include AVERAGEIF, rank, percentile, quartile, covariance and simple linear regression. Financial functions include PMT, PV, FV, IPMT, PPMT, NPV, IRR and RATE. Iterative rates can converge differently on unusual cash flows.
+- Use `TEXT` with date, clock and elapsed masks such as `yyyy-mm-dd`, `h:mm AM/PM` and `[h]:mm:ss.000`. Date names use English and the 1900 date system.
 - Use FIND for case-sensitive text searches and SEARCH for wildcards. CHAR and CODE use Windows-1252. DOLLAR uses US currency conventions. Mathematical functions include combinatorics, trigonometry and rounding to multiples.
 - Use `STDEV.S` and `VAR.S` for samples, or `STDEV.P` and `VAR.P` for populations. Legacy names `STDEV`, `VAR`, `STDEVP` and `VARP` are also supported.
 - **SUBTOTAL** accepts codes 1 through 11 and 101 through 111. Both groups skip rows filtered out in Sheets and ignore nested subtotals. The second group also skips manually hidden rows. On import, hidden rows excluded by a supported table filter count as filtered, even if also hidden manually. Other hidden rows count as manually hidden.
-- Moving cells updates direct references, supported validation rules, same-sheet scenario and What-If inputs and rectangular ranges moved as a unit. Partially moved ranges keep their bounds. Structured, external, 3D and dynamic references, charts and conditional formats are not retargeted. Some moves involving protected sheets or scoped names are blocked.
+- Moving cells updates direct references, supported validation rules, same-sheet scenario and What-If inputs and rectangular ranges moved as a unit. On cross-sheet Cut, moving one complete edge of a range can shrink it to the remaining rectangle. Supported absolute references in named formulas and worksheet-scoped names follow the move. Supported conditional formats move with the cells. Structured, external, 3D and text-built references and charts may need manual updates. Some moves involving protected sheets or scoped names are blocked.
 - IF, IFS, SWITCH, IFERROR, IFNA, binary operators and common math, statistics and text functions can spill multiple results. A single row or column broadcasts over the other dimension. Use `=IF({1;0},{1,2},{3,4})` to return two rows.
 - Copying formulas within Sheets adjusts relative references and honors `$A1`, `A$1` and `$A$1`. Whole rows and columns work within calculation limits.
 - Arrays spill into empty cells. Try `=SEQUENCE(3,2)` in A1 and `=SUM(A1#)` in D1. Select a result to highlight the array and see its source formula. Use the Go to button beside the formula to select its source cell. A blocked spill returns `#SPILL!`.
 - Single-cell edits and value-only pastes recalculate dependent scalar formulas, including across sheets. Names, tables, volatile functions, spills, errors, complex edits and large range graphs can trigger a full recalculation.
-- Validation checks completed entries, pasted values and replacements. Stop alerts reject invalid entries. Warning and information alerts display notices. Imported rules spanning disjoint areas remain in place. Date and time checks accept text without changing its storage type.
+- **Data → Data Validation → Circle Invalid Data** scans up to 200,000 cells, marking up to 255 invalid cells. Choose Next Invalid to visit them. Clear or rerun the scan after edits. Circles are temporary. Validation checks completed entries, pasted values and replacements. Stop alerts reject invalid entries. Warning and information alerts display notices. Imported rules spanning disjoint areas remain in place. Date and time checks accept text without changing its storage type.
 
 ### Check against desktop Excel
 
-Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 32,637 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 33,200 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 
