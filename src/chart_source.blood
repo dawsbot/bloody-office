@@ -1,0 +1,130 @@
+namespace sheets
+
+priv struct ChartSource {
+    text: str = "",
+    rows: bool = false,
+}
+
+// A source rectangle includes the heading row and the category column.
+// Horizontal series use the same geometry with the axes interchanged.
+priv fn source_vector(area: Rect,rows: bool,index: u64) -> Rect {
+    if rows { return Rect { l: area.l+1,r: area.r,t: area.t+index,b: area.t+index } }
+    Rect { l: area.l+index,r: area.l+index,t: area.t+1,b: area.b }
+}
+
+priv fn source_heading(area: Rect,rows: bool,index: u64) -> u64 {
+    if rows { (area.t+index)*16384+area.l } else { area.t*16384+area.l+index }
+}
+
+// Never guess an enclosing range for scattered, reordered or mixed-tab
+// traces. The user can still enter a replacement explicitly.
+priv fn source_guess(pages: Vec<Page>,tab: u64,c: ChartDetails) -> ChartSource fails { Invalid } {
+    if c.series.is_empty() { fail .File }
+    let first = chart_vector(pages,tab,c.series[0].categories)?
+    let y = chart_vector(pages,tab,c.series[0].values)?
+    let rows = first.area.l!=first.area.r || y.area.t>first.area.t
+    let area = first.area
+    if rows {
+        if area.l==0 || area.t!=area.b || area.b+c.series.len()>=1048576 { fail .File }
+        area.l -= 1
+        area.b += c.series.len()
+    } else {
+        if area.t==0 || area.l!=area.r || area.r+c.series.len()>=16384 { fail .File }
+        area.t -= 1
+        area.r += c.series.len()
+    }
+    for i in 0..c.series.len() {
+        let s = c.series[i]
+        let x = chart_vector(pages,tab,s.categories)?
+        let v = chart_vector(pages,tab,s.values)?
+        if x.tab!=first.tab || v.tab!=first.tab || x.area!=first.area || v.area!=source_vector(area,rows,i+1) { fail .File }
+        if s.linked {
+            let name = chart_vector(pages,tab,s.name_ref)?
+            if name.count!=1 || name.tab!=first.tab || chart_vector_id(name,0)!=source_heading(area,rows,i+1) { fail .File }
+        }
+    }
+    ChartSource { text: definition_target(pages[first.tab].name,area),rows }
+}
+
+priv fn source_open(mut b: Book) {
+    let p = b.pages[b.tab]
+    b.chart_source = ChartSource {}
+    if b.chart_index<p.charts.len() { b.chart_source = source_guess(b.pages,b.tab,p.charts[b.chart_index]) ?? ChartSource {} }
+    b.info = "Include both the header row and category column. Apply links series names to the headings."
+    b.clip_notice = true
+}
+
+priv fn source_update(b: Book,c: ChartDetails) -> ChartDetails fails { Invalid } {
+    if !c.can_source || c.series.is_empty() { fail .File }
+    let (tab,area) = chart_rectangle(b.pages,b.tab,b.chart_source.text)?
+    let rows = b.chart_source.rows
+    let count = if rows { area.b-area.t } else { area.r-area.l }
+    let points = if rows { area.r-area.l } else { area.b-area.t }
+    if count<1 || count>255 || points<1 || points>10000 || points*count>100000 { fail .File }
+    let reshape = count!=c.series.len()
+    if reshape && !c.reorder { fail .File }
+    let page = b.pages[tab]
+    let categories = definition_target(page.name,source_vector(area,rows,0))
+    let next = ChartDetails { series: [],arranged: c.arranged || reshape,series_changed: true,..c.clone() }
+    for i in 0..count {
+        let original = c.series[0]
+        let trace = if i<c.series.len() { c.series[i].clone() }
+            else { ChartSeries { scatter: original.scatter,numeric_x: original.numeric_x } }
+        let id = source_heading(area,rows,i+1)
+        if trace.name_extended && !trace.linked { fail .File }
+        if !set_series_name(mut trace,b.pages,tab,"=${label(id)}") { fail .File }
+        trace.categories = categories.clone()
+        trace.values = definition_target(page.name,source_vector(area,rows,i+1))
+        trace.changed = true
+        next.series.push(move trace)
+    }
+    // Check the real XML and cache sizes before creating the undo entry.
+    let .Ok(z) = try zip.Archive.from_bytes_with(b.original_xlsx,xlsx_limits()) else { fail .File }
+    let _ = store_series(xml_part(z,c.path)?,next,b.pages)?
+    next
+}
+
+priv fn source_action(mut b: Book,op: str) {
+    let tab = b.tab
+    let n = b.chart_index
+    if n>=b.pages[tab].charts.len() { return }
+    b.clip_notice = true
+    if op=="chartSelection" {
+        let area = selection(b.pages[tab])
+        if area.l==area.r || area.t==area.b || !b.pages[tab].extra_ranges.is_empty() {
+            b.info = "Select one rectangle including headings and category labels"
+            return
+        }
+        b.chart_source.text = definition_target(b.pages[tab].name,area)
+        b.info = "Selected ${area_text(area)}. Choose Apply to update the chart."
+        return
+    }
+    if op=="chartSwitch" {
+        b.chart_source.rows = !b.chart_source.rows
+        b.info = if b.chart_source.rows { "One series per row. Names come from the first column." }
+            else { "One series per column. Names come from the first row." }
+        return
+    }
+    if b.pages[tab].locked { b.info = "Unprotect the worksheet to change chart data"
+        return }
+    let before = b.pages[tab].charts[n].clone()
+    let .Ok(after) = try source_update(b,before) else {
+        b.info = "Use a local rectangle with headers, up to 10,000 points per series. Complex charts may need the same series count."
+        return
+    }
+    let k = b.pages[tab].selected
+    b.pages[tab].charts[n] = after.clone()
+    record_layout(mut b.pages[tab],k,.ChartChange { n,before,after })
+    b.dirty = true
+    b.ribbon = "Chart Design"
+    choose_series(mut b,0)
+}
+
+priv fn source_commands(b: Book,mut v: ui.View<Msg>,mut strip: RibbonStrip,input: ui.StyleId,normal: ui.StyleId,accent: ui.StyleId) {
+    if v.width()>800.0 { v.text("sourceTitle","Chart Data Range",normal) }
+    v.field("sourceRange","Sheet1!A1:D5",b.chart_source.text,ui.FieldSpec { style: input,h: .Fixed(30.0) }) { move text => .Setting { key: "chartSource",text } }
+    ribbon_button(mut strip,"applySource","Apply",accent,.ViewOption { name: "chartApplySource" })
+    ribbon_button(mut strip,"switch",if b.chart_source.rows { "By Row ▸ By Column" } else { "By Column ▸ By Row" },normal,.ViewOption { name: "chartSwitch" })
+    ribbon_button(mut strip,"selection","Use Selection",normal,.ViewOption { name: "chartSelection" })
+    ribbon_button(mut strip,"series","Select Data",normal,.Ribbon { name: "Select Data" })
+}

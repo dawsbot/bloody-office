@@ -1,6 +1,6 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. Sheets recognizes 533 entries. 533 appear in 32,812 native formula cases. Of these, 512 entries appear in 32,535 formulas in the Windows Excel comparison suite.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. Sheets recognizes 533 entries. 533 appear in 32,914 native formula cases. Of these, 512 entries appear in 32,637 formulas in the Windows Excel comparison suite.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.
 
@@ -31,7 +31,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `AND` | Implemented | 229 | 229 |
 | `ARABIC` | Implemented | 30 | 30 |
 | `AREAS` | Implemented | 184 | 184 |
-| `ARRAYTOTEXT` | Implemented | 16869 | 16869 |
+| `ARRAYTOTEXT` | Implemented | 16971 | 16971 |
 | `ASC` | Implemented | 11 | 11 |
 | `ASIN` | Implemented | 53 | 53 |
 | `ASINH` | Implemented | 8 | 8 |
@@ -71,7 +71,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `CEILING` | Implemented | 19 | 19 |
 | `CEILING.MATH` | Implemented | 44 | 44 |
 | `CEILING.PRECISE` | Implemented | 24 | 24 |
-| `CELL` | Implemented | 363 | 363 |
+| `CELL` | Implemented | 465 | 465 |
 | `CHAR` | Implemented | 10 | 10 |
 | `CHIDIST` | Implemented | 10 | 10 |
 | `CHIINV` | Implemented | 9 | 9 |

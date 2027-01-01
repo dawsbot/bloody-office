@@ -1,0 +1,111 @@
+namespace sheets
+
+// Move the style maps into the evaluator for the duration of a calculation,
+// including cross-sheet reads. The maps remain owned by their original tab.
+priv struct CellStyles {
+    name: str,
+    widths: Map<u64,f32>,
+    hidden: std.Set<u64>,
+    formats: Map<u64,str>,
+    alignments: Map<u64,u64>,
+    ids: Map<u64,u64>,
+    permissions: CellPermissions,
+}
+
+priv fn take_styles(mut p: Page) -> CellStyles {
+    CellStyles {
+        name: p.name.clone(),
+        widths: std.mem.take(mut p.widths),
+        hidden: std.mem.take(mut p.hidden_cols),
+        formats: std.mem.take(mut p.formats),
+        alignments: std.mem.take(mut p.alignments),
+        ids: std.mem.take(mut p.style_ids),
+        permissions: std.mem.take(mut p.permissions),
+    }
+}
+
+priv fn restore_styles(mut p: Page,mut styles: CellStyles) {
+    p.widths = std.mem.take(mut styles.widths)
+    p.hidden_cols = std.mem.take(mut styles.hidden)
+    p.formats = std.mem.take(mut styles.formats)
+    p.alignments = std.mem.take(mut styles.alignments)
+    p.style_ids = std.mem.take(mut styles.ids)
+    p.permissions = std.mem.take(mut styles.permissions)
+}
+
+priv fn metadata_pattern(sh: Sheet,k: u64) -> str {
+    if sh.source_formats.lookup(k) is .Some(pattern) { return pattern }
+    if k/TAB_SIZE>=sh.source_styles.len() { return "General" }
+    sh.source_styles[k/TAB_SIZE].formats.get(k%TAB_SIZE) ?? "General"
+}
+
+priv fn metadata_width(sh: Sheet,k: u64) -> (f64,bool) {
+    if k/TAB_SIZE>=sh.source_styles.len() { return (8.0,true) }
+    let style = sh.source_styles[k/TAB_SIZE]
+    if style.hidden.contains(k%16384) { return (0.0,false) }
+    let .Some(width) = style.widths.lookup(k%16384) else { return (8.0,true) }
+    // XLSX widths include five pixels of cell padding at the default font.
+    (std.num.max(0.0,std.f64.round((std.f64.round(width.to_f64())-5.0)/7.0)),false)
+}
+
+priv fn metadata_locked(sh: Sheet,k: u64) -> bool {
+    if k/TAB_SIZE>=sh.source_styles.len() { return true }
+    let styles = sh.source_styles[k/TAB_SIZE]
+    cell_permissions(styles.permissions,styles.ids,k%TAB_SIZE)%2==0
+}
+
+priv fn metadata_prefix(sh: Sheet,k: u64) -> str {
+    // A literal label has an alignment prefix. Text computed by a formula
+    // and the children of a spilled array have none.
+    let raw = if sh.sources.is_empty() { sh.raw.get(k) ?? "" } else { sh.sources[k/TAB_SIZE].get(k%TAB_SIZE) ?? "" }
+    if raw.is_empty() || raw.starts_with("=") { return "" }
+    if (try std.num.parse_f64(raw.trim())) is .Ok(n) && n.is_finite() { return "" }
+    if k/TAB_SIZE<sh.source_styles.len() {
+        let align = sh.source_styles[k/TAB_SIZE].alignments.get(k%TAB_SIZE) ?? 0
+        if align==2 { return "^" }
+        if align==3 { return "\"" }
+    }
+    "'"
+}
+
+priv fn metadata_filename(sh: Sheet,k: u64) -> str {
+    if sh.workbook_path.is_empty() || k/TAB_SIZE>=sh.source_styles.len() { return "" }
+    let path = sh.workbook_path
+    let offset: u64 = 0
+    for i in 0..path.len() { if path.byte(i)==47 || path.byte(i)==92 { offset = i+1 } }
+    "${path[0..offset]}[${path[offset..path.len()]}]${sh.source_styles[k/TAB_SIZE].name}"
+}
+
+priv fn after_path_changed(mut b: Book) {
+    if b.pages.is_empty() || b.pages[0].data.workbook_path==b.path { return }
+    b.pages[0].data.workbook_path = b.path.clone()
+    refresh_cell_metadata(mut b.pages)
+}
+
+priv fn refresh_cell_metadata(mut pages: Vec<Page>) {
+    if !pages.is_empty() {
+        for value in pages[0].data.names.keys_view() {
+            if std.text.ascii_upper_str(pages[0].data.names.get(value) ?? "").contains("CELL(") {
+                recalc_links(mut pages,false)
+                return
+            }
+        }
+    }
+    for p in pages {
+        for k in p.links.items_view() {
+            if std.text.ascii_upper_str(p.data.raw.get(k) ?? "").contains("CELL(") {
+                recalc_links(mut pages,false)
+                return
+            }
+        }
+    }
+}
+
+test "CELL metadata compatibility" { provide { std.sys.Host } { check_cases("tests/cell_metadata.tsv",102)? } }
+
+priv fn metadata_action(msg: Msg) -> bool {
+    if msg is .FormatOption { op,.. } { return op=="ok" }
+    if msg is .SizeMove { commit,.. } { return commit }
+    if msg is .Action { tool } { return tool is .Wider | .Narrower }
+    msg is .Decorate | .Format | .PasteFormats | .LineEdit
+}

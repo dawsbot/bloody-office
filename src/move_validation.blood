@@ -1,0 +1,82 @@
+namespace sheets
+
+priv fn append_validation_move(mut state: ValidationState,mut first: Map<u64,u64>,old: Validation,band: ConditionBand) {
+    let v = old.clone()
+    v.area = band.area
+    v.first = band.first.clone()
+    v.second = band.second.clone()
+    v.grouped = false
+    v.relocated = false
+    v.origin = .None
+    if !old.fresh {
+        let id = line_anchor(v.area)
+        v.origin = .Some(id)
+        if first.lookup(v.source) is .Some(i) {
+            let head = state.lists[i]
+            let base = line_anchor(head.area)
+            if condition_match(head.first,v.first,base,id) && condition_match(head.second,v.second,base,id) {
+                v.first = head.first.clone()
+                v.second = head.second.clone()
+                v.origin = head.origin
+                v.grouped = true
+                state.lists[i].grouped = true
+            } else { v.fresh = true }
+        } else {
+            v.relocated = old.relocated
+            first.insert(v.source,state.lists.len())
+        }
+    }
+    state.lists.push(move v)
+}
+
+priv fn plan_move_validation(p: Page,source: Page,ctx: MoveRefs,plan: ConditionMove,mut group: Vec<Edit>,mut budget: u64) fails { Invalid } {
+    if plan.blocks.is_empty() { return }
+    let tab = plan.tab
+    if p.opaque_validation && (tab==ctx.origin || tab==ctx.target) { fail .File }
+    let incoming = tab==ctx.target && tab!=ctx.origin
+    if p.lists.is_empty() && (!incoming || source.lists.is_empty()) { return }
+    let after = ValidationState { lists: [],removed: p.removed_validations.clone(),changed: true }
+    let first: Map<u64,u64> = Map.new()
+    let touched: std.Set<u64> = std.Set.new()
+    let changed = false
+    for old in p.lists {
+        move_charge(mut budget,validation_cost(old))?
+        let a = old.area
+        let id = line_anchor(a)
+        let base = old.origin ?? id
+        let pair = ConditionBand { area: a,first: validation_shift(old.first,base,id),second: validation_shift(old.second,base,id) }
+        let parts = condition_region(a,plan,ctx,mut budget)?
+        let bands = move_condition_bands(parts,pair,plan,ctx,true,mut budget)?
+        let altered = bands.len()!=1 || bands[0].area!=a || bands[0].first!=pair.first || bands[0].second!=pair.second
+        for band in bands {
+            move_charge(mut budget,validation_cost(old))?
+            append_validation_move(mut after,mut first,old,band)
+            if !old.fresh && after.lists[after.lists.len()-1].fresh { altered = true }
+        }
+        if altered {
+            changed = true
+            if !old.fresh { let _ = touched.insert(old.source) }
+        }
+    }
+    for j in touched.items_view() {
+        if first.lookup(j) is .Some(i) { after.lists[i].relocated = true }
+        else { let _ = after.removed.insert(j) }
+    }
+    // Excel carries rules to another sheet using the same translation as
+    // Paste Special Validation. Same-sheet moves instead follow references.
+    if incoming {
+        let origin = ConditionMove { blocks: plan.blocks.clone(),tab: ctx.origin }
+        for rule in source.lists {
+            let parts = condition_region(rule.area,origin,ctx,mut budget)?
+            for block in parts.carried {
+                move_charge(mut budget,validation_cost(rule))?
+                after.lists.push(validation_fragment(rule,block.target,true))
+                changed = true
+            }
+        }
+    }
+    if !changed { return }
+    if p.locked || after.lists.len()>65534 { fail .File }
+    let layout = LayoutChange.ValidationChange { before: validation_state(p),after: move after }
+    group.push(Edit { id: p.selected,before: "",after: "",layout: .Some(move layout) })
+}

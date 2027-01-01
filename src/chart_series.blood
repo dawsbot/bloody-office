@@ -4,6 +4,8 @@ priv struct ChartSeries {
     origin: u64 = std.u64.MAX,
     name: str = "",
     linked: bool = false,
+    name_ref: str = "",
+    name_extended: bool = false,
     name_changed: bool = false,
     categories: str = "",
     values: str = "",
@@ -15,7 +17,7 @@ priv struct ChartSeries {
 @derive(Copy)
 priv struct ChartVector { tab: u64,area: Rect,count: u64 }
 
-priv fn chart_vector(pages: Vec<Page>,current: u64,input: str) -> ChartVector fails { Invalid } {
+priv fn chart_rectangle(pages: Vec<Page>,current: u64,input: str) -> (u64,Rect) fails { Invalid } {
     let text = input.trim()
     if text.starts_with("=") { text = text[1..text.len()].trim() }
     if text.len()>512 || text.is_empty() { fail .File }
@@ -32,7 +34,11 @@ priv fn chart_vector(pages: Vec<Page>,current: u64,input: str) -> ChartVector fa
     if parts.is_empty() || parts.len()>2 { fail .File }
     let .Ok(a) = try address(parts[0]) else { fail .File }
     let .Ok(b) = try address(parts[parts.len()-1]) else { fail .File }
-    let area = rect(a,b)
+    (tab,rect(a,b))
+}
+
+priv fn chart_vector(pages: Vec<Page>,current: u64,input: str) -> ChartVector fails { Invalid } {
+    let (tab,area) = chart_rectangle(pages,current,input)?
     if area.l!=area.r && area.t!=area.b { fail .File }
     let count = area.r-area.l+area.b-area.t+1
     if count>10000 { fail .File }
@@ -67,9 +73,18 @@ priv fn load_series(source: str) -> Vec<ChartSeries> fails { Invalid } {
         let cat = element(s,x)?
         let numeric_x = !elements(s[cat.tag.start..cat.end],"numRef")?.is_empty()
         if !numeric_x && (scatter || elements(s[cat.tag.start..cat.end],"strRef")?.len()!=1) { fail .File }
-        let linked = if (try element(s,"tx")) is .Ok(tx) { s[tx.tag.start..tx.end].contains("strRef") } else { false }
+        let name_ref = ""
+        let name_extended = false
+        let name = ""
+        if series_title_node(s)? is .Some(title) {
+            let node = s[title.tag.start..title.end]
+            name_extended = node.contains("extLst")
+            if node.contains("strRef") { name_ref = series_reference(node,"tx")? }
+            name = series_name(node)
+        }
+        let linked = !name_ref.is_empty()
         let origin = series.len()
-        series.push(ChartSeries { origin,name: series_name(s),linked,categories,values,scatter,numeric_x })
+        series.push(ChartSeries { origin,name,name_ref,name_extended,linked,categories,values,scatter,numeric_x })
     }
     series
 }
@@ -98,6 +113,11 @@ priv fn series_axis(text: str,axis: str,reference: str,vector: ChartVector,pages
         } else { shown(pages[vector.tab],k) }
         if value.len()>32768 || points.len()>8388608 { fail .File }
         points.push_str("<c:pt idx='$i'><c:v>${escaped_attr(value)}</c:v></c:pt>")
+    }
+    if prior.len()>1 { fail .File }
+    if !prior.is_empty() && prior[0].tag.kind is .StartTag {
+        let body = part[prior[0].tag.end..prior[0].close]
+        for ext in elements(body,"extLst")? { points.push_str(body[ext.tag.start..ext.end]) }
     }
     points.push_str("</c:$cache>")
     let .Ok(body) = try points.to_str() else { fail .File }
@@ -134,7 +154,7 @@ priv fn choose_series(mut b: Book,i: u64) {
     if i>=c.series.len() { return }
     let s = c.series[i]
     b.series_index = i
-    b.series_name = s.name.clone()
+    b.series_name = series_name_input(s)
     b.series_x = s.categories.clone()
     b.series_y = s.values.clone()
     b.ribbon_page = 0
@@ -157,13 +177,15 @@ priv fn apply_series(mut b: Book) {
     trace.categories = definition_target(b.pages[x.tab].name,x.area)
     trace.values = definition_target(b.pages[y.tab].name,y.area)
     let prior = c.series[b.series_index]
-    if trace.name!=b.series_name && !b.series_name.is_empty() {
-        if trace.linked { b.info = "Change the linked name in its worksheet cell"
-            return }
-        if std.text.char_count(b.series_name)>255 { b.info = "Shorten the series name"
-            return }
-        trace.name = b.series_name.clone()
-        trace.name_changed = true
+    if series_name_input(trace)!=b.series_name && !b.series_name.is_empty() {
+        if trace.name_extended && (!trace.linked || !b.series_name.starts_with("=")) {
+            b.info = "This series name contains additional Excel metadata"
+            return
+        }
+        if !set_series_name(mut trace,b.pages,b.tab,b.series_name) {
+            b.info = "Use a name up to 255 characters or a linked cell like =Sales!B1"
+            return
+        }
     } else if trace.categories==prior.categories && trace.values==prior.values { return }
     if trace.categories!=prior.categories || trace.values!=prior.values { trace.changed = true }
     let next = c.clone()
@@ -183,12 +205,13 @@ priv fn series_commands(b: Book,mut v: ui.View<Msg>,mut buttons: RibbonStrip,inp
     let p = b.pages[b.tab]
     if b.chart_index>=p.charts.len() || b.series_index>=p.charts[b.chart_index].series.len() { return }
     let c = p.charts[b.chart_index]
-    v.field("seriesName","Series name",b.series_name,ui.FieldSpec { style: input,h: .Fixed(30.0) }) { move text => .Setting { key: "seriesName",text } }
+    v.field("seriesName","Name or =Sheet1!B1",b.series_name,ui.FieldSpec { style: input,h: .Fixed(30.0) }) { move text => .Setting { key: "seriesName",text } }
     if v.width()>1000.0 { v.text("label",if c.series[b.series_index].scatter { "X values" } else { "Labels" },normal) }
     v.field("categoryRange","Sheet1!A2:A5",b.series_x,ui.FieldSpec { style: input,h: .Fixed(30.0) }) { move text => .Setting { key: "seriesX",text } }
     if v.width()>1000.0 { v.text("value","Values",normal) }
     v.field("valueRange","Sheet1!B2:B5",b.series_y,ui.FieldSpec { style: input,h: .Fixed(30.0) }) { move text => .Setting { key: "seriesY",text } }
     ribbon_button(mut buttons,"applySeries","Apply",accent,.ViewOption { name: "chartApplySeries" })
+    if c.can_source { ribbon_button(mut buttons,"source","Data Range",normal,.Ribbon { name: "Chart Data Range" }) }
     if c.reorder { ribbon_button(mut buttons,"addSeries","Add",normal,.ViewOption { name: "chartAddSeries" }) }
     if c.reorder && c.series.len()>1 {
         ribbon_button(mut buttons,"removeSeries","Remove",normal,.ViewOption { name: "chartDeleteSeries" })
@@ -202,7 +225,7 @@ priv fn series_commands(b: Book,mut v: ui.View<Msg>,mut buttons: RibbonStrip,inp
 // remains independent of the chart part, even when sources span sheets.
 priv fn chart_sample(b: Book) -> Option<Page> {
     let p = b.pages[b.tab]
-    let design = b.ribbon=="Select Data" || b.ribbon=="Chart Design"
+    let design = b.ribbon=="Chart Data Range" || b.ribbon=="Select Data" || b.ribbon=="Chart Design"
     let i = if design { b.chart_index } else { 0 }
     if i>=p.charts.len() { return .None }
     let c = p.charts[i]

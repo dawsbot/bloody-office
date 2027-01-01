@@ -1,0 +1,139 @@
+namespace sheets
+
+priv fn chart_source_book() -> Book fails { Invalid } {
+    let b = grouped_charts()
+    let rows = ["Side,100,200,300","East,11,12,13","West,21,22,23","North,31,32,33","South,41,42,43"]
+    for y in 0..rows.len() {
+        let row = rows[y].split(",")
+        for x in 0..row.len() { put(mut b.pages[0],y*16384+5+x,row[x]) }
+    }
+    put(mut b.pages[0],9,"=SUM(G2:I2)")
+    recalc(mut b.pages[0])
+    let bytes = workbook_bytes(b)?
+    let book = Book { pages: unpack(bytes)?,original_xlsx: bytes }
+    source_probe_apply(mut book,false)?
+    book
+}
+
+priv fn source_probe_apply(mut b: Book,rows: bool) fails { Invalid } {
+    for tab in 1..=6 {
+        b.tab = tab
+        select_design(mut b,0)
+        source_open(mut b)
+        b.chart_source.text = if rows { if tab==6 { "=Production!F1:I2" } else { "=Production!F1:I5" } }
+            else { if tab==6 { "Production!A1:B5" } else { "Production!A1:D5" } }
+        if rows!=b.chart_source.rows { edit_chart(mut b,"chartSwitch") }
+        let before = b.pages[tab].undo.len()
+        edit_chart(mut b,"chartApplySource")
+        if b.pages[tab].undo.len()!=before+1 { fail .File }
+    }
+}
+
+priv fn check_chart_source() -> bool {
+    let .Ok(b) = try chart_source_book() else { return false }
+    let .Ok(bytes) = try workbook_bytes(b) else { return false }
+    let .Ok(pages) = try unpack(bytes) else { return false }
+    let c = Book { pages,original_xlsx: bytes }
+    if (try source_probe_apply(mut c,true)).is_err() { return false }
+    let .Ok(changed) = try workbook_bytes(c) else { return false }
+    let .Ok(reopened) = try unpack(changed) else { return false }
+    for tab in 1..=6 {
+        let chart = reopened[tab].charts[0]
+        if chart.series.len()!=(if tab==6 { 1 } else { 4 }) || chart.series[0].name!="East" { return false }
+        let .Ok(guess) = try source_guess(reopened,tab,chart) else { return false }
+        if !guess.rows || !guess.text.contains("Production") { return false }
+    }
+    replay(mut c.pages[3],true) && c.pages[3].charts[0].series.len()==3 && replay(mut c.pages[3],false) && c.pages[3].charts[0].series.len()==4
+}
+
+test "Excel chart source round trip" {
+    let b = chart_source_book()?
+    let bytes = workbook_bytes(b)?
+    let edited = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+        edited = std.sys.Env.var("SHEETS_EDITED").is_some()
+    }
+    let pages = unpack(bytes)?
+    assert pages.len()==7 && shown(pages[0],9)=="36"
+    for tab in 1..=6 {
+        let c = pages[tab].charts[0]
+        assert c.series.len()==(if tab==6 { 1 } else if edited { 4 } else { 3 })
+        assert c.series[0].linked
+        let guess = source_guess(pages,tab,c)?
+        assert guess.rows==edited
+        let name = chart_vector(pages,tab,c.series[0].name_ref)?
+        assert name.tab==0 && chart_vector_id(name,0)==(if edited { 16389 } else { 1 })
+        assert c.series[0].name==(if edited { "East" } else { "Paris" })
+    }
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_EDIT_OUT") is .Some(path) {
+            let book = Book { pages,original_xlsx: bytes }
+            source_probe_apply(mut book,true)?
+            std.sys.Fs.write_atomic(path,workbook_bytes(book)?)?
+        }
+    }
+}
+
+test "Chart source orientation, grouped undo and worksheet data are preserved across all standard charts" {
+    assert check_chart_source()
+    let b = chart_source_book()?
+    let before = zip.Archive.from_bytes(b.original_xlsx)?
+    let after = zip.Archive.from_bytes(workbook_bytes(b)?)?
+    for n in 1..=7 {
+        let path = "xl/worksheets/sheet$n.xml"
+        assert xml_part(before,path)?==xml_part(after,path)?
+    }
+    for n in 1..=6 {
+        let path = "xl/drawings/drawing$n.xml"
+        assert xml_part(before,path)?==xml_part(after,path)?
+    }
+}
+
+test "Chart source rejects protected sheets, incompatible single series changes and oversized rectangles" {
+    let b = chart_source_book()?
+    b.tab = 6
+    let before = b.pages[6].undo.len()
+    b.dirty = false
+    for bad in ["Production!A1:C5","Production!A1:A3","Sales!A1:B5","[external.xlsx]Production!A1:B5","=Production!A1:B10002"] {
+        b.chart_source.text = bad.clone()
+        edit_chart(mut b,"chartApplySource")
+        assert !b.dirty && b.pages[6].undo.len()==before
+    }
+    b.pages[6].locked = true
+    b.chart_source.text = "Production!A1:B3"
+    edit_chart(mut b,"chartApplySource")
+    assert !b.dirty && b.pages[6].undo.len()==before
+}
+
+test "Chart source ribbon accepts the current selection and a typed range using real pointer events" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = chart_source_book()?
+            b.tab = 1
+            select_design(mut b,0)
+            b.ribbon = "Chart Design"
+            navigate(mut b,"A1:B3")
+            let scene = ui.Scene.new<Msg>(1470.0,780.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let tools = ui.key("root").child("tools")
+            for key in ["source","selection","sourceRange","type","switch","applySource"] {
+                let events: Vec<ui.Input> = if key=="type" { [.Key { key: .Char('a'),mods: ui.Mods { cmd: true } },.Commit { text: "Production!F1:I5" }] }
+                    else { menu_click(scene,tools.child(key),1470.0) }
+                assert !events.is_empty()
+                for ev in events {
+                    scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                            move cmds })
+                    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                }
+                if key=="selection" { assert b.chart_source.text.ends_with("!$$A$$1:$$B$$3") }
+                if key=="type" { assert b.chart_source.text=="Production!F1:I5" }
+            }
+            assert b.ribbon=="Chart Design" && b.pages[1].charts[0].series.len()==4
+        }
+    }
+}

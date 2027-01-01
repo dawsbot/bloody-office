@@ -1,0 +1,145 @@
+namespace sheets
+
+@derive(Copy)
+priv struct ConditionBlock {
+    source: Rect,
+    target: Rect,
+}
+
+priv struct ConditionMove {
+    blocks: Vec<ConditionBlock> = [],
+    tab: u64,
+}
+
+priv fn condition_move(ctx: MoveRefs,mut budget: u64) -> ConditionMove fails { Invalid } {
+    let ids = ctx.cells.keys_view().to_vec()
+    move_charge(mut budget,ids.len()*8)?
+    ids.sort()
+    let offsets: Map<u64,u64> = Map.new()
+    for id in ids {
+        let dest = ctx.cells.get(id) ?? id
+        if id!=dest || ctx.origin!=ctx.target { offsets.insert(id,TAB_SIZE+dest-id) }
+    }
+    let plan = ConditionMove { tab: ctx.origin }
+    for piece in validation_pieces(ids,offsets,false) {
+        let a = piece.area
+        let first = line_anchor(a)+piece.rule-TAB_SIZE
+        let last = a.b*16384+a.r+piece.rule-TAB_SIZE
+        plan.blocks.push(ConditionBlock { source: a,target: rect(first,last) })
+    }
+    plan
+}
+
+priv struct ConditionRegion {
+    pieces: Vec<Rect> = [],
+    carried: Vec<ConditionBlock> = [],
+    local_cut: bool = false,
+}
+
+// Keep source and destination subtraction independent. This handles both
+// overlapping moves and irregular selections without expanding blank areas.
+priv fn condition_region(area: Rect,plan: ConditionMove,ctx: MoveRefs,mut budget: u64) -> ConditionRegion fails { Invalid } {
+    let out = ConditionRegion { pieces: [area] }
+    if plan.tab!=ctx.origin && plan.tab!=ctx.target { return out }
+    for block in plan.blocks {
+        move_charge(mut budget,1)?
+        if plan.tab==ctx.origin && intersects(area,block.source) {
+            let a = block.source
+            let src = Rect { l: std.num.max(area.l,a.l),t: std.num.max(area.t,a.t),r: std.num.min(area.r,a.r),b: std.num.min(area.b,a.b) }
+            let start = line_anchor(block.target)+(line_anchor(src)-line_anchor(a))
+            out.carried.push(ConditionBlock { source: src,target: rect(start,start+(src.b-src.t)*16384+src.r-src.l) })
+            out.local_cut = true
+        }
+        for remove_source in [true,false] {
+            if (if remove_source { ctx.origin } else { ctx.target })!=plan.tab { continue }
+            let r = if remove_source { block.source } else { block.target }
+            if !intersects(area,r) { continue }
+            move_charge(mut budget,out.pieces.len()+1)?
+            let keep: Vec<Rect> = []
+            for piece in out.pieces { validation_remainder(piece,r,mut keep) }
+            out.pieces = move keep
+        }
+    }
+    out
+}
+
+// Excel follows a cut using the rule origin for relative formulas on
+// unrelated cells. Mixed anchors can split a single column or row rule.
+priv fn move_region_cuts(area: Rect,pair: ConditionBand,plan: ConditionMove,row: bool,mixed: bool,mut budget: u64) -> Vec<u64> fails { Invalid } {
+    let low = if row { area.t } else { area.l }
+    let high = if row { area.b } else { area.r }
+    if low==high { return [low,high+1] }
+    let cuts: std.Set<u64> = std.Set.new()
+    let _ = cuts.insert(low)
+    let _ = cuts.insert(high+1)
+    let k = line_anchor(area)
+    for formula in [pair.first.clone(),pair.second.clone()] {
+        if formula.is_empty() || mixed && !formula.contains("$") { continue }
+        let value = validation_shift(formula,line_anchor(pair.area),k)
+        for block in plan.blocks {
+            move_charge(mut budget,value.len()+1)?
+            let r = block.source
+            let at = if row { r.t } else { r.l }
+            let count = if row { r.b-r.t+1 } else { r.r-r.l+1 }
+            let axis = LineShift { row,at,count,remove: true,name: "" }
+            condition_cuts(mut cuts,value,axis,low,high,mixed)
+        }
+    }
+    let ids = cuts.items_view().to_vec()
+    ids.sort()
+    ids
+}
+
+priv fn move_condition_formula(value: str,base: u64,cell: u64,ctx: MoveRefs,tab: u64,mut budget: u64) -> str fails { Invalid } {
+    if value.is_empty() { return "" }
+    let text = validation_shift(value,base,cell)
+    let moved = move_formula("=$text",ctx,tab,tab,mut budget)?
+    // Excel stores newly cross-sheet validation and conditional formatting
+    // dependencies in x14 extensions, not ordinary worksheet rules.
+    if ctx.origin!=ctx.target && tab==ctx.origin && moved!="=$text" { fail .File }
+    moved[1..moved.len()].clone()
+}
+
+priv fn move_condition_part(part: ConditionBlock,pair: ConditionBand,plan: ConditionMove,ctx: MoveRefs,split: bool,mut out: Vec<ConditionBand>,mut budget: u64) fails { Invalid } {
+    let a = part.source
+    let base = line_anchor(pair.area)
+    let top = line_anchor(a)
+    let left = line_anchor(part.target)
+    let rows = move_region_cuts(a,pair,plan,true,!split,mut budget)?
+    let cols = move_region_cuts(a,pair,plan,false,!split,mut budget)?
+    let latest: Map<u64,u64> = Map.new()
+    for y in 1..rows.len() {
+        for x in 1..cols.len() {
+            move_charge(mut budget,128+pair.first.len()+pair.second.len())?
+            let id = rows[y-1]*16384+cols[x-1]
+            let dst = left+(id-top)
+            let to = rect(dst,dst+(rows[y]-rows[y-1]-1)*16384+cols[x]-cols[x-1]-1)
+            let anchor = if split || rows.len()>2 || cols.len()>2 { id } else { base }
+            let f = move_condition_formula(pair.first,base,anchor,ctx,plan.tab,mut budget)?
+            let g = move_condition_formula(pair.second,base,anchor,ctx,plan.tab,mut budget)?
+            let first = validation_shift(f,anchor,id)
+            let second = validation_shift(g,anchor,id)
+            if latest.lookup(to.l) is .Some(i) && out[i].area.r==to.r && out[i].area.b+1==to.t {
+                let prev = line_anchor(out[i].area)
+                if condition_match(out[i].first,first,prev,dst) && condition_match(out[i].second,second,prev,dst) {
+                    out[i].area.b = to.b
+                    continue
+                }
+            }
+            latest.insert(to.l,out.len())
+            out.push(ConditionBand { area: to,first: move first,second: move second })
+        }
+    }
+}
+
+priv fn move_condition_bands(pieces: ConditionRegion,pair: ConditionBand,plan: ConditionMove,ctx: MoveRefs,validation: bool,mut budget: u64) -> Vec<ConditionBand> fails { Invalid } {
+    let bands: Vec<ConditionBand> = []
+    for r in pieces.pieces {
+        let part = ConditionBlock { source: r,target: r }
+        move_condition_part(part,pair,plan,ctx,validation && pieces.local_cut,mut bands,mut budget)?
+    }
+    if ctx.origin==ctx.target {
+        for part in pieces.carried { move_condition_part(part,pair,plan,ctx,true,mut bands,mut budget)? }
+    }
+    bands
+}

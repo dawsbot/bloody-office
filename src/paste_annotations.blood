@@ -1,0 +1,73 @@
+namespace sheets
+
+// Internal copies carry metadata independently of the system TSV. Exclude
+// masked cells and never infer a link from a formula's calculated result.
+priv struct CellAnnotations {
+    notes: Map<u64,CellNote> = Map.new(),
+    links: Map<u64,CellLink> = Map.new(),
+    unsafe_links: bool = false,
+    unsafe_notes: bool = false,
+}
+
+priv fn copy_annotations(p: Page,ids: Vec<u64>) -> CellAnnotations {
+    let clip = CellAnnotations { unsafe_notes: p.notes.blocked,unsafe_links: p.hyperlinks.opaque }
+    let size: u64 = 0
+    for k in ids {
+        if k==std.u64.MAX { continue }
+        if !clip.unsafe_notes && p.notes.items.lookup(k) is .Some(note) {
+            size += note.author.len()+note.text.len()
+            if size>16000000 { clip.unsafe_notes = true }
+            else { clip.notes.insert(k,note.clone()) }
+        }
+        if clip.unsafe_links { continue }
+        if link_reserved(p,k) { clip.unsafe_links = true
+            continue }
+        if p.hyperlinks.cells.lookup(k) is .Some(link) {
+            size += link.target.len()+link.tip.len()
+            if size>16000000 || (!link.target.starts_with("#") && !link_web(link.target)) { clip.unsafe_links = true }
+            else { clip.links.insert(k,link.clone()) }
+        }
+    }
+    clip
+}
+
+// Preserve the original note XML only for same-sheet moves. A copied
+// note needs its own shape, author index and comment identity.
+priv fn annotation_edit(p: Page,k: u64,clip: CellAnnotations,from: u64,notes_only: bool,keep_origin: bool,mut budget: u64,mut edits: Vec<Edit>) fails { Invalid } {
+    if clip.unsafe_notes || p.notes.blocked { fail .File }
+    let src = p.notes.origins.lookup(k)
+    let dest: Option<u64> = if keep_origin { p.notes.origins.lookup(from) } else { .None }
+    let before = p.notes.items.lookup(k)
+    let after = clip.notes.lookup(from)
+    if before!=after || keep_origin && src!=dest {
+        if p.locked { fail .File }
+        if after is .Some(n) { move_charge(mut budget,n.author.len()+n.text.len()+1)? }
+        let edited = p.notes.edited.contains(k)
+        let op = LayoutChange.NoteChange { k,before,after,edited,src,dest }
+        edits.push(Edit { id: k,before: "",after: "",layout: .Some(move op) })
+    }
+    if notes_only { return }
+    if clip.unsafe_links || link_reserved(p,k) { fail .File }
+    let old = p.hyperlinks.cells.lookup(k)
+    let next = clip.links.lookup(from)
+    if old!=next {
+        if p.locked { fail .File }
+        if old is .Some(link) && !link.target.starts_with("#") && !link_web(link.target) { fail .File }
+        if next is .Some(link) { move_charge(mut budget,link.target.len()+link.tip.len()+1)? }
+        let op = LayoutChange.Link { id: k,before: old,after: next }
+        edits.push(Edit { id: k,before: "",after: "",layout: .Some(move op) })
+    }
+}
+
+priv fn move_annotations(b: Book,ctx: MoveRefs,seen: std.Set<u64>,mut groups: Vec<Vec<Edit>>) fails { Invalid } {
+    let budget: u64 = 16000000
+    let empty = CellAnnotations {}
+    let same = ctx.origin==ctx.target
+    for k in ctx.cells.keys_view() {
+        let next = ctx.cells.get(k) ?? TAB_SIZE
+        annotation_edit(b.pages[ctx.target],next,b.annotations,k,false,same,mut budget,mut groups[ctx.target])?
+        if !same || !seen.contains(k) {
+            annotation_edit(b.pages[ctx.origin],k,empty,TAB_SIZE,false,false,mut budget,mut groups[ctx.origin])?
+        }
+    }
+}

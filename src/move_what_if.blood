@@ -1,0 +1,96 @@
+namespace sheets
+
+// Worksheet-local scenario and TABLE inputs cannot refer to another tab.
+// A cross-sheet cut of such an input would leave a broken TABLE formula.
+priv fn moved_input(k: u64,ctx: MoveRefs) -> u64 fails { Invalid } {
+    let .Some(dest) = ctx.cells.lookup(k) else { return k }
+    if ctx.origin!=ctx.target { fail .File }
+    dest
+}
+
+priv fn plan_move_what_if(p: Page,ctx: MoveRefs,mut group: Vec<Edit>,mut budget: u64) fails { Invalid } {
+    if p.opaque_what_if { fail .File }
+    let moved = false
+    let tables: Map<u64,WhatIfTable> = Map.new()
+    for k in p.data.what_if.keys_view() {
+        if !what_if_anchor(p,k) { continue }
+        let .Some(t) = p.data.what_if.lookup(k) else { fail .File }
+        let a = t.area
+        move_charge(mut budget,128+a.b-a.t+a.r-a.l)?
+        for y in a.t-1..=a.b { if ctx.cells.contains(y*16384+a.l-1) { fail .File } }
+        for x in a.l..=a.r { if ctx.cells.contains((a.t-1)*16384+x) { fail .File } }
+        let next = t
+        if t.row is .Some(id) { next.row = .Some(moved_input(id,ctx)?) }
+        if t.col is .Some(id) { next.col = .Some(moved_input(id,ctx)?) }
+        if !what_if_valid(next) { fail .File }
+        tables.insert(k,next)
+        if t.row!=next.row || t.col!=next.col {
+            if move_formula(what_if_formula(t),ctx,ctx.origin,ctx.origin,mut budget)?!=what_if_formula(next) { fail .File }
+            moved = true
+        }
+    }
+    if moved {
+        let change = LayoutChange.LineWhatIf { before: p.data.what_if.clone(),after: move tables }
+        group.push(Edit { id: p.selected,before: "",after: "",layout: .Some(move change) })
+    }
+    for i in 0..p.scenarios.entries.len() {
+        let s = p.scenarios.entries[i]
+        if s.opaque { fail .File }
+        move_charge(mut budget,128+s.original.len()+s.ids.len()*64)?
+        let next = s.clone()
+        let used: std.Set<u64> = std.Set.new()
+        for j in 0..s.ids.len() {
+            next.ids[j] = moved_input(s.ids[j],ctx)?
+            if !used.insert(next.ids[j]) { fail .File }
+        }
+        if next.ids==s.ids { continue }
+        let edit = ScenarioDelta { index: i,before: .Some(s.clone()),after: .Some(move next),active: p.scenarios.active.clone(),
+            shown: p.scenarios.active.clone(),changed: p.scenarios.changed }
+        group.push(Edit { id: p.selected,before: "",after: "",layout: .Some(.ScenarioChange { edit: move edit }) })
+    }
+}
+
+priv fn cut_cells(mut b: Book,src: str,dst: str) -> bool {
+    navigate(mut b,src)
+    let .Ok(plan) = try copy_plan(b.pages[b.tab]) else { return false }
+    if !cut_allowed(b.pages[b.tab],plan) { return false }
+    let text = copy_text(b.pages[b.tab],plan)
+    snapshot_copy(mut b,plan,text,true)
+    navigate(mut b,dst)
+    paste_text(mut b,text,.Paste)
+    b.area_move.is_none()
+}
+
+priv fn check_cut_what_if() -> bool {
+    let .Ok(b) = try what_if_fixture() else { return false }
+    if !cut_cells(mut b,"A1:B1","G11") || shown(b.pages[0],2)!="40" || shown(b.pages[0],65538)!="35" { return false }
+    b.scenario_name = "Slow"
+    scenario_command(mut b,"scenario:show")
+    if shown(b.pages[0],2)!="36" || shown(b.pages[0],65542)!="33" || shown(b.pages[0],131074)!="55" { return false }
+    if !replay(mut b.pages[0],true) || !replay(mut b.pages[0],true) || !table_results(b.pages[0]) { return false }
+    if !replay(mut b.pages[0],false) || !replay(mut b.pages[0],false) { return false }
+    shown(b.pages[0],2)=="36" && b.pages[0].scenarios.entries[0].ids==[163846u64,163847]
+}
+
+test "Cut and paste keeps TABLE inputs and scenario changing cells together" {
+    assert check_cut_what_if()
+    let bytes = workbook_bytes(what_if_fixture()?)?
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+    assert cut_cells(mut b,"A1:B1","G11")
+    b.scenario_name = "Slow"
+    scenario_command(mut b,"scenario:show")
+    let pages = unpack(workbook_bytes(b)?)?
+    assert pages[0].scenarios.entries[0].ids==[163846u64,163847] && shown(pages[0],2)=="36"
+    assert pages[0].data.raw.lookup(49153)==.Some("=TABLE(G11,H11)") && shown(pages[0],65538)=="35"
+    assert pages[0].data.raw.lookup(49157)==.Some("=TABLE(,H11)") && shown(pages[0],65542)=="33"
+    assert pages[0].data.raw.lookup(114689)==.Some("=TABLE(G11,)") && shown(pages[0],131074)=="55"
+}
+
+test "A cut cannot delete scenario bindings or strand worksheet-local TABLE inputs" {
+    let b = what_if_fixture()?
+    b.pages.push(page("Second"))
+    assert !cut_cells(mut b,"A1","B1")
+    assert !cut_cells(mut b,"A3","G10")
+    assert !cut_cells(mut b,"A1:B1","Second!D12")
+    assert table_results(b.pages[0]) && b.pages[1].data.raw.is_empty()
+}
