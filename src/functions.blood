@@ -152,6 +152,13 @@ priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec
         name=="MODE.SNGL" || name=="MODE.MULT"
     let spans = stats || summary || name=="PERCENTOF" || name=="SUM" || name=="AVERAGE" || name=="COUNT" || name=="COUNTA" || name=="MIN" || name=="MAX" ||
         name=="MEDIAN" || name=="PRODUCT" || name=="SUMSQ"
+    if name=="SUMPRODUCT" &&
+       std.text.join(parts,",").contains(":") && sparse_expression_sum(mut sh,parts,depth,mut env)? is .Some(answer) {
+        return answer.clone()
+    }
+    let weighted = name=="SUM" || name=="MIN" || name=="MAX" || name=="AVERAGE" ||
+        name=="COUNT" || name=="COUNTA" || name=="SUMSQ" || name=="MEDIAN"
+    let weights: Map<u64,Vec<u64>> = Map.new()
     let pair = wide_pair(mut sh,name,parts,depth)?
     let first: u64 = if name=="FORECAST" || name=="FORECAST.LINEAR" { 1 } else { 0 }
     for part in parts {
@@ -192,6 +199,12 @@ priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec
             continue
         }
         if spans {
+            if weighted && part.contains(":") &&
+               sparse_sample_grid(mut sh,[part.clone()],depth,mut env,false)? is .Some(sample) {
+                weights.insert(args.len(),sample.weights.clone())
+                args.push(sample.grids[0].clone())
+                continue
+            }
             if part.is_empty() {
                 if name.starts_with("MODE") { fail .Value }
                 args.push(scalar(if name=="PRODUCT" { .Blank } else { .Num(0.0) }))
@@ -265,6 +278,7 @@ priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec
     if spans || name=="T" || name=="N" || name=="SUMPRODUCT" {
         for j in 0..args.len() { reference_values(mut sh,name,mut args[j],depth)? }
     }
+    if !weights.is_empty() { return aggregate(name,args,weights)? }
     if paired_reduction(name) {
         for g in args {
             if g.items.len()==1 && g.items[0] is .Blank { fail .Value }
@@ -376,17 +390,6 @@ priv fn dispatch_grid(mut sh: Sheet,name: str,args: Vec<Grid>,parts: Vec<str>,de
             scalar(.Bool(!array_switch(one(args[0])?)?))
         },
         "EXACT" | "TRIM" | "CLEAN" | "SUBSTITUTE" | "REPT" | "TEXTJOIN" => text_tools(name,args)?,
-        "COUNTA" | "SUMSQ" => {
-            let total: f64 = 0.0
-            for g in args {
-                for a in g.items {
-                    if name=="COUNTA" {
-                        if !(a is .Blank) { total += 1.0 }
-                    } else if a is .Num(n) { total += n*n }
-                }
-            }
-            scalar(.Num(total))
-        },
         "YEAR" | "MONTH" | "DAY" | "WEEKDAY" | "EDATE" | "EOMONTH" => scalar(.Num(calendar_value(name,args,sh.today)?)),
         "TIME" | "TIMEVALUE" | "HOUR" | "MINUTE" | "SECOND" => scalar(.Num(clock_value(name,args,sh.today)?)),
         "DATE" => scalar(.Num(excel_date(args)?)),
@@ -399,7 +402,7 @@ priv fn dispatch_grid(mut sh: Sheet,name: str,args: Vec<Grid>,parts: Vec<str>,de
             scalar(.Text(number_text(number(value)?,pattern)?))
         },
         "LEN" | "LOWER" | "UPPER" | "LEFT" | "RIGHT" | "MID" | "CONCAT" | "CONCATENATE" => text_function(name,args)?,
-        "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "MEDIAN" => aggregate(name,args)?,
+        "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "MEDIAN" | "COUNTA" | "SUMSQ" => aggregate(name,args,Map.new())?,
         "SUMPRODUCT" => {
             for g in args { if !aligned(g,args[0]) { fail .Value } }
             let sum: f64 = 0.0
@@ -437,32 +440,50 @@ priv fn dispatch_grid(mut sh: Sheet,name: str,args: Vec<Grid>,parts: Vec<str>,de
     }
 }
 
-priv fn aggregate(name: str, args: Vec<Grid>) -> Grid fails { Fault } {
-    let values: Vec<f64> = []
-    let count: f64 = 0.0
-    let sum: f64 = 0.0
-    let low: f64 = 0.0
-    let high: f64 = 0.0
-    for g in args {
-        for a in g.items {
+@derive(Copy)
+priv struct RepeatedNumber { value: f64,count: u64 }
+
+// A sparse array expression represents each run of unused inputs once.
+// Explicit range entries and ordinary scalar arguments carry unit weight.
+priv fn aggregate(name: str,args: Vec<Grid>,weights: Map<u64,Vec<u64>>) -> Grid fails { Fault } {
+    let values: Vec<RepeatedNumber> = []
+    let count: u64 = 0
+    let sum = 0.0
+    let low = 0.0
+    let high = 0.0
+    for j in 0..args.len() {
+        let multiplicity = weights.get_view(j)
+        for i in 0..args[j].items.len() {
+            let a = args[j].items[i]
+            let times = if multiplicity is .Some(runs) { runs[i] } else { 1 }
+            if name=="COUNTA" {
+                if !(a is .Blank) { count += times }
+                continue
+            }
+            if a is .Error(e) && name!="COUNT" { fail e }
             if a is .Num(n) {
-                if count == 0.0 || n < low { low = n }
-                if count == 0.0 || n > high { high = n }
-                sum += n
-                count += 1.0
-                if name == "MEDIAN" { values.push(n) }
+                if count==0 || n<low { low = n }
+                if count==0 || n>high { high = n }
+                sum += (if name=="SUMSQ" { n*n } else { n })*times.to_f64()
+                count += times
+                if name=="MEDIAN" { values.push(RepeatedNumber { value: n,count: times }) }
             }
         }
     }
-    if name == "MEDIAN" {
+    if name=="MEDIAN" {
         if values.is_empty() { fail .Num }
-        values.sort_by { a,b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
-        let n = values.len()
-        return scalar(.Num((values[(n-1)/2]+values[n/2])/2.0))
+        values.sort_by { a,b => if a.value<b.value { .Less } else if a.value>b.value { .Greater } else { .Equal } }
+        let seen: u64 = 0
+        for entry in values {
+            if seen<=(count-1)/2 { low = entry.value }
+            seen += entry.count
+            if seen>count/2 { return scalar(.Num((low+entry.value)/2.0)) }
+        }
+        fail .Num
     }
     scalar(.Num(match name {
-        "COUNT" => count,
-        "AVERAGE" => if count==0.0 { fail .DivZero } else { sum/count },
+        "COUNT" | "COUNTA" => count.to_f64(),
+        "AVERAGE" => if count==0 { fail .DivZero } else { sum/count.to_f64() },
         "MIN" => low,
         "MAX" => high,
         _ => sum,

@@ -1,0 +1,171 @@
+namespace sheets
+
+priv struct FillPattern {
+    serial: f64 = 0.0,
+    calendar: str = "",
+    month_step: bool = false,
+    month_end: bool = false,
+    items: Vec<str> = [],
+    index: i64 = 0,
+    step: i64 = 1,
+    prefix: str = "",
+    width: u64 = 0,
+}
+
+// Date-formatted numeric inputs retain their serial and time fraction.
+// Also recognize full unambiguous ISO dates and US month/day/year text.
+priv fn calendar_seed(p: Page,id: u64) -> Option<FillPattern> {
+    let text = p.data.raw.get(id) ?? ""
+    if text.is_empty() || text.starts_with("=") { return .None }
+    if (try std.num.parse_f64(text)) is .Ok(n) {
+        if n<1.0 || n>=2958466.0 || !n.is_finite() { return .None }
+        let mask = std.text.ascii_lower_str(p.formats.get(id) ?? "")
+        if mask=="dddd, mmmm d, yyyy" || mask=="yyyy-mm-dd" || mask=="mm/dd/yyyy" ||
+            mask=="dd/mm/yyyy" || mask=="m/d/yy" || mask=="m/d/yyyy" {
+            return .Some(FillPattern { calendar: "serial",serial: n })
+        }
+        return .None
+    }
+    if text.len()<8 || text.len()>10 { return .None }
+    let iso = text.len()==10 && text.byte(4)==45 && text.byte(7)==45
+    if !iso && (!text.contains("/") || text.byte(text.len()-5)!=47) { return .None }
+    let .Ok(serial) = try parse_calendar(text,0.0) else { return .None }
+    .Some(FillPattern { calendar: if iso { "iso" } else { "us" },serial: serial.to_f64() })
+}
+
+priv fn calendar_mode(mode: AutoMode) -> bool {
+    mode==.Days || mode==.Weekdays || mode==.Months || mode==.Years
+}
+
+priv fn fill_weekday(day: i64,n: i64) -> i64 {
+    let direction: i64 = if n<0 { -1 } else { 1 }
+    let offset = n.abs()
+    let next = day
+    // Take whole weeks only from a weekday, skipping a weekend seed.
+    if (next+5)%7>=5 && offset>0 {
+        loop {
+            next += direction
+            if (next+5)%7<5 { break }
+        }
+        offset -= 1
+    }
+    next += direction*(offset/5)*7
+    offset %= 5
+    while offset>0 {
+        next += direction
+        if (next+5)%7<5 { offset -= 1 }
+    }
+    next
+}
+
+priv fn fill_calendar(pattern: FillPattern,mode: AutoMode,n: i64) -> str fails { Fault } {
+    let start = pattern.serial.to_i64()
+    let offset = if calendar_mode(mode) { n } else { n*pattern.step }
+    let target = start+offset
+    if mode==.Weekdays { target = fill_weekday(start,n) }
+    if mode==.Months || mode==.Years || !calendar_mode(mode) && pattern.month_step {
+        if offset.abs()>120000 { fail .Num }
+        let date = serial_date(start)
+        let next = std.time.add_months(std.time.Date { day: 1,..date },if mode==.Years { offset*12 } else { offset })
+        if next.year<1900 || next.year>9999 { fail .Num }
+        let limit = std.time.days_in_month(next.year,next.month).to_i64()
+        target = date_number(next)+(if pattern.month_end { limit } else { std.num.min(limit,date.day.to_i64()) })-1
+    }
+    if target<1 || target>2958465 { fail .Num }
+    if pattern.calendar=="serial" { return display(.Num(target.to_f64()+(pattern.serial-start.to_f64()))) }
+    if pattern.calendar=="iso" { return date_text(target.to_f64(),"yyyy-mm-dd")? }
+    let d = serial_date(target)
+    "${d.month.to_u64()}/${d.day.to_u64()}/${d.year.to_i64()}"
+}
+
+priv fn listed_fill(text: str,move items: Vec<str>) -> Option<FillPattern> {
+    let key = std.text.ascii_lower_str(text)
+    for i in 0..items.len() {
+        let full = std.text.ascii_lower_str(items[i])
+        if key!=full && key!=full[0..3] { continue }
+        for j in 0..items.len() {
+            let value = if text.len()==3 { items[j][0..3].clone() } else { items[j].clone() }
+            items[j] = if key==text { std.text.ascii_lower_str(value) }
+                else if std.text.ascii_upper_str(text)==text { std.text.ascii_upper_str(value) } else { move value }
+        }
+        return .Some(FillPattern { items: move items,index: i.to_i64() })
+    }
+    .None
+}
+
+priv fn numbered_fill(text: str) -> Option<FillPattern> {
+    if (try std.num.parse_f64(text)).is_ok() { return .None }
+    let at = text.len()
+    while at>0 && std.text.is_ascii_digit(text.byte(at-1)) { at -= 1 }
+    if at==0 || at==text.len() || text.len()-at>12 || text.starts_with("=") || text.starts_with("'") { return .None }
+    let prefix = text[0..at]
+    if prefix.contains("/") || prefix.contains(":") || prefix.contains(".") || prefix=="-" || prefix=="+" { return .None }
+    let value: Option<u64> = try std.num.parse_u64(text[at..text.len()])
+    let .Some(v) = value else { return .None }
+    .Some(FillPattern { prefix: prefix.clone(),index: v.to_i64(),width: if text.byte(at)==48 { text.len()-at } else { 0 } })
+}
+
+priv fn fill_pattern(p: Page,id: u64,n: u64,step: u64,mode: AutoMode) -> Option<FillPattern> {
+    if mode==.Copy || mode==.Formats { return .None }
+    if calendar_seed(p,id) is .Some(d) {
+        if n==1 || calendar_mode(mode) { return .Some(move d) }
+        let .Some(other) = calendar_seed(p,id+step) else { return .None }
+        let start = serial_date(d.serial.to_i64())
+        let second = serial_date(other.serial.to_i64())
+        let months = 12*(second.year.to_i64()-start.year.to_i64())+second.month.to_i64()-start.month.to_i64()
+        let end = start.day==std.time.days_in_month(start.year,start.month) && second.day==std.time.days_in_month(second.year,second.month)
+        if months!=0 && (end || start.day==second.day) {
+            d.step = months
+            d.month_step = true
+            d.month_end = end
+        } else { d.step = other.serial.to_i64()-d.serial.to_i64() }
+        for j in 1..n {
+            let .Some(next) = calendar_seed(p,id+j*step) else { return .None }
+            if next.calendar!=d.calendar { return .None }
+            let numeric = FillPattern { calendar: "serial",..d.clone() }
+            let .Ok(expected) = try fill_calendar(numeric,.Auto,j.to_i64()) else { return .None }
+            if (std.num.parse_f64(expected) ?? -1.0)!=next.serial { return .None }
+        }
+        return .Some(move d)
+    }
+    let text = p.data.raw.get(id) ?? ""
+    if text.len()>=3 && text.len()<=9 {
+        if listed_fill(text,["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"]) is .Some(d) { return infer_list(p,id,n,step,move d) }
+        if listed_fill(text,["January","February","March","April","May","June","July","August","September","October","November","December"]) is .Some(m) { return infer_list(p,id,n,step,move m) }
+    }
+    let .Some(pattern) = numbered_fill(text) else { return .None }
+    for j in 1..n {
+        let .Some(next) = numbered_fill(p.data.raw.get(id+j*step) ?? "") else { return .None }
+        if pattern.prefix!=next.prefix { return .None }
+        if j==1 { pattern.step = next.index-pattern.index }
+        if next.index!=pattern.index+pattern.step*j.to_i64() { return .None }
+    }
+    .Some(move pattern)
+}
+
+priv fn fill_label(pattern: FillPattern,n: i64) -> str {
+    let index = pattern.index+pattern.step*n
+    if !pattern.items.is_empty() {
+        let size = pattern.items.len().to_i64()
+        return pattern.items[((index%size+size)%size).to_u64()].clone()
+    }
+    let digits = "${index.abs()}"
+    let padding = std.text.repeat("0",pattern.width-std.num.min(pattern.width,digits.len()))
+    let sign = if index<0 { "-" } else { "" }
+    "${pattern.prefix}$sign$padding$digits"
+}
+
+priv fn infer_list(p: Page,id: u64,n: u64,step: u64,move pattern: FillPattern) -> Option<FillPattern> {
+    let count = pattern.items.len().to_i64()
+    for j in 1..n {
+        let text = p.data.raw.get(id+j*step) ?? ""
+        if j==1 {
+            let next = for i in 0..pattern.items.len() {
+                if text==pattern.items[i] { break i.to_i64() }
+            } else { return .None }
+            pattern.step = (next+count-pattern.index)%count
+        }
+        if text!=fill_label(pattern,j.to_i64()) { return .None }
+    }
+    .Some(move pattern)
+}

@@ -20,29 +20,57 @@ priv fn has_move(stack: Vec<Edit>,id: u64) -> bool {
 
 // Name definitions can be edited outside the cell history. Refuse an
 // entire move if Undo or Redo would overwrite a later definition.
-priv fn move_names_match(p: Page,stack: Vec<Edit>,undo: bool) -> bool {
-    if stack.is_empty() { return true }
+@derive(Copy)
+priv enum NameHistory { Unaffected, Ready, Conflict }
+
+priv fn move_names_match(root: Page,stack: Vec<Edit>,undo: bool) -> NameHistory {
+    if stack.is_empty() { return .Unaffected }
     let n = stack.len()
     let batch = stack[n-1].batch
-    if batch==0 { return true }
+    if batch==0 { return .Unaffected }
+    let result = NameHistory.Unaffected
     while n>0 && stack[n-1].batch==batch {
         n -= 1
         if stack[n].layout is .Some(.MoveName { key,before,after }) {
             let expected = if undo { after.clone() } else { before.clone() }
-            if p.data.names.lookup(key)!=.Some(expected) { return false }
+            if root.data.names.lookup(key)!=.Some(expected) { return .Conflict }
+            result = .Ready
         }
     }
-    true
+    result
 }
 
-priv fn move_names_current(p: Page,undo: bool) -> bool {
-    if undo { move_names_match(p,p.undo,true) } else { move_names_match(p,p.redo,false) }
+priv fn move_names_current(root: Page,p: Page,undo: bool) -> NameHistory {
+    if undo { move_names_match(root,p.undo,true) } else { move_names_match(root,p.redo,false) }
+}
+
+// The worksheet containing a prior name edit may no longer be the first
+// tab after reordering. Lend it the current workbook definitions for replay.
+priv fn replay_named_group(mut b: Book,tab: u64,undo: bool,id: u64) -> bool {
+    if tab==0 { return replay_group(mut b.pages[0],undo,id) }
+    let p = std.mem.replace(mut b.pages[tab],page(""))
+    std.mem.swap(mut p.data.names,mut b.pages[0].data.names)
+    std.mem.swap(mut p.edited_names,mut b.pages[0].edited_names)
+    let ok = replay_group(mut p,undo,id)
+    std.mem.swap(mut p.data.names,mut b.pages[0].data.names)
+    std.mem.swap(mut p.edited_names,mut b.pages[0].edited_names)
+    b.pages[tab] = move p
+    ok
 }
 
 priv fn replay_move(mut b: Book,undo: bool) -> bool {
     let (id,total) = history_move(b.pages[b.tab],undo)
     if id==0 {
-        if move_names_current(b.pages[b.tab],undo) { return false }
+        let names = move_names_current(b.pages[0],b.pages[b.tab],undo)
+        if names is .Ready && b.tab!=0 {
+            let tab = b.tab
+            if replay_named_group(mut b,tab,undo,id) {
+                recalc_links(mut b.pages,false)
+                b.dirty = true
+            }
+            return true
+        }
+        if !(names is .Conflict) { return false }
         b.clip_notice = true
         b.info = "Named range changed after move"
         return true
@@ -60,7 +88,7 @@ priv fn replay_move(mut b: Book,undo: bool) -> bool {
             }
             continue
         }
-        if participants!=total || p.locked || !move_names_current(p,undo) {
+        if participants!=total || p.locked || move_names_current(b.pages[0],p,undo) is .Conflict {
             b.info = "Cannot change the group on ${p.name}"
             return true
         }
@@ -72,7 +100,9 @@ priv fn replay_move(mut b: Book,undo: bool) -> bool {
         return true
     }
     for tab in tabs {
-        let _ = replay_group(mut b.pages[tab],undo,id)
+        if move_names_current(b.pages[0],b.pages[tab],undo) is .Ready {
+            let _ = replay_named_group(mut b,tab,undo,id)
+        } else { let _ = replay_group(mut b.pages[tab],undo,id) }
         b.pages[tab].anchor = .None
         b.pages[tab].extra_ranges.clear()
     }

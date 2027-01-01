@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[24,320 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
+**[24,836 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
 
 - **Edit** with F2. Type `=SU` and click the SUM suggestion. The current argument turns bold green as you move the caret through a formula, including inside nested functions. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. References in the formula bar have colored underlines that match their grid outlines. Select part of a formula or place the caret where an operand belongs to pick a replacement cell, range, row or column, including on another sheet. The remaining formula stays in place. F4 cycles the reference at the caret or both ends of a range through absolute and mixed references. It also toggles anchors on whole rows, columns and spill references.
 - **Enter data** with Tab to move across the selected cells or Enter to move down. Hold Shift to reverse direction. Escape cancels the draft. Press Ctrl+Enter on Windows or Command+Enter on Mac to fill all selected cells and adjust relative references. Undo reverses the fill in one step.
@@ -96,7 +96,7 @@ Use **Formulas → Show Formulas** to switch between expressions and results. **
 |---|---|
 | Home → Number Format | Select cells and choose Number, Currency, Percent or Date. Choose **Accounting**, **Comma**, **Long Date**, **Scientific** or **Fraction**. Increase or decrease decimal places across a selection. Accounting uses US dollar formatting with approximate spacing. Apply a custom mask like `000000`, `#,##0.00`, `0.0%` or `dd/mm/yyyy`. Formulas still use the numeric value. |
 | Data | Select whole records without the header. Sort uses the active cell’s column. Filter by value matches the selected cell’s displayed value. Add filters on other columns to narrow the results. **Clear Column** removes one filter, **Reapply** updates matches after edits and **Show all** clears the sheet’s filters. Simple Excel table filters save to XLSX. Ordinary range and PivotTable filters last for the current session. |
-| Home → Cells → Fill | Fill Down, Right, Up or Left copies the source edge with adjusted formula references. Series Down and Series Right extend two numbers. Drag the fill handle up, down, left or right. Double-click to extend down beside contiguous data. Auto Fill options switch between copying, series, formatting only and filling without formatting. |
+| Home → Cells → Fill | Fill Down, Right, Up or Left copies the source edge with adjusted formula references. Series Down and Series Right extend two numbers. Drag the fill handle up, down, left or right. Double-click to extend down beside contiguous data. Auto Fill options switch between copying, series, formatting only and filling without formatting. Date options include weekdays, days, months and years. Pattern detection supports English lists, common date masks, US and ISO dates and padded numbers. |
 | Insert → Table or Formulas → Name Manager | Select a rectangle, enter a name and choose **Set table** or **Set name**. Repeat with the same name to resize. **Go to** selects the named rectangle. |
 | Home → Alignment | Choose **Borders** for outside, inside, individual edges, double bottom or thick outline. The grid approximates some imported line styles and colors. **Merge & Center** or **Merge Cells** keeps the upper-left value. **Merge Across** joins each row separately and keeps its first value, up to 10,000 rows. Sheets rejects a merge that would discard other values. **Unmerge Cells** separates all merged ranges touching the selection. Each operation supports Undo. |
 | View | Select B2 and choose **Freeze panes** to keep row 1 and column A visible. A2 freezes just row 1. B1 freezes just column A. Choose **Unfreeze** to reset. |
@@ -120,7 +120,7 @@ For a **PivotTable**, select up to 13 columns with unique headers. Arrange row f
 
 For date grouping, put a date-formatted column first, followed by numeric measures. In Insert → PivotTable → Dates choose years, quarters, months or a combination before creating the report.
 
-For a **chart**, select labels and a numeric series, then choose **Insert → Charts**. Scatter needs numeric X values. Combo needs two numeric series after the labels. Change a new single-series chart's type on its chart tab. Charts and pivots use fixed ranges of up to 10,000 data rows. The preview shows up to 12 points. Use Insert → Charts → Chart Design to edit the title and legend on new or imported worksheet charts. Choose Next Chart to move between charts on the sheet. Edit linked titles in their source cells. For a single 2D bar or column group, choose Column, Bar, Clustered, Stacked or 100% Stacked. Mixed and 3D charts keep their original layout. For imported charts with worksheet references, use Select Data to change the labels and values of an existing series. Enter two equal-length rows or columns, up to 10,000 points each. The preview shows the selected series.
+For a **chart**, select labels and up to 12 numeric series, then choose **Insert → Charts**. Bar, column, line, area and scatter support multiple series. Pie and doughnut take one series. Scatter needs numeric X values. Combo needs two numeric series after the labels. Change a new single-series chart's type on its chart tab. Charts and pivots use fixed ranges of up to 10,000 data rows. The preview shows up to 12 points for the first four series. Use Insert → Charts → Chart Design to edit the title and legend on new or imported worksheet charts. Choose Next Chart to move between charts on the sheet. Edit linked titles in their source cells. For a single 2D bar or column group, choose Column, Bar, Clustered, Stacked or 100% Stacked. Mixed and 3D charts keep their original layout. For imported charts with worksheet references, use Select Data to change the labels and values of an existing series. Enter two equal-length rows or columns, up to 10,000 points each. The preview shows the selected series.
 
 For **Scenario Manager** under Data → What-If Analysis, select up to 32 numeric input cells. Enter a name and choose Add. Show restores the inputs, and Update records changed values. **Data Table** calculates one- and two-variable tables. Select the full rectangle including headings and formulas and enter the row and/or column input addresses. Use same-sheet numeric input cells with up to 4,096 results per table. Nested data tables and inputs dependent on dynamic spill children are unsupported.
 
@@ -167,6 +167,9 @@ In implementation order. Each box covers the full item.
 - [x] Add Find, Replace, Go To, AutoSum, directional fill and numeric series.
 - [x] Add Paste Special, aligned multi-area copy, tiled paste and grouped Undo.
 - [x] Paste linked cells, column widths, transposed references, number formats and arithmetic operations.
+- [x] Move worksheets from Home → Cells → Move Sheet. Keep linked ranges, scoped names and tab identities. Move the tab back manually to reverse the change.
+- [x] Create multi-series charts and save column, area and doughnut charts.
+- [x] Evaluate full-axis expressions in supported lookups, FILTER and numeric aggregates using sparse ranges.
 - [x] Expand shared formulas, detach edited groups and remove stale calculation chains.
 - [x] Extend selections with the fill handle in four directions and change Auto Fill options.
 - [x] Add Save a Copy and TSV export to both desktop File menus.
@@ -237,7 +240,7 @@ In implementation order. Each box covers the full item.
 
 ### Check against desktop Excel
 
-Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 24,320 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 24,836 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 

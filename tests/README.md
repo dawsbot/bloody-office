@@ -1,6 +1,6 @@
 # Formula compatibility
 
-Run `blood test -k compatibility --show-output` from the repository root. The fixtures contain 24,597 distinct formulas, including 24,320 checked in desktop Excel. They compare scalar results with an absolute numeric tolerance of 1e-9 and exact text or error codes. These counts measure targeted examples, not the percentage of Excel functionality implemented.
+Run `blood test -k compatibility --show-output` from the repository root. The fixtures contain 25,113 distinct formulas, including 24,836 checked in desktop Excel. They compare scalar results with an absolute numeric tolerance of 1e-9 and exact text or error codes. These counts measure targeted examples, not the percentage of Excel functionality implemented.
 
 | Fixture | Cases | Source of expected results |
 |---|---:|---|
@@ -45,6 +45,9 @@ Run `blood test -k compatibility --show-output` from the repository root. The fi
 | [index_areas.tsv](index_areas.tsv) | 244 | INDEX area selectors, row and column arrays and reference behavior across unions. |
 | [dynamic_arrays.tsv](dynamic_arrays.tsv) | 470 | OFFSET and INDIRECT arrays, INDEX projection and reference-sensitive value inspection. |
 | [dynamic_criteria.tsv](dynamic_criteria.tsv) | 400 | Dynamic references in SUBTOTAL and criteria functions with hidden rows, full axes and LET scopes. |
+| [sparse_expressions.tsv](sparse_expressions.tsv) | 192 | Full-column masks, weighted blank runs, SUMPRODUCT and last matching values. |
+| [sparse_masks.tsv](sparse_masks.tsv) | 202 | Full-axis FILTER and lookup masks with matches at sheet boundaries. |
+| [weighted_expressions.tsv](weighted_expressions.tsv) | 122 | Numeric aggregates and counts with mixed full-axis expressions and ordinary ranges. |
 | [coverage.tsv](coverage.tsv) | 7,113 | Seeded Python calculations and fixed expectations covering arithmetic, dates, text, arrays, lookups, aggregation and logical branches. |
 | [statistics.tsv](statistics.tsv) | 116 | Python statistics, quantiles and rank calculations |
 | [text.tsv](text.tsv) | 146 | Text, character encoding and number parsing |
@@ -108,7 +111,7 @@ Run `dist/Sheets.app/Contents/MacOS/BloodySheets --verify-formulas` from the rep
 
 ### Verify all fixtures in Microsoft Excel
 
-Sheets and Excel for Windows 16.0.20729.20116 matched on 24,316 of 24,320 formulas with 4 known differences. The check covers formula outputs. The [native-only list](native-only.txt) records fixtures that run in both Sheets executables and are excluded from these Excel totals. It includes the 50 [EUROCONVERT examples](euroconvert.tsv) because the lab has no active Euro Currency Tools add-in. It also includes four [FORMATNUMBER value tests](preferred.tsv) because the lab returns `#NAME?` for this function. Japanese width conversion is checked locally. The US Excel checks use the lab’s language settings. Random functions are tested for shape, bounds and integer behavior. The [inventory](functions.md) counts each function or method separately and distinguishes native from Excel comparisons. The TODAY case checks for a whole date serial after 2020. These comparisons do not test every argument combination or Excel’s rendering of exported workbooks.
+Sheets and Excel for Windows 16.0.20729.20116 matched on 24,832 of 24,836 formulas with 4 known differences. The check covers formula outputs. The [native-only list](native-only.txt) records fixtures that run in both Sheets executables and are excluded from these Excel totals. It includes the 50 [EUROCONVERT examples](euroconvert.tsv) because the lab has no active Euro Currency Tools add-in. It also includes four [FORMATNUMBER value tests](preferred.tsv) because the lab returns `#NAME?` for this function. Japanese width conversion is checked locally. The US Excel checks use the lab’s language settings. Random functions are tested for shape, bounds and integer behavior. The [inventory](functions.md) counts each function or method separately and distinguishes native from Excel comparisons. The TODAY case checks for a whole date serial after 2020. These comparisons do not test every argument combination or Excel’s rendering of exported workbooks.
 
 Run `./scripts/verify-excel.sh` from the repository root to run the local Blood checks and all fixtures in desktop Excel over SSH. The runner needs Python 3, an online Windows host with activated Excel, and a trusted SSH connection with key authentication. Configure each clone once with `git config --local sheets.excelHost user@host` or set `EXCEL_SSH_HOST` for one run. Do not commit the host or credentials.
 
@@ -183,3 +186,5 @@ Run `./scripts/verify-workbook.sh --spans` to verify the 199 3D reference cases 
 Run `./scripts/verify-workbook.sh --shared` to test shared-formula import and local changes. The first Excel pass creates shared groups. Sheets translates each member and saves its changes. Excel verifies 16 results and formula types again before Sheets checks the second saved package.
 
 The 40 arithmetic Paste Special examples are from Range.PasteSpecial in desktop Excel for Windows. The fixture covers addition, subtraction, multiplication and division with numeric, blank, text and formula inputs.
+
+Run `./scripts/verify-workbook.sh --chart-groups` to check six chart types and 16 series in desktop Excel before and after a save. The probe also edits the linked cells and checks that the plots update. Use `--moves` to check worksheet ordering, 3D references and sheet identity against the [move cases](sheet-moves.txt).

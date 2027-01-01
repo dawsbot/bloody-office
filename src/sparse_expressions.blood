@@ -1,0 +1,239 @@
+namespace sheets
+
+// Only pointwise expressions may share compressed input grids. Exclude
+// functions with position, shape, reference, random or reduction semantics.
+priv struct SparsePlan {
+    names: Vec<str> = [],
+    areas: Vec<Rect> = [],
+    computed: bool = false,
+    wide: bool = false,
+}
+
+priv fn sparse_operand(sh: Sheet,input: str,mut plan: SparsePlan,env: Vec<Binding>,depth: u64) -> bool fails { Fault } {
+    if depth>80 { fail .Limit }
+    let s = input.trim()
+    if s.is_empty() { return false }
+    let (cut,size) = infix(s)?
+    if cut>0 {
+        plan.computed = true
+        return sparse_operand(sh,s[0..cut],mut plan,env,depth+1)? &&
+            sparse_operand(sh,s[cut+size..s.len()],mut plan,env,depth+1)?
+    }
+    if s.starts_with("\"") && s.ends_with("\"") { return true }
+    if s.starts_with("-") || s.starts_with("+") || s.ends_with("%") {
+        plan.computed = true
+        let arg = if s.ends_with("%") { s[0..s.len()-1] } else { s[1..s.len()] }
+        return sparse_operand(sh,arg,mut plan,env,depth+1)?
+    }
+    if s.ends_with(")") && (try s.find("(")) is .Ok(k) {
+        let key = std.text.ascii_upper_str(s[0..k].trim())
+        match key {
+            "" | "ABS" | "ROUND" | "INT" | "IF" | "IFERROR" | "IFNA" | "ISNUMBER" |
+            "ISBLANK" | "ISTEXT" | "ISERROR" | "ISERR" | "ISNA" | "NOT" => {},
+            _ => return false,
+        }
+        if !key.is_empty() && (!lambda_index(env,key).is_none() || !formula_target(sh,key).is_none()) { return false }
+        plan.computed = true
+        let .Ok(args) = try split_args(s[k+1..s.len()-1],44) else { return false }
+        for i in 0..args.len() {
+            let count = plan.names.len()
+            if !sparse_operand(sh,args[i],mut plan,env,depth+1)? { return false }
+            // A scalar test may choose a scalar or short-circuit a range.
+            if i==0 && key.starts_with("IF") && count==plan.names.len() { return false }
+        }
+        return true
+    }
+    let key = std.text.ascii_upper_str(s).replace("_XLPM.","")
+    if key=="TRUE" || key=="FALSE" || (try std.num.parse_f64(s)) is .Ok(_) { return true }
+    if lambda_index(env,key) is .Some(k) { return env[k].data.items.len()==1 && env[k].function.is_empty() }
+    let .Ok(area) = try subtotal_area(sh,s) else { return false }
+    if area.l==area.r && area.t==area.b { return true }
+    if !s.contains(":") { return false }
+    if !env.is_empty() && dynamic_ends(split_args(s,58)?,env) { return false }
+    plan.wide = plan.wide || (area.r-area.l+1)*(area.b-area.t+1)>=16384
+    plan.names.push(key)
+    plan.areas.push(area)
+    true
+}
+
+priv struct SparseSample {
+    width: u64,
+    height: u64,
+    grids: Vec<Grid> = [],
+    positions: Vec<u64> = [],
+    weights: Vec<u64> = [],
+}
+
+// Record each populated coordinate and the end of every empty run. Every
+// element of a run has the same inputs. Its length weights a sum and its
+// last position remains available to a last-match lookup.
+priv fn sparse_sample_grid(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding>,lookup: bool) -> Option<SparseSample> fails { Fault } {
+    let plan = SparsePlan {}
+    let width: u64 = 0
+    let height: u64 = 0
+    let mismatch = false
+    for part in parts {
+        let count = plan.names.len()
+        if !sparse_operand(sh,part,mut plan,env,depth)? { return .None }
+        let w: u64 = 1
+        let h: u64 = 1
+        for j in count..plan.areas.len() {
+            let area = plan.areas[j]
+            w = std.num.max(w,area.r-area.l+1)
+            h = std.num.max(h,area.b-area.t+1)
+        }
+        if width>0 && (w!=width || h!=height) { mismatch = true }
+        width = w
+        height = h
+    }
+    if !plan.wide || !plan.computed && !lookup { return .None }
+    if mismatch { fail .Value }
+    if lookup && width>1 && height>1 { return .None }
+    let offsets = std.Set.new()
+    for area in plan.areas {
+        let w = area.r-area.l+1
+        let h = area.b-area.t+1
+        // Include the last element of shorter vectors so the following
+        // run starts exactly where Excel pads their values with #N/A.
+        if w!=width || h!=height {
+            if width>1 && height>1 { return .None }
+            let _ = offsets.insert(w*h-1)
+        }
+        for id in total_ids(mut sh,area)? {
+            let _ = offsets.insert((id/16384-area.t)*width+id%16384-area.l)
+        }
+    }
+    let ordered = offsets.items_view().to_vec()
+    ordered.sort()
+    let sample = SparseSample { width,height }
+    let start: u64 = 0
+    for i in ordered {
+        if start<i {
+            sample.positions.push(i-1)
+            sample.weights.push(i-start)
+        }
+        sample.positions.push(i)
+        sample.weights.push(1)
+        start = i+1
+    }
+    if start<width*height {
+        sample.positions.push(width*height-1)
+        sample.weights.push(width*height-start)
+    }
+    let base = env.len()
+    defer {
+        while env.len()>base { if (try env.pop()).is_err() { break } }
+    }
+    for j in 0..plan.areas.len() {
+        let name = plan.names[j].clone()
+        if !lambda_index(env,name).is_none() { continue }
+        let source = XSource { area: .Some(plan.areas[j]),data: Grid { width: 1,items: [] },width,height,depth }
+        let items: Vec<Atom> = []
+        let area = plan.areas[j]
+        let n = (area.r-area.l+1)*(area.b-area.t+1)
+        for i in sample.positions {
+            if i>=n { items.push(.Error(.Missing)) }
+            else { items.push(x_key(mut sh,source,i)?) }
+        }
+        env.push(Binding { name,data: Grid { width: 1,items,array_value: true,from_range: true } })
+    }
+    for part in parts {
+        let data = expr(mut sh,part,depth,mut env)?
+        if data.items.len()!=sample.positions.len() { fail .Value }
+        sample.grids.push(move data)
+    }
+    .Some(move sample)
+}
+
+priv fn sparse_expression_sum(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Option<Grid> fails { Fault } {
+    let .Some(sample) = sparse_sample_grid(mut sh,parts,depth,mut env,false)? else { return .None }
+    let total = 0.0
+    for i in 0..sample.positions.len() {
+        let product = 1.0
+        for g in sample.grids {
+            if g.items[i] is .Error(e) { fail e }
+            if g.items[i] is .Num(n) { product *= n } else { product = 0.0 }
+        }
+        total += product*sample.weights[i].to_f64()
+        if !total.is_finite() { fail .Num }
+    }
+    .Some(scalar(.Num(total)))
+}
+
+test "Sparse expressions compatibility" { provide { std.sys.Host } { check_cases("tests/sparse_expressions.tsv",192)? } }
+
+test "sparse expression inputs track inserts, clears and projections beyond the data extent" {
+    let p = page("Orders")
+    put(mut p,0,"East")
+    put(mut p,2,"10")
+    put(mut p,3,"2")
+    put(mut p,4,"=SUMPRODUCT((A:A=\"East\")*C:C*D:D)")
+    put(mut p,5,"=LOOKUP(2,1/(A:A<>\"\"),C:C)")
+    put(mut p,6,"=SUM(--(A:A=\"\"))")
+    recalc(mut p)
+    assert shown(p,4)=="20" && shown(p,5)=="10" && shown(p,6)=="1048575"
+    let end = 1048575*16384
+    p.selected = end
+    edit(mut p,"East")
+    assert shown(p,6)=="1048574"
+    p.selected = end+2
+    edit(mut p,"42")
+    assert shown(p,5)=="42"
+    p.selected = end+3
+    edit(mut p,"3")
+    assert shown(p,4)=="146"
+    p.selected = end
+    edit(mut p,"")
+    assert shown(p,4)=="20" && shown(p,5)=="10" && shown(p,6)=="1048575"
+}
+
+test "sparse expression grids stay bounded on full axes" {
+    let sh = blank()
+    sh.raw.insert(0,"East")
+    sh.raw.insert(2,"10")
+    sh.raw.insert(3,"=SUMPRODUCT(--(A:A=\"East\"),C:C)")
+    sh.raw.insert(4,"=LOOKUP(2,1/(A:A=\"East\"),C:C)")
+    sh.raw.insert(5,"=SUM(--(A:A=\"\"))")
+    sh.fuel = 500
+    assert result(mut sh,3)=="10" && result(mut sh,4)=="10" && result(mut sh,5)=="1048575"
+}
+
+test "full-axis conditions track linked sheet values and scalar criteria" {
+    let pages: Vec<Page> = [page("Other Data"),page("Result")]
+    put(mut pages[0],0,"East")
+    put(mut pages[0],1,"10")
+    put(mut pages[1],0,"East")
+    put(mut pages[1],1,"=SUMPRODUCT(('Other Data'!A:A=A1)*'Other Data'!B:B)")
+    put(mut pages[1],2,"=LOOKUP(2,1/('Other Data'!A:A=A1),'Other Data'!B:B)")
+    recalc(mut pages[0])
+    recalc(mut pages[1])
+    recalc_links(mut pages,false)
+    assert shown(pages[1],1)=="10" && shown(pages[1],2)=="10"
+    put(mut pages[0],1048575*16384,"East")
+    put(mut pages[0],1048575*16384+1,"30")
+    recalc(mut pages[0])
+    recalc_links(mut pages,false)
+    assert shown(pages[1],1)=="40" && shown(pages[1],2)=="30"
+}
+
+test "Weighted sparse aggregates" { provide { std.sys.Host } { check_cases("tests/weighted_expressions.tsv",122)? } }
+
+test "weighted totals preserve blank lengths, repeated median positions and later edits" {
+    let p = page("Weighted")
+    put(mut p,0,"10")
+    put(mut p,1,"=COUNT(A:A+1)")
+    put(mut p,2,"=SUM(A:A+1,5)")
+    put(mut p,3,"=AVERAGE(A:A+1)*1048576")
+    put(mut p,4,"=SUMSQ(A:A+1)")
+    put(mut p,5,"=MEDIAN(A:A+1)")
+    put(mut p,6,"=MEDIAN(IF(A:A>0,A:A,\"\"))")
+    recalc(mut p)
+    assert shown(p,1)=="1048576" && shown(p,2)=="1048591"
+    assert shown(p,3)=="1048586" && shown(p,4)=="1048696"
+    assert shown(p,5)=="1" && shown(p,6)=="10"
+    p.selected = 1048575*16384
+    edit(mut p,"20")
+    assert shown(p,1)=="1048576" && shown(p,2)=="1048611"
+    assert shown(p,3)=="1048606" && shown(p,4)=="1049136"
+    assert shown(p,5)=="1" && shown(p,6)=="15"
+}

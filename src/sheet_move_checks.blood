@@ -1,0 +1,166 @@
+namespace sheets
+
+priv fn move_fixture() -> Book {
+    let b = span_fixture()
+    b.pages.push(page("Apr"))
+    put(mut b.pages[4],0,"10")
+    put(mut b.pages[4],16384,"11")
+    put(mut b.pages[0],0,"=SUM(Jan:Mar!A1)")
+    put(mut b.pages[0],1,"=SUM(Jan:Feb!A1)")
+    put(mut b.pages[0],2,"=SUM(Jan:Apr!A1)")
+    put(mut b.pages[0],3,"=SUM(Quarters)")
+    put(mut b.pages[0],4,"=Jan!A1")
+    put(mut b.pages[0],5,"=SUM(Jan:Mar!A2)")
+    b.pages[0].data.names.insert(":QUARTERS","'Jan:Mar'!$$A$$1")
+    b.pages[0].edited_names.insert(":QUARTERS","Quarters")
+    recalc(mut b.pages[4])
+    recalc(mut b.pages[0])
+    recalc_links(mut b.pages,false)
+    b.tab = 1
+    b
+}
+
+priv fn check_sheet_move() -> bool {
+    let b = move_fixture()
+    if shown(b.pages[0],0)!="12" { return false }
+    b.pages[0].structure_locked = true
+    if move_worksheet(mut b,3) || b.tab!=1 { return false }
+    b.pages[0].structure_locked = false
+    b.pages[2].state = .Hidden
+    view_command(mut b,"sheetRight")
+    if b.tab!=3 || shown(b.pages[0],0)!="11" || shown(b.pages[0],1)!="4" { return false }
+    b.tab = 4
+    view_command(mut b,"sheetFirst")
+    if b.tab!=0 || b.pages[0].name!="Apr" || shown(b.pages[1],2)!="1" || shown(b.pages[1],3)!="11" { return false }
+    let .Ok(bytes) = try workbook_bytes(b) else { return false }
+    let .Ok(pages) = try unpack(bytes) else { return false }
+    pages[2].state is .Hidden && shown(pages[1],5)=="13" && shown(pages[1],3)=="11"
+}
+
+test "Move sheet skips hidden tabs, respects protection and keeps named 3D spans" {
+    assert check_sheet_move()
+}
+
+// Excel 16.0 build 20729, 12 independent moves with 8 original references.
+test "Sheet moves match 96 desktop Excel endpoint updates" {
+    provide { std.sys.Host } {
+        let count: u64 = 0
+        let spans = ["Jan:Feb","Jan:Mar","Jan:Apr","Feb:Mar","Mar:Apr","Feb:Apr","Jan:Jan","Mar:Jan"]
+        for line in std.sys.Fs.read_text("tests/sheet-moves.txt")?.lines() {
+            if line.is_empty() { continue }
+            let fields = line.split(" ")
+            let b = move_fixture()
+            b.tab = std.num.parse_u64(fields[0]) ?? 0
+            for j in 0..spans.len() { put(mut b.pages[0],j,"=SUM(${spans[j]}!A1)") }
+            recalc(mut b.pages[0])
+            assert move_worksheet(mut b,std.num.parse_u64(fields[1]) ?? 0)
+            for j in 0..spans.len() {
+                let expected = fields[j+2].split(":")
+                let sum: u64 = 0
+                let inside = false
+                for p in b.pages {
+                    if p.name==expected[0] { inside = true }
+                    if inside { sum += std.num.parse_u64(shown(p,0)) ?? 0 }
+                    if p.name==expected[expected.len()-1] { break }
+                }
+                assert shown(b.pages[0],j)=="$sum"
+                count += 1
+            }
+        }
+        assert count==96
+    }
+}
+
+test "Excel moved sheets round trip" {
+    let initial = move_fixture()
+    provide { std.sys.Host } {
+        let id: u64 = 9*16384
+        for line in std.sys.Fs.read_text("tests/sheet-moves.txt")?.lines() {
+            if line.is_empty() { continue }
+            put(mut initial.pages[0],id,line)
+            id += 16384
+        }
+    }
+    let z = zip.Archive.from_bytes(workbook_bytes(initial)?)?
+    let path = "xl/workbook.xml"
+    let names = "<definedName name='LocalValue' localSheetId='1'>Jan!$$A$$1</definedName><definedName name='LocalValue' localSheetId='4'>Apr!$$A$$1</definedName>"
+    store_part(mut z,path,append_xml(xml_part(z,path)?,"definedNames",names)?)?
+    let bytes = z.to_bytes()
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone(),tab: 1 }
+    put(mut b.pages[1],3,"=LocalValue")
+    put(mut b.pages[4],3,"=LocalValue")
+    recalc(mut b.pages[1])
+    recalc(mut b.pages[4])
+    assert move_worksheet(mut b,3)
+    b.tab = 4
+    assert move_worksheet(mut b,0)
+    assert rename_worksheet(mut b,"April")
+    assert shown(b.pages[0],3)=="10" && shown(b.pages[4],3)=="1"
+    let out = workbook_bytes(b)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(target) { std.sys.Fs.write_atomic(target,out)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(source) { out = std.sys.Fs.read(source)? }
+    }
+    let pages = unpack(out)?
+    assert pages[0].name=="April" && pages[0].opening_tab==0
+    assert pages[1].name=="Report" && pages[2].name=="Feb" && pages[3].name=="Mar" && pages[4].name=="Jan"
+    assert shown(pages[0],3)=="10" && shown(pages[4],3)=="1"
+    assert shown(pages[1],0)=="11" && shown(pages[1],1)=="4" && shown(pages[1],2)=="1"
+    assert shown(pages[1],3)=="11" && shown(pages[1],4)=="1" && shown(pages[1],5)=="13"
+}
+
+test "Moving the first sheet preserves prior named-range move undo and redo" {
+    let b = Book { pages: [page("Data"),page("Check")] }
+    put(mut b.pages[0],0,"8")
+    b.pages[0].data.names.insert(":SALES","'Data'!$$A$$1")
+    let assert .Ok(plan) = try copy_plan(b.pages[0])
+    let text = copy_text(b.pages[0],plan)
+    snapshot_copy(mut b,plan,text,true)
+    navigate(mut b,"B2")
+    paste_text(mut b,text,.Paste)
+    assert b.pages[0].data.names.lookup(":SALES")==.Some("'Data'!$$B$$2")
+    assert move_worksheet(mut b,1)
+    assert replay_move(mut b,true)
+    assert shown(b.pages[1],0)=="8" && b.pages[0].data.names.lookup(":SALES")==.Some("'Data'!$$A$$1")
+    assert replay_move(mut b,false)
+    assert shown(b.pages[1],16385)=="8" && b.pages[0].data.names.lookup(":SALES")==.Some("'Data'!$$B$$2")
+}
+
+test "Reordering imported sheets with new tabs preserves tables, pivot and chart links" {
+    let z = zip.Archive.from_bytes(workbook_bytes(probe_book())?)?
+    store_part(mut z,"customXml/opaque.xml","<custom>Unrelated</custom>")?
+    let bytes = z.to_bytes()
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+    assert move_worksheet(mut b,2)
+    b.pages.push(page("First"))
+    b.tab = 3
+    assert move_worksheet(mut b,0)
+    assert b.pages[0].data.tables[0].area.t/1048576==3
+    assert b.pages[1].report is .Some(spec) && spec.tab==3
+    assert shown(b.pages[3],3)=="37"
+    let saved = workbook_bytes(b)?
+    let pages = unpack(saved)?
+    assert pages[0].name=="First" && pages[3].name=="Data"
+    assert pages[0].data.tables[0].area.t/1048576==3
+    assert pages[1].report is .Some(pivot) && !pivot.chart && pivot.tab==3
+    assert pages[2].report is .Some(chart) && chart.chart && chart.tab==3
+    assert shown(pages[3],3)=="37" && shown(pages[2],16385)=="12"
+    assert xml_part(zip.Archive.from_bytes(saved)?,"customXml/opaque.xml")?=="<custom>Unrelated</custom>"
+}
+
+test "Moving sheets keeps cross-sheet history and changed workbook names together" {
+    let b = Book { pages: [page("First"),page("Next")] }
+    put(mut b.pages[0],0,"9")
+    b.pages[0].data.names.insert(":PRICE","'First'!$$A$$1")
+    let assert .Ok(plan) = try copy_plan(b.pages[0])
+    let text = copy_text(b.pages[0],plan)
+    snapshot_copy(mut b,plan,text,true)
+    navigate(mut b,"Next!D1")
+    paste_text(mut b,text,.Paste)
+    assert b.pages[0].data.names.lookup(":PRICE")==.Some("'Next'!$$D$$1")
+    assert move_worksheet(mut b,0)
+    assert replay_move(mut b,true)
+    assert shown(b.pages[1],0)=="9" && b.pages[0].data.names.lookup(":PRICE")==.Some("'First'!$$A$$1")
+    assert replay_move(mut b,false)
+    assert shown(b.pages[0],3)=="9" && b.pages[0].data.names.lookup(":PRICE")==.Some("'Next'!$$D$$1")
+}

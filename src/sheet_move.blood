@@ -1,0 +1,124 @@
+namespace sheets
+
+priv fn moved_index(index: u64,from: u64,to: u64) -> u64 {
+    if index==from { return to }
+    if index>from && index<=to { return index-1 }
+    if index<from && index>=to { return index+1 }
+    index
+}
+
+// Other endpoints keep their names, even when sheets have moved into or
+// out of a 3D span. Crossing an endpoint removes the moving tab from that
+// span. Use the original inward neighbor and collapse one-sheet spans.
+priv fn moved_spans(pages: Vec<Page>,from: u64,to: u64) -> SheetRename {
+    let change = SheetRename { old: "",title: "" }
+    let inward = if from<to { from+1 } else { from-1 }
+    for i in 0..pages.len() {
+        let _ = change.tabs.insert(std.text.upper(pages[i].name))
+        if i==from || i<std.num.min(from,to) || i>std.num.max(from,to) { continue }
+        let first = pages[std.num.min(i,inward)].name
+        let last = pages[std.num.max(i,inward)].name
+        let replacement = if i==inward { first.clone() } else { "$first:$last" }
+        change.spans.insert(std.text.upper("${pages[from].name}:${pages[i].name}"),replacement.clone())
+        change.spans.insert(std.text.upper("${pages[i].name}:${pages[from].name}"),replacement.clone())
+    }
+    change
+}
+
+priv fn move_scoped_names(mut p: Page,from: u64,to: u64) {
+    let old = std.mem.take(mut p.data.names)
+    for key in old.keys_view() {
+        let dest = key.clone()
+        if (try key.find(":")) is .Ok(split) && split>0 {
+            let tab = std.num.parse_u64(key[0..split]) ?? std.u64.MAX
+            if tab!=std.u64.MAX { dest = "${moved_index(tab,from,to)}${key[split..key.len()]}" }
+        }
+        p.data.names.insert(move dest,old.get(key) ?? "")
+    }
+}
+
+// Workbook metadata is stored on the first page. Keep worksheet-owned
+// values, drawings, permissions and history with the original tab instead.
+priv fn swap_book_state(mut a: Page,mut b: Page) {
+    std.mem.swap(mut a.structure_locked,mut b.structure_locked)
+    std.mem.swap(mut a.edited_names,mut b.edited_names)
+    std.mem.swap(mut a.data.tables,mut b.data.tables)
+    std.mem.swap(mut a.data.names,mut b.data.names)
+    std.mem.swap(mut a.data.language_profiles,mut b.data.language_profiles)
+    std.mem.swap(mut a.data.language,mut b.data.language)
+    std.mem.swap(mut a.data.japanese,mut b.data.japanese)
+    std.mem.swap(mut a.data.today,mut b.data.today)
+    std.mem.swap(mut a.data.day_fraction,mut b.data.day_fraction)
+    std.mem.swap(mut a.data.random_seed,mut b.data.random_seed)
+    std.mem.swap(mut a.data.topics,mut b.data.topics)
+    std.mem.swap(mut a.data.pictures,mut b.data.pictures)
+    std.mem.swap(mut a.data.assets,mut b.data.assets)
+    std.mem.swap(mut a.data.external_names,mut b.data.external_names)
+    std.mem.swap(mut a.data.external_sheets,mut b.data.external_sheets)
+    std.mem.swap(mut a.data.external_values,mut b.data.external_values)
+    std.mem.swap(mut a.data.external_count,mut b.data.external_count)
+}
+
+priv fn move_worksheet(mut b: Book,to: u64) -> bool {
+    let from = b.tab
+    if block_structure(mut b) { return false }
+    if to>=b.pages.len() || from==to { b.info = "Sheet is already at that end"
+        return false }
+    let change = moved_spans(b.pages,from,to)
+    if !b.original_xlsx.is_empty() {
+        let .Ok(updated) = try renamed_package(b,change) else { b.info = "Could not safely move worksheet references"
+            return false }
+        b.original_xlsx = move updated
+    }
+    clear_copy(mut b)
+    b.gesture = .None
+    b.painter = .None
+    b.found = FindResults {}
+    b.pick_origin = .None
+    b.context_menu = false
+    b.picker = ""
+    move_scoped_names(mut b.pages[0],from,to)
+    for n in 0..b.pages[0].data.tables.len() {
+        let r = b.pages[0].data.tables[n].area
+        b.pages[0].data.tables[n].area = table_bounds(moved_index(r.t/1048576,from,to),local_area(r))
+    }
+    for i in 0..b.pages.len() {
+        if b.pages[i].report is .Some(report) {
+            let next = report.clone()
+            next.tab = moved_index(report.tab,from,to)
+            b.pages[i].report = .Some(move next)
+        }
+        b.pages[i].refresh_cache = true
+    }
+    let carried = std.mem.replace(mut b.pages[from],page(""))
+    let cursor = from
+    while cursor!=to {
+        let next = if from<to { cursor+1 } else { cursor-1 }
+        let p = std.mem.replace(mut b.pages[next],page(""))
+        b.pages[cursor] = move p
+        cursor = next
+    }
+    b.pages[to] = move carried
+    let root = moved_index(0,from,to)
+    if root!=0 {
+        let original = std.mem.replace(mut b.pages[root],page(""))
+        swap_book_state(mut original,mut b.pages[0])
+        b.pages[root] = move original
+    }
+    b.tab = to
+    b.pages[0].opening_tab = to
+    b.pages[to].state_changed = true
+    update_book_refs(mut b,change)
+    b.dirty = true
+    b.info = "Moved ${b.pages[to].name} to position ${to+1}"
+    true
+}
+
+priv fn move_sheet_command(mut b: Book,op: str) {
+    let dest = match op {
+        "sheetFirst" => 0,
+        "sheetLast" => b.pages.len()-1,
+        _ => neighbor_sheet(b.pages,b.tab,op=="sheetRight"),
+    }
+    let _ = move_worksheet(mut b,dest)
+}

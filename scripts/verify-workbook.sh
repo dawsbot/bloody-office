@@ -21,10 +21,12 @@ case ${1:-} in
     --what-if) probe='Excel what-if round trip'; runner=verify-what-if.ps1 ;;
     --external-cache) probe='Excel embedded external cache round trip'; runner=verify-external-cache.ps1 ;;
     --spans) probe='Desktop Excel 3D arrays, reductions and invalid combinations'; runner=verify-spans.ps1 ;;
+    --moves) probe='Excel moved sheets round trip'; runner=verify-moves.ps1 ;;
+    --chart-groups) probe='Excel chart groups round trip'; runner=verify-chart-groups.ps1 ;;
     --shared) probe='Excel shared formulas round trip'; runner=verify-shared.ps1 ;;
     --charts) probe='Excel chart edits round trip'; runner=verify-charts.ps1 ;;
     --date-groups) probe='Excel date groups round trip'; runner=verify-date-groups.ps1 ;;
-    *) echo "Usage: $0 [--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--names|--what-if|--print|--external-cache|--spans|--shared]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--names|--what-if|--print|--external-cache|--spans|--shared|--moves|--chart-groups]" >&2; exit 2 ;;
 esac
 SHEETS_PROBE_OUT="$work/input.xlsx" blood test -k "$probe"
 verify_excel_package() {
