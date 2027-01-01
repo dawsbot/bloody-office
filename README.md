@@ -50,6 +50,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 - **Select** by dragging. Drag the right edge of a column header or the bottom edge of a row header to resize. Drag across column letters or row numbers to select whole columns or rows. When a formula expects a reference, the same gesture inserts a range like `B:D` or `3:5`. Clear visits only populated cells, even for whole columns. Clear, Bold and Fill each undo in one step across all selected ranges. The limit is 200,000 populated cells for Clear and 200,000 selected cells for copy and formatting. Shift extends a selection. Command-click or Ctrl-click adds another rectangle for Bold, Highlight or Clear. Right-click shows cell actions in the toolbar. Drag the lower-right handle down or right to fill. Scrolling moves the viewport independently of the selection.
 - **AutoSum** with Alt+= on Windows or Command+Shift+T on Mac. Select a blank cell below or to the right of a run of numbers, or select the range to total. Formulas also offers Average, Count Numbers, Min and Max. Ctrl+D and Ctrl+R (Command on Mac) fill down and right.
 - **Selection totals** appear on the status bar on Home, View, Formulas and Page Layout. Click Average, Count and Sum to switch to Numerical Count, Min and Max. Hidden rows are excluded, and overlapping selections count once.
+- **Switch sheets** with the arrows next to the tabs, Ctrl+Page Up or Ctrl+Page Down on Windows, or Option+Left or Option+Right on Mac. Shift+F11 or **+** adds a worksheet at the end.
 - **Go To** with F5, Ctrl+G, Command+G or the address button beside the formula bar. Enter a cell, a name, a table, a sheet reference like `'May Sales'!B2:D7`, whole columns like `B:D`, whole rows like `3:5`, or several areas like `A1,C3:E8` on one sheet.
 - **Find** with Ctrl+F or Command+F. Search displayed values on the current sheet, or turn on Workbook, Formulas, Match Case or Whole Cell. Find Next and Previous wrap through results in sheet, row and column order. F3 and Shift+F3 repeat the search.
 - **Replace** from Home → Find → Replace, or Ctrl+H on Windows. Find Next checks cell contents on the active sheet. Turn on Formulas to include formula expressions. Replace edits the selected cell. Replace All edits the sheet in one undo step. Enter an empty replacement to remove matching text. Edit table headers separately.
@@ -62,7 +63,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 
 An unchanged XLSX saves byte for byte. Before overwriting an XLSX, Sheets keeps a numbered copy beside it, such as `Budget.xlsx.backup-1.xlsx`. Editing cells, changing bold or fill, and adding tabs now update the original XLSX archive. Sheets keeps unrelated parts, including embedded charts. Some XML layouts are unsupported. If Sheets cannot safely apply an edit, the save can fail. Keep your originals.
 
-Sheets supports standard dynamic array metadata for SEQUENCE, SORT, FILTER and UNIQUE. Other metadata layouts or array expressions may not round-trip.
+Sheets supports standard dynamic array metadata for SEQUENCE, SORT, FILTER, UNIQUE, TAKE, DROP, CHOOSECOLS, CHOOSEROWS and TRANSPOSE. Other metadata layouts or array expressions may not round-trip.
 
 Sheets does not run macros or follow links to other workbooks.
 
