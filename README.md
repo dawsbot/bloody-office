@@ -102,6 +102,7 @@ For **Goal Seek**, select a formula cell, open **Data → What-If Analysis**, en
 In implementation order. Each box covers the full item.
 
 - [x] Preserve workbook features on save, including formatting, relationships and embedded content, for supported XLSX edits.
+- [x] Verify 3D references with six aggregate functions across four worksheets in desktop Excel.
 - [ ] Support advanced references and formula-aware copy/paste, including mixed, cross-sheet, named and structured references.
 - [x] Round-trip SEQUENCE, SORT, TAKE, DROP, CHOOSECOLS, CHOOSEROWS and TRANSPOSE spills and spill totals with desktop Excel.
 - [ ] Expand formula coverage, spill dynamic arrays and recalculate only affected formulas.
@@ -134,7 +135,8 @@ In implementation order. Each box covers the full item.
 - Bold and fill edits keep the cell’s number format, border and alignment. Other cells sharing its original style stay unchanged. Merged ranges, validation rules and drawings survive these edits.
 - Sheets refreshes cached results for supported scalar formulas on edited sheets. Other formulas may need recalculation in Excel.
 - Reference another tab with `=SUM('Q1 Sales'!B2:B10)`. Changes to source cells update linked tabs and their saved formula results.
-- Use imported workbook and worksheet names for static ranges, such as `=SUM(OrdersTotal)`. Excel tables support column and current-row references like `=SUM(Orders[Amount])` and `=[@Units]*[@Price]`. Dynamic named formulas and 3D sheet ranges remain unsupported.
+- Use imported workbook and worksheet names for static ranges, such as `=SUM(OrdersTotal)`. Excel tables support column and current-row references like `=SUM(Orders[Amount])` and `=[@Units]*[@Price]`. Dynamic named formulas remain unsupported.
+- **3D references** such as `=SUM(Jan:Mar!B2:B10)` include both endpoints and every worksheet between them. Use a cell or rectangle directly inside SUM, AVERAGE, COUNT, COUNTA, MIN or MAX. Quote names with spaces together, as in `=MAX('Jan Sales:Mar Sales'!B2)`.
 - Copying formulas within Sheets adjusts relative references and honors `$A1`, `A$1` and `$A$1`. Whole rows and columns work within calculation limits.
 - Arrays spill into empty cells. Try `=SEQUENCE(3,2)` in A1 and `=SUM(A1#)` in D1. Select a result to highlight the array and see its source formula. Use the Go to button beside the formula to select its source cell. A blocked spill returns `#SPILL!`.
 - Single-cell edits recalculate dependent formulas on independent sheets. Workbooks with cross-sheet links, imported ranges or tables recalculate across tabs. Bulk edits, spilling sheets and large dependency chains can also trigger a full recalculation.

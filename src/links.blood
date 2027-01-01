@@ -193,3 +193,65 @@ test "copy keeps tab names and fixed axes while shifting relative references" {
     let pages = unpack(pack([src,other,report])?)?
     assert shown(pages[2],16385)=="10"
 }
+
+// Direct aggregate arguments can span consecutive worksheets. A colon
+// cannot occur in a worksheet name. Excel quotes the entire pair when
+// either endpoint needs escaping, e.g. 'Jan Sales:Mar Sales'!B2.
+priv fn sheet_span(sh: Sheet,text: str) -> Option<Rect> fails { Fault } {
+    let .Ok(i) = try std.text.rfind(text,"!") else { return .None }
+    let names = text[0..i].trim()
+    if !names.contains(":") { return .None }
+    if names.starts_with("'") && names.ends_with("'") {
+        if names[1..names.len()-1].clone().replace("''","").contains("'") { return .None }
+        names = names[1..names.len()-1].clone().replace("''","'")
+    } else {
+        for j in 0..names.len() {
+            if names.byte(j)!=58 && !reference_char(names.byte(j)) { return .None }
+        }
+    }
+    let ends = names.split(":")
+    if ends.len()!=2 { return .None }
+    let .Some(a) = sh.tabs.lookup(std.text.upper(ends[0])) else { fail .Ref }
+    let .Some(b) = sh.tabs.lookup(std.text.upper(ends[1])) else { fail .Ref }
+    let cells = std.text.ascii_upper_str(text[i+1..text.len()].trim()).replace("$","").split(":")
+    if cells.is_empty() || cells.len()>2 { fail .Ref }
+    let .Ok(first) = try address(cells[0]) else { fail .Ref }
+    let .Ok(last) = try address(cells[cells.len()-1]) else { fail .Ref }
+    let bounds = rect(first,last)
+    bounds.t += std.num.min(a,b)*1048576
+    bounds.b += std.num.max(a,b)*1048576
+    .Some(bounds)
+}
+
+priv fn add_span(mut sh: Sheet, mut args: Vec<Grid>, span: Rect, depth: u64) fails { Fault } {
+    for tab in span.t/1048576..=span.b/1048576 {
+        let area = Rect { t: tab*1048576+span.t%1048576, b: tab*1048576+span.b%1048576, ..span }
+        args.push(read_area(mut sh,area,depth)?)
+    }
+}
+
+priv fn check_sheet_span() -> bool {
+    let pages: Vec<Page> = [page("Summary"),page("Jan"),page("Bob's Data"),page("Mar")]
+    for i in 1..4 {
+        put(mut pages[i],0,"$i")
+        put(mut pages[i],1,"=${i}*10")
+    }
+    let formulas: Vec<str> = ["=SUM(Jan:Mar!A1:B1)", "=AVERAGE(Jan:Mar!B1)", "=SUM('Bob''s Data:Mar'!$$A$$1,2)",
+        "=COUNT(Jan:Mar!A1:B1)", "=MIN(Jan:Mar!A1)", "=MAX(Jan:Mar!B1)", "=SUM(Jan:Missing!A1)",
+        "=SUM(Jan:Mar!A1,Jan:Mar!B1)", "=SUM(Jan:Mar!A1)+SUM(Jan:Mar!B1)"]
+    let expected: Vec<str> = ["66","20","7","6","1","30","#REF!","66","66"]
+    for i in 0..formulas.len() { put(mut pages[0],i,formulas[i]) }
+    for i in 0..pages.len() { recalc(mut pages[i]) }
+    recalc_links(mut pages,false)
+    for i in 0..expected.len() {
+        if shown(pages[0],i)!=expected[i] { return false }
+    }
+    edit(mut pages[2],"9")
+    recalc_links(mut pages,false)
+    shown(pages[0],0)=="73" && shown(pages[0],2)=="14" &&
+        translate_formula("=SUM(Q1:Q4!A1:B1)",0,16385)=="=SUM(Q1:Q4!B2:C2)"
+}
+
+test "3D totals include intermediate worksheets and preserve sheet endpoints on copy" {
+    assert check_sheet_span()
+}
