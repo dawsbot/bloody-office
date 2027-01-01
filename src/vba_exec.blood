@@ -20,6 +20,8 @@ priv fn vba_invoke(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: 
     }
     if rt.depth>=rt.depth_limit { fail vba_fail(28) }
     let f = VbaFrame { module: p.module, proc: p.stmt, name: s.name.clone(), base: rt.stack.len(), me }
+    let pins = rt.pins.len()
+    if me!=0 { rt.pins.push(vba_object(me)) }
     // Positional then named arguments, as in the procedure's parameter list.
     let positional: u64 = 0
     for a in args { if a.name.is_empty() { positional += 1 } }
@@ -137,6 +139,8 @@ priv fn vba_invoke(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: 
         v
     } else { vba_empty() }
     vba_truncate_stack(mut rt,f.base)
+    rt.pins.truncate(pins)
+    if result.tag==.Object && result.i>0 { vba_young(mut rt,result.i.to_u64()) }
     match outcome {
         .Ok(_) => {
             // Leaving a procedure from inside its error handler clears Err.
@@ -213,6 +217,7 @@ priv fn vba_run(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,start: u64,e
         let mark = rt.temps.len()
         let step = try vba_step(prog,mut rt,mut f,stmt,pc)
         vba_release_temps_from(mut rt,mark)
+        if rt.terminable>0 { vba_statement_done(prog,mut rt) }
         pc = match step {
             .Ok(next) => next,
             .Err(e) => {
@@ -546,6 +551,7 @@ priv fn vba_step(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,s: VbaState
                 if v.tag!=.Array { fail vba_fail(13) }
                 let h = v.i.to_u64()
                 if rt.arrays[h].fixed {
+                    rt.dirty = true
                     let fill = vba_default_of(rt.arrays[h].decl)
                     for k in 0..rt.arrays[h].items.len() {
                         let old = rt.arrays[h].items[k].clone()
@@ -634,7 +640,8 @@ priv fn vba_step(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,s: VbaState
             let first = items[0].clone()
             vba_foreach_assign(prog,mut rt,mut f,place,first)?
             if f.loops.lookup(pc) is .Some(old) { vba_release(mut rt,old.owned) }
-            f.loops.insert(pc,VbaLoopState { items, index: 0, owned })
+            rt.pins.push(if owned.tag==.Array { owned.clone() } else { v.clone() })
+            f.loops.insert(pc,VbaLoopState { items, index: 0, owned, source: v.clone() })
             pc+1
         },
         "Next" => {
@@ -646,6 +653,7 @@ priv fn vba_step(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,s: VbaState
                 let next = state.index+1
                 if next>=state.items.len() {
                     let _ = f.loops.remove(head)
+                    vba_unpin(mut rt,if state.owned.tag==.Array { state.owned.clone() } else { state.source.clone() })
                     vba_release(mut rt,state.owned)
                     // A completed For Each leaves its Variant variable Empty.
                     let decl = vba_slot_decl(rt,place)
@@ -700,11 +708,13 @@ priv fn vba_step(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,s: VbaState
             let v = vba_eval(prog,mut rt,mut f,e,e.root)?
             if v.tag!=.Object { fail vba_fail(if v.tag==.Array { 13 } else { 424 }) }
             if v.i==0 { fail vba_fail(91) }
+            rt.pins.push(v.clone())
             f.with.push(v)
             pc+1
         },
         "End With" => {
-            let _ = f.with.pop() ?? vba_empty()
+            let old = f.with.pop() ?? vba_empty()
+            vba_unpin(mut rt,old)
             pc+1
         },
         "Exit" => {
@@ -712,7 +722,10 @@ priv fn vba_step(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,s: VbaState
                 "Sub" | "Function" | "Property" => VBA_RETURN,
                 _ => {
                     let .Some(block) = s.exit_block else { return VBA_RETURN }
-                    if f.loops.remove(block) is .Some(state) { vba_release(mut rt,state.owned) }
+                    if f.loops.remove(block) is .Some(state) {
+                        if m.statements[block].kind=="For Each" { vba_unpin(mut rt,if state.owned.tag==.Array { state.owned.clone() } else { state.source.clone() }) }
+                        vba_release(mut rt,state.owned)
+                    }
                     (m.statements[block].mate ?? pc)+1
                 },
             }

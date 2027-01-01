@@ -24,6 +24,8 @@ priv struct VbaObject {
     fields: Map<str,u64> = Map.new(),
     keys: Vec<str> = [], items: Vec<VbaValue> = [], text_keys: bool = true,
     host: VbaHostRef = VbaHostRef {},
+    // Set once Class_Terminate has run (or the object became unreachable).
+    dead: bool = false,
 }
 
 // Excel objects address a sheet and a rectangular area (one-based rows and
@@ -55,7 +57,7 @@ priv struct VbaPermissions { files: bool = false, processes: bool = false, netwo
 priv struct VbaDialog { kind: str = "MsgBox", prompt: str = "", title: str = "", buttons: i64 = 0, default_text: str = "", reply: str = "" }
 
 // For Each keeps the array it walks alive in `owned` until the loop ends.
-priv struct VbaLoopState { limit: VbaValue = VbaValue {}, step: VbaValue = VbaValue {}, items: Vec<VbaValue> = [], index: u64 = 0, owned: VbaValue = VbaValue {} }
+priv struct VbaLoopState { limit: VbaValue = VbaValue {}, step: VbaValue = VbaValue {}, items: Vec<VbaValue> = [], index: u64 = 0, owned: VbaValue = VbaValue {}, source: VbaValue = VbaValue {} }
 
 @derive(Copy, Eq)
 priv enum VbaOnError { Off, ResumeNext, Handler(u64) }
@@ -108,6 +110,12 @@ priv struct VbaRuntime {
     halted: bool = false,
     // Set by the host (Esc or Ctrl+Break) to stop at the next statement.
     cancel: bool = false,
+    // Object lifetimes (vba_lifetime.blood): live instances whose class has
+    // Class_Terminate, whether a reference was dropped since the last
+    // collection, extra roots (With targets, running Me, For Each sources)
+    // and objects created or returned during a statement, by call depth.
+    terminable: u64 = 0, dirty: bool = false, collecting: bool = false,
+    pins: Vec<VbaValue> = [], young: Vec<(u64,u64)> = [],
     err_object: u64 = 0,
 }
 
@@ -161,8 +169,16 @@ priv fn vba_release(mut rt: VbaRuntime,v: VbaValue) {
 // Store without coercion. The previous array value is released unless it
 // is the same array.
 priv fn vba_slot_put(mut rt: VbaRuntime,p: VbaPlace,move v: VbaValue) {
-    let old = vba_slot_get(rt,p)
-    if old.tag==.Array && !(v.tag==.Array && v.i==old.i) { vba_release(mut rt,old) }
+    let (old_tag,old_i) = match p {
+        .Stack(i) => (rt.stack[i].value.tag,rt.stack[i].value.i),
+        .Heap(i) => (rt.heap[i].value.tag,rt.heap[i].value.i),
+        .Element { array, index } => (rt.arrays[array].items[index].tag,rt.arrays[array].items[index].i),
+    }
+    if old_tag==.Object && old_i!=0 && !(v.tag==.Object && v.i==old_i) { rt.dirty = true }
+    if old_tag==.Array && !(v.tag==.Array && v.i==old_i) {
+        rt.dirty = true
+        vba_release(mut rt,VbaValue { tag: .Array, i: old_i })
+    }
     match p {
         .Stack(i) => { rt.stack[i].value = v },
         .Heap(i) => { rt.heap[i].value = v },
@@ -326,7 +342,11 @@ priv fn vba_alloc_heap(mut rt: VbaRuntime,decl: str,fixed: u64) -> VbaPlace {
 priv fn vba_truncate_stack(mut rt: VbaRuntime,base: u64) {
     while rt.stack.len()>base {
         let .Some(slot): Option<VbaSlot> = try rt.stack.pop() else { break }
-        if slot.value.tag==.Array { vba_release(mut rt,slot.value) }
+        if slot.value.tag==.Object && slot.value.i!=0 { rt.dirty = true }
+        if slot.value.tag==.Array {
+            rt.dirty = true
+            vba_release(mut rt,slot.value)
+        }
     }
 }
 
