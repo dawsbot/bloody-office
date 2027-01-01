@@ -1,0 +1,468 @@
+namespace sheets
+
+// A PivotTable from another producer. The original parts stay in the
+// archive; after Refresh, Sheets rewrites the cache records, shared items and
+// the table's item lists, and asks Excel to refresh on load.
+priv struct NativePivot { model: PivotModel, refreshed: bool = false }
+
+// GETPIVOTDATA index for one report. Keys are the value field index followed
+// by sorted FIELD=ITEM pairs in upper case. Area is local to the report tab.
+priv struct PivotIndex { area: Rect, values: Map<str,Atom> = Map.new(), measures: Vec<str> = [], sources: Vec<str> = [], fields: Map<str,bool> = Map.new() }
+
+priv fn pivot_targets(z: zip.Archive, path: str, kind: str) -> Vec<str> fails { Invalid } {
+    let dir = std.path.parent_in(.Posix,path) ?? ""
+    let name = std.path.file_name_in(.Posix,path) ?? ""
+    let rels_path = "$dir/_rels/$name.rels"
+    if z.find(rels_path).is_none() { return [] }
+    let rels = xml_part(z,rels_path)?
+    let result: Vec<str> = []
+    for link in elements(rels,"Relationship")? {
+        if !attr(link.tag,rels,"Type").ends_with("/$kind") || attr(link.tag,rels,"TargetMode")=="External" { continue }
+        let target = attr(link.tag,rels,"Target")
+        result.push(if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"$dir/$target") })
+    }
+    result
+}
+
+priv fn read_native_pivot(z: zip.Archive, table_path: str) -> PivotModel fails { Invalid } {
+    let table = xml_part(z,table_path)?
+    let caches = pivot_targets(z,table_path,"pivotCacheDefinition")?
+    if caches.len()!=1 { fail .File }
+    let cache = xml_part(z,caches[0])?
+    let records = pivot_targets(z,caches[0],"pivotCacheRecords")?
+    if records.len()!=1 { fail .File }
+    let m = parse_pivot(table,cache,xml_part(z,records[0])?)?
+    m.table_path = table_path.clone()
+    m.cache_path = caches[0].clone()
+    m.records_path = records[0].clone()
+    m
+}
+
+priv fn pivot_index(m: PivotModel, r: PivotRender) -> PivotIndex {
+    let top = if m.filters.is_empty() { m.location.t } else { m.location.t-std.num.min(m.location.t,m.filters.len()+1) }
+    let bottom = std.num.max(m.location.b,m.location.t+std.num.max(r.height,1)-1)
+    let right = std.num.max(m.location.r,m.location.l+std.num.max(r.width,1)-1)
+    let index = PivotIndex { area: Rect { l: m.location.l, t: top, r: right, b: bottom }, values: r.lookup.clone() }
+    for v in m.values {
+        index.measures.push(std.text.upper(v.name))
+        index.sources.push(std.text.upper(m.fields[v.field].name))
+    }
+    for f in m.fields { index.fields.insert(std.text.upper(f.name),f.dates) }
+    index
+}
+
+priv fn index_native(mut p: Page) {
+    let list: Vec<PivotIndex> = []
+    for n in p.native_pivots {
+        let .Ok(r) = try render_pivot(n.model) else { continue }
+        list.push(pivot_index(n.model,r))
+    }
+    if list.is_empty() { let _ = p.data.native_pivots.remove(0) }
+    else { p.data.native_pivots.insert(0,list) }
+}
+
+// Only worksheets Sheets did not recognize as its own reports are read here.
+// A pivot Sheets cannot model stays opaque and keeps its saved cells.
+priv fn load_native_pivots(z: zip.Archive, mut pages: Vec<Page>) {
+    for i in 0..pages.len() {
+        if pages[i].report.is_some() || pages[i].worksheet_path.is_empty() { continue }
+        let .Ok(tables) = try pivot_targets(z,pages[i].worksheet_path,"pivotTable") else { continue }
+        for t in tables {
+            let .Ok(m) = try read_native_pivot(z,t) else { continue }
+            pages[i].native_pivots.push(NativePivot { model: m })
+        }
+        if !pages[i].native_pivots.is_empty() { index_native(mut pages[i]) }
+    }
+}
+
+priv fn native_lookup(mut sh: Sheet, anchor: Rect, tab: u64, parts: Vec<str>, depth: u64, mut env: Vec<Binding>) -> Option<Grid> fails { Fault } {
+    let .Some(list) = sh.native_pivots.lookup(tab) else { return .None }
+    let found: Option<PivotIndex> = for index in list {
+        let area = index.area
+        area.t += tab*1048576
+        area.b += tab*1048576
+        if intersects(anchor,area) { break .Some(index.clone()) }
+    } else { .None }
+    let .Some(index) = found else { return .None }
+    let area = index.area
+    area.t += tab*1048576
+    area.b += tab*1048576
+    if sh.evaluating is .Some(owner) { sh.inputs.push_entry(owner,area) }
+    charge(mut sh,parts.len()+1)?
+    let metric = std.text.upper(display(one(expr(mut sh,parts[0],depth,mut env)?)?))
+    let d = for i in 0..index.measures.len() { if index.measures[i]==metric { break i } } else {
+        for i in 0..index.sources.len() { if index.sources[i]==metric { break i } } else { fail .Ref }
+    }
+    let pairs: Vec<str> = []
+    for i in 1..parts.len()/2 {
+        let field = std.text.upper(display(one(expr(mut sh,parts[i*2],depth,mut env)?)?))
+        let .Some(dates) = index.fields.lookup(field) else { fail .Ref }
+        let value = one(expr(mut sh,parts[i*2+1],depth,mut env)?)?
+        let item = if dates && value is .Num(n) { pivot_date_label(n) } else { display(value) }
+        pairs.push("$field=${std.text.upper(item)}")
+    }
+    pairs.sort()
+    let key = "$d"
+    for p in pairs { key.push("\u{1}$p") }
+    let .Some(value) = index.values.lookup(key) else { fail .Ref }
+    if value is .Blank { fail .Ref }
+    .Some(scalar(value))
+}
+
+priv fn pivot_source_area(pages: Vec<Page>, m: PivotModel) -> (u64,Rect) fails { Invalid } {
+    if !m.source_name.is_empty() {
+        let name = std.text.upper(m.source_name)
+        for t in pages[0].data.tables {
+            if t.name==name {
+                let tab = t.area.t/1048576
+                return (tab,Rect { t: t.area.t%1048576, b: t.area.b%1048576-t.totals,..t.area })
+            }
+        }
+        fail .File
+    }
+    let sheet = std.text.upper(m.source_sheet)
+    let tab = for i in 0..pages.len() { if std.text.upper(pages[i].name)==sheet { break i } } else { fail .File }
+    let ends = m.source_ref.replace("$","").split(":")
+    if ends.len()!=2 { fail .File }
+    let .Ok(area) = try reference_area(ends[0],ends[1]) else { fail .File }
+    (tab,area)
+}
+
+priv fn atom_item(a: Atom, dates: bool) -> PivotItem {
+    match a {
+        .Blank => PivotItem { text: "(blank)", kind: 5 },
+        .Num(n) => if dates { PivotItem { text: pivot_date_label(n), num: n, kind: 2 } } else { PivotItem { text: display(.Num(n)), num: n, kind: 1 } },
+        .Bool(b) => PivotItem { text: if b { "TRUE" } else { "FALSE" }, num: if b { 1.0 } else { 0.0 }, kind: 3 },
+        .Error(_) => PivotItem { text: display(a), kind: 4 },
+        _ => PivotItem { text: display(a) },
+    }
+}
+
+// Rebuild the cache from the source range. Existing shared items keep their
+// order, new ones are appended, and missing ones are dropped. Filters and
+// item order follow the items by value.
+priv fn refresh_model(mut m: PivotModel, source: Page, area: Rect) fails { Invalid } {
+    let database: Vec<u64> = []
+    for i in 0..m.fields.len() { if m.fields[i].database { database.push(i) } }
+    if area.r-area.l+1!=database.len() || area.b<=area.t || area.b-area.t>1000000 { fail .File }
+    for j in 0..database.len() {
+        if std.text.upper(shown(source,area.t*16384+area.l+j))!=std.text.upper(m.fields[database[j]].name) { fail .File }
+    }
+    let old_fields = m.fields.clone()
+    let remaps: Vec<Map<u64,u64>> = []
+    let columns: Vec<Vec<u64>> = []
+    for j in 0..database.len() {
+        let f = database[j]
+        let field = m.fields[f].clone()
+        let dates = field.dates
+        let cells: Vec<PivotItem> = []
+        for y in area.t+1..=area.b { cells.push(atom_item(value_at(source,y*16384+area.l+j),dates)) }
+        let raw: Vec<PivotItem> = []
+        let keys: Map<str,u64> = Map.new()
+        let remap: Map<u64,u64> = Map.new()
+        let used = std.Set.new()
+        for c in cells { let _ = used.insert(pivot_item_key(c)) }
+        if field.shared>0 {
+            for o in 0..field.shared {
+                let key = pivot_item_key(field.raw[o])
+                if !used.contains(key) || keys.contains(key) { continue }
+                remap.insert(o,raw.len())
+                keys.insert(key,raw.len())
+                raw.push(field.raw[o].clone())
+            }
+        }
+        let shared_mode = field.shared>0
+        let record_index: Vec<u64> = []
+        for c in cells {
+            let key = pivot_item_key(c)
+            let index = keys.get(key) ?? raw.len()
+            if index==raw.len() {
+                keys.insert(key,index)
+                raw.push(c.clone())
+            }
+            record_index.push(index)
+        }
+        let updated = m.fields[f].clone()
+        updated.raw = raw
+        updated.shared = if shared_mode { updated.raw.len() } else { 0 }
+        if updated.group is .Some(g) && g.by=="discrete" {
+            let mapped: Vec<u64> = []
+            for i in 0..updated.raw.len() {
+                let old = for o in 0..field.raw.len() { if pivot_item_key(field.raw[o])==pivot_item_key(updated.raw[i]) { break o } } else { fail .File }
+                if old>=g.discrete.len() { fail .File }
+                mapped.push(g.discrete[old])
+            }
+            updated.group = .Some(PivotGroup { discrete: mapped,..g.clone() })
+        }
+        if updated.group.is_none() { updated.items = updated.raw.clone() }
+        m.fields[f] = updated
+        remaps.push(remap)
+        columns.push(record_index)
+    }
+    let records: Vec<Vec<u64>> = []
+    for y in 0..area.b-area.t {
+        let rec: Vec<u64> = []
+        for j in 0..database.len() { rec.push(columns[j][y]) }
+        records.push(move rec)
+    }
+    m.records = records
+    for j in 0..database.len() {
+        let f = database[j]
+        if m.fields[f].group.is_some() { continue }
+        let s = m.setup[f]
+        let old_order = s.order.clone()
+        let order: Vec<u64> = []
+        let hidden = std.Set.new()
+        for x in old_order {
+            let key = if x<old_fields[f].raw.len() { pivot_item_key(old_fields[f].raw[x]) } else { continue }
+            let found: Option<u64> = for i in 0..m.fields[f].raw.len() { if pivot_item_key(m.fields[f].raw[i])==key { break .Some(i) } } else { .None }
+            let .Some(nx) = found else { continue }
+            if order.contains(nx) { continue }
+            order.push(nx)
+            if s.hidden.contains(x) { let _ = hidden.insert(nx) }
+        }
+        let had_order = !old_order.is_empty()
+        if had_order { for i in 0..m.fields[f].raw.len() { if !order.contains(i) { order.push(i) } } }
+        for k in 0..m.filters.len() {
+            if m.filters[k].field!=f { continue }
+            let .Some(pick) = m.filters[k].item else { continue }
+            let old_x = if pick<old_order.len() { old_order[pick] } else { pick }
+            let key = if old_x<old_fields[f].raw.len() { pivot_item_key(old_fields[f].raw[old_x]) } else { "" }
+            let next: Option<u64> = .None
+            for i in 0..order.len() { if pivot_item_key(m.fields[f].raw[order[i]])==key { next = .Some(i) } }
+            m.filters[k].item = next
+        }
+        m.setup[f].order = order
+        m.setup[f].hidden = hidden
+    }
+}
+
+// Returns false when the tab has no native PivotTable.
+priv fn refresh_native_pivots(mut b: Book) -> bool {
+    let i = b.tab
+    if b.pages[i].native_pivots.is_empty() { return false }
+    if b.pages[i].locked { b.info = "Report sheet is protected"
+        return true }
+    b.pages[i].batch += 1
+    let done: u64 = 0
+    for k in 0..b.pages[i].native_pivots.len() {
+        let m = b.pages[i].native_pivots[k].model.clone()
+        let .Ok((tab,area)) = try pivot_source_area(b.pages,m) else { b.info = "Cannot find the PivotTable source ${m.source_sheet}"
+            return true }
+        if (try refresh_model(mut m,b.pages[tab],area)).is_err() { b.info = "Source fields changed. Refresh this PivotTable in Excel"
+            return true }
+        let .Ok(r) = try render_pivot(m) else { b.info = "Sheets cannot lay out this PivotTable"
+            return true }
+        let old = m.location
+        let top = old.t*16384+old.l
+        let fresh = Rect { l: old.l, t: old.t, r: old.l+std.num.max(r.width,1)-1, b: old.t+std.num.max(r.height,1)-1 }
+        for y in fresh.t..=fresh.b {
+            for x in fresh.l..=fresh.r {
+                let id = y*16384+x
+                if contains_cell(old,id) { continue }
+                if b.pages[i].data.raw.contains(id) || b.pages[i].data.spills.contains(id) {
+                    b.info = "Move cells outside the expanded PivotTable before refreshing"
+                    return true
+                }
+            }
+        }
+        for y in old.t..=std.num.max(old.b,fresh.b) {
+            for x in old.l..=std.num.max(old.r,fresh.r) {
+                let id = y*16384+x
+                if !contains_cell(old,id) && !contains_cell(fresh,id) { continue }
+                let text = r.cells.get(id-top) ?? ""
+                let look = look_at(b.pages[i],id)
+                let mask = if r.percent.contains(id-top) { "0.00%" } else { look.mask.clone() }
+                if mask!=look.mask {
+                    look.mask = mask
+                    move_cell(mut b.pages[i],id,text,look)
+                } else { record_edit(mut b.pages[i],id,text) }
+            }
+        }
+        m.location = fresh
+        m.first_data_row = r.first_data_row
+        m.first_data_col = r.first_data_col
+        b.pages[i].native_pivots[k] = NativePivot { model: m, refreshed: true }
+        done += 1
+    }
+    index_native(mut b.pages[i])
+    b.pages[i].redo.clear()
+    recalc(mut b.pages[i])
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    b.info = if done==1 { "PivotTable refreshed" } else { "$done PivotTables refreshed" }
+    true
+}
+
+priv fn pivot_number(n: f64) -> str {
+    if std.f64.floor(n)==n && std.f64.abs(n)<1e15 { return "${n.to_i64()}" }
+    "$n"
+}
+
+priv fn item_xml(item: PivotItem) -> str {
+    match item.kind {
+        1 => "<n v=\"${pivot_number(item.num)}\"/>",
+        2 => "<d v=\"${pivot_serial_iso(item.num)}\"/>",
+        3 => if item.num!=0.0 { "<b v=\"1\"/>" } else { "<b v=\"0\"/>" },
+        4 => "<e v=\"${escaped_attr(item.text)}\"/>",
+        5 => "<m/>",
+        _ => "<s v=\"${escaped_attr(item.text)}\"/>",
+    }
+}
+
+priv fn shared_items_xml(f: PivotCacheField) -> str {
+    let text = false
+    let blank = false
+    let numbers = false
+    let integers = true
+    let dates = false
+    let other = false
+    let lo: f64 = 0.0
+    let hi: f64 = 0.0
+    let first = true
+    for item in f.raw {
+        match item.kind {
+            0 => text = true,
+            5 => blank = true,
+            1 | 2 => {
+                if item.kind==2 { dates = true } else { numbers = true }
+                if std.f64.floor(item.num)!=item.num { integers = false }
+                if first { lo = item.num
+                    hi = item.num
+                    first = false }
+                else { lo = std.num.min(lo,item.num)
+                    hi = std.num.max(hi,item.num) }
+            },
+            _ => other = true,
+        }
+    }
+    let attrs = ""
+    if !text && !other { attrs.push(" containsSemiMixedTypes=\"0\"") }
+    if dates && !numbers && !text && !other { attrs.push(" containsNonDate=\"0\"") }
+    if dates { attrs.push(" containsDate=\"1\"") }
+    if !text && !other { attrs.push(" containsString=\"0\"") }
+    if blank { attrs.push(" containsBlank=\"1\"") }
+    if (text || other) && (numbers || dates) { attrs.push(" containsMixedTypes=\"1\"") }
+    if numbers { attrs.push(" containsNumber=\"1\"") }
+    if numbers && integers { attrs.push(" containsInteger=\"1\"") }
+    if numbers && !dates { attrs.push(" minValue=\"${pivot_number(lo)}\" maxValue=\"${pivot_number(hi)}\"") }
+    if dates && !numbers { attrs.push(" minDate=\"${pivot_serial_iso(lo)}\" maxDate=\"${pivot_serial_iso(hi+1.0)}\"") }
+    if f.shared==0 { return "<sharedItems$attrs/>" }
+    let out = "<sharedItems$attrs count=\"${f.shared}\">"
+    for i in 0..f.shared { out.push(item_xml(f.raw[i])) }
+    out.push("</sharedItems>")
+    out
+}
+
+priv fn native_records_xml(original: str, m: PivotModel) -> str fails { Invalid } {
+    let root = element(original,"pivotCacheRecords")?
+    let start = root.tag
+    let prefix = original[start.name_start..start.name_end].clone()
+    let head = set_attr(original[0..start.end].clone(),start,"count",m.records.len())
+    if root.tag.kind is .EmptyTag { head = head[0..head.len()-2].clone()
+        head.push(">") }
+    let out = std.bytes.Bytes.new()
+    out.push_str(head)
+    let database: Vec<u64> = []
+    for i in 0..m.fields.len() { if m.fields[i].database { database.push(i) } }
+    for rec in m.records {
+        out.push_str("<r>")
+        for j in 0..database.len() {
+            let f = m.fields[database[j]]
+            if rec[j]<f.shared { out.push_str("<x v=\"${rec[j]}\"/>") }
+            else { out.push_str(item_xml(f.raw[rec[j]])) }
+        }
+        out.push_str("</r>")
+    }
+    out.push_str("</$prefix>")
+    out.to_str() ?? ""
+}
+
+priv fn native_cache_xml(original: str, m: PivotModel) -> str fails { Invalid } {
+    let text = original.clone()
+    let fields = elements(text,"cacheField")?
+    if fields.len()!=m.fields.len() { fail .File }
+    for j in 0..fields.len() {
+        let i = fields.len()-1-j
+        if !m.fields[i].database { continue }
+        let e = fields[i]
+        let node = text[e.tag.start..e.end].clone()
+        let shared = elements(node,"sharedItems")?
+        let next = if shared.is_empty() {
+            if e.tag.kind is .EmptyTag { "${node[0..node.len()-2]}>${shared_items_xml(m.fields[i])}</cacheField>" }
+            else { splice(node,e.tag.end-e.tag.start,e.tag.end-e.tag.start,shared_items_xml(m.fields[i])) }
+        } else { replace_element(node,shared[0],shared_items_xml(m.fields[i])) }
+        text = replace_element(text,e,next)
+    }
+    let def = element(text,"pivotCacheDefinition")?.tag
+    text = set_attr(text,def,"recordCount",m.records.len())
+    let def2 = element(text,"pivotCacheDefinition")?.tag
+    text = set_attr(text,def2,"refreshOnLoad",1)
+    text
+}
+
+priv fn native_table_xml(original: str, m: PivotModel) -> str fails { Invalid } {
+    let text = original.clone()
+    for name in ["colItems","rowItems"] {
+        for e in elements(text,name)? { text = replace_element(text,e,"") }
+    }
+    let loc = element(text,"location")?
+    let node = text[loc.tag.start..loc.end].clone()
+    let ref = "${label(m.location.t*16384+m.location.l)}:${label(m.location.b*16384+m.location.r)}"
+    let t = element(node,"location")?.tag
+    let a = t.attr_qualified(node,"ref") ?? { fail .File }
+    node = splice(node,a.value_start,a.value_end,ref)
+    node = set_attr(node,element(node,"location")?.tag,"firstDataRow",m.first_data_row)
+    node = set_attr(node,element(node,"location")?.tag,"firstDataCol",m.first_data_col)
+    text = replace_element(text,loc,node)
+    let wrapper = element(text,"pivotFields")?
+    let body = text[wrapper.tag.start..wrapper.end].clone()
+    let list = elements(body,"pivotField")?
+    if list.len()!=m.fields.len() { fail .File }
+    for j in 0..list.len() {
+        let i = list.len()-1-j
+        if !m.fields[i].database || m.fields[i].group.is_some() { continue }
+        let e = list[i]
+        let field = body[e.tag.start..e.end].clone()
+        let items = elements(field,"items")?
+        if items.len()!=1 { continue }
+        let special = ""
+        for it in elements(field,"item")? {
+            if !attr(it.tag,field,"t").is_empty() { special.push(field[it.tag.start..it.end]) }
+        }
+        let s = m.setup[i]
+        let order = s.order.clone()
+        if order.is_empty() { for x in 0..m.fields[i].raw.len() { order.push(x) } }
+        let xml_items = ""
+        for x in order { xml_items.push(if s.hidden.contains(x) { "<item h=\"1\" x=\"$x\"/>" } else { "<item x=\"$x\"/>" }) }
+        let count = order.len()+elements(special,"item")?.len()
+        field = replace_element(field,items[0],"<items count=\"$count\">$xml_items$special</items>")
+        body = replace_element(body,e,field)
+    }
+    text = replace_element(text,wrapper,body)
+    for j in 0..m.filters.len() {
+        let pages = elements(text,"pageField")?
+        if pages.len()!=m.filters.len() { fail .File }
+        let e = pages[j]
+        let node = text[e.tag.start..e.end].clone()
+        let tag = element(node,"pageField")?.tag
+        if tag.attr_qualified(node,"item") is .Some(a) {
+            let next = if m.filters[j].item is .Some(x) { splice(node,a.value_start,a.value_end,"$x") }
+                else { splice(node,a.name_start-1,a.value_end+1,"") }
+            text = replace_element(text,e,next)
+        }
+    }
+    text
+}
+
+priv fn save_native_pivots(mut z: zip.Archive, pages: Vec<Page>) fails { Invalid } {
+    for p in pages {
+        for n in p.native_pivots {
+            if !n.refreshed { continue }
+            let m = n.model
+            store_part(mut z,m.records_path,native_records_xml(xml_part(z,m.records_path)?,m)?)?
+            store_part(mut z,m.cache_path,native_cache_xml(xml_part(z,m.cache_path)?,m)?)?
+            store_part(mut z,m.table_path,native_table_xml(xml_part(z,m.table_path)?,m)?)?
+        }
+    }
+}

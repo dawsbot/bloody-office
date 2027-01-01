@@ -1,0 +1,403 @@
+namespace sheets
+
+// A PivotTable written by Excel or another producer. Sheets keeps the three
+// original parts and reads just enough of them to recompute the report from
+// its cache: fields, grouping, records, axes, filters and value fields.
+// kind: 0 text, 1 number, 2 date, 3 logical, 4 error, 5 missing.
+priv struct PivotItem { text: str, num: f64 = 0.0, kind: u64 = 0 }
+
+// A field derived from another one. `by` is range for numeric intervals,
+// discrete for manual groups, or a date unit such as months or years.
+priv struct PivotGroup { base: u64, by: str, start: f64 = 0.0, end: f64 = 0.0, interval: f64 = 1.0, discrete: Vec<u64> = [] }
+
+priv struct PivotCacheField {
+    name: str,
+    raw: Vec<PivotItem> = [],
+    shared: u64 = 0,
+    items: Vec<PivotItem> = [],
+    database: bool = true,
+    group: Option<PivotGroup> = .None,
+    dates: bool = false,
+    format: u64 = 0,
+}
+
+priv struct PivotFieldSetup {
+    axis: str = "",
+    data: bool = false,
+    order: Vec<u64> = [],
+    hidden: std.Set<u64> = std.Set.new(),
+    subtotal: bool = true,
+    top: bool = true,
+    compact: bool = true,
+    outline: bool = true,
+    sort: str = "",
+    show_all: bool = false,
+}
+
+priv struct PivotValueField { name: str, field: u64, func: str = "sum", show: str = "normal", base_field: u64 = 0, base_item: u64 = 0, format: u64 = 0 }
+
+priv struct PivotFilter { field: u64, item: Option<u64> = .None }
+
+priv struct PivotModel {
+    name: str = "",
+    fields: Vec<PivotCacheField> = [],
+    records: Vec<Vec<u64>> = [],
+    setup: Vec<PivotFieldSetup> = [],
+    rows: Vec<i64> = [],
+    cols: Vec<i64> = [],
+    filters: Vec<PivotFilter> = [],
+    values: Vec<PivotValueField> = [],
+    row_totals: bool = true,
+    col_totals: bool = true,
+    layout: u64 = 0,
+    grand: str = "Grand Total",
+    row_caption: str = "Row Labels",
+    col_caption: str = "Column Labels",
+    data_caption: str = "Values",
+    source_sheet: str = "",
+    source_ref: str = "",
+    source_name: str = "",
+    location: Rect = Rect { l: 0, t: 0, r: 0, b: 0 },
+    first_data_row: u64 = 1,
+    first_data_col: u64 = 1,
+    table_path: str = "",
+    cache_path: str = "",
+    records_path: str = "",
+}
+
+priv const PIVOT_PREVIOUS: u64 = 1048828
+priv const PIVOT_NEXT: u64 = 1048829
+
+priv fn pivot_flag(t: xml.Token, buf: [u8], name: str, fallback: bool) -> bool {
+    let v = attr(t,buf,name)
+    if v.is_empty() { return fallback }
+    v=="1" || v=="true"
+}
+
+priv fn pivot_attr(t: xml.Token, buf: [u8], name: str, fallback: str) -> str {
+    let v = attr(t,buf,name)
+    if v.is_empty() { fallback.clone() } else { v }
+}
+
+priv fn pivot_count(t: xml.Token, buf: [u8], name: str, fallback: u64) -> u64 {
+    std.num.parse_u64(attr(t,buf,name)) ?? fallback
+}
+
+priv fn pivot_signed(t: xml.Token, buf: [u8], name: str) -> i64 {
+    let v = attr(t,buf,name)
+    if v.starts_with("-") { return 0-(std.num.parse_u64(v[1..v.len()]) ?? 0).to_i64() }
+    (std.num.parse_u64(v) ?? 0).to_i64()
+}
+
+// Cache dates use ISO 8601 with an optional time.
+priv fn pivot_iso_serial(text: str) -> f64 fails { Invalid } {
+    if text.len()<10 { fail .File }
+    let y = std.num.parse_u64(text[0..4]) ?? 0
+    let m = std.num.parse_u64(text[5..7]) ?? 0
+    let d = std.num.parse_u64(text[8..10]) ?? 0
+    if m<1 || m>12 || d<1 || d>31 || y<1900 || y>9999 { fail .File }
+    let day = date_number(std.time.Date { year: y.to_i32(), month: std.time.Month(m.to_u8()), day: std.time.Day(d.to_u8()) }).to_f64()
+    if text.len()>=19 {
+        let h = std.num.parse_u64(text[11..13]) ?? 0
+        let mi = std.num.parse_u64(text[14..16]) ?? 0
+        let s = std.num.parse_u64(text[17..19]) ?? 0
+        day += (h*3600+mi*60+s).to_f64()/86400.0
+    }
+    day
+}
+
+priv fn pivot_serial_iso(n: f64) -> str {
+    let day = std.f64.floor(n)
+    let d = serial_date(day.to_i64())
+    let secs = std.f64.round((n-day)*86400.0).to_u64()
+    "${std.time.format_date(d)}T${pivot_two_digits(secs/3600)}:${pivot_two_digits(secs/60%60)}:${pivot_two_digits(secs%60)}"
+}
+
+priv fn pivot_two_digits(v: u64) -> str { if v<10 { "0$v" } else { "$v" } }
+
+priv fn pivot_date_label(n: f64) -> str {
+    let d = serial_date(std.f64.floor(n).to_i64())
+    "${d.month.to_u64()}/${d.day.to_u64()}/${d.year}"
+}
+
+priv fn pivot_cache_item(t: xml.Token, buf: [u8], dates: bool) -> Option<PivotItem> fails { Invalid } {
+    let name = std.text.from_utf8_slice(t.local(buf)) ?? ""
+    let v = attr(t,buf,"v")
+    match name {
+        "s" => .Some(PivotItem { text: v }),
+        "n" => {
+            let .Ok(n) = try std.num.parse_f64(v) else { fail .File }
+            if dates { return .Some(PivotItem { text: pivot_date_label(n), num: n, kind: 2 }) }
+            .Some(PivotItem { text: display(.Num(n)), num: n, kind: 1 })
+        },
+        "d" => {
+            let n = pivot_iso_serial(v)?
+            .Some(PivotItem { text: pivot_date_label(n), num: n, kind: 2 })
+        },
+        "b" => {
+            let yes = v=="1" || v=="true"
+            .Some(PivotItem { text: if yes { "TRUE" } else { "FALSE" }, num: if yes { 1.0 } else { 0.0 }, kind: 3 })
+        },
+        "e" => .Some(PivotItem { text: v, kind: 4 }),
+        "m" => .Some(PivotItem { text: "(blank)", kind: 5 }),
+        _ => .None,
+    }
+}
+
+priv fn pivot_item_key(item: PivotItem) -> str { "${item.kind}:${item.text}" }
+
+priv fn pivot_read_fields(text: str) -> Vec<PivotCacheField> fails { Invalid } {
+    let result: Vec<PivotCacheField> = []
+    for e in elements(text,"cacheField")? {
+        let node = text[e.tag.start..e.end].clone()
+        let tag = element(node,"cacheField")?.tag
+        let field = PivotCacheField { name: attr(tag,node,"name"), database: pivot_flag(tag,node,"databaseField",true), format: pivot_count(tag,node,"numFmtId",0) }
+        let shared = elements(node,"sharedItems")?
+        if shared.len()>1 { fail .File }
+        if shared.len()==1 {
+            field.dates = attr(shared[0].tag,node,"containsDate")=="1" && attr(shared[0].tag,node,"containsNonDate")!="1"
+            if !(shared[0].tag.kind is .EmptyTag) {
+                let sc = xml.Scanner.new()
+                sc.push(node[shared[0].tag.end..shared[0].close])
+                sc.finish()
+                let depth: u64 = 0
+                loop {
+                    let .Ok(step) = try sc.next() else { fail .File }
+                    let .Token { token: t } = step else { break }
+                    if t.kind is .EndTag { if depth>0 { depth -= 1 }
+                        continue }
+                    if !(t.kind is .StartTag | .EmptyTag) { continue }
+                    if depth==0 && (pivot_cache_item(t,sc.buffer(),field.dates)? is .Some(item)) { field.raw.push(item) }
+                    if t.kind is .StartTag { depth += 1 }
+                }
+            }
+        }
+        field.shared = field.raw.len()
+        let groups = elements(node,"fieldGroup")?
+        if groups.len()==1 {
+            let g = groups[0]
+            let group_text = node[g.tag.start..g.end].clone()
+            let base = pivot_count(g.tag,node,"base",result.len())
+            let ranges = elements(group_text,"rangePr")?
+            let discrete = elements(group_text,"discretePr")?
+            let items: Vec<PivotItem> = []
+            for gi in elements(group_text,"groupItems")? {
+                if gi.tag.kind is .EmptyTag { continue }
+                let sc = xml.Scanner.new()
+                sc.push(group_text[gi.tag.end..gi.close])
+                sc.finish()
+                loop {
+                    let .Ok(step) = try sc.next() else { fail .File }
+                    let .Token { token: t } = step else { break }
+                    if !(t.kind is .StartTag | .EmptyTag) { continue }
+                    if pivot_cache_item(t,sc.buffer(),false)? is .Some(item) { items.push(item) }
+                }
+            }
+            if ranges.len()==1 {
+                let r = ranges[0].tag
+                let by = attr(r,group_text,"groupBy")
+                let group = PivotGroup { base, by: if by.is_empty() { "range" } else { by } }
+                if group.by=="range" {
+                    group.start = std.num.parse_f64(attr(r,group_text,"startNum")) ?? 0.0
+                    group.end = std.num.parse_f64(attr(r,group_text,"endNum")) ?? 0.0
+                    group.interval = std.num.parse_f64(attr(r,group_text,"groupInterval")) ?? 1.0
+                    if group.interval<=0.0 { fail .File }
+                } else {
+                    let start = attr(r,group_text,"startDate")
+                    let end = attr(r,group_text,"endDate")
+                    if !start.is_empty() { group.start = pivot_iso_serial(start)? }
+                    if !end.is_empty() { group.end = pivot_iso_serial(end)? }
+                }
+                field.group = .Some(group)
+                field.items = items
+            } else if discrete.len()==1 {
+                let d = discrete[0]
+                let dt = group_text[d.tag.start..d.end].clone()
+                let group = PivotGroup { base, by: "discrete" }
+                for x in elements(dt,"x")? { group.discrete.push(pivot_count(x.tag,dt,"v",0)) }
+                field.group = .Some(group)
+                field.items = items
+            }
+        }
+        result.push(move field)
+    }
+    if result.is_empty() { fail .File }
+    result
+}
+
+// Inline values are appended to the field's item list so every record
+// becomes a row of indexes, just like shared items.
+priv fn pivot_read_records(text: str, mut fields: Vec<PivotCacheField>) -> Vec<Vec<u64>> fails { Invalid } {
+    let columns: Vec<u64> = []
+    for i in 0..fields.len() { if fields[i].database { columns.push(i) } }
+    let seen: Vec<Map<str,u64>> = []
+    for f in fields {
+        let m: Map<str,u64> = Map.new()
+        for j in 0..f.raw.len() { if !m.contains(pivot_item_key(f.raw[j])) { m.insert(pivot_item_key(f.raw[j]),j) } }
+        seen.push(m)
+    }
+    let result: Vec<Vec<u64>> = []
+    let sc = xml.Scanner.new()
+    sc.push(text)
+    sc.finish()
+    let current: Vec<u64> = []
+    let inside = false
+    loop {
+        let .Ok(step) = try sc.next() else { fail .File }
+        let .Token { token: t } = step else { break }
+        let buf = sc.buffer()
+        if t.named(buf,"r") {
+            if t.kind is .StartTag { inside = true
+                current = [] }
+            else if t.kind is .EndTag {
+                if current.len()!=columns.len() { fail .File }
+                result.push(std.mem.take(mut current))
+                inside = false
+            } else if t.kind is .EmptyTag { fail .File }
+            continue
+        }
+        if !inside || !(t.kind is .StartTag | .EmptyTag) { continue }
+        if current.len()>=columns.len() { fail .File }
+        let f = columns[current.len()]
+        if t.named(buf,"x") {
+            let index = pivot_count(t,buf,"v",0)
+            if index>=fields[f].shared { fail .File }
+            current.push(index)
+            continue
+        }
+        let .Some(item) = pivot_cache_item(t,buf,fields[f].dates)? else { fail .File }
+        let key = pivot_item_key(item)
+        let index = seen[f].get(key) ?? fields[f].raw.len()
+        if index==fields[f].raw.len() {
+            seen[f].insert(key,index)
+            fields[f].raw.push(item)
+        }
+        current.push(index)
+    }
+    result
+}
+
+priv fn pivot_read_setup(text: str, count: u64) -> Vec<PivotFieldSetup> fails { Invalid } {
+    let result: Vec<PivotFieldSetup> = []
+    let table = element(text,"pivotTableDefinition")?.tag
+    let table_compact = pivot_flag(table,text,"compact",true)
+    let table_outline = pivot_flag(table,text,"outline",false)
+    let wrapper = elements(text,"pivotFields")?
+    if wrapper.len()==1 && !(wrapper[0].tag.kind is .EmptyTag) {
+        let body = text[wrapper[0].tag.start..wrapper[0].end].clone()
+        // pivotField elements do not nest, so a flat scan is sufficient.
+        for e in elements(body,"pivotField")? {
+            let node = body[e.tag.start..e.end].clone()
+            let tag = element(node,"pivotField")?.tag
+            let f = PivotFieldSetup {
+                axis: attr(tag,node,"axis"),
+                data: pivot_flag(tag,node,"dataField",false),
+                subtotal: pivot_flag(tag,node,"defaultSubtotal",true),
+                top: pivot_flag(tag,node,"subtotalTop",true),
+                compact: pivot_flag(tag,node,"compact",table_compact),
+                outline: pivot_flag(tag,node,"outline",table_outline || true),
+                sort: attr(tag,node,"sortType"),
+                show_all: attr(tag,node,"showAll")=="1",
+            }
+            for it in elements(node,"item")? {
+                if !attr(it.tag,node,"t").is_empty() { continue }
+                let x = pivot_count(it.tag,node,"x",0)
+                f.order.push(x)
+                if pivot_flag(it.tag,node,"h",false) { let _ = f.hidden.insert(x) }
+            }
+            result.push(move f)
+        }
+    }
+    while result.len()<count { result.push(PivotFieldSetup {}) }
+    if result.len()!=count { fail .File }
+    result
+}
+
+priv fn pivot_read_axis(text: str, group: str) -> Vec<i64> fails { Invalid } {
+    let result: Vec<i64> = []
+    let found = elements(text,group)?
+    if found.is_empty() || found[0].tag.kind is .EmptyTag { return result }
+    let body = text[found[0].tag.start..found[0].end].clone()
+    for f in elements(body,"field")? { result.push(pivot_signed(f.tag,body,"x")) }
+    result
+}
+
+priv fn parse_pivot(table: str, cache: str, records: str) -> PivotModel fails { Invalid } {
+    let def = element(cache,"pivotCacheDefinition")?.tag
+    if attr(def,cache,"type")=="external" || cache.contains("<cacheHierarchies") || cache.contains("calculatedItem") { fail .File }
+    let source = elements(cache,"worksheetSource")?
+    if source.len()!=1 { fail .File }
+    let ws = source[0].tag
+    let m = PivotModel { source_sheet: attr(ws,cache,"sheet"), source_ref: attr(ws,cache,"ref"), source_name: attr(ws,cache,"name") }
+    if !attr(ws,cache,"r:id").is_empty() { fail .File }
+    m.fields = pivot_read_fields(cache)?
+    if records.is_empty() { fail .File }
+    m.records = pivot_read_records(records,mut m.fields)?
+    for i in 0..m.fields.len() {
+        if m.fields[i].group.is_none() { m.fields[i].items = m.fields[i].raw.clone() }
+        else if m.fields[i].items.is_empty() { fail .File }
+    }
+    let t = element(table,"pivotTableDefinition")?.tag
+    m.name = attr(t,table,"name")
+    m.row_totals = pivot_flag(t,table,"rowGrandTotals",true)
+    m.col_totals = pivot_flag(t,table,"colGrandTotals",true)
+    m.grand = pivot_attr(t,table,"grandTotalCaption","Grand Total")
+    m.row_caption = pivot_attr(t,table,"rowHeaderCaption","Row Labels")
+    m.col_caption = pivot_attr(t,table,"colHeaderCaption","Column Labels")
+    m.data_caption = pivot_attr(t,table,"dataCaption","Values")
+    let loc = element(table,"location")?.tag
+    let ends = attr(loc,table,"ref").replace("$","").split(":")
+    let .Ok(first) = try address(ends[0]) else { fail .File }
+    let .Ok(last) = try address(ends[ends.len()-1]) else { fail .File }
+    m.location = rect(first,last)
+    m.first_data_row = pivot_count(loc,table,"firstDataRow",1)
+    m.first_data_col = pivot_count(loc,table,"firstDataCol",1)
+    m.setup = pivot_read_setup(table,m.fields.len())?
+    m.rows = pivot_read_axis(table,"rowFields")?
+    m.cols = pivot_read_axis(table,"colFields")?
+    for page in elements(table,"pageField")? {
+        let f = pivot_signed(page.tag,table,"fld")
+        if f<0 || f.to_u64()>=m.fields.len() { fail .File }
+        let item = attr(page.tag,table,"item")
+        m.filters.push(PivotFilter { field: f.to_u64(), item: if item.is_empty() { .None } else { .Some(std.num.parse_u64(item) ?? 0) } })
+    }
+    for d in elements(table,"dataField")? {
+        let fld = pivot_count(d.tag,table,"fld",0)
+        if fld>=m.fields.len() { fail .File }
+        let func = attr(d.tag,table,"subtotal")
+        let show = attr(d.tag,table,"showDataAs")
+        let name = attr(d.tag,table,"name")
+        let v = PivotValueField {
+            name: if name.is_empty() { "${pivot_function_label(if func.is_empty() { "sum" } else { func.clone() })} of ${m.fields[fld].name}" } else { name },
+            field: fld,
+            func: if func.is_empty() { "sum" } else { func },
+            show: if show.is_empty() { "normal" } else { show },
+            base_field: pivot_count(d.tag,table,"baseField",0),
+            base_item: pivot_count(d.tag,table,"baseItem",0),
+            format: pivot_count(d.tag,table,"numFmtId",0),
+        }
+        m.values.push(move v)
+    }
+    if m.values.is_empty() { fail .File }
+    for f in m.rows { if f>=0 && f.to_u64()>=m.fields.len() || f < -2 || f == -1 { fail .File } }
+    for f in m.cols { if f>=0 && f.to_u64()>=m.fields.len() || f < -2 || f == -1 { fail .File } }
+    if m.values.len()>1 && !m.rows.contains(-2) && !m.cols.contains(-2) { m.cols.push(-2) }
+    if m.values.len()==1 {
+        m.rows.retain { f => f != -2 }
+        m.cols.retain { f => f != -2 }
+    }
+    let first = for f in m.rows { if f>=0 { break f.to_u64() } } else { m.fields.len() }
+    if first<m.fields.len() {
+        let s = m.setup[first]
+        m.layout = if !s.outline { 2 } else if !s.compact { 1 } else { 0 }
+    }
+    m
+}
+
+priv fn pivot_function_label(func: str) -> str {
+    match func {
+        "count" => "Count", "average" => "Average", "max" => "Max", "min" => "Min", "product" => "Product",
+        "countNums" => "Count", "stdDev" => "StdDev", "stdDevp" => "StdDevp", "var" => "Var", "varp" => "Varp",
+        _ => "Sum",
+    }
+}
