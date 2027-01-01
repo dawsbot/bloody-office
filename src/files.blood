@@ -26,6 +26,9 @@ priv fn delimited(data: [u8], tsv: bool) -> Page fails { Invalid } {
 
 priv fn load(mut b: Book, path: str) needs { std.sys.Fs } {
     let extension = std.text.ascii_lower_str(path)
+    // Macro-enabled workbooks open as workbooks with their macros disabled.
+    // Packages the grid cannot read still open in the VBA inspector.
+    if (extension.ends_with(".xlsm") || extension.ends_with(".xltm")) && load_workbook(mut b,path) { return }
     if extension.ends_with(".bas") || extension.ends_with(".vba") || extension.ends_with(".cls") ||
         extension.ends_with(".frm") || extension.ends_with(".xlsm") || extension.ends_with(".xlam") ||
         extension.ends_with(".xltm") || extension.ends_with(".xlsb") || extension.ends_with("vbaproject.bin") {
@@ -40,10 +43,13 @@ priv fn load_workbook(mut b: Book,path: str) -> bool needs { std.sys.Fs } {
         return false }
     let lower = std.text.ascii_lower_str(path)
     let pages: Vec<Page> = []
-    if lower.ends_with(".xlsx") {
+    let session = MacroSession {}
+    if lower.ends_with(".xlsx") || lower.ends_with(".xlsm") || lower.ends_with(".xltm") {
         let .Ok(sheets) = try unpack(data) else { b.info = "Invalid XLSX"
             return false }
         pages = move sheets
+        session = macro_session(data)
+        session.package = !lower.ends_with(".xlsx")
         b.original_xlsx = move data
     } else {
         let .Ok(p) = try delimited(data, lower.ends_with(".tsv")) else { b.info = "Invalid CSV"
@@ -57,6 +63,8 @@ priv fn load_workbook(mut b: Book,path: str) -> bool needs { std.sys.Fs } {
         recalc_links(mut pages,false)
     }
     b.pages = move pages
+    session.log = std.mem.take(mut b.macros.log)
+    b.macros = move session
     b.tab = b.pages[0].opening_tab
     b.dirty = false
     b.path = path.clone()
@@ -68,6 +76,7 @@ priv fn load_workbook(mut b: Book,path: str) -> bool needs { std.sys.Fs } {
     b.info = std.path.file_name(path) ?? "Opened"
     if b.pages[0].data.external_count>0 { b.info = "External links use saved values only. Data may be out of date" }
     remember_book(mut b.recent,path)
+    macro_opened(mut b)
     true
 }
 
@@ -79,8 +88,9 @@ priv fn backup_workbook(path: str) -> str needs { std.sys.Fs } fails { Invalid }
         fail .File
     }
     let opts = std.sys.CopyOptions { overwrite: .FailIfExists }
+    let kind = if std.text.ascii_lower_str(path).ends_with(".xlsm") { "xlsm" } else { "xlsx" }
     for i in 1..=10000 {
-        let name = "$path.backup-$i.xlsx"
+        let name = "$path.backup-$i.$kind"
         if (try std.sys.Fs.copy_file_with(path,name,opts)) is .Err(e) {
             if e.kind is .Exists { continue }
             fail .File
@@ -105,14 +115,14 @@ priv fn workbook_bytes(b: Book) -> Vec<u8> fails { Invalid } {
 priv fn files(mut b: Book, msg: Msg) needs { std.sys.Fs, ui.desktop.Host } {
     if msg is .Open {
         let path = if std.os.linux() { b.file_path.clone() } else {
-            let .Some(paths) = ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: ["xlsx","csv","tsv"] }) ?? .None else { return }
+            let .Some(paths) = ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: ["xlsx","xlsm","csv","tsv"] }) ?? .None else { return }
             if paths.is_empty() { return }
             paths[0].clone()
         }
         if !path.is_empty() { request_book(mut b,.Open { path }) }
         return
     }
-    let ext = export_extension(msg)
+    let ext = workbook_extension(b,msg)
     let path = if msg is .Save && b.saved_here {
         b.path.clone()
     } else if std.os.linux() {
@@ -120,10 +130,19 @@ priv fn files(mut b: Book, msg: Msg) needs { std.sys.Fs, ui.desktop.Host } {
             return }
         b.file_path.clone()
     } else {
-        let .Some(path) = ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some(suggested_filename(b.path,msg)), allowed_extensions: [ext.clone()] }) ?? .None else { return }
+        let name = suggested_filename(b.path,msg)
+        if ext=="xlsm" && name.ends_with(".xlsx") { name = "${name[0..name.len()-5]}.xlsm" }
+        let .Some(path) = ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some(name), allowed_extensions: [ext.clone()] }) ?? .None else { return }
         path.clone()
     }
     save_to(mut b,msg,path)
+}
+
+// A macro-enabled package keeps its project and content type when saved,
+// so it must keep the .xlsm extension for Excel to open it.
+priv fn workbook_extension(b: Book,msg: Msg) -> str {
+    let ext = export_extension(msg)
+    if ext=="xlsx" && b.macros.package && !b.original_xlsx.is_empty() { "xlsm" } else { ext }
 }
 
 priv fn export_extension(msg: Msg) -> str {

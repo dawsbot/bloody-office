@@ -1,8 +1,40 @@
-# Inspect VBA source
+# Inspect and run VBA
 
 Open **Developer → Visual Basic** or press **Alt+F11** on Windows or **Option+F11** on Mac. Pick a module or project. Select a procedure to jump to its source or a diagnostic to locate an issue. Press **Ctrl+F** on Windows or **Cmd+F** on Mac to find text in the current module. Use **Enter** or **F3** to advance, and hold **Shift** to go back. **Ctrl+G** or **Cmd+G** jumps to a line. **Esc** closes the search panel first, then returns to the worksheet.
 
-The viewer is read-only. It never invokes a macro, executes a declared library routine, evaluates compiler directives, or changes Excel trust settings. It reads source text only. A successful parse does not establish that a project compiles, works in Excel, or is safe to run.
+The viewer is read-only. Opening it never invokes a macro, executes a declared library routine or evaluates compiler directives. When the open workbook has a VBA project, Visual Basic shows that project; otherwise it asks for a file. A successful parse does not establish that a project compiles, works in Excel, or is safe to run.
+
+## Run macros
+
+Open a macro-enabled workbook (.xlsm or .xltm) with File → Open. Sheets opens the grid and reads the VBA project, but runs nothing. With the default Trust Center setting a yellow bar reads **SECURITY WARNING Macros have been disabled.** Choose **Enable Content** to allow macros in this workbook until you close it or open another.
+
+- **Developer → Macros**, **Alt+F8** on Windows or **Option+F8** on Mac, lists the public Sub procedures without parameters in standard modules (Macros in: This Workbook). Private procedures, Functions, procedures with parameters, class, form and document modules, and modules marked `Option Private Module` are left out. A name that appears in two modules is shown as `Module.Name`.
+- **Run** runs the selected macro. If content is not yet enabled, a security notice asks first; **Enable Macros and Run** enables content for the session. **Edit** opens the Visual Basic viewer at the procedure. **Step Into** and **Delete** are unavailable. **Cancel** or Escape closes the dialog. Up and Down choose a macro and Enter runs it.
+- In Visual Basic, **Run Macro** or **F5** runs the Sub that contains the cursor. It works only for the open workbook's project, not for a file opened for inspection.
+- A run-time error opens a **Run-time error 'N':** dialog with the description and line. Only **End** is available; Continue, Debug and Help are disabled.
+- Runs are synchronous. MsgBox and InputBox do not wait for an answer: MsgBox returns its default button (OK, or Yes for Yes/No prompts) and InputBox returns its default text. After the run, each MsgBox prompt is shown in order, then any error.
+- A run stops after 5,000,000 statements with run-time error 18 and a note to check for an endless loop. Esc and Ctrl+Break cannot interrupt a run. Call depth is limited to 512.
+- Cell changes from a macro apply to the workbook, mark it unsaved and undo as one step on each sheet they changed. Formatting changes are not part of that undo step. Changes made before a run-time error are kept, as in Excel.
+- A macro-enabled workbook is saved as .xlsm with its VBA project. Sheets does not write changes back into the project.
+- Workbook_Open, Auto_Open and other event procedures never run when a workbook opens, and enabling content does not run them either.
+
+### Immediate Window
+
+In Visual Basic choose **Immediate**, or press **Ctrl+Shift+G** on Windows or **Control+Command+G** on Mac. (Ctrl+G and Command+G go to a line in this viewer.) The window lists Debug.Print output from recent runs. Type `? expression`, `Print expression` or a single statement and press Enter or **Run**. Each line runs as a temporary Sub in a fresh copy of the project, so module-level variables start empty every time. Procedure headers and Public or Private declarations are refused. Lines can call the workbook's procedures, so a workbook with a project asks you to enable content first.
+
+### Trust Center
+
+**File → Options** on Windows or **Settings** on Mac, then **Trust Center Settings…**:
+
+| Setting | Effect |
+|---|---|
+| Disable all macros with notification (default) | Shows the message bar. Running a macro needs Enable Content or the security notice. |
+| Disable all macros without notification | No bar. Macros and project code in the Immediate Window cannot run. |
+| Enable macros for this session only after prompt | Asks when a workbook with macros opens. Nothing runs until you choose a macro. |
+
+Four separate checkboxes, all off by default, let macros read and write files, start processes with Shell, use the network and call native libraries through Declare. Enabling content never turns them on. While one is off, a macro that tries it stops with run-time error 70, **Permission denied**, and names the blocked capability. The interpreter does not perform these operations yet. Allowing file access changes the error to 75 (Path/File access error), Shell to 5 and Declare calls to 453. The interpreter has no network operations, so that setting is reserved. Settings are saved with the other preferences on this computer. **Restore Defaults** in Options also resets them.
+
+The interpreter covers the core VBA language, Collection, Dictionary and class modules. The Excel object model (Range, Cells, Worksheets) is not connected yet, so macros that use it stop with a run-time error.
 
 ## Inputs
 
