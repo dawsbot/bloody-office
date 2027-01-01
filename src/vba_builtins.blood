@@ -57,6 +57,13 @@ priv fn vba_plain_args(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,name:
     out
 }
 
+// IsError and IsNull look through an object's default member, as
+// IsError(Range("A1")) does; objects without one are inspected as objects.
+priv fn vba_inspected(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,v: VbaValue) -> VbaValue {
+    if v.tag!=.Object || v.i==0 { return v.clone() }
+    (try vba_scalar(prog,mut rt,mut f,v.clone())).ok() ?? v.clone()
+}
+
 priv fn vba_bound(rt: VbaRuntime,args: Vec<VbaValue>,upper: bool) -> VbaValue fails { VbaError } {
     vba_want(args,1,2)?
     if args[0].tag!=.Array { fail vba_fail(13) }
@@ -104,7 +111,8 @@ priv fn vba_instr(args: Vec<VbaValue>,text: bool,reverse: bool) -> VbaValue fail
     if reverse {
         if start==0 || start< -1 { fail vba_fail(5) }
         if start==-1 { start = n }
-        if m==0 { return vba_long(if start<=n { start } else { 0 }) }
+        if start>n { return vba_long(0) }
+        if m==0 { return vba_long(start) }
         let last = std.num.min(start,n)-m
         let i = last
         while i>=0 {
@@ -117,7 +125,7 @@ priv fn vba_instr(args: Vec<VbaValue>,text: bool,reverse: bool) -> VbaValue fail
         return vba_long(0)
     }
     if start<1 { fail vba_fail(5) }
-    if m==0 { return vba_long(if start<=n+1 { start } else { 0 }) }
+    if m==0 { return vba_long(start) }
     let i = start-1
     while i+m<=n {
         let ok = true
@@ -134,6 +142,7 @@ priv fn vba_split(mut rt: VbaRuntime,args: Vec<VbaValue>,text: bool) -> VbaValue
     let s = vba_text(args[0])?
     let delim = if vba_given(args,1) { vba_text(args[1])? } else { " " }
     let limit = vba_long_arg(args,2,-1)?
+    let text = if vba_given(args,3) { vba_to_tag(args[3],.Long)?.i==1 } else { text }
     let items: Vec<VbaValue> = []
     if s.is_empty() {
         return vba_temp_array(mut rt,VbaArray { decl: "STRING", lower: [0], upper: [-1] })?
@@ -196,6 +205,7 @@ priv fn vba_val(s: str) -> VbaValue {
     if clean.len()>=2 && clean.byte(0)==38 {
         let end: u64 = 2
         while end<clean.len() && vba_hex_digit(clean.byte(end),if clean.byte(1)==72 || clean.byte(1)==104 { 16 } else { 8 }).is_some() { end += 1 }
+        if end<clean.len() && clean.byte(end)==38 { end += 1 }
         if vba_radix_literal(clean[0..end]) is .Some(v) { return vba_double(vba_num(v) ?? 0.0) }
         return vba_double(0.0)
     }
@@ -233,9 +243,9 @@ priv fn vba_is_numeric(v: VbaValue) -> bool {
 
 priv fn vba_round(x: f64,digits: i64) -> f64 {
     let scale = std.f64.pow(10.0,digits.to_f64())
-    let y = x*scale
-    // Decimal-correct rounding of the scaled value, half to even.
-    let r = vba_round_even(std.num.parse_f64(std.text.fmt_f64_sci(y,14)) ?? y)
+    // The scaled binary value rounds half to even, as VBA does: Round(2.345, 2)
+    // is 2.35 because 2.345 is stored slightly above the half.
+    let r = vba_round_even(x*scale)
     r/scale
 }
 
@@ -261,7 +271,7 @@ priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,nam
         "RND" | "RANDOMIZE" | "MSGBOX" | "INPUTBOX" | "CVERR" | "NZ" | "DOEVENTS" | "ERROR" | "FILTER" | "HEX" | "OCT" |
         "DATESERIAL" | "TIMESERIAL" | "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND" | "WEEKDAY" | "SHELL" |
         "CREATEOBJECT" | "GETOBJECT" | "ENVIRON" | "DIR" | "KILL" | "MKDIR" | "RMDIR" | "FILECOPY" | "CURDIR" | "CHDIR" | "FREEFILE" |
-        "SENDKEYS" | "APPACTIVATE" | "CALLBYNAME" => true,
+        "SENDKEYS" | "APPACTIVATE" | "CALLBYNAME" | "ERL" => true,
         _ => false,
     }
     if !known { return .None }
@@ -270,6 +280,11 @@ priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,nam
         "LEN" => {
             vba_want(args,1,1)?
             if args[0].tag==.Null { return .Some(vba_null()) }
+            // A typed variable reports its storage size.
+            if !args[0].boxed {
+                let size: i64 = match args[0].tag { .Byte => 1, .Boolean | .Integer => 2, .Long | .Single => 4, .LongLong | .Double | .Currency | .Date => 8, _ => 0 }
+                if size>0 { return .Some(vba_int(size)) }
+            }
             vba_long(std.text.char_count(vba_text(args[0])?).to_i64())
         },
         "LEFT" | "RIGHT" => {
@@ -330,14 +345,16 @@ priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,nam
         "CDATE" | "CVDATE" => {
             vba_want(args,1,1)?
             if args[0].tag==.String {
-                let .Some(d) = vba_parse_date(args[0].s,vba_year(rt)) else { fail vba_fail(13) }
-                vba_date(d)
+                if vba_parse_date(args[0].s,vba_year(rt)) is .Some(d) { vba_date(d) }
+                else { vba_to_tag(vba_double(vba_parse_number(args[0].s)?),.Date)? }
             } else { vba_to_tag(args[0],.Date)? }
         },
         "CVAR" => { vba_want_any(args,1,1)?
             args[0].clone() },
         "CVERR" => { vba_want(args,1,1)?
-            vba_error_value(vba_to_tag(args[0],.Long)?.i) },
+            let n = vba_to_tag(args[0],.Long)?.i
+            if n<0 || n>65535 { fail vba_fail(5) }
+            vba_error_value(n) },
         "INT" | "FIX" => {
             vba_want(args,1,1)?
             let v = args[0]
@@ -363,7 +380,6 @@ priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,nam
         },
         "SGN" => {
             vba_want(args,1,1)?
-            if args[0].tag==.Null { return .Some(vba_null()) }
             let x = vba_num(args[0])?
             vba_int(if x>0.0 { 1 } else if x<0.0 { -1 } else { 0 })
         },
@@ -395,7 +411,7 @@ priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,nam
             if vba_is_integral_tag(v.tag) && v.tag!=.Boolean { return .Some(VbaValue { tag: v.tag, i: v.i }) }
             let x = vba_num(v)?
             let r = vba_round(x,d)
-            if v.tag==.String || v.tag==.Empty || v.tag==.Boolean { vba_double(r) } else { vba_numeric_result(v,r)? }
+            if v.tag==.Boolean { vba_int(r.to_i64()) } else if v.tag==.String || v.tag==.Empty { vba_double(r) } else { vba_numeric_result(v,r)? }
         },
         "ISNUMERIC" => { vba_want_any(args,1,1)?
             vba_bool(vba_is_numeric(if args[0].tag==.Object && args[0].i!=0 { vba_scalar(prog,mut rt,mut f,args[0].clone())? } else { args[0].clone() })) },
@@ -403,7 +419,7 @@ priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,nam
             let v = if args[0].tag==.Object && args[0].i!=0 { vba_scalar(prog,mut rt,mut f,args[0].clone())? } else { args[0].clone() }
             vba_bool(v.tag==.Empty) },
         "ISNULL" => { vba_want_any(args,1,1)?
-            vba_bool(args[0].tag==.Null) },
+            vba_bool(vba_inspected(prog,mut rt,mut f,args[0]).tag==.Null) },
         "ISARRAY" => { vba_want_any(args,1,1)?
             vba_bool(args[0].tag==.Array) },
         "ISOBJECT" => { vba_want_any(args,1,1)?
@@ -411,7 +427,8 @@ priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,nam
         "ISMISSING" => { vba_want_any(args,1,1)?
             vba_bool(args[0].tag==.Missing) },
         "ISERROR" => { vba_want_any(args,1,1)?
-            vba_bool(args[0].tag==.Error || args[0].tag==.Missing) },
+            let v = vba_inspected(prog,mut rt,mut f,args[0])
+            vba_bool(v.tag==.Error || v.tag==.Missing) },
         "ISDATE" => {
             vba_want(args,1,1)?
             let v = args[0]
@@ -425,13 +442,13 @@ priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,nam
             if v.tag==.Array {
                 let decl = rt.arrays[v.i.to_u64()].decl
                 let inner = vba_var_type(vba_default_of(decl))
-                return .Some(vba_int(8192+(if decl.is_empty() || decl=="VARIANT" { 12 } else { inner })))
+                return .Some(vba_long(8192+(if decl.is_empty() || decl=="VARIANT" { 12 } else { inner })))
             }
             if v.tag==.Object && v.i!=0 {
                 let s = try vba_scalar(prog,mut rt,mut f,v.clone())
-                if s is .Ok(inner) { return .Some(vba_int(vba_var_type(inner))) }
+                if s is .Ok(inner) { return .Some(vba_long(vba_var_type(inner))) }
             }
-            vba_int(vba_var_type(v))
+            vba_long(vba_var_type(v))
         },
         "UBOUND" => vba_bound(rt,args,true)?,
         "LBOUND" => vba_bound(rt,args,false)?,
@@ -449,6 +466,8 @@ priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,nam
             let delim = if vba_given(args,1) { vba_text(args[1])? } else { " " }
             let a = rt.arrays[args[0].i.to_u64()]
             if a.lower.len()>1 { fail vba_fail(5) }
+            // Join takes String or Variant arrays only.
+            if !(a.decl.is_empty() || a.decl=="VARIANT" || a.decl=="STRING") { fail vba_fail(5) }
             let parts: Vec<str> = []
             for item in a.items { parts.push(vba_text(item)?) }
             vba_str(std.text.join(parts,delim))
@@ -512,7 +531,10 @@ priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,nam
             let v = args[0].clone()
             if v.tag==.String { v = vba_double(vba_parse_number(v.s)?) }
             let t = vba_text(v)?
-            vba_str(if t.starts_with("-") || v.tag==.Date { t } else { " $t" })
+            // Str drops the zero before a decimal point: " .5" and "-.5".
+            if t.starts_with("0.") { t = t[1..t.len()].clone() }
+            else if t.starts_with("-0.") { t = "-${t[2..t.len()]}" }
+            vba_str(if t.starts_with("-") || v.tag==.Date || v.tag==.Boolean { t } else { " $t" })
         },
         "VAL" => { vba_want(args,1,1)?
             vba_val(vba_text(args[0])?) },
@@ -524,6 +546,7 @@ priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,nam
         },
         "STRING" => {
             vba_want(args,2,2)?
+            if args[1].tag==.Null { return .Some(vba_null()) }
             let n = vba_to_tag(args[0],.Long)?.i
             if n<0 { fail vba_fail(5) }
             let c = if args[1].tag==.String {
@@ -564,7 +587,7 @@ priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,nam
         },
         "CHOOSE" => {
             if args.len()<2 { fail vba_fail(449) }
-            let k = vba_round_even(vba_num(vba_scalar(prog,mut rt,mut f,args[0].clone())?)?)
+            let k = std.f64.trunc(vba_num(vba_scalar(prog,mut rt,mut f,args[0].clone())?)?)
             if k<1.0 || k>=(args.len()).to_f64() { return .Some(vba_null()) }
             args[k.to_u64()].clone()
         },
@@ -598,23 +621,34 @@ priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,nam
         "MSGBOX" => {
             vba_want(args,1,5)?
             let prompt = vba_text(args[0])?
-            rt.dialogs.push(prompt)
             let buttons = vba_long_arg(args,1,0)?
-            // Headless runs choose the default button: OK, or Yes for Yes/No prompts.
+            let title = vba_text_arg(args,2)?
+            // A scripted reply wins; otherwise headless runs choose the
+            // default button: OK, or Yes for Yes/No prompts.
             let kind = buttons % 16
-            vba_int(match kind { 1 => 1, 2 => 3, 3 => 6, 4 => 6, 5 => 4, _ => 1 })
+            let answer = if rt.replies.len()>0 { rt.replies.remove(0) ?? 1 } else { match kind { 1 => 1, 2 => 3, 3 => 6, 4 => 6, 5 => 4, _ => 1 } }
+            rt.dialogs.push(prompt.clone())
+            rt.shown.push(VbaDialog { kind: "MsgBox", prompt, title, buttons, reply: "$answer" })
+            vba_int(answer)
         },
         "INPUTBOX" => {
             vba_want(args,1,7)?
-            rt.dialogs.push(vba_text(args[0])?)
-            if rt.inputs.len()>0 { vba_str(rt.inputs.remove(0) ?? "") }
-            else if vba_given(args,2) { vba_str(vba_text(args[2])?) } else { vba_str("") }
+            let prompt = vba_text(args[0])?
+            let title = vba_text_arg(args,1)?
+            let default_text = vba_text_arg(args,2)?
+            let reply = if rt.inputs.len()>0 { rt.inputs.remove(0) ?? "" } else { default_text.clone() }
+            rt.dialogs.push(prompt.clone())
+            rt.shown.push(VbaDialog { kind: "InputBox", prompt, title, default_text, reply: reply.clone() })
+            vba_str(reply)
         },
         "NZ" => { vba_want(args,1,2)?
             if args[0].tag==.Null { if vba_given(args,1) { args[1].clone() } else { vba_empty() } } else { args[0].clone() } },
         "DOEVENTS" => vba_int(0),
+        "ERL" => { vba_want(args,0,0)?
+            vba_long(rt.err_erl) },
         "ERROR" => {
             let n = if vba_given(args,0) { vba_to_tag(args[0],.Long)?.i } else { rt.err_number }
+            if n>65535 { fail vba_fail(6) }
             vba_str(if n==0 { "" } else { vba_error_text(n) })
         },
         "HEX" | "OCT" => {
@@ -639,7 +673,7 @@ priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,nam
             let y = vba_to_tag(args[0],.Integer)?.i
             let mo = vba_to_tag(args[1],.Integer)?.i
             let d = vba_to_tag(args[2],.Integer)?.i
-            if y>=0 && y<30 { y += 2000 } else if y>=30 && y<100 { y += 1900 }
+            if y>=0 && y<50 { y += 2000 } else if y>=50 && y<100 { y += 1900 }
             let day = vba_day_number(y,mo,d)
             if day< -657434 || day>2958465 { fail vba_fail(5) }
             vba_date(day.to_f64())
@@ -649,10 +683,9 @@ priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,nam
             let h = vba_to_tag(args[0],.Integer)?.i
             let mi = vba_to_tag(args[1],.Integer)?.i
             let s = vba_to_tag(args[2],.Integer)?.i
+            // A negative total stays negative: TimeSerial(0, -1, 0) is -1/1440.
             let total = h*3600+mi*60+s
-            let days = std.i64.div_floor(total,86400)
-            let frac = (std.i64.rem_floor(total,86400)).to_f64()/86400.0
-            vba_date(vba_serial(days,frac))
+            vba_date(total.to_f64()/86400.0)
         },
         "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND" | "WEEKDAY" => {
             vba_want(args,1,2)?
@@ -672,6 +705,7 @@ priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,nam
                 "SECOND" => vba_int(s),
                 _ => {
                     let first = vba_long_arg(args,1,1)?
+                    if first<0 || first>7 { fail vba_fail(5) }
                     if first==0 { first = 1 }
                     // Serial 1 (31 Dec 1899) was a Sunday.
                     let dow = std.i64.rem_floor(std.f64.trunc(d).to_i64()-1,7)+1
@@ -683,7 +717,9 @@ priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,nam
             vba_want(args,1,2)?
             let class = std.text.ascii_upper_str(vba_text(args[0])?)
             if class=="SCRIPTING.DICTIONARY" { return .Some(vba_create(prog,mut rt,"DICTIONARY")?) }
-            if class.starts_with("VBSCRIPT.REGEXP") && false { return .Some(vba_empty()) }
+            let network = class.starts_with("MSXML2.XMLHTTP") || class.starts_with("MSXML2.SERVERXMLHTTP") || class=="MICROSOFT.XMLHTTP" ||
+                class.starts_with("WINHTTP.WINHTTPREQUEST") || class.starts_with("INTERNETEXPLORER.APPLICATION")
+            if network && !rt.permissions.network { fail VbaError { number: 70, description: "Permission denied: network access is disabled for this macro" } }
             fail VbaError { number: 429, description: "ActiveX component can't create object: ${vba_text(args[0])?} is blocked unless external objects are authorized" }
         },
         "SHELL" | "SENDKEYS" | "APPACTIVATE" => {
@@ -755,12 +791,6 @@ priv fn vba_randomize(mut rt: VbaRuntime,x: f64) {
     let hi = (bits >> 32) & 4294967295
     let mixed = ((hi ^ (hi >> 16)) & 65535) << 8
     rt.seed = (rt.seed & 255) | (mixed & 16776960)
-}
-
-// Extension point for the wider VBA library (Format, DateAdd, financial
-// functions and others).
-priv fn vba_builtin_library(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,name: str,args: Vec<VbaValue>) -> Option<VbaValue> fails { VbaError } {
-    .None
 }
 
 priv fn vba_constant(key: str) -> Option<VbaValue> {

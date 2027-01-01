@@ -1,0 +1,116 @@
+namespace sheets
+
+// Evaluate one fixture case: optional statements joined by " ;; " and a
+// final expression, described as TypeName:Text or "Error n".
+priv fn vba_library_case(case: str) -> str {
+    let parts = case.split(" ;; ")
+    let code = "Function T()\n"
+    for k in 0..parts.len()-1 { code.push("${parts[k]}\n") }
+    code.push("T = ${parts[parts.len()-1]}\nEnd Function")
+    let prog = vba_program([VbaSource { name: "Module1.bas", text: code }])
+    let .Ok(rt) = try vba_start(prog) else { return "start failed" }
+    let out = vba_call_macro(prog,mut rt,"T",[])
+    if !out.ok { return "Error ${out.error_number}" }
+    if out.value.tag==.Array { return "Array" }
+    vba_describe(prog,rt,out.value)
+}
+
+priv fn vba_fixture_text(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i<s.len() {
+        let c = s.byte(i)
+        if c==92 && i+1<s.len() {
+            let d = s.byte(i+1)
+            out.push(match d { 116 => "\t", 110 => "\n", 114 => "\r", 48 => "\u{0}", _ => s[i+1..i+2] })
+            i += 2
+            continue
+        }
+        let n = std.text.decode_char(s,i).len
+        out.push(s[i..i+n])
+        i += n
+    }
+    out
+}
+
+// Doubles may differ from Excel in the last printed digit after
+// iterative or repeated floating-point work.
+priv fn vba_library_same(expected: str,actual: str) -> bool {
+    if expected==actual { return true }
+    if !expected.starts_with("Double:") || !actual.starts_with("Double:") { return false }
+    let .Ok(a) = try std.num.parse_f64(expected[7..expected.len()]) else { return false }
+    let .Ok(b) = try std.num.parse_f64(actual[7..actual.len()]) else { return false }
+    (a-b).abs()<=1e-12*std.f64.max(1.0,a.abs())
+}
+
+test "VBA library cases match desktop Excel" {
+    provide { std.sys.Host } {
+        let cases = std.sys.Fs.read_text("tests/vba_library.tsv")?
+        let gaps: Set<str> = Set.new()
+        for line in std.sys.Fs.read_text("tests/vba_library_gaps.txt")?.lines() {
+            if line.is_empty() || line.starts_with("#") { continue }
+            gaps.insert(vba_fixture_text(line.split("\t")[0]))
+        }
+        let total: u64 = 0
+        let matches: u64 = 0
+        let unexpected: u64 = 0
+        let first = true
+        for line in cases.lines() {
+            if first { first = false
+                continue }
+            if line.is_empty() { continue }
+            let parts = line.split("\t")
+            assert parts.len()==2
+            let expr = vba_fixture_text(parts[0])
+            let expected = vba_fixture_text(parts[1])
+            let actual = vba_library_case(expr)
+            total += 1
+            if vba_library_same(expected,actual) {
+                matches += 1
+                if gaps.contains(expr) { std.sys.Stdio.eprintln("Known gap now matches: $expr") }
+            } else if !gaps.contains(expr) {
+                unexpected += 1
+                std.sys.Stdio.eprintln("Mismatch: ${parts[0]}\texpected ${parts[1]}\tgot $actual")
+            }
+        }
+        std.sys.Stdio.eprintln("tests/vba_library.tsv matches $matches/$total")
+        assert total>1000
+        assert unexpected==0
+    }
+}
+
+test "VBA Format applies named, number, date and string masks" {
+    assert vba_library_case("Format(1234.5, \"Currency\") & \"|\" & Format$(-0.5, \"Percent\") & \"|\" & Format(0, \"Yes/No\")")=="String:$1,234.50|-50.00%|No"
+    assert vba_library_case("Format(-1234.567, \"#,##0.00;(#,##0.00)\") & \"|\" & Format(0.0004, \"0.00;-0.00;\"\"nil\"\"\")")=="String:(1,234.57)|nil"
+    assert vba_library_case("Format(#3/9/2027 17:05:09#, \"dddd d mmm yyyy h:mm:ss AM/PM\")")=="String:Tuesday 9 Mar 2027 5:05:09 PM"
+    assert vba_library_case("Format(\"5551234567\", \"(@@@) @@@-@@@@\") & \"|\" & Format(\"ab\", \"!@@@@\") & \"|\" & Format(\"Mixed\", \">\")")=="String:(555) 123-4567|ab  |MIXED"
+    assert vba_library_case("Format(Null, \"0;0;0;\"\"none\"\"\") & Format(Empty, \"0.00\") & \"|\"")=="String:none|"
+    assert vba_library_case("VBA.Format(12345.678, \"0.00E+00\")")=="String:1.23E+04"
+}
+
+test "VBA byte strings keep odd byte counts through the byte functions" {
+    assert vba_library_case("LenB(LeftB(\"abc\", 3)) & \"|\" & AscB(RightB(LeftB(\"abc\", 3), 1)) & \"|\" & LenB(ChrB(7) & ChrB(8))")=="String:3|98|2"
+    assert vba_library_case("StrConv(StrConv(\"Grüße\", vbFromUnicode), vbUnicode) & LenB(StrConv(\"Grüße\", vbFromUnicode))")=="String:Grüße5"
+    assert vba_library_case("InStrB(StrConv(\"abc\", vbFromUnicode), ChrB(99)) & StrConv(\"o'NEIL of ARC\", vbProperCase)")=="String:3O'neil Of Arc"
+    assert vba_library_case("vbUnicode + vbFromUnicode + vbWide")=="Long:196"
+}
+
+test "VBA dates add, difference and split calendar parts" {
+    assert vba_library_case("DateAdd(\"m\", 1, #1/31/2028#) & \"|\" & DateAdd(\"q\", -1, #5/31/2027 6:00:00 PM#)")=="String:2/29/2028|2/28/2027 6:00:00 PM"
+    assert vba_library_case("DateDiff(\"ww\", #1/2/2027#, #1/31/2027#, vbMonday) & DateDiff(\"m\", #1/31/2027#, #2/1/2027#) & DateDiff(\"h\", #1/1/2027 11:59:00 PM#, #1/2/2027 12:01:00 AM#)")=="String:411"
+    assert vba_library_case("DatePart(\"ww\", #12/31/2024#, vbMonday, vbFirstFourDays) & DatePart(\"y\", #3/1/2028#) & MonthName(2, True) & WeekdayName(1, False, vbMonday)")=="String:161FebMonday"
+    assert vba_library_case("DateAdd(\"yyyy\", 1, Null)")=="Null:Null"
+    assert vba_library_case("DateValue(\"March 9, 2027 5:00 PM\") & \"|\" & TimeValue(\"17:30\")")=="String:3/9/2027|5:30:00 PM"
+}
+
+test "VBA financial functions follow the VBA signatures" {
+    assert vba_library_case("Round(Pmt(0.05 / 12, 360, 200000), 2) & \"|\" & Round(FV(0.01, 12, -100), 4) & \"|\" & SLN(1000, 100, 9)")=="String:-1073.64|1268.2503|100"
+    assert vba_library_case("Dim a(2) As Double ;; a(0) = -100: a(1) = 60: a(2) = 60 ;; Round(IRR(a), 6) & \"|\" & Round(NPV(0.1, a), 4)")=="String:0.130662|3.7566"
+    assert vba_library_case("IPmt(0.1, 4, 3, 1000)")=="Error 5"
+    assert vba_library_case("Dim a(1) As Double ;; a(0) = 1: a(1) = 2 ;; IRR(a)")=="Error 5"
+}
+
+test "VBA library helpers for colors, partitions and Environ" {
+    assert vba_library_case("RGB(1, 2, 3) & \"|\" & QBColor(9) & \"|\" & Partition(42, 0, 99, 10)")=="String:197121|16711680| 40: 49"
+    assert vba_library_case("Environ(\"HOME\")").starts_with("Error 70")
+}

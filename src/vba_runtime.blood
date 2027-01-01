@@ -8,7 +8,9 @@ priv enum VbaPlace { Stack(u64), Heap(u64), Element { array: u64, index: u64 } }
 
 // `decl` is the upper-case declared type; empty means Variant. A fixed
 // String * n keeps its length in `fixed`.
-priv struct VbaSlot { value: VbaValue = VbaValue {}, decl: str = "", fixed: u64 = 0, constant: bool = false }
+// `auto` marks Dim x As New Class: the object is created on first use, and
+// again after Set x = Nothing.
+priv struct VbaSlot { value: VbaValue = VbaValue {}, decl: str = "", fixed: u64 = 0, constant: bool = false, auto: bool = false }
 
 // Arrays are stored row-major by their first dimension varying slowest,
 // matching the subscript order. Array variables own their handle, so
@@ -22,6 +24,8 @@ priv struct VbaObject {
     fields: Map<str,u64> = Map.new(),
     keys: Vec<str> = [], items: Vec<VbaValue> = [], text_keys: bool = true,
     host: VbaHostRef = VbaHostRef {},
+    // Set once Class_Terminate has run (or the object became unreachable).
+    dead: bool = false,
 }
 
 // Excel objects address a sheet and a rectangular area (one-based rows and
@@ -48,7 +52,12 @@ priv struct VbaPlan {
 @derive(Copy)
 priv struct VbaPermissions { files: bool = false, processes: bool = false, network: bool = false, native: bool = false }
 
-priv struct VbaLoopState { limit: VbaValue = VbaValue {}, step: VbaValue = VbaValue {}, items: Vec<VbaValue> = [], index: u64 = 0 }
+// One MsgBox or InputBox shown by a macro. `buttons` is the MsgBox style
+// (or 0 for InputBox), `reply` the button result or the entered text.
+priv struct VbaDialog { kind: str = "MsgBox", prompt: str = "", title: str = "", buttons: i64 = 0, default_text: str = "", reply: str = "" }
+
+// For Each keeps the array it walks alive in `owned` until the loop ends.
+priv struct VbaLoopState { limit: VbaValue = VbaValue {}, step: VbaValue = VbaValue {}, items: Vec<VbaValue> = [], index: u64 = 0, owned: VbaValue = VbaValue {}, source: VbaValue = VbaValue {} }
 
 @derive(Copy, Eq)
 priv enum VbaOnError { Off, ResumeNext, Handler(u64) }
@@ -76,6 +85,10 @@ priv struct VbaProgram {
     module_index: Map<str,u64> = Map.new(),
     compare_text: Vec<bool> = [],
     option_base: Vec<i64> = [],
+    // Enumeration type names (upper case); variables of these types are Long.
+    enums: Map<str,bool> = Map.new(),
+    // User-defined Types by name: the module and its Type statement.
+    types: Map<str,(u64,u64)> = Map.new(),
 }
 
 priv struct VbaRuntime {
@@ -87,13 +100,24 @@ priv struct VbaRuntime {
     arrays: Vec<VbaArray> = [], free_arrays: Vec<u64> = [], temps: Vec<u64> = [],
     objects: Vec<VbaObject> = [],
     output: Vec<str> = [], pending: str = "",
-    dialogs: Vec<str> = [], inputs: Vec<str> = [],
-    err_number: i64 = 0, err_description: str = "", err_source: str = "", err_line: u64 = 0,
+    // `dialogs` lists the prompts; `shown` has the full record of each.
+    // Scripted answers come from `replies` (MsgBox button values) and
+    // `inputs` (InputBox text), first in first out.
+    dialogs: Vec<str> = [], inputs: Vec<str> = [], replies: Vec<i64> = [], shown: Vec<VbaDialog> = [],
+    err_number: i64 = 0, err_description: str = "", err_source: str = "", err_line: u64 = 0, err_erl: i64 = 0,
     steps: u64 = 0, step_limit: u64 = 50000000, depth: u64 = 0, depth_limit: u64 = 512,
     permissions: VbaPermissions = VbaPermissions {},
     now: f64 = 46388.5, timer: f64 = 43200.0, seed: u64 = 327680, last_rnd: f64 = 0.0,
     excel: VbaExcel = VbaExcel {},
     halted: bool = false,
+    // Set by the host (Esc or Ctrl+Break) to stop at the next statement.
+    cancel: bool = false,
+    // Object lifetimes (vba_lifetime.blood): live instances whose class has
+    // Class_Terminate, whether a reference was dropped since the last
+    // collection, extra roots (With targets, running Me, For Each sources)
+    // and objects created or returned during a statement, by call depth.
+    terminable: u64 = 0, dirty: bool = false, collecting: bool = false,
+    pins: Vec<VbaValue> = [], young: Vec<(u64,u64)> = [],
     err_object: u64 = 0,
 }
 
@@ -147,8 +171,16 @@ priv fn vba_release(mut rt: VbaRuntime,v: VbaValue) {
 // Store without coercion. The previous array value is released unless it
 // is the same array.
 priv fn vba_slot_put(mut rt: VbaRuntime,p: VbaPlace,move v: VbaValue) {
-    let old = vba_slot_get(rt,p)
-    if old.tag==.Array && !(v.tag==.Array && v.i==old.i) { vba_release(mut rt,old) }
+    let (old_tag,old_i) = match p {
+        .Stack(i) => (rt.stack[i].value.tag,rt.stack[i].value.i),
+        .Heap(i) => (rt.heap[i].value.tag,rt.heap[i].value.i),
+        .Element { array, index } => (rt.arrays[array].items[index].tag,rt.arrays[array].items[index].i),
+    }
+    if old_tag==.Object && old_i!=0 && !(v.tag==.Object && v.i==old_i) { rt.dirty = true }
+    if old_tag==.Array && !(v.tag==.Array && v.i==old_i) {
+        rt.dirty = true
+        vba_release(mut rt,VbaValue { tag: .Array, i: old_i })
+    }
     match p {
         .Stack(i) => { rt.stack[i].value = v },
         .Heap(i) => { rt.heap[i].value = v },
@@ -180,10 +212,36 @@ priv fn vba_copy_array(mut rt: VbaRuntime,h: u64) -> u64 fails { VbaError } {
     let items: Vec<VbaValue> = Vec.with_capacity(src.items.len())
     for item in src.items {
         if item.tag==.Array { items.push(VbaValue { tag: .Array, i: vba_copy_array(mut rt,item.i.to_u64())?.to_i64() }) }
+        else if vba_is_record(rt,item) { items.push(vba_object(vba_clone_record(mut rt,item.i.to_u64())?)) }
         else { items.push(item.clone()) }
     }
     let copy = VbaArray { decl: src.decl.clone(), lower: src.lower.clone(), upper: src.upper.clone(), items }
     vba_new_array(mut rt,move copy)?
+}
+
+// A user-defined Type value is a record: an object of class RECORD:<type>
+// whose fields are heap slots. Assignment copies it field by field.
+priv fn vba_is_record(rt: VbaRuntime,v: VbaValue) -> bool {
+    v.tag==.Object && v.i>0 && v.i.to_u64()<rt.objects.len() && rt.objects[v.i.to_u64()].class.starts_with("RECORD:")
+}
+
+priv fn vba_clone_record(mut rt: VbaRuntime,h: u64) -> u64 fails { VbaError } {
+    let class = rt.objects[h].class.clone()
+    let module = rt.objects[h].module
+    let names: Vec<(str,u64)> = []
+    rt.objects[h].fields.for_each { k, slot => names.push((k.clone(),slot)) }
+    let fields: Map<str,u64> = Map.new()
+    for (k,slot) in names {
+        let copy = rt.heap[slot].clone()
+        let v = copy.value.clone()
+        if vba_is_record(rt,v) { copy.value = vba_object(vba_clone_record(mut rt,v.i.to_u64())?) }
+        else if v.tag==.Array && v.i>=0 { copy.value = VbaValue { tag: .Array, i: vba_copy_array(mut rt,v.i.to_u64())?.to_i64() } }
+        rt.heap.push(copy)
+        fields.insert(k.clone(),rt.heap.len()-1)
+    }
+    let o = vba_new_object(mut rt,VbaObject { class, module })?
+    rt.objects[o.i.to_u64()].fields = fields
+    o.i.to_u64()
 }
 
 // Take ownership of an array value for storage: temporaries move, other
@@ -193,16 +251,23 @@ priv fn vba_adopt(mut rt: VbaRuntime,move v: VbaValue) -> VbaValue fails { VbaEr
     let h = v.i.to_u64()
     for k in 0..rt.temps.len() {
         if rt.temps[k]==h {
-            let _ = try rt.temps.swap_remove(k)
+            let _ = try rt.temps.remove(k)
             return v
         }
     }
     VbaValue { tag: .Array, i: vba_copy_array(mut rt,h)?.to_i64() }
 }
 
-priv fn vba_release_temps(mut rt: VbaRuntime) {
-    let temps = std.mem.take(mut rt.temps)
-    for h in temps { vba_release(mut rt,VbaValue { tag: .Array, i: h.to_i64() }) }
+priv fn vba_release_temps(mut rt: VbaRuntime) { vba_release_temps_from(mut rt,0) }
+
+// Release the temporaries created since `mark`. A statement run inside an
+// expression (a called procedure, Class_Initialize) leaves its caller's
+// pending temporaries alone.
+priv fn vba_release_temps_from(mut rt: VbaRuntime,mark: u64) {
+    while rt.temps.len()>mark {
+        let h = rt.temps.pop() ?? 0
+        vba_release(mut rt,VbaValue { tag: .Array, i: h.to_i64() })
+    }
 }
 
 priv fn vba_new_object(mut rt: VbaRuntime,move o: VbaObject) -> VbaValue fails { VbaError } {
@@ -248,6 +313,14 @@ priv fn vba_decl_name(type_name: str) -> str {
     u
 }
 
+// A declared type as stored in slots: enumerations become Long.
+priv fn vba_type_decl(prog: VbaProgram,type_name: str) -> str {
+    let d = vba_decl_name(type_name)
+    if prog.enums.contains(d) { return "LONG" }
+    if prog.types.contains(d) { return "RECORD:$d" }
+    d
+}
+
 priv fn vba_fixed_length(type_name: str) -> u64 {
     let u = type_name.trim()
     let .Ok(star) = try u.find("*") else { return 0 }
@@ -255,7 +328,7 @@ priv fn vba_fixed_length(type_name: str) -> u64 {
 }
 
 priv fn vba_is_object_decl(decl: str) -> bool {
-    !decl.is_empty() && decl!="VARIANT" && vba_decl_tag(decl).is_none()
+    !decl.is_empty() && decl!="VARIANT" && vba_decl_tag(decl).is_none() && !decl.starts_with("RECORD:")
 }
 
 // Coerce a value for assignment to a declared type. Variants keep the
@@ -283,29 +356,33 @@ priv fn vba_coerce(decl: str,fixed: u64,move v: VbaValue) -> VbaValue fails { Vb
 
 priv fn vba_alloc_stack(mut rt: VbaRuntime,decl: str,fixed: u64) -> VbaPlace {
     let value = vba_default_of(decl)
-    if fixed>0 { value.s = std.text.repeat(" ",fixed) }
-    rt.stack.push(VbaSlot { value, decl: decl.clone(), fixed })
+    if fixed>0 { value.s = std.text.repeat("\u{0}",fixed) }
+    rt.stack.push(VbaSlot { value, decl: decl.clone(), fixed, auto: decl.starts_with("RECORD:") })
     .Stack(rt.stack.len()-1)
 }
 
 priv fn vba_alloc_heap(mut rt: VbaRuntime,decl: str,fixed: u64) -> VbaPlace {
     let value = vba_default_of(decl)
-    if fixed>0 { value.s = std.text.repeat(" ",fixed) }
-    rt.heap.push(VbaSlot { value, decl: decl.clone(), fixed })
+    if fixed>0 { value.s = std.text.repeat("\u{0}",fixed) }
+    rt.heap.push(VbaSlot { value, decl: decl.clone(), fixed, auto: decl.starts_with("RECORD:") })
     .Heap(rt.heap.len()-1)
 }
 
 priv fn vba_truncate_stack(mut rt: VbaRuntime,base: u64) {
     while rt.stack.len()>base {
         let .Some(slot): Option<VbaSlot> = try rt.stack.pop() else { break }
-        if slot.value.tag==.Array { vba_release(mut rt,slot.value) }
+        if slot.value.tag==.Object && slot.value.i!=0 { rt.dirty = true }
+        if slot.value.tag==.Array {
+            rt.dirty = true
+            vba_release(mut rt,slot.value)
+        }
     }
 }
 
 priv fn vba_array_value(decl: str,move lower: Vec<i64>,move upper: Vec<i64>) -> VbaArray fails { VbaError } {
     let count: u64 = 1
     for d in 0..lower.len() {
-        if upper[d]<lower[d]-1 { fail vba_fail(9) }
+        if upper[d]<lower[d] { fail vba_fail(9) }
         let n = (upper[d]-lower[d]+1).to_u64()
         if n>0 && count>16000000/n { fail vba_fail(7) }
         count = count*n

@@ -1,0 +1,527 @@
+namespace sheets
+
+// Code editing in the Visual Basic view. The inspector's `lines` hold the
+// current module; `line` and `column` are the caret (one-based, columns in
+// Unicode characters of the raw line) and the anchor marks the other end of
+// a selection. Attribute lines at the top of a module are shown but
+// read-only: they carry the module name and document bindings.
+
+priv struct VbaSnapshot { lines: Vec<str>, line: u64, column: u64 }
+
+priv struct VbaHistory { undo: Vec<VbaSnapshot> = [], redo: Vec<VbaSnapshot> = [] }
+
+@derive(Copy, Eq)
+priv enum VbaMove { Left, Right, Up, Down, WordLeft, WordRight, Home, End, First, Last, PageUp, PageDown }
+
+priv enum VbaEditOp {
+    Insert(str), Backspace, Delete, Enter, Indent, Outdent,
+    Move { to: VbaMove, extend: bool },
+    Click { line: u64, visual: u64, extend: bool, clicks: u32 }, Drag { line: u64, visual: u64 }, Release,
+    SelectAll, Copy, Cut, Paste, Undo, Redo,
+    AddModule(bool), Remove, ConfirmRemove, CancelRemove, RenameText(str), Rename,
+}
+
+// Undo groups: consecutive typing, backspacing or deleting is one step.
+priv const VBA_TYPING: u64 = 1
+priv const VBA_BACKSPACE: u64 = 2
+priv const VBA_DELETE: u64 = 3
+priv const VBA_UNDO_LIMIT: u64 = 500
+priv const VBA_TAB: u64 = 4
+
+priv fn vbe_header_lines(lines: Vec<str>) -> u64 {
+    let n: u64 = 0
+    while n<lines.len() && std.text.ascii_lower_str(lines[n].trim()).starts_with("attribute ") { n += 1 }
+    n
+}
+
+priv fn vbe_chars(text: str) -> u64 { std.text.char_count(text) }
+
+priv fn vbe_at(text: str,column: u64) -> u64 { text_byte_offset(text,if column>0 { column-1 } else { 0 }) }
+
+// Tabs display as four spaces, as the viewer draws them.
+priv fn vbe_visual(text: str,column: u64) -> u64 {
+    let end = vbe_at(text,column)
+    let n: u64 = 0
+    for c in text[0..end].chars() { n += if c==9 { VBA_TAB } else { 1 } }
+    n
+}
+
+priv fn vbe_from_visual(text: str,visual: u64) -> u64 {
+    let n: u64 = 0
+    let column: u64 = 1
+    for c in text.chars() {
+        let w = if c==9 { VBA_TAB } else { 1 }
+        if n+w>visual { break }
+        n += w
+        column += 1
+    }
+    column
+}
+
+priv fn vbe_source_of(lines: Vec<str>) -> str {
+    let text = std.text.join(lines,"\r\n")
+    text.push("\r\n")
+    text
+}
+
+priv fn vbe_lines_of(source: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for row in source.replace("\r\n","\n").replace("\r","\n").lines() { lines.push(row.clone()) }
+    // A module with only its attribute header still needs a line to type on.
+    if vbe_header_lines(lines)==lines.len() { lines.push("") }
+    lines
+}
+
+// Put the caret on a real position. A viewer that has not placed one yet
+// starts at the first visible line.
+priv fn vbe_ensure_caret(mut state: VbaInspector) {
+    if state.lines.is_empty() { state.lines.push("") }
+    if state.line==0 || state.line>state.lines.len() {
+        state.line = std.num.clamp(state.top+1,1,state.lines.len())
+        state.column = 1
+    }
+    let end = vbe_chars(state.lines[state.line-1])+1
+    if state.column==0 { state.column = 1 }
+    if state.column>end { state.column = end }
+    if state.anchor_line>state.lines.len() { state.anchor_line = 0 }
+    if state.anchor_line>0 {
+        let stop = vbe_chars(state.lines[state.anchor_line-1])+1
+        if state.anchor_column>stop { state.anchor_column = stop }
+    }
+}
+
+priv fn vbe_has_selection(state: VbaInspector) -> bool {
+    state.anchor_line>0 && (state.anchor_line!=state.line || state.anchor_column!=state.column)
+}
+
+// The ordered ends of the selection, or the caret twice.
+priv fn vbe_range(state: VbaInspector) -> (u64,u64,u64,u64) {
+    if !vbe_has_selection(state) { return (state.line,state.column,state.line,state.column) }
+    let a = (state.anchor_line,state.anchor_column)
+    let b = (state.line,state.column)
+    let (al,ac) = a
+    let (bl,bc) = b
+    if al<bl || al==bl && ac<bc { (al,ac,bl,bc) } else { (bl,bc,al,ac) }
+}
+
+priv fn vbe_text_between(lines: Vec<str>,l1: u64,c1: u64,l2: u64,c2: u64,eol: str) -> str {
+    if l1==l2 {
+        let row = lines[l1-1]
+        return row[vbe_at(row,c1)..vbe_at(row,c2)].clone()
+    }
+    let first = lines[l1-1]
+    let out = first[vbe_at(first,c1)..first.len()].clone()
+    for i in l1..l2-1 {
+        out.push(eol)
+        out.push(lines[i])
+    }
+    out.push(eol)
+    let last = lines[l2-1]
+    out.push(last[0..vbe_at(last,c2)])
+    out
+}
+
+priv fn vbe_selected_text(state: VbaInspector) -> str {
+    if !vbe_has_selection(state) { return "" }
+    let (l1,c1,l2,c2) = vbe_range(state)
+    vbe_text_between(state.lines,l1,c1,l2,c2,if std.os.macos() { "\n" } else { "\r\n" })
+}
+
+// Replace a range with text that may span lines and leave the caret after it.
+priv fn vbe_replace(mut state: VbaInspector,l1: u64,c1: u64,l2: u64,c2: u64,text: str) {
+    let parts = text.replace("\r\n","\n").replace("\r","\n").split("\n")
+    let first = state.lines[l1-1]
+    let last = state.lines[l2-1]
+    let before = first[0..vbe_at(first,c1)].clone()
+    let after = last[vbe_at(last,c2)..last.len()].clone()
+    let end_column = if parts.len()==1 { c1+vbe_chars(parts[0]) } else { vbe_chars(parts[parts.len()-1])+1 }
+    let fresh: Vec<str> = []
+    for i in 0..parts.len() {
+        let row = if i==0 { before.clone() } else { "" }
+        row.push(parts[i])
+        if i+1==parts.len() { row.push(after) }
+        fresh.push(move row)
+    }
+    if l1==l2 && fresh.len()==1 { state.lines[l1-1] = fresh[0].clone() }
+    else {
+        let rebuilt = state.lines.slice(0,l1-1)
+        for row in fresh { rebuilt.push(row.clone()) }
+        for i in l2..state.lines.len() { rebuilt.push(state.lines[i].clone()) }
+        state.lines = move rebuilt
+    }
+    state.line = l1+parts.len()-1
+    state.column = end_column
+    state.anchor_line = 0
+    state.anchor_column = 0
+    state.goal = 0
+}
+
+priv fn vbe_history(mut state: VbaInspector) {
+    while state.histories.len()<state.project.modules.len() { state.histories.push(VbaHistory {}) }
+}
+
+priv fn vbe_remember(mut state: VbaInspector,kind: u64) {
+    vbe_history(mut state)
+    if state.module>=state.histories.len() { return }
+    if kind!=0 && kind==state.typing && !state.histories[state.module].undo.is_empty() { return }
+    let m = state.module
+    state.histories[m].undo.push(VbaSnapshot { lines: state.lines.clone(),line: state.line,column: state.column })
+    let n = state.histories[m].undo.len()
+    if n>VBA_UNDO_LIMIT { state.histories[m].undo = state.histories[m].undo.slice(n-VBA_UNDO_LIMIT,n) }
+    state.histories[m].redo.clear()
+    state.typing = kind
+}
+
+// Only code below the attribute header can change. Returns false and
+// explains why when the edit is refused.
+priv fn vbe_can_edit(mut state: VbaInspector,l1: u64) -> bool {
+    if !state.workbook {
+        state.notice = if state.workbook { "This module cannot be edited" } else { "Read-only. Open the workbook to edit its project" }
+        return false
+    }
+    if l1<=vbe_header_lines(state.lines) {
+        state.notice = "Attribute lines are read-only. Rename the module with its Name box"
+        return false
+    }
+    true
+}
+
+priv fn vbe_edit_range(mut state: VbaInspector,l1: u64,c1: u64,l2: u64,c2: u64,text: str,kind: u64) -> bool {
+    if !vbe_can_edit(mut state,l1) { return false }
+    vbe_remember(mut state,kind)
+    vbe_replace(mut state,l1,c1,l2,c2,text)
+    state.typing = kind
+    true
+}
+
+priv fn vbe_insert(mut state: VbaInspector,text: str,kind: u64) -> bool {
+    let (l1,c1,l2,c2) = vbe_range(state)
+    vbe_edit_range(mut state,l1,c1,l2,c2,text,kind)
+}
+
+priv fn vbe_is_word(c: u32) -> bool {
+    c==95 || c>=48 && c<=57 || c>=65 && c<=90 || c>=97 && c<=122 || c>=128
+}
+
+priv fn vbe_char_at(text: str,column: u64) -> u32 {
+    let at = vbe_at(text,column)
+    if at>=text.len() { return 0 }
+    let c: u32 = std.text.decode_char(text,at).c
+    c
+}
+
+priv fn vbe_word_left(text: str,column: u64) -> u64 {
+    let c = column
+    while c>1 && !vbe_is_word(vbe_char_at(text,c-1)) { c -= 1 }
+    while c>1 && vbe_is_word(vbe_char_at(text,c-1)) { c -= 1 }
+    c
+}
+
+priv fn vbe_word_right(text: str,column: u64) -> u64 {
+    let end = vbe_chars(text)+1
+    let c = column
+    while c<end && vbe_is_word(vbe_char_at(text,c)) { c += 1 }
+    while c<end && !vbe_is_word(vbe_char_at(text,c)) { c += 1 }
+    c
+}
+
+priv fn vbe_indent_of(text: str) -> u64 {
+    let n: u64 = 1
+    for c in text.chars() {
+        if c!=32 && c!=9 { break }
+        n += 1
+    }
+    n
+}
+
+priv fn vbe_vertical(mut state: VbaInspector,line: u64) {
+    if state.goal==0 { state.goal = vbe_visual(state.lines[state.line-1],state.column)+1 }
+    state.line = line
+    state.column = vbe_from_visual(state.lines[line-1],state.goal-1)
+}
+
+priv fn vbe_move(mut state: VbaInspector,to: VbaMove,extend: bool,rows: u64) {
+    vbe_ensure_caret(mut state)
+    let selected = vbe_has_selection(state)
+    if extend && state.anchor_line==0 {
+        state.anchor_line = state.line
+        state.anchor_column = state.column
+    }
+    if !extend && selected && to is .Left | .Right {
+        let (l1,c1,l2,c2) = vbe_range(state)
+        state.line = if to==.Left { l1 } else { l2 }
+        state.column = if to==.Left { c1 } else { c2 }
+        state.anchor_line = 0
+        state.goal = 0
+        return
+    }
+    if !extend { state.anchor_line = 0 }
+    let row = state.lines[state.line-1]
+    let count = state.lines.len()
+    let page = std.num.max(rows,2)-1
+    match to {
+        .Left => if state.column>1 { state.column -= 1 } else if state.line>1 {
+            state.line -= 1
+            state.column = vbe_chars(state.lines[state.line-1])+1
+        },
+        .Right => if state.column<=vbe_chars(row) { state.column += 1 } else if state.line<count {
+            state.line += 1
+            state.column = 1
+        },
+        .WordLeft => if state.column>1 { state.column = vbe_word_left(row,state.column) } else if state.line>1 {
+            state.line -= 1
+            state.column = vbe_chars(state.lines[state.line-1])+1
+        },
+        .WordRight => if state.column<=vbe_chars(row) { state.column = vbe_word_right(row,state.column) } else if state.line<count {
+            state.line += 1
+            state.column = 1
+        },
+        .Up => if state.line>1 { vbe_vertical(mut state,state.line-1) } else { state.column = 1 },
+        .Down => if state.line<count { vbe_vertical(mut state,state.line+1) } else { state.column = vbe_chars(row)+1 },
+        .PageUp => vbe_vertical(mut state,if state.line>page { state.line-page } else { 1 }),
+        .PageDown => vbe_vertical(mut state,std.num.min(state.line+page,count)),
+        // Home goes to the first code character, then to column one.
+        .Home => {
+            let indent = vbe_indent_of(row)
+            state.column = if state.column==indent { 1 } else { indent }
+        },
+        .End => state.column = vbe_chars(row)+1,
+        .First => {
+            state.line = 1
+            state.column = 1
+        },
+        .Last => {
+            state.line = count
+            state.column = vbe_chars(state.lines[count-1])+1
+        },
+    }
+    if !(to is .Up | .Down | .PageUp | .PageDown) { state.goal = 0 }
+    state.typing = 0
+}
+
+priv fn vbe_backspace(mut state: VbaInspector) -> bool {
+    vbe_ensure_caret(mut state)
+    if vbe_has_selection(state) { return vbe_insert(mut state,"",0) }
+    if state.column>1 { return vbe_edit_range(mut state,state.line,state.column-1,state.line,state.column,"",VBA_BACKSPACE) }
+    if state.line==1 { return false }
+    let above = state.line-1
+    vbe_edit_range(mut state,above,vbe_chars(state.lines[above-1])+1,state.line,1,"",VBA_BACKSPACE)
+}
+
+priv fn vbe_delete(mut state: VbaInspector) -> bool {
+    vbe_ensure_caret(mut state)
+    if vbe_has_selection(state) { return vbe_insert(mut state,"",0) }
+    let row = state.lines[state.line-1]
+    if state.column<=vbe_chars(row) { return vbe_edit_range(mut state,state.line,state.column,state.line,state.column+1,"",VBA_DELETE) }
+    if state.line==state.lines.len() { return false }
+    vbe_edit_range(mut state,state.line,state.column,state.line+1,1,"",VBA_DELETE)
+}
+
+// A new line starts at the indentation of the line it breaks.
+priv fn vbe_enter(mut state: VbaInspector) -> bool {
+    vbe_ensure_caret(mut state)
+    let (l1,c1,_,_) = vbe_range(state)
+    let row = state.lines[l1-1]
+    let indent = std.num.min(vbe_indent_of(row),c1)
+    let text = "\n"
+    text.push(row[0..vbe_at(row,indent)])
+    vbe_insert(mut state,text,0)
+}
+
+// Tab inserts spaces to the next stop, or indents every selected line.
+priv fn vbe_tab(mut state: VbaInspector,outdent: bool) -> bool {
+    vbe_ensure_caret(mut state)
+    let (l1,c1,l2,c2) = vbe_range(state)
+    if !outdent && l1==l2 {
+        let visual = vbe_visual(state.lines[l1-1],c1)
+        return vbe_insert(mut state,std.text.repeat(" ",VBA_TAB-visual%VBA_TAB),0)
+    }
+    let last = if l2>l1 && c2==1 { l2-1 } else { l2 }
+    if !vbe_can_edit(mut state,l1) { return false }
+    vbe_remember(mut state,0)
+    let changed = false
+    for i in l1-1..last {
+        let row = state.lines[i]
+        let shift: i64 = 0
+        if !outdent {
+            if row.is_empty() { continue }
+            state.lines[i] = "    $row"
+            shift = 4
+        } else {
+            let n: u64 = 0
+            if row.starts_with("\t") { n = 1 } else { while n<VBA_TAB && n<row.len() && row.byte(n)==32 { n += 1 } }
+            if n==0 { continue }
+            state.lines[i] = row[n..row.len()].clone()
+            shift = -(n.to_i64())
+        }
+        changed = true
+        for which in [0u64,1] {
+            let on = if which==0 { state.line } else { state.anchor_line }
+            if on!=i+1 { continue }
+            let col = if which==0 { state.column } else { state.anchor_column }
+            let moved = if shift>0 { col+shift.to_u64() } else if col>1+(-shift).to_u64() { col-(-shift).to_u64() } else { 1 }
+            if which==0 { state.column = moved } else { state.anchor_column = moved }
+        }
+    }
+    if !changed && outdent { let _ = state.histories[state.module].undo.try_pop() }
+    state.typing = 0
+    changed
+}
+
+priv fn vbe_undo(mut state: VbaInspector,redo: bool) -> bool {
+    vbe_history(mut state)
+    if state.module>=state.histories.len() { return false }
+    let m = state.module
+    let taken = if redo { state.histories[m].redo.try_pop() } else { state.histories[m].undo.try_pop() }
+    let .Some(step) = taken else { return false }
+    let current = VbaSnapshot { lines: std.mem.take(mut state.lines),line: state.line,column: state.column }
+    if redo { state.histories[m].undo.push(move current) } else { state.histories[m].redo.push(move current) }
+    state.lines = step.lines.clone()
+    state.line = step.line
+    state.column = step.column
+    state.anchor_line = 0
+    state.typing = 0
+    state.goal = 0
+    vbe_ensure_caret(mut state)
+    true
+}
+
+// Keep the caret on screen after a move or an edit.
+priv fn vbe_reveal(mut state: VbaInspector,rows: u64,cols: u64) {
+    if state.line==0 { return }
+    let shown = std.num.max(rows,1)
+    if state.line<=state.top { state.top = state.line-1 }
+    else if state.line>state.top+shown { state.top = state.line-shown }
+    let visual = vbe_visual(state.lines[state.line-1],state.column)
+    let wide = std.num.max(cols,8)
+    if visual<state.left { state.left = if visual>4 { visual-4 } else { 0 } }
+    else if visual>=state.left+wide { state.left = visual-wide+4 }
+    let width: u64 = 0
+    for row in state.lines { width = std.num.max(width,vbe_visual(row,vbe_chars(row)+1)) }
+    state.columns = width
+}
+
+priv fn vbe_select_word(mut state: VbaInspector) {
+    let row = state.lines[state.line-1]
+    let a = state.column
+    let z = state.column
+    while a>1 && vbe_is_word(vbe_char_at(row,a-1)) { a -= 1 }
+    while z<=vbe_chars(row) && vbe_is_word(vbe_char_at(row,z)) { z += 1 }
+    state.anchor_line = state.line
+    state.anchor_column = a
+    state.column = z
+}
+
+// Caret and selection changes that never alter text.
+priv fn vbe_pointer(mut state: VbaInspector,op: VbaEditOp) {
+    if state.lines.is_empty() { state.lines.push("") }
+    if op is .Release {
+        state.dragging = false
+        return
+    }
+    if op is .Click { line,visual,extend,clicks } {
+        state.dragging = true
+        let target = std.num.clamp(line,1,state.lines.len())
+        if extend {
+            vbe_ensure_caret(mut state)
+            if state.anchor_line==0 {
+                state.anchor_line = state.line
+                state.anchor_column = state.column
+            }
+        } else { state.anchor_line = 0 }
+        state.line = target
+        state.column = vbe_from_visual(state.lines[target-1],visual)
+        if clicks==2 { vbe_select_word(mut state) }
+        if clicks>=3 {
+            state.anchor_line = target
+            state.anchor_column = 1
+            if target<state.lines.len() {
+                state.line = target+1
+                state.column = 1
+            } else { state.column = vbe_chars(state.lines[target-1])+1 }
+        }
+    } else if op is .Drag { line,visual } {
+        vbe_ensure_caret(mut state)
+        if state.anchor_line==0 {
+            state.anchor_line = state.line
+            state.anchor_column = state.column
+        }
+        state.line = std.num.clamp(line,1,state.lines.len())
+        state.column = vbe_from_visual(state.lines[state.line-1],visual)
+    } else if op is .SelectAll {
+        state.anchor_line = 1
+        state.anchor_column = 1
+        state.line = state.lines.len()
+        state.column = vbe_chars(state.lines[state.line-1])+1
+    }
+    state.goal = 0
+    state.typing = 0
+}
+
+// Apply one text operation. Returns true when the module text changed.
+priv fn vbe_edit(mut state: VbaInspector,op: VbaEditOp,rows: u64) -> bool {
+    state.notice = ""
+    let before = state.line
+    let changed = match op {
+        .Insert(text) => {
+            vbe_ensure_caret(mut state)
+            vbe_insert(mut state,text,if text.contains("\n") || text.contains("\r") { 0 } else { VBA_TYPING })
+        },
+        .Backspace => vbe_backspace(mut state),
+        .Delete => vbe_delete(mut state),
+        .Enter => vbe_enter(mut state),
+        .Indent => vbe_tab(mut state,false),
+        .Outdent => vbe_tab(mut state,true),
+        .Move { to,extend } => {
+            vbe_move(mut state,to,extend,rows)
+            false
+        },
+        .Undo => vbe_undo(mut state,false),
+        .Redo => vbe_undo(mut state,true),
+        _ => {
+            vbe_pointer(mut state,op)
+            false
+        },
+    }
+    // Leaving a line commits it, as the Visual Basic Editor does.
+    if state.workbook && before>0 && before!=state.line && before<=state.lines.len() && !(op is .Undo | .Redo) {
+        if vbe_pretty(mut state,before) { changed = true }
+    }
+    changed
+}
+
+// Keys the focused code area handles. Everything else falls through to
+// the window shortcuts (Find, Go To Line, F5, Escape).
+priv fn vbe_key_op(key: ui.KeyIn,mods: ui.Mods) -> Option<VbaEditOp> {
+    let mac = std.os.macos()
+    let word = if mac { mods.opt } else { mods.cmd }
+    let line = mac && mods.cmd
+    let extend = mods.shift
+    match key {
+        .Left => .Some(.Move { to: if line { .Home } else if word { .WordLeft } else { .Left },extend }),
+        .Right => .Some(.Move { to: if line { .End } else if word { .WordRight } else { .Right },extend }),
+        .Up => .Some(.Move { to: if line { .First } else { .Up },extend }),
+        .Down => .Some(.Move { to: if line { .Last } else { .Down },extend }),
+        .Home => .Some(.Move { to: if mods.cmd || mods.ctrl { .First } else { .Home },extend }),
+        .End => .Some(.Move { to: if mods.cmd || mods.ctrl { .Last } else { .End },extend }),
+        .PageUp => .Some(.Move { to: .PageUp,extend }),
+        .PageDown => .Some(.Move { to: .PageDown,extend }),
+        .Backspace => if mods.cmd || mods.ctrl { .None } else { .Some(.Backspace) },
+        .Delete => .Some(.Delete),
+        .Enter => if mods.cmd || mods.ctrl || mods.opt { .None } else { .Some(.Enter) },
+        .Tab => if mods.cmd || mods.ctrl || mods.opt { .None } else if mods.shift { .Some(.Outdent) } else { .Some(.Indent) },
+        .Space => if mods.cmd || mods.ctrl { .None } else { .Some(.Insert(" ")) },
+        .Char(c) => {
+            if !mods.cmd || mods.opt { return .None }
+            let c: u32 = if c>=65 && c<=90 { c+32 } else { c }
+            if c=='a' { return .Some(.SelectAll) }
+            if c=='c' { return .Some(.Copy) }
+            if c=='x' { return .Some(.Cut) }
+            if c=='v' { return .Some(.Paste) }
+            if c=='z' { return .Some(if mods.shift { .Redo } else { .Undo }) }
+            if c=='y' && !mac { return .Some(.Redo) }
+            .None
+        },
+        _ => .None,
+    }
+}

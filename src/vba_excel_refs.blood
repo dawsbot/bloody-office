@@ -1,0 +1,420 @@
+namespace sheets
+
+// A1 and R1C1 reference text for the Excel object model: Range("A1:B2"),
+// Range.Address and FormulaR1C1. Rectangles are zero-based like Rect.
+
+@derive(Copy)
+priv struct VbaXlPoint { row: Option<u64> = .None, col: Option<u64> = .None, row_abs: bool = false, col_abs: bool = false }
+
+// A1, $A$1, A, $A, 1 or $1.
+priv fn vba_xl_point(text: str) -> Option<VbaXlPoint> {
+    let s = text.trim()
+    let i: u64 = 0
+    let p = VbaXlPoint {}
+    if i<s.len() && s.byte(i)==36 { p.col_abs = true
+        i += 1 }
+    let col: u64 = 0
+    let letters: u64 = 0
+    while i<s.len() && std.text.is_ascii_alpha(s.byte(i)) {
+        let c = s.byte(i)
+        let up = if c>=97 { c-32 } else { c }
+        col = col*26+(up-64).to_u64()
+        letters += 1
+        if letters>3 || col>VBA_XL_COLS { return .None }
+        i += 1
+    }
+    if letters>0 { p.col = .Some(col-1) } else if p.col_abs { p.col_abs = false
+        p.row_abs = true }
+    if i<s.len() && s.byte(i)==36 {
+        if letters==0 { return .None }
+        p.row_abs = true
+        i += 1
+    }
+    let row: u64 = 0
+    let digits: u64 = 0
+    while i<s.len() && std.text.is_ascii_digit(s.byte(i)) {
+        row = row*10+(s.byte(i)-48).to_u64()
+        digits += 1
+        if row>VBA_XL_ROWS { return .None }
+        i += 1
+    }
+    if i!=s.len() { return .None }
+    if digits>0 {
+        if row==0 { return .None }
+        p.row = .Some(row-1)
+    } else if p.row_abs && letters>0 { return .None }
+    if digits==0 && letters==0 { return .None }
+    .Some(p)
+}
+
+// One area: A1, A1:B2, A:C or 2:5.
+priv fn vba_xl_area(text: str) -> Option<Rect> {
+    let parts = text.trim().split(":")
+    if parts.len()==1 {
+        let .Some(p) = vba_xl_point(parts[0]) else { return .None }
+        let .Some(r) = p.row else { return .None }
+        let .Some(c) = p.col else { return .None }
+        return .Some(Rect { l: c, r: c, t: r, b: r })
+    }
+    if parts.len()!=2 { return .None }
+    let .Some(a) = vba_xl_point(parts[0]) else { return .None }
+    let .Some(b) = vba_xl_point(parts[1]) else { return .None }
+    if a.row.is_some() && a.col.is_some() && b.row.is_some() && b.col.is_some() {
+        let ra = a.row ?? 0
+        let ca = a.col ?? 0
+        let rb = b.row ?? 0
+        let cb = b.col ?? 0
+        return .Some(Rect { l: std.num.min(ca,cb), r: std.num.max(ca,cb), t: std.num.min(ra,rb), b: std.num.max(ra,rb) })
+    }
+    if a.row.is_none() && b.row.is_none() && a.col.is_some() && b.col.is_some() {
+        let ca = a.col ?? 0
+        let cb = b.col ?? 0
+        return .Some(Rect { l: std.num.min(ca,cb), r: std.num.max(ca,cb), t: 0, b: VBA_XL_ROWS-1 })
+    }
+    if a.col.is_none() && b.col.is_none() && a.row.is_some() && b.row.is_some() {
+        let ra = a.row ?? 0
+        let rb = b.row ?? 0
+        return .Some(Rect { l: 0, r: VBA_XL_COLS-1, t: std.num.min(ra,rb), b: std.num.max(ra,rb) })
+    }
+    .None
+}
+
+priv fn vba_xl_find_sheet(x: VbaExcel,name: str) -> Option<u64> {
+    let key = std.text.upper(name.trim())
+    for i in 0..x.pages.len() { if std.text.upper(x.pages[i].name)==key { return .Some(i) } }
+    .None
+}
+
+// Split on commas outside quotes.
+priv fn vba_xl_split_areas(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let quote = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c==39 { quote = !quote }
+        if c==44 && !quote {
+            out.push(text[start..i].clone())
+            start = i+1
+        }
+    }
+    out.push(text[start..text.len()].clone())
+    out
+}
+
+// Resolve reference text against a default page: areas, an optional
+// sheet qualifier, an external [Book] prefix and defined names.
+priv fn vba_xl_resolve(x: VbaExcel,tab: u64,text: str,depth: u64) -> (u64,Vec<Rect>) fails { VbaError } {
+    let areas: Vec<Rect> = []
+    let owner = tab
+    let first = true
+    for piece in vba_xl_split_areas(text) {
+        let t = piece.trim()
+        if t.starts_with("=") { t = t[1..t.len()].trim() }
+        let here = tab
+        let body = t.clone()
+        if (try std.text.rfind(t,"!")) is .Ok(bang) {
+            let sheet = t[0..bang].trim().clone()
+            body = t[bang+1..t.len()].trim()
+            if sheet.starts_with("'") && sheet.ends_with("'") && sheet.len()>=2 { sheet = sheet[1..sheet.len()-1].clone().replace("''","'") }
+            if sheet.starts_with("[") {
+                if (try sheet.find("]")) is .Ok(close) { sheet = sheet[close+1..sheet.len()].clone() }
+            }
+            let .Some(found) = vba_xl_find_sheet(x,sheet) else { fail vba_xl_fail() }
+            here = found
+        }
+        let area = vba_xl_area(body)
+        if area is .Some(r) {
+            if !first && here!=owner { fail vba_xl_fail() }
+            if first { owner = here }
+            areas.push(r)
+            first = false
+            continue
+        }
+        // A defined name: the sheet's own first, then workbook scope.
+        if depth>4 || x.pages.is_empty() { fail vba_xl_fail() }
+        let key = std.text.upper(body)
+        let names = x.pages[0].data.names
+        let target = if names.lookup("$here:$key") is .Some(v) { v } else if names.lookup(":$key") is .Some(v) { v } else { fail vba_xl_fail() }
+        let (named_tab,named) = vba_xl_resolve(x,here,target,depth+1)?
+        if !first && named_tab!=owner { fail vba_xl_fail() }
+        if first { owner = named_tab }
+        for r in named { areas.push(r) }
+        first = false
+    }
+    if areas.is_empty() { fail vba_xl_fail() }
+    (owner,areas)
+}
+
+priv fn vba_xl_cell_text(row: u64,col: u64,row_abs: bool,col_abs: bool) -> str {
+    let out = if col_abs { "$$" } else { "" }
+    out.push(column(col))
+    if row_abs { out.push("$$") }
+    out.push("${row+1}")
+    out
+}
+
+// Range.Address in A1 form. Whole rows win over whole columns, so the
+// entire sheet is $1:$1048576 as in Excel.
+priv fn vba_xl_a1_address(r: Rect,row_abs: bool,col_abs: bool) -> str {
+    let rd = if row_abs { "$$" } else { "" }
+    let cd = if col_abs { "$$" } else { "" }
+    if r.l==0 && r.r==VBA_XL_COLS-1 { return "$rd${r.t+1}:$rd${r.b+1}" }
+    if r.t==0 && r.b==VBA_XL_ROWS-1 { return "$cd${column(r.l)}:$cd${column(r.r)}" }
+    let first = vba_xl_cell_text(r.t,r.l,row_abs,col_abs)
+    if r.l==r.r && r.t==r.b { return first }
+    "$first:${vba_xl_cell_text(r.b,r.r,row_abs,col_abs)}"
+}
+
+priv fn vba_xl_r1_axis(letter: str,index: u64,origin: u64,absolute: bool) -> str {
+    if absolute { return "${letter}${index+1}" }
+    if index==origin { return letter.clone() }
+    let d = index.to_i64()-origin.to_i64()
+    "${letter}[${d}]"
+}
+
+priv fn vba_xl_r1_address(r: Rect,row_abs: bool,col_abs: bool,origin_row: u64,origin_col: u64) -> str {
+    if r.l==0 && r.r==VBA_XL_COLS-1 {
+        let a = vba_xl_r1_axis("R",r.t,origin_row,row_abs)
+        if r.t==r.b { return a }
+        return "$a:${vba_xl_r1_axis("R",r.b,origin_row,row_abs)}"
+    }
+    if r.t==0 && r.b==VBA_XL_ROWS-1 {
+        let a = vba_xl_r1_axis("C",r.l,origin_col,col_abs)
+        if r.l==r.r { return a }
+        return "$a:${vba_xl_r1_axis("C",r.r,origin_col,col_abs)}"
+    }
+    let first = "${vba_xl_r1_axis("R",r.t,origin_row,row_abs)}${vba_xl_r1_axis("C",r.l,origin_col,col_abs)}"
+    if r.l==r.r && r.t==r.b { return first }
+    "$first:${vba_xl_r1_axis("R",r.b,origin_row,row_abs)}${vba_xl_r1_axis("C",r.r,origin_col,col_abs)}"
+}
+
+priv fn vba_xl_quote_sheet(name: str) -> str {
+    let plain = !name.is_empty()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c==95 || c==46 || c>=128) { plain = false }
+    }
+    if plain && std.text.is_ascii_digit(name.byte(0)) { plain = false }
+    if plain && vba_xl_area(name).is_some() { plain = false }
+    if plain { name.clone() } else { "'${name.replace("'","''")}'" }
+}
+
+// ---------------------------------------------------------------------------
+// Formula translation between A1 and R1C1 notation.
+
+priv fn vba_xl_ident_byte(c: u8) -> bool {
+    std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c==95 || c==46 || c>=128
+}
+
+// One R1C1 point at `at`: R, R2, R[-1], C, C3, C[2] or a row and column.
+// Returns the end offset, the point and whether it names both axes.
+priv struct VbaR1Point { end: u64, row: Option<i64> = .None, col: Option<i64> = .None, row_rel: bool = false, col_rel: bool = false }
+
+priv fn vba_xl_r1_axis_at(s: str,at: u64) -> (u64,i64,bool,bool) {
+    let i = at
+    if i<s.len() && s.byte(i)==91 {
+        i += 1
+        let neg = false
+        if i<s.len() && (s.byte(i)==45 || s.byte(i)==43) { neg = s.byte(i)==45
+            i += 1 }
+        let n: i64 = 0
+        let digits: u64 = 0
+        while i<s.len() && std.text.is_ascii_digit(s.byte(i)) && digits<8 {
+            n = n*10+(s.byte(i)-48).to_i64()
+            digits += 1
+            i += 1
+        }
+        if digits==0 || i>=s.len() || s.byte(i)!=93 { return (at,0,false,false) }
+        return (i+1,if neg { -n } else { n },true,true)
+    }
+    let n: i64 = 0
+    let digits: u64 = 0
+    while i<s.len() && std.text.is_ascii_digit(s.byte(i)) && digits<8 {
+        n = n*10+(s.byte(i)-48).to_i64()
+        digits += 1
+        i += 1
+    }
+    if digits==0 { return (i,0,true,true) }
+    (i,n,false,true)
+}
+
+priv fn vba_xl_r1_point_at(s: str,at: u64) -> Option<VbaR1Point> {
+    let p = VbaR1Point { end: at }
+    let i = at
+    if i<s.len() && (s.byte(i)==82 || s.byte(i)==114) {
+        let (end,n,rel,ok) = vba_xl_r1_axis_at(s,i+1)
+        if !ok { return .None }
+        p.row = .Some(n)
+        p.row_rel = rel
+        i = end
+    }
+    if i<s.len() && (s.byte(i)==67 || s.byte(i)==99) {
+        let (end,n,rel,ok) = vba_xl_r1_axis_at(s,i+1)
+        if !ok { return .None }
+        p.col = .Some(n)
+        p.col_rel = rel
+        i = end
+    }
+    if i==at { return .None }
+    if i<s.len() && (vba_xl_ident_byte(s.byte(i)) || s.byte(i)==40 || s.byte(i)==33) { return .None }
+    p.end = i
+    .Some(p)
+}
+
+priv fn vba_xl_r1_row_text(p: VbaR1Point,origin: u64) -> Option<str> {
+    let n = p.row ?? 0
+    if p.row_rel {
+        let r = origin.to_i64()+n
+        if r<0 || r>=VBA_XL_ROWS.to_i64() { return .None }
+        return .Some("${r+1}")
+    }
+    if n<1 || n>VBA_XL_ROWS.to_i64() { return .None }
+    .Some("$$$n")
+}
+
+priv fn vba_xl_r1_col_text(p: VbaR1Point,origin: u64) -> Option<str> {
+    let n = p.col ?? 0
+    if p.col_rel {
+        let c = origin.to_i64()+n
+        if c<0 || c>=VBA_XL_COLS.to_i64() { return .None }
+        return .Some(column(c.to_u64()))
+    }
+    if n<1 || n>VBA_XL_COLS.to_i64() { return .None }
+    .Some("$$${column((n-1).to_u64())}")
+}
+
+priv fn vba_xl_r1_point_text(p: VbaR1Point,row: u64,col: u64) -> Option<str> {
+    let c = vba_xl_r1_col_text(p,col) ?? ""
+    let r = vba_xl_r1_row_text(p,row) ?? ""
+    if c.is_empty() || r.is_empty() { return .None }
+    .Some("$c$r")
+}
+
+// =R[-1]C*2 in the cell (row, col) becomes =A1*2 for B2.
+priv fn vba_xl_from_r1c1(s: str,row: u64,col: u64) -> str fails { VbaError } {
+    if !s.starts_with("=") { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i<s.len() {
+        let c = s.byte(i)
+        if c==34 || c==39 {
+            let end = i+1
+            while end<s.len() && s.byte(end)!=c { end += 1 }
+            end = std.num.min(end+1,s.len())
+            out.push(s[i..end].clone())
+            i = end
+            continue
+        }
+        let boundary = i==0 || !vba_xl_ident_byte(s.byte(i-1)) && s.byte(i-1)!=93
+        if boundary && (c==82 || c==114 || c==67 || c==99) {
+            if vba_xl_r1_point_at(s,i) is .Some(p) {
+                let second: Option<VbaR1Point> = .None
+                if p.end<s.len() && s.byte(p.end)==58 {
+                    if vba_xl_r1_point_at(s,p.end+1) is .Some(q) { second = .Some(q) }
+                }
+                let full = p.row.is_some() && p.col.is_some()
+                let text = ""
+                let end = p.end
+                if second is .Some(q) {
+                    end = q.end
+                    if full && q.row.is_some() && q.col.is_some() {
+                        let .Some(a) = vba_xl_r1_point_text(p,row,col) else { fail vba_xl_fail() }
+                        let .Some(b) = vba_xl_r1_point_text(q,row,col) else { fail vba_xl_fail() }
+                        text = "$a:$b"
+                    } else if p.col.is_none() && q.col.is_none() {
+                        let .Some(a) = vba_xl_r1_row_text(p,row) else { fail vba_xl_fail() }
+                        let .Some(b) = vba_xl_r1_row_text(q,row) else { fail vba_xl_fail() }
+                        text = "$a:$b"
+                    } else if p.row.is_none() && q.row.is_none() {
+                        let .Some(a) = vba_xl_r1_col_text(p,col) else { fail vba_xl_fail() }
+                        let .Some(b) = vba_xl_r1_col_text(q,col) else { fail vba_xl_fail() }
+                        text = "$a:$b"
+                    } else { fail vba_xl_fail() }
+                } else if full {
+                    let .Some(a) = vba_xl_r1_point_text(p,row,col) else { fail vba_xl_fail() }
+                    text = a
+                } else if p.col.is_none() {
+                    let .Some(a) = vba_xl_r1_row_text(p,row) else { fail vba_xl_fail() }
+                    text = "$a:$a"
+                } else {
+                    let .Some(a) = vba_xl_r1_col_text(p,col) else { fail vba_xl_fail() }
+                    text = "$a:$a"
+                }
+                out.push(text)
+                i = end
+                continue
+            }
+        }
+        if vba_xl_ident_byte(c) {
+            let end = i
+            while end<s.len() && vba_xl_ident_byte(s.byte(end)) { end += 1 }
+            out.push(s[i..end].clone())
+            i = end
+            continue
+        }
+        out.push(s[i..i+1].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn vba_xl_r1_of_point(p: VbaXlPoint,row: u64,col: u64) -> str {
+    let out = ""
+    if p.row is .Some(r) { out.push(vba_xl_r1_axis("R",r,row,p.row_abs)) }
+    if p.col is .Some(c) { out.push(vba_xl_r1_axis("C",c,col,p.col_abs)) }
+    out
+}
+
+// =A1*2 in B2 becomes =R[-1]C[-1]*2.
+priv fn vba_xl_to_r1c1(s: str,row: u64,col: u64) -> str {
+    if !s.starts_with("=") { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i<s.len() {
+        let c = s.byte(i)
+        if c==34 || c==39 {
+            let end = i+1
+            while end<s.len() && s.byte(end)!=c { end += 1 }
+            end = std.num.min(end+1,s.len())
+            out.push(s[i..end].clone())
+            i = end
+            continue
+        }
+        if c==36 || vba_xl_ident_byte(c) {
+            let end = i
+            while end<s.len() && (s.byte(end)==36 || vba_xl_ident_byte(s.byte(end))) { end += 1 }
+            let token = s[i..end].clone()
+            let next: u8 = if end<s.len() { s.byte(end) } else { 0 }
+            let prev: u8 = if i>0 { s.byte(i-1) } else { 0 }
+            if next!=40 && next!=33 && next!=91 && prev!=91 {
+                // A range keeps both ends; whole rows and columns need the colon.
+                if next==58 {
+                    let j = end+1
+                    while j<s.len() && (s.byte(j)==36 || vba_xl_ident_byte(s.byte(j))) { j += 1 }
+                    let tail = s[end+1..j].clone()
+                    let a = vba_xl_point(token)
+                    let b = vba_xl_point(tail)
+                    if a is .Some(pa) && b is .Some(pb) && !tail.is_empty() {
+                        if pa.row.is_some()==pb.row.is_some() && pa.col.is_some()==pb.col.is_some() {
+                            out.push("${vba_xl_r1_of_point(pa,row,col)}:${vba_xl_r1_of_point(pb,row,col)}")
+                            i = j
+                            continue
+                        }
+                    }
+                }
+                if vba_xl_point(token) is .Some(p) && p.row.is_some() && p.col.is_some() {
+                    out.push(vba_xl_r1_of_point(p,row,col))
+                    i = end
+                    continue
+                }
+            }
+            out.push(token)
+            i = end
+            continue
+        }
+        out.push(s[i..i+1].clone())
+        i += 1
+    }
+    out
+}

@@ -1,0 +1,171 @@
+namespace sheets
+
+// Macro-enabled packages differ from plain workbooks in the workbook part
+// content type and in the VBA project part, its relationship and any
+// signature parts. Everything else, including codeName attributes,
+// customUI ribbons and ActiveX controls, is kept verbatim.
+
+priv fn macro_main_type(macro: bool) -> str {
+    if macro { "application/vnd.ms-excel.sheet.macroEnabled.main+xml" }
+    else { "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml" }
+}
+
+priv fn macro_project_relation(kind: str) -> bool {
+    kind=="http://schemas.microsoft.com/office/2006/relationships/vbaProject"
+}
+
+// Treat a damaged or ambiguous project declaration as present, so a
+// macro-free save still asks before anything is removed.
+priv fn package_has_vba(data: [u8]) -> bool {
+    if data.is_empty() { return false }
+    let .Ok(z) = try zip.Archive.from_bytes_with(data,xlsx_limits()) else { return false }
+    match (try vba_part(z)) {
+        .Ok(_) => true,
+        .Err(e) => !(e is .Missing),
+    }
+}
+
+// Excel 4.0 macro sheets are worksheets in their own right. Dropping them
+// would remove tabs, so a macro-free save refuses them instead.
+priv fn package_has_macro_sheets(data: [u8]) -> bool {
+    if data.is_empty() { return false }
+    let .Ok(z) = try zip.Archive.from_bytes_with(data,xlsx_limits()) else { return false }
+    let rels = xml_part(z,"xl/_rels/workbook.xml.rels") ?? ""
+    let links = elements(rels,"Relationship") ?? []
+    for link in links {
+        if std.text.ascii_lower_str(attr(link.tag,rels,"Type")).contains("macrosheet") { return true }
+    }
+    false
+}
+
+priv fn macro_target(base: str,target: str) -> str {
+    if target.starts_with("/") { return target[1..target.len()].clone() }
+    let parts: Vec<str> = if base.is_empty() { [] } else { base.split("/") }
+    for segment in target.split("/") {
+        if segment==".." { let _ = parts.try_pop() }
+        else if !segment.is_empty() && segment!="." { parts.push(segment.clone()) }
+    }
+    std.text.join(parts,"/")
+}
+
+priv fn macro_drop_types(mut z: zip.Archive,parts: Vec<str>) fails { Invalid } {
+    if parts.is_empty() { return }
+    let types = xml_part(z,"[Content_Types].xml")?
+    let found = elements(types,"Override")?
+    let edited = types.clone()
+    let i = found.len()
+    while i>0 {
+        i -= 1
+        let name = std.text.ascii_lower_str(attr(found[i].tag,types,"PartName"))
+        for p in parts {
+            if name=="/${std.text.ascii_lower_str(p)}" {
+                edited = splice(edited,found[i].tag.start,found[i].end,"")
+                break
+            }
+        }
+    }
+    let bins = false
+    for e in z.entries() { if std.text.ascii_lower_str(e.path).ends_with(".bin") { bins = true } }
+    if !bins {
+        let defaults = elements(edited,"Default")?
+        let j = defaults.len()
+        while j>0 {
+            j -= 1
+            let kind = attr(defaults[j].tag,edited,"ContentType")
+            if kind=="application/vnd.ms-office.vbaProject" { edited = splice(edited,defaults[j].tag.start,defaults[j].end,"") }
+        }
+    }
+    if edited!=types { store_part(mut z,"[Content_Types].xml",edited)? }
+}
+
+// Remove vbaProjectSignature, Agile and V3 parts with their relationships.
+priv fn macro_strip_signatures(mut z: zip.Archive,bin: str) fails { Invalid } {
+    let slash = std.text.rfind(bin,"/") ?? std.u64.MAX
+    let dir = if slash==std.u64.MAX { "" } else { bin[0..slash].clone() }
+    let file = if slash==std.u64.MAX { bin.clone() } else { bin[slash+1..bin.len()].clone() }
+    let rels_path = if dir.is_empty() { "_rels/$file.rels" } else { "$dir/_rels/$file.rels" }
+    if z.find(rels_path).is_none() { return }
+    let rels = xml_part(z,rels_path)?
+    let links = elements(rels,"Relationship")?
+    let edited = rels.clone()
+    let removed: Vec<str> = []
+    let kept: u64 = 0
+    let i = links.len()
+    while i>0 {
+        i -= 1
+        let kind = attr(links[i].tag,rels,"Type")
+        if !kind.contains("vbaProjectSignature") {
+            kept += 1
+            continue
+        }
+        if attr(links[i].tag,rels,"TargetMode")!="External" {
+            let target = macro_target(dir,attr(links[i].tag,rels,"Target"))
+            let _ = z.remove(target)
+            removed.push(target)
+        }
+        edited = splice(edited,links[i].tag.start,links[i].end,"")
+    }
+    if removed.is_empty() && kept==links.len() { return }
+    if kept==0 {
+        let _ = z.remove(rels_path)
+        removed.push(rels_path.clone())
+    } else { store_part(mut z,rels_path,edited)? }
+    macro_drop_types(mut z,removed)?
+}
+
+// Produce the package for the chosen file type. A macro-enabled target
+// keeps the VBA project byte for byte. A macro-free target drops it,
+// like Excel after its "cannot be saved in macro-free workbooks" warning.
+// Unchanged packages are returned as they are.
+priv fn macro_package(data: Vec<u8>,macro: bool) -> Vec<u8> fails { Invalid } {
+    let .Ok(z) = try zip.Archive.from_bytes_with(data,xlsx_limits()) else { fail .File }
+    let changed = false
+    if !macro {
+        let path = "xl/_rels/workbook.xml.rels"
+        let rels = xml_part(z,path)?
+        let links = elements(rels,"Relationship")?
+        let edited = rels.clone()
+        let removed: Vec<str> = []
+        let i = links.len()
+        while i>0 {
+            i -= 1
+            if !macro_project_relation(attr(links[i].tag,rels,"Type")) { continue }
+            if attr(links[i].tag,rels,"TargetMode")!="External" {
+                let target = macro_target("xl",attr(links[i].tag,rels,"Target"))
+                macro_strip_signatures(mut z,target)?
+                let _ = z.remove(target)
+                removed.push(target)
+            }
+            edited = splice(edited,links[i].tag.start,links[i].end,"")
+        }
+        if edited!=rels {
+            store_part(mut z,path,edited)?
+            macro_drop_types(mut z,removed)?
+            changed = true
+        }
+    }
+    let types = xml_part(z,"[Content_Types].xml")?
+    let main = macro_main_type(macro)
+    let found = false
+    for e in elements(types,"Override")? {
+        if std.text.ascii_lower_str(attr(e.tag,types,"PartName"))!="/xl/workbook.xml" { continue }
+        found = true
+        let .Some(a) = e.tag.attr(types,"ContentType") else { fail .File }
+        if a.value(types)!=main {
+            store_part(mut z,"[Content_Types].xml",splice(types,a.value_start,a.value_end,main))?
+            changed = true
+        }
+        break
+    }
+    if !found {
+        store_part(mut z,"[Content_Types].xml",append_xml(types,"Types","<Override PartName=\"/xl/workbook.xml\" ContentType=\"$main\"/>")?)?
+        changed = true
+    }
+    if !changed { return data.clone() }
+    z.to_bytes()
+}
+
+// The target file type follows the chosen extension.
+priv fn macro_extension(path: str) -> bool {
+    std.text.ascii_lower_str(path).ends_with(".xlsm")
+}

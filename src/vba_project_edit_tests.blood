@@ -1,0 +1,326 @@
+namespace sheets
+
+priv fn vbe_test_send(mut b: Book,op: VbaEditOp) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut b,.VbaEdit { op: op.clone(),rows: 20,cols: 80 },mut cmds)
+}
+
+priv fn vbe_test_keys(mut b: Book,text: str) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    for c in text.chars() {
+        let s = ""
+        let _ = s.push_scalar(c)
+        // "~" stands for Shift+Tab after auto-indent.
+        vbe_test_send(mut b,if s=="\n" { .Enter } else if s=="~" { .Outdent } else { .Insert(s) })
+    }
+}
+
+priv fn vbe_test_module(b: Book,name: str) -> str {
+    for s in b.macros.sources { if s.name==name { return s.text.clone() } }
+    ""
+}
+
+test "Code typed into a new workbook's project runs before saving and saves as a new project" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [page("Data"),page("More")] }
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Inspect { action: .Open },mut cmds)
+            let .Some(shown) = b.inspector else { assert false
+                return }
+            assert shown.workbook && shown.template && shown.project.modules.len()==3
+            assert shown.project.modules[0].name=="ThisWorkbook" && shown.project.modules[2].name=="Sheet2"
+            assert !macro_has_project(b.macros) && !b.dirty
+            vbe_test_send(mut b,.AddModule(false))
+            assert b.macros.edited && b.dirty && b.macros.enabled && b.macros.sources.len()==4
+            vbe_test_keys(mut b,"public function answer() as long\n    answer = 6 * 7\n~end function\n\nsub hello()\n    msgbox \"hi \" & answer()\n")
+            let text = vbe_test_module(b,"Module1")
+            assert text.contains("Public Function answer() As Long\r\n    answer = 6 * 7\r\nEnd Function\r\n")
+            assert text.contains("Sub hello()\r\n    MsgBox \"hi \" & answer()\r\n")
+            // The Sub has no End Sub yet; the editor shows the diagnostic.
+            let .Some(draft) = b.inspector else { assert false
+                return }
+            assert !draft.project.modules[3].diagnostics.is_empty()
+            vbe_test_keys(mut b,"~end sub")
+            vbe_test_send(mut b,.Move { to: .Up,extend: false })
+            assert vbe_test_module(b,"Module1").contains("\r\nEnd Sub")
+            assert macro_names(b)==["hello"]
+            on(mut b,.Macro { op: .RunSelected },mut cmds)
+            let .Some(report) = b.macros.report else { assert false
+                return }
+            assert report.messages==["hi 42"] && !report.failed
+            on(mut b,.Macro { op: .End },mut cmds)
+            b.macros.input = "? answer() + 1"
+            on(mut b,.Macro { op: .Evaluate },mut cmds)
+            assert b.macros.log.len()==2 && b.macros.log[1].trim()=="43"
+            on(mut b,.Inspect { action: .Back },mut cmds)
+            assert b.inspector.is_none()
+            let (pid,nonce) = std.sys.Fs.temp_seed("vbe")
+            let path = std.path.join(std.sys.temp_dir(),"vbe-$pid-$nonce.xlsm")
+            defer { let _ = try std.sys.Fs.remove(path) }
+            // A new project triggers the macro-free warning for .xlsx.
+            save_to(mut b,.SaveAs,std.path.join(std.sys.temp_dir(),"vbe-$pid-$nonce.xlsx"))
+            assert b.macro_question.is_some()
+            b.macro_question = .None
+            save_to(mut b,.SaveAs,path)
+            assert !b.dirty && b.info.starts_with("Saved")
+            let saved = std.sys.Fs.read(path)?
+            let names: Vec<str> = []
+            for s in vba_sources(saved)? { names.push(s.name.clone()) }
+            assert names==["ThisWorkbook","Sheet1","Sheet2","Module1"]
+            assert vba_sources(saved)?[3].text.contains("MsgBox \"hi \" & answer()")
+            // Opening the saved file shows the same project.
+            let reopened = Book { pages: [page("Start")] }
+            load(mut reopened,path)
+            assert reopened.macros.sources.len()==4 && !reopened.macros.edited
+        }
+    }
+}
+
+test "Modules are inserted, renamed and removed, and document modules stay" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [page("Data")] }
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Inspect { action: .Open },mut cmds)
+            vbe_test_send(mut b,.AddModule(false))
+            vbe_test_send(mut b,.AddModule(true))
+            vbe_test_send(mut b,.AddModule(false))
+            let names: Vec<str> = []
+            for s in b.macros.sources { names.push(s.name.clone()) }
+            assert names==["ThisWorkbook","Sheet1","Module1","Class1","Module2"]
+            assert b.macros.sources[3].class_module && vba_source_kind(b.macros.sources[3])==.Class
+            vbe_test_send(mut b,.RenameText("Sheet1"))
+            vbe_test_send(mut b,.Rename)
+            let .Some(s) = b.inspector else { assert false
+                return }
+            assert s.notice.contains("Another module") && s.project.modules[4].name=="Module2"
+            for bad in ["9lives","Dim","has space","averyveryveryverylongmodulename1"] {
+                vbe_test_send(mut b,.RenameText(bad.clone()))
+                vbe_test_send(mut b,.Rename)
+                assert vbe_test_module(b,"Module2")!=""
+            }
+            vbe_test_send(mut b,.RenameText("Helpers"))
+            vbe_test_send(mut b,.Rename)
+            assert vbe_test_module(b,"Helpers").starts_with("Attribute VB_Name = \"Helpers\"\r\n")
+            on(mut b,.Inspect { action: .Module(1) },mut cmds)
+            vbe_test_send(mut b,.Remove)
+            let .Some(doc) = b.inspector else { assert false
+                return }
+            assert !doc.removing && doc.notice.contains("cannot be removed")
+            on(mut b,.Inspect { action: .Module(2) },mut cmds)
+            vbe_test_send(mut b,.Remove)
+            vbe_test_send(mut b,.CancelRemove)
+            assert vbe_test_module(b,"Module1")!=""
+            vbe_test_send(mut b,.Remove)
+            vbe_test_send(mut b,.ConfirmRemove)
+            let kept: Vec<str> = []
+            for m in b.macros.sources { kept.push(m.name.clone()) }
+            assert kept==["ThisWorkbook","Sheet1","Class1","Helpers"]
+            let .Some(after) = b.inspector else { assert false
+                return }
+            assert after.module==2 && after.project.modules[2].name=="Class1"
+        }
+    }
+}
+
+test "Editing an opened project keeps its modules and runs the new code" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [sample()] }
+            b.macros = macro_session(vba_test_workbook()?)
+            b.original_xlsx = vba_test_workbook()?
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Inspect { action: .Open },mut cmds)
+            let .Some(s) = b.inspector else { assert false
+                return }
+            assert s.workbook && !s.template && s.project.modules[0].name=="Example"
+            // Replace the function body through Find and Replace.
+            on(mut b,.InspectSearch { action: .Show(.Replace) },mut cmds)
+            on(mut b,.InspectSearch { action: .Text("42") },mut cmds)
+            on(mut b,.InspectSearch { action: .ReplaceText("41 + 1 + 1") },mut cmds)
+            on(mut b,.InspectSearch { action: .ReplaceAll },mut cmds)
+            assert vbe_test_module(b,"Example").contains("Answer = 41 + 1 + 1") && b.macros.edited && b.dirty
+            on(mut b,.InspectSearch { action: .Show(.Closed) },mut cmds)
+            let out = book_run_sources(mut b,vba_immediate_sources(b.macros.sources,"? Answer()"),"$MACRO_IMMEDIATE_MODULE.$MACRO_IMMEDIATE_PROC")
+            assert out.ok && out.immediate.contains("43")
+            vbe_test_send(mut b,.Undo)
+            assert vbe_test_module(b,"Example").contains("Answer = 42")
+            vbe_test_send(mut b,.Redo)
+            let saved = xlsm_write_project(macro_package(workbook_bytes(b)?,true)?,b.macros.sources,1)?
+            assert vba_sources(saved)?[0].text.contains("Answer = 41 + 1 + 1")
+        }
+    }
+}
+
+test "The code area takes clicks, typed text and editing keys and draws the caret" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [page("Data")] }
+            let scene = ui.Scene.new<Msg>(1180.0,760.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let source = vbe_source_key()
+            let primary = ui.Mods { cmd: true }
+            let targets: Vec<ui.Id> = [ui.key("root").child("top").child("Developer"),ui.key("root").child("tools").child("visualBasic"),
+                ui.key("vba").child("body").child("project").child("insert").child("module")]
+            for phase in 0..5 {
+                let events: Vec<ui.Input> = []
+                if phase<3 {
+                    let .Some(r) = scene.rect_of(targets[phase]) else { assert false
+                        return }
+                    events = [.Down { x: r.x+4.0,y: r.y+4.0 },.Up { x: r.x+4.0,y: r.y+4.0 }]
+                } else if phase==3 {
+                    events = [.Commit { text: "sub go()" },.Key { key: .Enter },.Key { key: .Tab },.Commit { text: "x = 1" },
+                        .Key { key: .Backspace },.Commit { text: "2" }]
+                } else {
+                    // Click the start of line 2, then Shift+End selects it.
+                    let .Some(row) = scene.rect_of(source.child("row1")) else { assert false
+                        return }
+                    events = [.Down { x: row.x+73.0,y: row.y+10.0 },.Up { x: row.x+73.0,y: row.y+10.0 },
+                        .Key { key: .End,mods: ui.Mods { shift: true } }]
+                }
+                for ev in events {
+                    scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds =>
+                            on(mut book,move msg,mut cmds)
+                            move cmds })
+                    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                }
+                if phase==2 { assert scene.focused()==source && b.inspector.is_some() }
+                if phase==3 {
+                    let .Some(s) = b.inspector else { assert false
+                        return }
+                    assert s.lines==["Attribute VB_Name = \"Module1\"","Sub go()","    x = 2"] && s.line==3 && s.column==10
+                    assert scene.rect_of(source.child("row2").child("code").child("cursor").child("caret")).is_some()
+                }
+            }
+            let .Some(t) = b.inspector else { assert false
+                return }
+            assert t.line==2 && t.anchor_line==2 && t.anchor_column==1 && vbe_selected_text(t)=="Sub go()"
+            assert scene.rect_of(source.child("row1").child("code").child("text").child("match")).is_some()
+            let finish: Vec<ui.Input> = [.Key { key: .Char('z'),mods: primary },.Key { key: .Char('f'),mods: primary }]
+            for ev in finish {
+                scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                    { mut book,move msg,move cmds =>
+                        on(mut book,move msg,mut cmds)
+                        move cmds })
+                let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            }
+            assert vbe_test_module(b,"Module1")=="Attribute VB_Name = \"Module1\"\r\nSub go()\r\n    x = \r\n"
+            // Window shortcuts still reach the search bar from the code area.
+            assert scene.focused()==ui.key("vba").child("search").child("query")
+        }
+    }
+}
+
+priv fn vbe_test_select(mut b: Book,name: str) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let .Some(state) = b.inspector else { return }
+    for i in 0..state.project.modules.len() {
+        if state.project.modules[i].name==name {
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Inspect { action: .Module(i) },mut cmds)
+            return
+        }
+    }
+}
+
+// Replace everything below the attribute header with new code.
+priv fn vbe_test_code(mut b: Book,text: str) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let .Some(state) = b.inspector else { return }
+    let first = vbe_header_lines(state.lines)+1
+    if first>state.lines.len() {
+        vbe_test_send(mut b,.Move { to: .Last,extend: false })
+        vbe_test_send(mut b,.Enter)
+    } else {
+        vbe_test_send(mut b,.Click { line: first,visual: 0,extend: false,clicks: 1 })
+        vbe_test_send(mut b,.Release)
+        vbe_test_send(mut b,.Move { to: .Last,extend: true })
+    }
+    vbe_test_send(mut b,.Insert(text.clone()))
+}
+
+priv fn vbe_test_rename(mut b: Book,name: str) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    vbe_test_send(mut b,.RenameText(name.clone()))
+    vbe_test_send(mut b,.Rename)
+}
+
+// Writes the files scripts/verify-xlsm.py hands to desktop Excel: the
+// fixture with modules edited, added, renamed and removed through the
+// Visual Basic view, and a new workbook that gets its first project.
+test "Excel VBA editor round trip" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let input = std.sys.Env.var("SHEETS_XLSM_IN") ?? "tests/xlsm/Fixture.xlsm"
+            let (pid,nonce) = std.sys.Fs.temp_seed("vbe")
+            let scratch = std.path.join(std.sys.temp_dir(),"vbe-$pid-$nonce")
+            let added = std.sys.Env.var("SHEETS_VBE_ADDED_OUT") ?? "$scratch-added.xlsm"
+            let removed = std.sys.Env.var("SHEETS_VBE_REMOVED_OUT") ?? "$scratch-removed.xlsm"
+            let fresh = std.sys.Env.var("SHEETS_VBE_FRESH_OUT") ?? "$scratch-fresh.xlsm"
+            defer {
+                if std.sys.Env.var("SHEETS_VBE_ADDED_OUT").is_none() {
+                    for f in [added,removed,fresh] { let _ = try std.sys.Fs.remove(f) }
+                }
+            }
+            let cmds = ui.Cmds.new<Msg>()
+            let b = Book { pages: [page("Start")] }
+            load(mut b,input)
+            put(mut b.pages[0],4*16384,"Saved by Sheets")
+            on(mut b,.Inspect { action: .Open },mut cmds)
+            vbe_test_select(mut b,"Module1")
+            on(mut b,.InspectSearch { action: .Show(.Replace) },mut cmds)
+            on(mut b,.InspectSearch { action: .Text("Answer = 42") },mut cmds)
+            on(mut b,.InspectSearch { action: .ReplaceText("Answer = 44") },mut cmds)
+            on(mut b,.InspectSearch { action: .ReplaceOne },mut cmds)
+            on(mut b,.InspectSearch { action: .Show(.Closed) },mut cmds)
+            assert vbe_test_module(b,"Module1").contains("Answer = 44")
+            vbe_test_send(mut b,.AddModule(false))
+            vbe_test_rename(mut b,"Extra")
+            vbe_test_code(mut b,"Public Function Triple(ByVal n As Long) As Long\n    Triple = n * 3\nEnd Function\n\nPublic Function Tallied(ByVal n As Long) As Long\n    Dim t As New Tally\n    t.Add n\n    t.Add n\n    Tallied = t.Total\nEnd Function")
+            vbe_test_send(mut b,.AddModule(true))
+            vbe_test_rename(mut b,"Tally")
+            vbe_test_code(mut b,"Option Explicit\nPrivate sum As Long\n\nPublic Sub Add(ByVal n As Long)\n    sum = sum + n\nEnd Sub\n\nPublic Property Get Total() As Long\n    Total = sum\nEnd Property")
+            on(mut b,.Inspect { action: .Back },mut cmds)
+            save_to(mut b,.SaveAs,added)
+            assert b.info.starts_with("Saved")
+            let names: Vec<str> = []
+            for s in vba_sources(std.sys.Fs.read(added)?)? { names.push(s.name.clone()) }
+            assert names==["ThisWorkbook","Sheet1","Module1","Counter","Picker","Extra","Tally"]
+            on(mut b,.Inspect { action: .Open },mut cmds)
+            vbe_test_select(mut b,"Extra")
+            vbe_test_rename(mut b,"Renamed")
+            vbe_test_code(mut b,"Public Function Triple(ByVal n As Long) As Long\n    Triple = n * 30\nEnd Function")
+            vbe_test_select(mut b,"Tally")
+            vbe_test_send(mut b,.Remove)
+            vbe_test_send(mut b,.ConfirmRemove)
+            on(mut b,.Inspect { action: .Back },mut cmds)
+            save_to(mut b,.SaveAs,removed)
+            assert b.info.starts_with("Saved")
+            let kept: Vec<str> = []
+            for s in vba_sources(std.sys.Fs.read(removed)?)? { kept.push(s.name.clone()) }
+            assert kept==["ThisWorkbook","Sheet1","Module1","Counter","Picker","Renamed"]
+            // A new workbook gets its first project.
+            let n = Book { pages: [page("Data"),page("More")] }
+            put(mut n.pages[0],0,"Fresh")
+            on(mut n,.Inspect { action: .Open },mut cmds)
+            vbe_test_select(mut n,"ThisWorkbook")
+            vbe_test_code(mut n,"Public Function BookAnswer() As String\n    BookAnswer = Me.CodeName & \" \" & Me.Worksheets.Count\nEnd Function")
+            vbe_test_select(mut n,"Sheet1")
+            vbe_test_code(mut n,"Public Function SheetAnswer() As String\n    SheetAnswer = Me.CodeName & \":\" & Me.Range(\"A1\").Value\nEnd Function")
+            vbe_test_send(mut n,.AddModule(true))
+            vbe_test_code(mut n,"Private hits As Long\n\nPublic Sub Bump()\n    hits = hits + 1\nEnd Sub\n\nPublic Property Get Count() As Long\n    Count = hits\nEnd Property")
+            vbe_test_send(mut n,.AddModule(false))
+            vbe_test_code(mut n,"Option Explicit\n\nPublic Function Answer() As Long\n    Answer = 42\nEnd Function\n\nPublic Function UseClass() As Long\n    Dim c As New Class1\n    c.Bump\n    c.Bump\n    UseClass = c.Count\nEnd Function")
+            on(mut n,.Inspect { action: .Back },mut cmds)
+            save_to(mut n,.SaveAs,fresh)
+            assert n.info.starts_with("Saved")
+            let made: Vec<str> = []
+            for s in vba_sources(std.sys.Fs.read(fresh)?)? { made.push(s.name.clone()) }
+            assert made==["ThisWorkbook","Sheet1","Sheet2","Class1","Module1"]
+            for s in vba_sources(std.sys.Fs.read(fresh)?)? {
+                if s.name=="ThisWorkbook" { assert s.text.contains("BookAnswer = Me.CodeName") }
+                if s.name=="Sheet1" { assert s.text.contains("SheetAnswer = Me.CodeName") }
+            }
+        }
+    }
+}

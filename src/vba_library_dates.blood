@@ -1,0 +1,231 @@
+namespace sheets
+
+// DateAdd, DateDiff, DatePart, DateValue, TimeValue, MonthName and
+// WeekdayName. Serials before 1900 keep a positive time fraction, so the
+// moment of serial s is its day number trunc(s) plus |frac(s)|.
+// https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/dateadd-function
+
+priv fn vba_date_arg(rt: VbaRuntime,v: VbaValue) -> f64 fails { VbaError } {
+    if v.tag==.String {
+        let .Some(d) = vba_parse_date(v.s,vba_year(rt)) else { fail vba_fail(13) }
+        return d
+    }
+    vba_to_tag(v,.Date)?.f
+}
+
+// Moment in days, continuous across serial 0.
+priv fn vba_moment(serial: f64) -> f64 {
+    let day = std.f64.trunc(serial)
+    day+(serial-day).abs()
+}
+
+priv fn vba_from_moment(m: f64) -> f64 {
+    let day = std.f64.floor(m)
+    let frac = m-day
+    // Keep whole seconds exact after adding time units.
+    let secs = std.f64.round(frac*86400.0)
+    if secs>=86400.0 { day += 1.0
+        secs = 0.0 }
+    vba_serial(day.to_i64(),secs/86400.0)
+}
+
+priv fn vba_day_of(serial: f64) -> i64 { std.f64.trunc(serial).to_i64() }
+
+priv fn vba_interval(v: VbaValue) -> str fails { VbaError } {
+    let s = std.text.ascii_lower_str(vba_text(v)?)
+    match s {
+        "yyyy" | "q" | "m" | "y" | "d" | "w" | "ww" | "h" | "n" | "s" => s,
+        _ => fail vba_fail(5),
+    }
+}
+
+// Whole hours, minutes or seconds since serial 0 for DateDiff. Excel
+// counts one unit fewer for times on 30 December 1899 written as
+// negative serials between -1 and 0.
+priv fn vba_time_units(serial: f64,unit: f64) -> f64 {
+    let secs = std.f64.round(vba_moment(serial)*86400.0)
+    let n = std.f64.floor(secs/unit)
+    if serial<0.0 && serial> -1.0 { n-1.0 } else { n }
+}
+
+// vbUseSystemDayOfWeek (0) is Sunday in the United States locale.
+priv fn vba_first_day(args: Vec<VbaValue>,k: u64) -> i64 fails { VbaError } {
+    let d = vba_long_arg(args,k,1)?
+    if d<0 || d>7 { fail vba_fail(5) }
+    if d==0 { 1 } else { d }
+}
+
+priv fn vba_first_week(args: Vec<VbaValue>,k: u64) -> i64 fails { VbaError } {
+    let w = vba_long_arg(args,k,1)?
+    if w<0 || w>3 { fail vba_fail(5) }
+    if w==0 { 1 } else { w }
+}
+
+// Day of the week from 1 to 7 counted from first (1 is Sunday).
+priv fn vba_weekday_of(day: i64,first: i64) -> i64 {
+    let dow = std.i64.rem_floor(day-1,7)+1
+    std.i64.rem_floor(dow-first,7)+1
+}
+
+priv fn vba_check_date(serial: f64) -> VbaValue fails { VbaError } {
+    if serial< -657434.0 || serial>=2958466.0 { fail vba_fail(5) }
+    vba_date(serial)
+}
+
+priv fn vba_add_months(serial: f64,months: i64) -> f64 fails { VbaError } {
+    let c = vba_civil(serial)
+    let m: u8 = c.month
+    let d: u8 = c.day
+    let total = c.year.to_i64()*12+m.to_i64()-1+months
+    let y = std.i64.div_floor(total,12)
+    let mo = std.i64.rem_floor(total,12)+1
+    if y<100 || y>9999 { fail vba_fail(5) }
+    let day = std.num.min(d.to_i64(),vba_month_days(y,mo))
+    let frac = (serial-std.f64.trunc(serial)).abs()
+    vba_serial(vba_day_number(y,mo,day),frac)
+}
+
+// Week of the year for DatePart and Format "ww". With vbFirstFourDays
+// (2) a December week with four or more days in the next year is week 1
+// when `roll` is set; earlier days belong to the prior year's last week.
+priv fn vba_week_of_year(day: i64,first: i64,week: i64) -> i64 { vba_week_number(day,first,week,true) }
+
+priv fn vba_week_number(day: i64,first: i64,week: i64,roll: bool) -> i64 {
+    let c = vba_civil(day.to_f64())
+    let jan1 = vba_day_number(c.year.to_i64(),1,1)
+    let lead = vba_weekday_of(jan1,first)-1
+    let n = (day-jan1+lead)/7+1
+    if week==1 { return n }
+    if week==2 && roll {
+        let start = day-(vba_weekday_of(day,first)-1)
+        let next = vba_day_number(c.year.to_i64()+1,1,1)
+        if start+7-next>=4 { return 1 }
+    }
+    let starts_first = if week==2 { lead<=3 } else { lead==0 }
+    if starts_first { return n }
+    if n>1 { return n-1 }
+    vba_week_number(jan1-1,first,week,roll)
+}
+
+priv fn vba_builtin_dates(rt: VbaRuntime,name: str,args: Vec<VbaValue>) -> Option<VbaValue> fails { VbaError } {
+    let r = match name {
+        "DATEADD" => {
+            vba_want(args,3,3)?
+            let interval = vba_interval(args[0])?
+            if args[1].tag==.Null { fail vba_fail(94) }
+            if args[2].tag==.Null { return .Some(vba_null()) }
+            let x = vba_to_tag(args[1],.Double)?.f
+            let d = vba_date_arg(rt,args[2])?
+            let n = std.f64.trunc(x)
+            if !vba_fits(.Long,n) { fail vba_fail(6) }
+            let k = n.to_i64()
+            let m = vba_moment(d)
+            let out = match interval {
+                "yyyy" => vba_add_months(d,k*12)?,
+                "q" => vba_add_months(d,k*3)?,
+                "m" => vba_add_months(d,k)?,
+                "y" | "d" | "w" => vba_from_moment(m+n),
+                "ww" => vba_from_moment(m+n*7.0),
+                "h" => vba_from_moment(m+n/24.0),
+                "n" => vba_from_moment(m+n/1440.0),
+                _ => vba_from_moment(m+n/86400.0),
+            }
+            vba_check_date(out)?
+        },
+        "DATEDIFF" => {
+            vba_want(args,3,5)?
+            let interval = vba_interval(args[0])?
+            if args[1].tag==.Null || args[2].tag==.Null { return .Some(vba_null()) }
+            let a = vba_date_arg(rt,args[1])?
+            let b = vba_date_arg(rt,args[2])?
+            let first = vba_first_day(args,3)?
+            let _ = vba_first_week(args,4)?
+            let ca = vba_civil(a)
+            let cb = vba_civil(b)
+            let ma: u8 = ca.month
+            let mb: u8 = cb.month
+            let da = vba_day_of(a)
+            let db = vba_day_of(b)
+            let n: i64 = match interval {
+                "yyyy" => cb.year.to_i64()-ca.year.to_i64(),
+                "q" => (cb.year.to_i64()*4+(mb.to_i64()-1)/3)-(ca.year.to_i64()*4+(ma.to_i64()-1)/3),
+                "m" => (cb.year.to_i64()*12+mb.to_i64())-(ca.year.to_i64()*12+ma.to_i64()),
+                "y" | "d" => db-da,
+                "w" => (db-da)/7,
+                "ww" => std.i64.div_floor(db-first+1-1,7)-std.i64.div_floor(da-first+1-1,7),
+                _ => {
+                    let per = match interval { "h" => 24.0, "n" => 1440.0, _ => 86400.0 }
+                    let unit = 86400.0/per
+                    let x = vba_time_units(b,unit)-vba_time_units(a,unit)
+                    if !vba_fits(.Long,x) { return .Some(vba_double(x)) }
+                    x.to_i64()
+                },
+            }
+            vba_long(n)
+        },
+        "DATEPART" => {
+            vba_want(args,2,4)?
+            let interval = vba_interval(args[0])?
+            let first = vba_first_day(args,2)?
+            let week = vba_first_week(args,3)?
+            if args[1].tag==.Null { return .Some(vba_null()) }
+            let d = vba_date_arg(rt,args[1])?
+            let c = vba_civil(d)
+            let m: u8 = c.month
+            let dd: u8 = c.day
+            let (h,mi,s) = vba_time_parts(d)
+            let day = vba_day_of(d)
+            let n = match interval {
+                "yyyy" => c.year.to_i64(),
+                "q" => (m.to_i64()-1)/3+1,
+                "m" => m.to_i64(),
+                "y" => day-vba_day_number(c.year.to_i64(),1,1)+1,
+                "d" => dd.to_i64(),
+                "w" => vba_weekday_of(day,first),
+                "ww" => vba_week_of_year(day,first,week),
+                "h" => h,
+                "n" => mi,
+                _ => s,
+            }
+            vba_int(n)
+        },
+        "DATEVALUE" | "TIMEVALUE" => {
+            // Text or Date only: numbers and Booleans are a type mismatch.
+            vba_want(args,1,1)?
+            if args[0].tag==.Null { fail vba_fail(94) }
+            if args[0].tag!=.String && args[0].tag!=.Date { fail vba_fail(13) }
+            let d = vba_date_arg(rt,args[0])?
+            if name=="DATEVALUE" { vba_date(std.f64.trunc(d)) } else { vba_date((d-std.f64.trunc(d)).abs()) }
+        },
+        "MONTHNAME" => {
+            vba_want(args,1,2)?
+            let n = vba_to_tag(args[0],.Long)?.i
+            let short = vba_given(args,1) && vba_truth(args[1])?
+            if n<1 || n>12 { fail vba_fail(5) }
+            vba_str(vba_month_label(n,short))
+        },
+        "WEEKDAYNAME" => {
+            vba_want(args,1,3)?
+            let n = vba_to_tag(args[0],.Long)?.i
+            let short = vba_given(args,1) && vba_truth(args[1])?
+            let first = vba_first_day(args,2)?
+            if n<1 || n>7 { fail vba_fail(5) }
+            vba_str(vba_weekday_label(std.i64.rem_floor(n-1+first-1,7)+1,short))
+        },
+        _ => return .None,
+    }
+    .Some(r)
+}
+
+priv fn vba_month_label(n: i64,short: bool) -> str {
+    let names: Vec<str> = ["January","February","March","April","May","June","July","August","September","October","November","December"]
+    let s = names[(n-1).to_u64()]
+    if short { s[0..3].clone() } else { s.clone() }
+}
+
+// Day names from 1 (Sunday) to 7 (Saturday).
+priv fn vba_weekday_label(n: i64,short: bool) -> str {
+    let names: Vec<str> = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"]
+    let s = names[(n-1).to_u64()]
+    if short { s[0..3].clone() } else { s.clone() }
+}

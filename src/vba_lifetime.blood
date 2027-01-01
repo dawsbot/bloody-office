@@ -1,0 +1,120 @@
+namespace sheets
+
+// Object lifetimes. Values are copied freely, so instead of counting
+// references the interpreter finds unreachable objects between statements
+// and runs their Class_Terminate, as VBA does when the last reference goes.
+// This work happens only while an instance of a class with Class_Terminate
+// is alive and a statement has dropped an object or array reference.
+// Objects are never freed; a terminated object stays addressable.
+
+// Keep an object alive until the statement at the current depth finishes:
+// New results and function return values are otherwise only in expression
+// temporaries.
+priv fn vba_young(mut rt: VbaRuntime,h: u64) {
+    if rt.terminable==0 { return }
+    rt.young.push((rt.depth,h))
+    rt.dirty = true
+}
+
+priv fn vba_unpin(mut rt: VbaRuntime,v: VbaValue) {
+    let k = rt.pins.len()
+    while k>0 {
+        k -= 1
+        if rt.pins[k].tag==v.tag && rt.pins[k].i==v.i {
+            let _ = try rt.pins.remove(k)
+            rt.dirty = true
+            return
+        }
+    }
+}
+
+// End of a statement at the current depth.
+priv fn vba_statement_done(prog: VbaProgram,mut rt: VbaRuntime) {
+    let d = rt.depth
+    let kept: Vec<(u64,u64)> = []
+    for (depth,h) in rt.young { if depth<d { kept.push((depth,h)) } }
+    if kept.len()!=rt.young.len() {
+        rt.young = kept
+        rt.dirty = true
+    }
+    if rt.dirty && !rt.collecting { vba_collect(prog,mut rt) }
+}
+
+priv fn vba_mark_value(rt: VbaRuntime,v: VbaValue,mut objects: Vec<bool>,mut arrays: Vec<bool>,mut work: Vec<VbaValue>) {
+    if v.tag==.Object && v.i>0 {
+        let h = v.i.to_u64()
+        if h<objects.len() && !objects[h] {
+            objects[h] = true
+            work.push(VbaValue { tag: .Object, i: v.i })
+        }
+    } else if v.tag==.Array && v.i>=0 {
+        let h = v.i.to_u64()
+        if h<arrays.len() && !arrays[h] && rt.arrays[h].live {
+            arrays[h] = true
+            work.push(VbaValue { tag: .Array, i: v.i })
+        }
+    }
+}
+
+// Mark everything reachable from `work`.
+priv fn vba_mark(rt: VbaRuntime,mut objects: Vec<bool>,mut arrays: Vec<bool>,mut work: Vec<VbaValue>) {
+    while work.len()>0 {
+        let v = work.pop() ?? vba_empty()
+        let h = v.i.to_u64()
+        if v.tag==.Object {
+            let o = rt.objects[h]
+            o.fields.for_each { _, slot => vba_mark_value(rt,rt.heap[slot].value,mut objects,mut arrays,mut work) }
+            for item in o.items { vba_mark_value(rt,item,mut objects,mut arrays,mut work) }
+        } else {
+            for item in rt.arrays[h].items { vba_mark_value(rt,item,mut objects,mut arrays,mut work) }
+        }
+    }
+}
+
+priv fn vba_collect(prog: VbaProgram,mut rt: VbaRuntime) {
+    rt.dirty = false
+    let objects: Vec<bool> = Vec.filled(rt.objects.len(),false)
+    let arrays: Vec<bool> = Vec.filled(rt.arrays.len(),false)
+    let work: Vec<VbaValue> = []
+    for slot in rt.stack { vba_mark_value(rt,slot.value,mut objects,mut arrays,mut work) }
+    for vars in rt.module_vars {
+        vars.for_each { _, p => vba_mark_value(rt,vba_slot_get(rt,p),mut objects,mut arrays,mut work) }
+    }
+    rt.statics.for_each { _, slot => vba_mark_value(rt,rt.heap[slot].value,mut objects,mut arrays,mut work) }
+    for v in rt.pins { vba_mark_value(rt,v,mut objects,mut arrays,mut work) }
+    for (_,h) in rt.young { vba_mark_value(rt,vba_object(h),mut objects,mut arrays,mut work) }
+    vba_mark_value(rt,vba_object(rt.err_object),mut objects,mut arrays,mut work)
+    vba_mark(rt,mut objects,mut arrays,mut work)
+    // Unreachable instances still waiting for Class_Terminate. Those held by
+    // other unreachable objects terminate after their holders.
+    let dying: Vec<u64> = []
+    let inner: Vec<bool> = Vec.filled(rt.objects.len(),false)
+    let seen: Vec<bool> = Vec.filled(rt.arrays.len(),false)
+    let inner_work: Vec<VbaValue> = []
+    for h in 1..rt.objects.len() {
+        if objects[h] || rt.objects[h].dead { continue }
+        let o = rt.objects[h]
+        o.fields.for_each { _, slot => vba_mark_value(rt,rt.heap[slot].value,mut inner,mut seen,mut inner_work) }
+        for item in o.items { vba_mark_value(rt,item,mut inner,mut seen,mut inner_work) }
+        if o.class=="CLASS" && vba_find_in(prog,o.module,"CLASS_TERMINATE").is_some() { dying.push(h) }
+    }
+    if dying.is_empty() { return }
+    vba_mark(rt,mut inner,mut seen,mut inner_work)
+    let order: Vec<u64> = []
+    for h in dying { if !inner[h] { order.push(h) } }
+    for h in dying { if inner[h] { order.push(h) } }
+    rt.collecting = true
+    for h in order {
+        rt.objects[h].dead = true
+        rt.terminable -= 1
+        let .Some(p) = vba_find_in(prog,rt.objects[h].module,"CLASS_TERMINATE") else { continue }
+        // Errors in Class_Terminate do not reach the code that dropped the object.
+        let saved = (rt.err_number,rt.err_description.clone(),rt.err_source.clone())
+        let _ = try vba_invoke(prog,mut rt,p,h,[])
+        let (n,d,s) = saved
+        rt.err_number = n
+        rt.err_description = d
+        rt.err_source = s
+    }
+    rt.collecting = false
+}

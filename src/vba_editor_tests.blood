@@ -1,0 +1,141 @@
+namespace sheets
+
+priv fn vbe_test_state(text: str) -> VbaInspector {
+    let module = VbaInspectorModule { name: "Module1",source: text.clone() }
+    let state = vba_inspector_open("Book.xlsm",VbaInspection { modules: [module] })
+    state.workbook = true
+    state
+}
+
+priv fn vbe_test_type(mut state: VbaInspector,text: str) {
+    for c in text.chars() {
+        let s = ""
+        let _ = s.push_scalar(c)
+        if s=="\n" { let _ = vbe_edit(mut state,.Enter,20) }
+        else { let _ = vbe_edit(mut state,.Insert(s),20) }
+    }
+}
+
+test "VBA editor types, breaks lines with indentation and deletes across lines" {
+    let state = vbe_test_state("Attribute VB_Name = \"Module1\"\r\nSub Go()\r\nEnd Sub\r\n")
+    let _ = vbe_edit(mut state,.Click { line: 2,visual: 8,extend: false,clicks: 1 },20)
+    assert state.line==2 && state.column==9
+    vbe_test_type(mut state,"\n    x = 1\nY = 2")
+    assert state.lines==["Attribute VB_Name = \"Module1\"","Sub Go()","    x = 1","    Y = 2","End Sub"]
+    assert state.line==4 && state.column==10
+    let _ = vbe_edit(mut state,.Backspace,20)
+    let _ = vbe_edit(mut state,.Backspace,20)
+    assert state.lines[3]=="    Y ="
+    let _ = vbe_edit(mut state,.Move { to: .Home,extend: false },20)
+    assert state.column==5
+    let _ = vbe_edit(mut state,.Move { to: .Home,extend: false },20)
+    assert state.column==1
+    let _ = vbe_edit(mut state,.Backspace,20)
+    assert state.lines[2]=="    x = 1    Y =" && state.line==3 && state.column==10
+    let _ = vbe_edit(mut state,.Move { to: .End,extend: false },20)
+    let _ = vbe_edit(mut state,.Delete,20)
+    assert state.lines[2]=="    x = 1    Y =End Sub" && state.lines.len()==3
+    // Typing is one undo step; the line join and deletes are their own.
+    let _ = vbe_edit(mut state,.Undo,20)
+    assert state.lines.len()==4
+    let _ = vbe_edit(mut state,.Undo,20)
+    let _ = vbe_edit(mut state,.Undo,20)
+    assert state.lines[3]=="    Y = 2"
+    let _ = vbe_edit(mut state,.Redo,20)
+    assert state.lines[3]=="    Y ="
+    while vbe_edit(mut state,.Undo,20) {}
+    assert state.lines==["Attribute VB_Name = \"Module1\"","Sub Go()","End Sub"]
+}
+
+test "VBA editor keeps attribute lines read-only" {
+    let state = vbe_test_state("Attribute VB_Name = \"Module1\"\r\nOption Explicit\r\n")
+    let _ = vbe_edit(mut state,.Click { line: 1,visual: 3,extend: false,clicks: 1 },20)
+    assert !vbe_edit(mut state,.Insert("x"),20)
+    assert state.notice.contains("read-only") && state.lines[0]=="Attribute VB_Name = \"Module1\""
+    let _ = vbe_edit(mut state,.Click { line: 2,visual: 0,extend: false,clicks: 1 },20)
+    assert !vbe_edit(mut state,.Backspace,20)
+    assert vbe_edit(mut state,.Insert("'"),20)
+    let reader = vbe_test_state("Sub A()\r\nEnd Sub\r\n")
+    reader.workbook = false
+    let _ = vbe_edit(mut reader,.Click { line: 1,visual: 0,extend: false,clicks: 1 },20)
+    assert !vbe_edit(mut reader,.Insert("x"),20) && reader.lines[0]=="Sub A()"
+    // Moving and selecting still work in a read-only view.
+    let _ = vbe_edit(mut reader,.SelectAll,20)
+    assert vbe_selected_text(reader).contains("End Sub")
+}
+
+test "VBA editor selections replace, indent, outdent and copy across lines" {
+    let state = vbe_test_state("Sub A()\r\nx = 1\r\ny = 2\r\nEnd Sub\r\n")
+    let _ = vbe_edit(mut state,.Click { line: 2,visual: 0,extend: false,clicks: 1 },20)
+    let _ = vbe_edit(mut state,.Move { to: .Down,extend: true },20)
+    let _ = vbe_edit(mut state,.Move { to: .Down,extend: true },20)
+    assert vbe_has_selection(state) && state.line==4 && state.column==1
+    let _ = vbe_edit(mut state,.Indent,20)
+    assert state.lines==["Sub A()","    x = 1","    y = 2","End Sub"]
+    let _ = vbe_edit(mut state,.Outdent,20)
+    let _ = vbe_edit(mut state,.Outdent,20)
+    assert state.lines[1]=="x = 1" && state.lines[3]=="End Sub"
+    let _ = vbe_edit(mut state,.Click { line: 2,visual: 4,extend: false,clicks: 1 },20)
+    let _ = vbe_edit(mut state,.Click { line: 3,visual: 3,extend: true,clicks: 1 },20)
+    assert vbe_selected_text(state)==(if std.os.macos() { "1\ny =" } else { "1\r\ny =" })
+    let _ = vbe_edit(mut state,.Insert("9"),20)
+    assert state.lines==["Sub A()","x = 9 2","End Sub"] && state.column==6
+    let _ = vbe_edit(mut state,.Click { line: 2,visual: 0,extend: false,clicks: 1 },20)
+    let _ = vbe_edit(mut state,.Indent,20)
+    assert state.lines[1]=="    x = 9 2" && state.column==5
+    let _ = vbe_edit(mut state,.Insert("\t"),20)
+    let _ = vbe_edit(mut state,.Move { to: .End,extend: false },20)
+    assert vbe_visual(state.lines[1],state.column)==15
+    let _ = vbe_edit(mut state,.Click { line: 2,visual: 9,extend: false,clicks: 2 },20)
+    assert vbe_selected_text(state)=="x"
+    let _ = vbe_edit(mut state,.Move { to: .Right,extend: false },20)
+    assert !vbe_has_selection(state) && state.column==7
+}
+
+test "VBA editor moves by word, line, page and document" {
+    let state = vbe_test_state("Dim total As Long\r\n\r\nx = total + 1\r\n")
+    let _ = vbe_edit(mut state,.Click { line: 1,visual: 0,extend: false,clicks: 1 },20)
+    let _ = vbe_edit(mut state,.Move { to: .WordRight,extend: false },20)
+    assert state.column==5
+    let _ = vbe_edit(mut state,.Move { to: .WordRight,extend: true },20)
+    assert vbe_selected_text(state)=="total "
+    let _ = vbe_edit(mut state,.Move { to: .WordLeft,extend: false },20)
+    assert state.column==5 && !vbe_has_selection(state)
+    let _ = vbe_edit(mut state,.Move { to: .End,extend: false },20)
+    let _ = vbe_edit(mut state,.Move { to: .Down,extend: false },20)
+    assert state.line==2 && state.column==1
+    let _ = vbe_edit(mut state,.Move { to: .Down,extend: false },20)
+    assert state.line==3 && state.column==14
+    let _ = vbe_edit(mut state,.Move { to: .First,extend: false },20)
+    assert state.line==1 && state.column==1
+    let _ = vbe_edit(mut state,.Move { to: .PageDown,extend: false },2)
+    assert state.line==2
+    let _ = vbe_edit(mut state,.Move { to: .Last,extend: false },20)
+    assert state.line==3 && state.column==14
+    let _ = vbe_edit(mut state,.Move { to: .Right,extend: false },20)
+    assert state.line==3 && state.column==14
+}
+
+test "VBA editor pretty lists keywords and declared names when the caret leaves a line" {
+    let state = vbe_test_state("Sub Go()\r\n    Dim TotalCount As Long\r\nEnd Sub\r\n")
+    vbe_reparse(mut state)
+    let _ = vbe_edit(mut state,.Click { line: 2,visual: 26,extend: false,clicks: 1 },20)
+    vbe_test_type(mut state,"\ndim x as long: totalcount = x + 1 ' dim as\nif x then debug.print \"dim as\"")
+    assert state.lines[2]=="    Dim x As Long: TotalCount = x + 1 ' dim as"
+    assert state.lines[3]=="    if x then debug.print \"dim as\""
+    let _ = vbe_edit(mut state,.Move { to: .Up,extend: false },20)
+    assert state.lines[3]=="    If x Then Debug.Print \"dim as\""
+    assert vbe_pretty_line("x.end = obj.Type",Map.new())=="x.end = obj.Type"
+    assert vbe_pretty_line("private sub a(): end sub",Map.new())=="Private Sub a(): End Sub"
+}
+
+test "VBA editor maps keys to edits and leaves window shortcuts alone" {
+    let primary = ui.Mods { cmd: true }
+    assert vbe_key_op(.Char('c'),primary) is .Some(.Copy)
+    assert vbe_key_op(.Char('z'),ui.Mods { cmd: true,shift: true }) is .Some(.Redo)
+    assert vbe_key_op(.Char('Z'),ui.Mods { cmd: true,shift: true }) is .Some(.Redo)
+    assert vbe_key_op(.Tab,ui.Mods { shift: true }) is .Some(.Outdent)
+    assert vbe_key_op(.Char('f'),primary).is_none() && vbe_key_op(.Char('g'),primary).is_none()
+    assert vbe_key_op(.F(5),ui.Mods {}).is_none() && vbe_key_op(.Escape,ui.Mods {}).is_none()
+    assert vbe_key_op(.Space,ui.Mods {}) is .Some(.Insert(_))
+}

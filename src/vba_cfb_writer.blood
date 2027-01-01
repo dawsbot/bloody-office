@@ -1,0 +1,262 @@
+namespace sheets
+
+// One MS-CFB directory entry addressed by its slash-separated path. The
+// root storage has an empty path. Meta holds bytes 80..116 of the original
+// entry (CLSID, state bits and timestamps) so a rebuild keeps them.
+priv struct CfbEntry {
+    path: str,
+    storage: bool = false,
+    data: Vec<u8> = [],
+    meta: Vec<u8> = [],
+}
+
+priv const CFB_NONE: u64 = 4294967295
+
+priv fn cfb_name(data: Vec<u8>,at: u64) -> str fails { VbaImportError } {
+    let n = vba_word(data.view_of(),at+64)?
+    if n<4 || n>64 || n%2!=0 || vba_word(data.view_of(),at+n-2)?!=0 { fail .Malformed }
+    let name = vba_unicode(data.view_range(at,at+n-2))?
+    if name.contains("/") || name.contains("\\") { fail .Malformed }
+    name
+}
+
+// Read every storage and stream reachable from the root, keeping the
+// original spelling of each name. The VBA reader validates the header,
+// allocation tables and directory before this walk begins.
+priv fn cfb_entries(bin: Vec<u8>) -> Vec<CfbEntry> fails { VbaImportError } {
+    let cf = vba_container(bin)?
+    let version = vba_word(bin.view_of(),26)?
+    let dir = VbaChain { first: vba_dword(bin.view_of(),48)?, size: cf.sector*vba_dword(bin.view_of(),40)? }
+    let fresh: std.Set<u64> = std.Set.new()
+    let data = vba_chain(bin,cf.fat,mut fresh,cf.sector,dir,version==3)?
+    let out: Vec<CfbEntry> = [CfbEntry { path: "",storage: true,meta: data.slice(80,116) }]
+    let seen: std.Set<u64> = std.Set.new()
+    let names: std.Set<str> = std.Set.new()
+    let stack: Vec<(u64,str)> = [(vba_dword(data.view_of(),76)?,"")]
+    loop {
+        let .Some((id,parent)) = stack.try_pop() else { break }
+        if id==CFB_NONE { continue }
+        if id==0 || id>=data.len()/128 || !seen.insert(id) { fail .Malformed }
+        let at = id*128
+        stack.push((vba_dword(data.view_of(),at+68)?,parent.clone()))
+        stack.push((vba_dword(data.view_of(),at+72)?,parent.clone()))
+        let name = cfb_name(data,at)?
+        let path = if parent.is_empty() { name.clone() } else { "$parent/$name" }
+        if !names.insert(std.text.upper(path)) { fail .Malformed }
+        let meta = data.slice(at+80,at+116)
+        let kind = data[at+66]
+        if kind==1 {
+            stack.push((vba_dword(data.view_of(),at+76)?,path.clone()))
+            out.push(CfbEntry { path,storage: true,meta })
+        } else if kind==2 {
+            if vba_dword(data.view_of(),at+76)?!=CFB_NONE { fail .Malformed }
+            let chain = vba_entry(data,at,cf.sector)?
+            let bytes = if chain.size<4096 { vba_chain(cf.mini,cf.mini_fat,mut cf.mini_used,64,chain,false)? }
+                else { vba_chain(bin,cf.fat,mut cf.used,cf.sector,chain,false)? }
+            out.push(CfbEntry { path,data: bytes,meta })
+        } else { fail .Malformed }
+    }
+    out
+}
+
+priv struct CfbNode {
+    name: str,
+    kind: u8,
+    entry: u64 = CFB_NONE,
+    children: Vec<u64> = [],
+    left: u64 = CFB_NONE,
+    right: u64 = CFB_NONE,
+    child: u64 = CFB_NONE,
+    black: bool = true,
+    depth: u64 = 0,
+    first: u64 = 0,
+    size: u64 = 0,
+}
+
+// MS-CFB 2.6.4 orders siblings by UTF-16 length, then by uppercase code units.
+priv fn cfb_order(a: str,b: str) -> Ordering {
+    let x = std.utf16.utf8_to_utf16(std.text.upper(a))
+    let y = std.utf16.utf8_to_utf16(std.text.upper(b))
+    if x.len()!=y.len() { return if x.len()<y.len() { .Less } else { .Greater } }
+    for i in 0..x.len() {
+        if x[i]!=y[i] { return if x[i]<y[i] { .Less } else { .Greater } }
+    }
+    .Equal
+}
+
+// Balanced midpoint trees keep every missing child within one level of
+// the deepest node, so coloring only that deepest level red satisfies the
+// red-black rules the directory format requires.
+priv fn cfb_tree(mut nodes: Vec<CfbNode>,ids: Vec<u64>,lo: u64,hi: u64,depth: u64,mut deepest: u64) -> u64 {
+    if lo>=hi { return CFB_NONE }
+    let mid = (lo+hi)/2
+    let id = ids[mid]
+    nodes[id].depth = depth
+    if depth>deepest { deepest = depth }
+    nodes[id].left = cfb_tree(mut nodes,ids,lo,mid,depth+1,mut deepest)
+    nodes[id].right = cfb_tree(mut nodes,ids,mid+1,hi,depth+1,mut deepest)
+    id
+}
+
+priv fn cfb_chain(mut fat: Vec<u64>,first: u64,count: u64) {
+    for i in 0..count { fat[first+i] = if i+1==count { VBA_END } else { first+i+1 } }
+}
+
+// Write a version 3 compound file with 512-byte sectors and a 4096-byte
+// mini stream cutoff. Parents are created for any path without its own
+// storage entry. Up to 109 FAT sectors fit in the header, about 7 MB.
+priv fn cfb_write(entries: Vec<CfbEntry>) -> Vec<u8> fails { VbaImportError } {
+    let nodes: Vec<CfbNode> = [CfbNode { name: "Root Entry",kind: 5 }]
+    let index: Map<str,u64> = Map.new()
+    index.insert("",0)
+    for e in 0..entries.len() {
+        let entry = entries[e]
+        if entry.path.is_empty() {
+            nodes[0].entry = e
+            continue
+        }
+        let parts = entry.path.split("/")
+        let parent: u64 = 0
+        let key = ""
+        for p in 0..parts.len() {
+            let name = parts[p]
+            if name.is_empty() || std.utf16.utf8_to_utf16(name).len()>31 { fail .Malformed }
+            if !key.is_empty() { key.push("/") }
+            key.push(std.text.upper(name))
+            let last = p+1==parts.len()
+            if index.lookup(key) is .Some(found) {
+                if last {
+                    if nodes[found].entry!=CFB_NONE || !entry.storage { fail .Malformed }
+                    nodes[found].entry = e
+                }
+                if nodes[found].kind!=1 { fail .Malformed }
+                parent = found
+                continue
+            }
+            let id = nodes.len()
+            let kind: u8 = if last && !entry.storage { 2 } else { 1 }
+            nodes.push(CfbNode { name: name.clone(),kind,entry: if last { e } else { CFB_NONE } })
+            nodes[parent].children.push(id)
+            index.insert(key.clone(),id)
+            parent = id
+        }
+    }
+    if nodes.len()>65536 { fail .Limit }
+    // Allocate regular sectors for large streams and mini sectors for
+    // the rest. Empty streams own no sectors.
+    let sector: u64 = 0
+    let mini: Vec<u8> = []
+    let minifat: Vec<u64> = []
+    for id in 0..nodes.len() {
+        if nodes[id].kind!=2 { continue }
+        let size = entries[nodes[id].entry].data.len()
+        nodes[id].size = size
+        if size==0 { nodes[id].first = VBA_END }
+        else if size>=4096 {
+            nodes[id].first = sector
+            sector += (size+511)/512
+        } else {
+            let first = minifat.len()
+            let count = (size+63)/64
+            nodes[id].first = first
+            for i in 0..count { minifat.push(if i+1==count { VBA_END } else { first+i+1 }) }
+            mini.push_bytes(entries[nodes[id].entry].data.view_of())
+            mini.resize_u8((first+count)*64,0)
+        }
+    }
+    let mini_first = if mini.is_empty() { VBA_END } else { sector }
+    let mini_sectors = (mini.len()+511)/512
+    sector += mini_sectors
+    let minifat_first = if minifat.is_empty() { VBA_END } else { sector }
+    let minifat_sectors = (minifat.len()*4+511)/512
+    sector += minifat_sectors
+    let dir_first = sector
+    let dir_sectors = (nodes.len()*128+511)/512
+    sector += dir_sectors
+    let fat_sectors: u64 = 1
+    while fat_sectors*128<sector+fat_sectors { fat_sectors += 1 }
+    if fat_sectors>109 { fail .Limit }
+    let fat_first = sector
+    let total = sector+fat_sectors
+    let fat: Vec<u64> = Vec.filled(fat_sectors*128,VBA_FREE)
+    for id in 0..nodes.len() {
+        if nodes[id].kind==2 && nodes[id].size>=4096 { cfb_chain(mut fat,nodes[id].first,(nodes[id].size+511)/512) }
+    }
+    if mini_sectors>0 { cfb_chain(mut fat,mini_first,mini_sectors) }
+    if minifat_sectors>0 { cfb_chain(mut fat,minifat_first,minifat_sectors) }
+    cfb_chain(mut fat,dir_first,dir_sectors)
+    for i in 0..fat_sectors { fat[fat_first+i] = 4294967293 }
+    // Sibling trees.
+    for id in 0..nodes.len() {
+        if nodes[id].children.is_empty() { continue }
+        let kids = nodes[id].children.clone()
+        let failed = false
+        kids.sort_by { a,b => cfb_order(nodes[a].name,nodes[b].name) }
+        for i in 1..kids.len() {
+            if cfb_order(nodes[kids[i-1]].name,nodes[kids[i]].name) is .Equal { failed = true }
+        }
+        if failed { fail .Malformed }
+        let deepest: u64 = 0
+        nodes[id].child = cfb_tree(mut nodes,kids,0,kids.len(),0,mut deepest)
+        if deepest>0 {
+            for k in kids { if nodes[k].depth==deepest { nodes[k].black = false } }
+        }
+    }
+    let out: Vec<u8> = Vec.filled((total+1)*512,0)
+    let signature: Vec<u8> = [208,207,17,224,161,177,26,225]
+    out.copy_from_slice(0,signature.view_of(),0,8)
+    out.put_u16_le(24,62)
+    out.put_u16_le(26,3)
+    out.put_u16_le(28,65534)
+    out.put_u16_le(30,9)
+    out.put_u16_le(32,6)
+    out.put_u32_le(44,fat_sectors.to_u32())
+    out.put_u32_le(48,dir_first.to_u32())
+    out.put_u32_le(56,4096)
+    out.put_u32_le(60,minifat_first.to_u32())
+    out.put_u32_le(64,minifat_sectors.to_u32())
+    out.put_u32_le(68,VBA_END.to_u32())
+    for i in 0..109 {
+        let id = if i<fat_sectors { fat_first+i } else { VBA_FREE }
+        out.put_u32_le(76+i*4,id.to_u32())
+    }
+    for id in 0..nodes.len() {
+        let node = nodes[id]
+        if node.kind!=2 || node.size<4096 { continue }
+        out.copy_from_slice(512+node.first*512,entries[node.entry].data.view_of(),0,node.size)
+    }
+    if mini_sectors>0 { out.copy_from_slice(512+mini_first*512,mini.view_of(),0,mini.len()) }
+    let tail = minifat_sectors*128
+    for i in 0..tail {
+        let value = if i<minifat.len() { minifat[i] } else { VBA_FREE }
+        out.put_u32_le(512+minifat_first*512+i*4,value.to_u32())
+    }
+    for slot in 0..dir_sectors*4 {
+        let at = 512+dir_first*512+slot*128
+        if slot>=nodes.len() {
+            for pointer in [68u64,72,76] { out.put_u32_le(at+pointer,CFB_NONE.to_u32()) }
+            continue
+        }
+        let node = nodes[slot]
+        let units = std.sys.utf8_to_utf16_nul(node.name)
+        for i in 0..units.len() { out.put_u16_le(at+i*2,units[i]) }
+        out.put_u16_le(at+64,(units.len()*2).to_u16())
+        out[at+66] = node.kind
+        out[at+67] = if node.black { 1 } else { 0 }
+        out.put_u32_le(at+68,node.left.to_u32())
+        out.put_u32_le(at+72,node.right.to_u32())
+        out.put_u32_le(at+76,node.child.to_u32())
+        if node.entry!=CFB_NONE && entries[node.entry].meta.len()==36 {
+            out.copy_from_slice(at+80,entries[node.entry].meta.view_of(),0,36)
+        }
+        if node.kind==5 {
+            out.put_u32_le(at+116,mini_first.to_u32())
+            out.put_u64_le(at+120,mini.len())
+        } else if node.kind==2 {
+            out.put_u32_le(at+116,node.first.to_u32())
+            out.put_u64_le(at+120,node.size)
+        }
+    }
+    for i in 0..fat.len() { out.put_u32_le(512+fat_first*512+i*4,fat[i].to_u32()) }
+    out
+}

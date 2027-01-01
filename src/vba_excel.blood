@@ -2,27 +2,355 @@ namespace sheets
 
 // Excel object model host. The interpreter calls these entry points for
 // global names (Range, Cells, ActiveSheet, Application ...), for members of
-// host objects and for For Each over host collections.
-priv struct VbaExcel { pages: Vec<Page> = [], active: u64 = 0 }
+// host objects and for For Each over host collections. Macros read and
+// write the workbook's own pages, so formulas, entry parsing and
+// recalculation are the app's.
+//
+// Worksheets are identified by a stable id rather than their position, so
+// a Worksheet or Range object survives Worksheets.Add and Delete. Writes
+// are recorded in `dirty` and recalculated before the next read while
+// Application.Calculation is automatic.
+priv struct VbaExcel {
+    pages: Vec<Page> = [],
+    active: u64 = 0,
+    ids: Vec<u64> = [],
+    next_id: u64 = 1,
+    name: str = "Book1",
+    screen_updating: bool = true,
+    display_alerts: bool = true,
+    enable_events: bool = true,
+    interactive: bool = true,
+    calculation: i64 = -4105,
+    status_bar: VbaValue = VbaValue { tag: .Boolean },
+    cut_copy: i64 = 0,
+    dirty: Vec<u64> = [],
+    formula_dirty: bool = false,
+    handles: Map<str,u64> = Map.new(),
+}
+
+priv const VBA_XL_AUTOMATIC: i64 = -4105
+priv const VBA_XL_MANUAL: i64 = -4135
+priv const VBA_XL_ROWS: u64 = 1048576
+priv const VBA_XL_COLS: u64 = 16384
+
+// Host object kinds kept in VbaObject.module for RANGE objects.
+priv const VBA_XL_CELLS: u64 = 0
+priv const VBA_XL_ROW_LIST: u64 = 1
+priv const VBA_XL_COLUMN_LIST: u64 = 2
+
+// Adopt pages for a macro run. Pages that were never calculated are
+// calculated first so dependent formulas answer reads.
+priv fn vba_excel_from_pages(move pages: Vec<Page>) -> VbaExcel {
+    let x = VbaExcel { pages }
+    for i in 0..x.pages.len() { x.ids.push(i+1) }
+    x.next_id = x.pages.len()+1
+    let fresh = false
+    for i in 0..x.pages.len() {
+        if !x.pages[i].formulas.is_empty() { continue }
+        let has_formula = false
+        x.pages[i].data.raw.for_each { _k, s => if s.starts_with("=") { has_formula = true } }
+        if has_formula {
+            recalc(mut x.pages[i])
+            fresh = true
+        }
+    }
+    if fresh { recalc_links(mut x.pages,false) }
+    x
+}
+
+// Return the pages after a run, with pending writes recalculated unless
+// the macro left calculation manual.
+priv fn vba_excel_take_pages(mut x: VbaExcel) -> Vec<Page> {
+    vba_xl_flush(mut x)
+    x.handles.clear()
+    std.mem.take(mut x.pages)
+}
+
+priv fn vba_xl_error(number: i64,description: str) -> VbaError {
+    VbaError { number, description: description.clone() }
+}
+
+priv fn vba_xl_fail() -> VbaError { vba_fail(1004) }
+
+// ---------------------------------------------------------------------------
+// Recalculation
+
+priv fn vba_xl_automatic(x: VbaExcel) -> bool { x.calculation!=VBA_XL_MANUAL }
+
+priv fn vba_xl_flush(mut x: VbaExcel) {
+    if x.dirty.is_empty() || !vba_xl_automatic(x) { return }
+    vba_xl_recalc_dirty(mut x)
+}
+
+priv fn vba_xl_recalc_dirty(mut x: VbaExcel) {
+    let any = x.formula_dirty
+    for p in x.pages { if !p.formulas.is_empty() || !p.links.is_empty() { any = true } }
+    if x.pages.len()>0 && (!x.pages[0].data.names.is_empty() || !x.pages[0].data.tables.is_empty()) { any = true }
+    let dirty = std.mem.take(mut x.dirty)
+    x.formula_dirty = false
+    if !any || x.pages.is_empty() { return }
+    let counts: Vec<u64> = Vec.filled(x.pages.len(),0)
+    for key in dirty { if key/TAB_SIZE<counts.len() { counts[key/TAB_SIZE] += 1 } }
+    let full: Vec<bool> = []
+    for i in 0..x.pages.len() {
+        full.push(counts[i]>16)
+        if counts[i]>16 { recalc(mut x.pages[i]) }
+    }
+    for key in dirty {
+        let i = key/TAB_SIZE
+        if i<x.pages.len() && !full[i] { recalc_edit(mut x.pages[i],key%TAB_SIZE) }
+    }
+    recalc_links(mut x.pages,false)
+}
+
+// Application.Calculate: every page, then the linked workbook.
+priv fn vba_xl_calculate_all(mut x: VbaExcel) {
+    x.dirty.clear()
+    x.formula_dirty = false
+    for i in 0..x.pages.len() { recalc(mut x.pages[i]) }
+    recalc_links(mut x.pages,false)
+}
+
+// ---------------------------------------------------------------------------
+// Objects
+
+priv fn vba_xl_object(mut rt: VbaRuntime,class: str,kind: u64,host: VbaHostRef) -> VbaValue fails { VbaError } {
+    let key = "$class:$kind:${host.sheet}:${host.row}:${host.col}:${host.rows}:${host.cols}"
+    if rt.excel.handles.lookup(key) is .Some(h) {
+        if h<rt.objects.len() && rt.objects[h].class==class { return vba_object(h) }
+    }
+    let v = vba_new_object(mut rt,VbaObject { class: class.clone(), module: kind, host })?
+    rt.excel.handles.insert(key,v.i.to_u64())
+    v
+}
+
+priv fn vba_xl_app(mut rt: VbaRuntime) -> VbaValue fails { VbaError } { vba_xl_object(mut rt,"APPLICATION",0,VbaHostRef {})? }
+priv fn vba_xl_book(mut rt: VbaRuntime) -> VbaValue fails { VbaError } { vba_xl_object(mut rt,"WORKBOOK",0,VbaHostRef { book: 1 })? }
+priv fn vba_xl_books(mut rt: VbaRuntime) -> VbaValue fails { VbaError } { vba_xl_object(mut rt,"WORKBOOKS",0,VbaHostRef {})? }
+priv fn vba_xl_sheets(mut rt: VbaRuntime) -> VbaValue fails { VbaError } { vba_xl_object(mut rt,"SHEETS",0,VbaHostRef { book: 1 })? }
+priv fn vba_xl_functions(mut rt: VbaRuntime) -> VbaValue fails { VbaError } { vba_xl_object(mut rt,"WORKSHEETFUNCTION",0,VbaHostRef {})? }
+
+priv fn vba_xl_sheet(mut rt: VbaRuntime,tab: u64) -> VbaValue fails { VbaError } {
+    if tab>=rt.excel.ids.len() { fail vba_fail(9) }
+    vba_xl_object(mut rt,"WORKSHEET",0,VbaHostRef { book: 1, sheet: rt.excel.ids[tab] })?
+}
+
+// A Range object over a zero-based rectangle of page `tab`.
+priv fn vba_xl_range(mut rt: VbaRuntime,tab: u64,r: Rect,kind: u64) -> VbaValue fails { VbaError } {
+    if tab>=rt.excel.ids.len() { fail vba_fail(9) }
+    let host = VbaHostRef { book: 1, sheet: rt.excel.ids[tab], row: r.t+1, col: r.l+1, rows: r.b-r.t+1, cols: r.r-r.l+1 }
+    vba_xl_object(mut rt,"RANGE",kind,host)?
+}
+
+// Several areas make one Range object without memoization; the extra
+// areas are kept as Range objects in `items`.
+priv fn vba_xl_areas_range(mut rt: VbaRuntime,tab: u64,areas: Vec<Rect>) -> VbaValue fails { VbaError } {
+    if areas.is_empty() { return vba_nothing() }
+    if areas.len()==1 { return vba_xl_range(mut rt,tab,areas[0],VBA_XL_CELLS)? }
+    let first = areas[0]
+    let host = VbaHostRef { book: 1, sheet: rt.excel.ids[tab], row: first.t+1, col: first.l+1, rows: first.b-first.t+1, cols: first.r-first.l+1 }
+    let items: Vec<VbaValue> = []
+    for k in 1..areas.len() { items.push(vba_xl_range(mut rt,tab,areas[k],VBA_XL_CELLS)?) }
+    vba_new_object(mut rt,VbaObject { class: "RANGE", host, items })?
+}
+
+priv fn vba_xl_tab_of(rt: VbaRuntime,id: u64) -> u64 fails { VbaError } {
+    for i in 0..rt.excel.ids.len() { if rt.excel.ids[i]==id { return i } }
+    fail vba_xl_error(424,"Object required")
+}
+
+priv fn vba_xl_host_rect(host: VbaHostRef) -> Rect {
+    Rect { l: host.col-1, t: host.row-1, r: host.col+host.cols-2, b: host.row+host.rows-2 }
+}
+
+// The page and first area of a Range object.
+priv fn vba_xl_target(rt: VbaRuntime,h: u64) -> (u64,Rect) fails { VbaError } {
+    let o = rt.objects[h]
+    (vba_xl_tab_of(rt,o.host.sheet)?,vba_xl_host_rect(o.host))
+}
+
+priv fn vba_xl_all_areas(rt: VbaRuntime,h: u64) -> Vec<Rect> {
+    let o = rt.objects[h]
+    let out: Vec<Rect> = [vba_xl_host_rect(o.host)]
+    for item in o.items {
+        if item.tag==.Object && item.i>0 { out.push(vba_xl_host_rect(rt.objects[item.i.to_u64()].host)) }
+    }
+    out
+}
+
+priv fn vba_xl_is_range(rt: VbaRuntime,v: VbaValue) -> bool {
+    v.tag==.Object && v.i>0 && v.i.to_u64()<rt.objects.len() && rt.objects[v.i.to_u64()].class=="RANGE"
+}
+
+// The default member of any value, without a procedure frame.
+priv fn vba_xl_scalar(prog: VbaProgram,mut rt: VbaRuntime,move v: VbaValue) -> VbaValue fails { VbaError } {
+    if v.tag!=.Object { return v }
+    let f = VbaFrame { module: 0, proc: 0 }
+    vba_scalar(prog,mut rt,mut f,v)?
+}
+
+priv fn vba_xl_long(prog: VbaProgram,mut rt: VbaRuntime,v: VbaValue) -> i64 fails { VbaError } {
+    vba_to_tag(vba_xl_scalar(prog,mut rt,v.clone())?,.Long)?.i
+}
+
+priv fn vba_xl_text(prog: VbaProgram,mut rt: VbaRuntime,v: VbaValue) -> str fails { VbaError } {
+    vba_text(vba_xl_scalar(prog,mut rt,v.clone())?)?
+}
+
+priv fn vba_xl_truth(prog: VbaProgram,mut rt: VbaRuntime,v: VbaValue) -> bool fails { VbaError } {
+    vba_truth(vba_xl_scalar(prog,mut rt,v.clone())?)?
+}
+
+priv fn vba_xl_positional(args: Vec<VbaArg>) -> Vec<VbaValue> {
+    let out: Vec<VbaValue> = []
+    for a in args { if a.name.is_empty() { out.push(if a.omitted { vba_missing() } else { a.value.clone() }) } }
+    out
+}
+
+priv fn vba_xl_plain(values: Vec<VbaValue>) -> Vec<VbaArg> {
+    let out: Vec<VbaArg> = []
+    for v in values { out.push(VbaArg { value: v.clone(), omitted: v.tag==.Missing }) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
 
 // A global host name, or .None when the name is not part of the object model.
 priv fn vba_excel_global(prog: VbaProgram,mut rt: VbaRuntime,name: str,args: Vec<VbaValue>) -> Option<VbaValue> fails { VbaError } {
-    .None
+    if name.starts_with("[") && name.ends_with("]") && name.len()>2 {
+        if rt.excel.pages.is_empty() { return .None }
+        return .Some(vba_xl_evaluate(prog,mut rt,rt.excel.active,name[1..name.len()-1].clone(),false)?)
+    }
+    let plain = vba_xl_plain(args)
+    match name {
+        "APPLICATION" => .Some(vba_xl_app(mut rt)?),
+        "RGB" => {
+            if args.len()!=3 { fail vba_fail(450) }
+            let r = vba_xl_long(prog,mut rt,args[0])?
+            let g = vba_xl_long(prog,mut rt,args[1])?
+            let b = vba_xl_long(prog,mut rt,args[2])?
+            .Some(vba_long(std.num.clamp(r,0,255)+std.num.clamp(g,0,255)*256+std.num.clamp(b,0,255)*65536))
+        },
+        "ACTIVESHEET" | "ACTIVEWORKBOOK" | "THISWORKBOOK" | "WORKSHEETS" | "SHEETS" | "WORKBOOKS" | "SELECTION" |
+        "ACTIVECELL" | "RANGE" | "CELLS" | "ROWS" | "COLUMNS" | "WORKSHEETFUNCTION" | "EVALUATE" | "CALCULATE" |
+        "INTERSECT" | "UNION" | "RUN" | "NAMES" | "ACTIVEWINDOW" => {
+            if rt.excel.pages.is_empty() && name!="WORKSHEETFUNCTION" && name!="RUN" { fail vba_fail(91) }
+            .Some(vba_xl_application(prog,mut rt,name,plain)?)
+        },
+        _ => .None,
+    }
 }
 
-priv fn vba_excel_member(prog: VbaProgram,mut rt: VbaRuntime,handle: u64,name: str,args: Vec<VbaValue>) -> VbaValue fails { VbaError } {
-    fail vba_fail(438)
+priv fn vba_excel_member(prog: VbaProgram,mut rt: VbaRuntime,handle: u64,name: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let class = rt.objects[handle].class.clone()
+    match class {
+        "APPLICATION" => vba_xl_application(prog,mut rt,name,args)?,
+        "WORKBOOK" => vba_xl_workbook(prog,mut rt,name,args)?,
+        "WORKBOOKS" => vba_xl_workbooks(prog,mut rt,name,args)?,
+        "SHEETS" => vba_xl_sheets_member(prog,mut rt,name,args)?,
+        "WORKSHEET" => vba_xl_worksheet(prog,mut rt,handle,name,args)?,
+        "RANGE" => vba_xl_range_member(prog,mut rt,handle,name,args)?,
+        "FONT" | "INTERIOR" => vba_xl_style_member(prog,mut rt,handle,name,args)?,
+        "WORKSHEETFUNCTION" => vba_xl_worksheet_function(prog,mut rt,name,vba_xl_positional(args),true)?,
+        "WINDOW" => vba_xl_window(prog,mut rt,name,args)?,
+        _ => fail vba_fail(438),
+    }
 }
 
-priv fn vba_excel_assign(prog: VbaProgram,mut rt: VbaRuntime,handle: u64,name: str,args: Vec<VbaValue>,move value: VbaValue) fails { VbaError } {
-    fail vba_fail(438)
+priv fn vba_excel_assign(prog: VbaProgram,mut rt: VbaRuntime,handle: u64,name: str,args: Vec<VbaArg>,move value: VbaValue) fails { VbaError } {
+    let class = rt.objects[handle].class.clone()
+    match class {
+        "APPLICATION" => vba_xl_application_set(prog,mut rt,name,value)?,
+        "WORKBOOK" => vba_xl_workbook_set(prog,mut rt,name,value)?,
+        "WORKSHEET" => vba_xl_worksheet_set(prog,mut rt,handle,name,value)?,
+        "RANGE" => vba_xl_range_set(prog,mut rt,handle,name,args,value)?,
+        "FONT" | "INTERIOR" => vba_xl_style_set(prog,mut rt,handle,name,value)?,
+        "WINDOW" => {},
+        _ => fail vba_fail(438),
+    }
 }
 
 priv fn vba_excel_items(prog: VbaProgram,mut rt: VbaRuntime,handle: u64) -> Vec<VbaValue> fails { VbaError } {
-    fail vba_fail(438)
+    let o = rt.objects[handle].clone()
+    match o.class {
+        "SHEETS" => {
+            let out: Vec<VbaValue> = []
+            for i in 0..rt.excel.pages.len() { out.push(vba_xl_sheet(mut rt,i)?) }
+            out
+        },
+        "WORKBOOKS" => [vba_xl_book(mut rt)?],
+        "RANGE" => {
+            let tab = vba_xl_tab_of(rt,o.host.sheet)?
+            let out: Vec<VbaValue> = []
+            for r in vba_xl_all_areas(rt,handle) {
+                let cells = (r.r-r.l+1)*(r.b-r.t+1)
+                if o.module==VBA_XL_ROW_LIST {
+                    for y in r.t..=r.b { out.push(vba_xl_range(mut rt,tab,Rect { l: r.l, r: r.r, t: y, b: y },VBA_XL_CELLS)?) }
+                } else if o.module==VBA_XL_COLUMN_LIST {
+                    for c in r.l..=r.r { out.push(vba_xl_range(mut rt,tab,Rect { l: c, r: c, t: r.t, b: r.b },VBA_XL_CELLS)?) }
+                } else {
+                    if cells>4000000 { fail vba_fail(7) }
+                    for y in r.t..=r.b {
+                        for c in r.l..=r.r { out.push(vba_xl_range(mut rt,tab,Rect { l: c, r: c, t: y, b: y },VBA_XL_CELLS)?) }
+                    }
+                }
+            }
+            out
+        },
+        _ => fail vba_fail(438),
+    }
 }
 
-priv fn vba_excel_type_name(rt: VbaRuntime,handle: u64) -> str { "Object" }
+priv fn vba_excel_type_name(rt: VbaRuntime,handle: u64) -> str {
+    if handle>=rt.objects.len() { return "Object" }
+    match rt.objects[handle].class {
+        "APPLICATION" => "Application",
+        "WORKBOOK" => "Workbook",
+        "WORKBOOKS" => "Workbooks",
+        "SHEETS" => "Sheets",
+        "WORKSHEET" => "Worksheet",
+        "RANGE" => "Range",
+        "FONT" => "Font",
+        "INTERIOR" => "Interior",
+        "WORKSHEETFUNCTION" => "WorksheetFunction",
+        "WINDOW" => "Window",
+        _ => "Object",
+    }
+}
 
 // Excel enumeration constants such as xlUp and xlCalculationManual.
-priv fn vba_excel_constant(key: str) -> Option<VbaValue> { .None }
+priv fn vba_excel_constant(key: str) -> Option<VbaValue> {
+    if !key.starts_with("XL") { return .None }
+    let n: i64 = match key {
+        "XLUP" | "XLSHIFTUP" => -4162, "XLDOWN" | "XLSHIFTDOWN" => -4121,
+        "XLTOLEFT" | "XLSHIFTTOLEFT" => -4159, "XLTORIGHT" | "XLSHIFTTORIGHT" => -4161,
+        "XLCALCULATIONAUTOMATIC" | "XLAUTOMATIC" | "XLCOLORINDEXAUTOMATIC" => -4105,
+        "XLCALCULATIONMANUAL" | "XLMANUAL" => -4135, "XLCALCULATIONSEMIAUTOMATIC" | "XLSEMIAUTOMATIC" => 2,
+        "XLVALUES" | "XLPASTEVALUES" => -4163, "XLFORMULAS" | "XLPASTEFORMULAS" | "XLCELLTYPEFORMULAS" => -4123,
+        "XLCOMMENTS" | "XLCELLTYPECOMMENTS" => -4144, "XLPASTEFORMATS" => -4122, "XLPASTEALL" => -4104,
+        "XLPART" => 2, "XLWHOLE" => 1, "XLBYROWS" => 1, "XLBYCOLUMNS" => 2, "XLNEXT" => 1, "XLPREVIOUS" => 2,
+        "XLCELLTYPELASTCELL" | "XLLASTCELL" => 11, "XLCELLTYPEBLANKS" => 4, "XLCELLTYPECONSTANTS" => 2, "XLCELLTYPEVISIBLE" => 12,
+        "XLA1" => 1, "XLR1C1" => -4150,
+        "XLERRDIV0" => 2007, "XLERRNA" => 2042, "XLERRNAME" => 2029, "XLERRNULL" => 2000, "XLERRNUM" => 2036,
+        "XLERRREF" => 2023, "XLERRVALUE" => 2015, "XLERRGETTINGDATA" => 2043, "XLERRSPILL" => 2045,
+        "XLERRCONNECT" => 2046, "XLERRBLOCKED" => 2047, "XLERRUNKNOWN" => 2048, "XLERRFIELD" => 2049, "XLERRCALC" => 2050,
+        "XLASCENDING" => 1, "XLDESCENDING" => 2, "XLYES" => 1, "XLNO" => 2, "XLGUESS" => 0,
+        "XLNONE" | "XLCOLORINDEXNONE" | "XLUNDERLINESTYLENONE" => -4142,
+        "XLSHEETVISIBLE" => -1, "XLSHEETHIDDEN" => 0, "XLSHEETVERYHIDDEN" => 2, "XLWORKSHEET" => -4167,
+        "XLCONTINUOUS" => 1, "XLCENTER" => -4108, "XLLEFT" => -4131, "XLRIGHT" => -4152, "XLGENERAL" => 1,
+        "XLTOP" => -4160, "XLBOTTOM" => -4107,
+        "XLTHIN" => 2, "XLMEDIUM" => -4138, "XLTHICK" => 4, "XLHAIRLINE" => 1,
+        "XLEDGELEFT" => 7, "XLEDGETOP" => 8, "XLEDGEBOTTOM" => 9, "XLEDGERIGHT" => 10,
+        "XLINSIDEVERTICAL" => 11, "XLINSIDEHORIZONTAL" => 12, "XLDIAGONALDOWN" => 5, "XLDIAGONALUP" => 6,
+        "XLSOLID" => 1, "XLUNDERLINESTYLESINGLE" => 2, "XLUNDERLINESTYLEDOUBLE" => -4119,
+        "XLOPENXMLWORKBOOK" => 51, "XLOPENXMLWORKBOOKMACROENABLED" => 52, "XLCSV" => 6, "XLEXCEL8" => 56, "XLEXCEL12" => 50,
+        "XLFILTERVALUES" => 7, "XLAND" => 1, "XLOR" => 2, "XLTOP10ITEMS" => 3,
+        "XLMAXIMIZED" => -4137, "XLMINIMIZED" => -4140, "XLNORMAL" => -4143, "XLDEFAULT" => -4143, "XLWAIT" => 2,
+        "XLCUT" => 2, "XLCOPY" => 1, "XLNUMBERS" => 1, "XLTEXTVALUES" => 2, "XLLOGICAL" => 4, "XLERRORS" => 16,
+        "XLDATABASE" => 1, "XLTHEMECOLORACCENT1" => 5, "XLPASTESPECIALOPERATIONNONE" => -4142,
+        "XLWINDOWS" => 2, "XLMACINTOSH" => 1, "XLCOUNTRYCODE" => 1, "XLDECIMALSEPARATOR" => 3, "XLTHOUSANDSSEPARATOR" => 4,
+        _ => return .None,
+    }
+    .Some(vba_long(n))
+}

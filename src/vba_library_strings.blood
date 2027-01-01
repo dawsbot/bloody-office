@@ -1,0 +1,191 @@
+namespace sheets
+
+// VBA strings are UTF-16, so byte functions count two bytes a character.
+// Text here is UTF-8, which cannot hold a string with an odd byte count:
+// a lone trailing byte b (or each byte of an unpaired surrogate) is kept
+// as the private-use character U+F700+b.
+// Byte functions and StrConv read those markers back as single bytes;
+// other functions see them as ordinary characters.
+priv const VBA_BYTE_MARK: u32 = 63232
+
+priv fn vba_utf16_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in s.chars() {
+        let u: u32 = c
+        if u>=VBA_BYTE_MARK && u<VBA_BYTE_MARK+256 { out.push((u-VBA_BYTE_MARK).to_u8())
+            continue }
+        if u>=65536 {
+            let v = u-65536
+            let hi = 55296+(v>>10)
+            let lo = 56320+(v & 1023)
+            out.push((hi & 255).to_u8())
+            out.push((hi>>8).to_u8())
+            out.push((lo & 255).to_u8())
+            out.push((lo>>8).to_u8())
+        } else {
+            out.push((u & 255).to_u8())
+            out.push((u>>8).to_u8())
+        }
+    }
+    out
+}
+
+priv fn vba_from_utf16_bytes(b: Vec<u8>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i+1<b.len() {
+        let u = b[i].to_u32()+(b[i+1].to_u32()<<8)
+        i += 2
+        if u>=55296 && u<56320 && i+1<b.len() {
+            let lo = b[i].to_u32()+(b[i+1].to_u32()<<8)
+            if lo>=56320 && lo<57344 {
+                std.text.push_scalar(mut out,65536+((u-55296)<<10)+(lo-56320))
+                i += 2
+                continue
+            }
+        }
+        if u>=55296 && u<57344 {
+            // A lone surrogate cannot be text: keep both bytes as markers.
+            std.text.push_scalar(mut out,VBA_BYTE_MARK+b[i-2].to_u32())
+            std.text.push_scalar(mut out,VBA_BYTE_MARK+b[i-1].to_u32())
+        } else { std.text.push_scalar(mut out,u) }
+    }
+    if i<b.len() { std.text.push_scalar(mut out,VBA_BYTE_MARK+b[i].to_u32()) }
+    out
+}
+
+// Windows-1252 bytes for StrConv vbFromUnicode and AscB of wide text.
+priv fn vba_ansi_byte(u: u32) -> u8 {
+    if u<128 || u>=160 && u<256 { return u.to_u8() }
+    for b in 128..160 {
+        let t: u32 = std.text.windows_1252_char(b.to_u8())
+        if t==u { return b.to_u8() }
+    }
+    63
+}
+
+priv fn vba_byte_slice(s: str,first: u64,count: u64) -> str {
+    let b = vba_utf16_bytes(s)
+    let a = std.num.min(first,b.len())
+    let e = std.num.min(a+count,b.len())
+    vba_from_utf16_bytes(b.slice(a,e))
+}
+
+// Title case as StrConv vbProperCase does: a letter after a non-letter
+// starts a word, except after an apostrophe.
+priv fn vba_proper_case(s: str) -> str {
+    let out = ""
+    let start = true
+    for c in s.chars() {
+        let t = ""
+        std.text.push_scalar(mut t,c)
+        let up = std.text.upper(t)
+        let low = std.text.lower(t)
+        let letter = up!=low
+        if letter {
+            out.push(if start { up } else { low })
+            start = false
+        } else {
+            out.push(t)
+            let u: u32 = c
+            start = u==0 || u==9 || u==10 || u==11 || u==12 || u==13 || u==32
+        }
+    }
+    out
+}
+
+priv fn vba_builtin_bytes(name: str,args: Vec<VbaValue>) -> Option<VbaValue> fails { VbaError } {
+    let r = match name {
+        "STRCONV" => {
+            vba_want(args,2,3)?
+            if args[0].tag==.Null { return .Some(vba_null()) }
+            let s = vba_text(args[0])?
+            let mode = vba_to_tag(args[1],.Long)?.i
+            let case = mode & 3
+            let rest = mode-case
+            if rest!=0 && rest!=64 && rest!=128 { fail vba_fail(5) }
+            let t = match case {
+                1 => std.text.upper(s),
+                2 => std.text.lower(s),
+                3 => vba_proper_case(s),
+                _ => s.clone(),
+            }
+            if rest==64 {
+                let out = ""
+                for b in vba_utf16_bytes(t) { std.text.push_char(mut out,if b>=128 && b<160 { std.text.windows_1252_char(b) } else { std.text.Char(b.to_u32()) }) }
+                t = out
+            } else if rest==128 {
+                let bytes: Vec<u8> = []
+                for c in t.chars() { let u: u32 = c
+                    bytes.push(vba_ansi_byte(u)) }
+                t = vba_from_utf16_bytes(bytes)
+            }
+            vba_str(t)
+        },
+        "LENB" => {
+            vba_want(args,1,1)?
+            if args[0].tag==.Null { return .Some(vba_null()) }
+            vba_long(vba_utf16_bytes(vba_text(args[0])?).len().to_i64())
+        },
+        "LEFTB" | "RIGHTB" => {
+            vba_want(args,2,2)?
+            if args[0].tag==.Null { return .Some(vba_null()) }
+            let s = vba_text(args[0])?
+            let n = vba_to_tag(args[1],.Long)?.i
+            if n<0 { fail vba_fail(5) }
+            let size = vba_utf16_bytes(s).len()
+            let count = std.num.min(n.to_u64(),size)
+            vba_str(if name=="LEFTB" { vba_byte_slice(s,0,count) } else { vba_byte_slice(s,size-count,count) })
+        },
+        "MIDB" => {
+            vba_want(args,2,3)?
+            if args[0].tag==.Null { return .Some(vba_null()) }
+            let s = vba_text(args[0])?
+            let start = vba_to_tag(args[1],.Long)?.i
+            if start<1 { fail vba_fail(5) }
+            let n = if vba_given(args,2) { vba_to_tag(args[2],.Long)?.i } else { std.i64.MAX/2 }
+            if n<0 { fail vba_fail(5) }
+            vba_str(vba_byte_slice(s,(start-1).to_u64(),n.to_u64()))
+        },
+        "INSTRB" => {
+            vba_want(args,2,4)?
+            let start: i64 = 1
+            let a: u64 = 0
+            if args.len()>=3 && (vba_is_numeric_tag(args[0].tag) || args[0].tag==.Null) {
+                if args[0].tag==.Null { return .Some(vba_null()) }
+                start = vba_to_tag(args[0],.Long)?.i
+                a = 1
+            }
+            if args[a].tag==.Null || args[a+1].tag==.Null { return .Some(vba_null()) }
+            // Bytes always compare in binary, whatever the compare argument.
+            let hay = vba_text(args[a])?
+            let needle = vba_text(args[a+1])?
+            if start<1 { fail vba_fail(5) }
+            let h = vba_utf16_bytes(hay)
+            let nb = vba_utf16_bytes(needle)
+            let n = h.len().to_i64()
+            let m = nb.len().to_i64()
+            if m==0 { return .Some(vba_long(if start<=n { start } else { 0 })) }
+            let i = start-1
+            while i+m<=n {
+                let ok = for j in 0..m { if h[(i+j).to_u64()]!=nb[j.to_u64()] { break false } } else { true }
+                if ok { return .Some(vba_long(i+1)) }
+                i += 1
+            }
+            vba_long(0)
+        },
+        "ASCB" => {
+            vba_want(args,1,1)?
+            let b = vba_utf16_bytes(vba_text(args[0])?)
+            if b.is_empty() { fail vba_fail(5) }
+            VbaValue { tag: .Byte, i: b[0].to_i64() }
+        },
+        "CHRB" => {
+            vba_want(args,1,1)?
+            let n = vba_to_tag(args[0],.Byte)?.i
+            vba_str(vba_from_utf16_bytes([n.to_u8()]))
+        },
+        _ => return .None,
+    }
+    .Some(r)
+}
