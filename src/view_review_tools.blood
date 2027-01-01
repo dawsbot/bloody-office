@@ -1,0 +1,136 @@
+namespace sheets
+
+// View → Zoom → Zoom to Selection and Review → Proofing → Workbook
+// Statistics.
+
+// The ribbon passes the grid's size in points: "zoom:fit:W:H".
+priv fn zoom_to_selection(mut b: Book,room: f32,height: f32) {
+    let i = b.tab
+    let p = b.pages[i]
+    let area = selection(p)
+    let w: f32 = 0.0
+    for x in area.l..=std.num.min(area.r,area.l+16383) {
+        if !p.hidden_cols.contains(x) { w += axis_size(p,true,x)+1.0 }
+    }
+    let h: f32 = 0.0
+    for y in area.t..=std.num.min(area.b,area.t+5000) {
+        if !row_hidden(p,y) { h += axis_size(p,false,y)+1.0 }
+    }
+    let fit = std.num.min(room/std.num.max(w,1.0),height/std.num.max(h,1.0))*100.0
+    b.pages[i].zoom = std.num.clamp(fit.to_u64(),60,200)
+    b.pages[i].scroll_row = .Some(area.t)
+    b.pages[i].wheel = 0.0
+    b.info = "Zoom ${b.pages[i].zoom}%"
+}
+
+priv fn zoom_command(mut b: Book,op: str) -> bool {
+    if !op.starts_with("zoom:fit:") { return false }
+    let parts = op[9..op.len()].clone().split(":")
+    if parts.len()!=2 { return true }
+    zoom_to_selection(mut b,(std.num.parse_u64(parts[0]) ?? 800).to_f32(),(std.num.parse_u64(parts[1]) ?? 500).to_f32())
+    true
+}
+
+priv fn zoom_fit_op(mut v: ui.View<Msg>) -> str {
+    let room = std.num.max(120.0,v.width()-48.0).to_u64()
+    let height = std.num.max(120.0,v.height()-233.0).to_u64()
+    "zoom:fit:$room:$height"
+}
+
+priv struct SheetCounts {
+    cells: u64 = 0,
+    formulas: u64 = 0,
+    tables: u64 = 0,
+    pivots: u64 = 0,
+    charts: u64 = 0,
+    notes: u64 = 0,
+    sparklines: u64 = 0,
+    last: u64 = 0,
+}
+
+priv fn sheet_counts(pages: Vec<Page>,tab: u64) -> SheetCounts {
+    let p = pages[tab]
+    let c = SheetCounts {}
+    let row: u64 = 0
+    let col: u64 = 0
+    for id in p.data.raw.keys_view() {
+        let raw = p.data.raw.get(id) ?? ""
+        if raw.is_empty() { continue }
+        c.cells += 1
+        if raw.starts_with("=") { c.formulas += 1 }
+        row = std.num.max(row,id/16384)
+        col = std.num.max(col,id%16384)
+    }
+    c.last = row*16384+col
+    for def in pages[0].data.tables {
+        if def.area.t/1048576==tab { c.tables += 1 }
+    }
+    c.pivots = p.native_pivots.len()+(if p.report is .Some(spec) && !spec.chart { 1 } else { 0 })
+    c.charts = p.charts.len()
+    c.notes = p.notes.items.len()
+    c.sparklines = p.sparklines.len()
+    c
+}
+
+// Excel's two columns: the current sheet, then the workbook.
+priv fn workbook_statistics(b: Book) -> Vec<str> {
+    let here = sheet_counts(b.pages,b.tab)
+    let all = SheetCounts {}
+    for i in 0..b.pages.len() {
+        let c = sheet_counts(b.pages,i)
+        all.cells += c.cells
+        all.formulas += c.formulas
+        all.tables += c.tables
+        all.pivots += c.pivots
+        all.charts += c.charts
+        all.notes += c.notes
+        all.sparklines += c.sparklines
+    }
+    let end = if here.cells==0 { "A1" } else { "${column(here.last%16384)}${here.last/16384+1}" }
+    let names: u64 = 0
+    for key in b.pages[0].data.names.keys_view() {
+        if !manager_title(b.pages[0],key).is_empty() { names += 1 }
+    }
+    [
+        "${b.pages[b.tab].name}: End of sheet $end","Cells with data ${here.cells}","Tables ${here.tables}","PivotTables ${here.pivots}",
+        "Formulas ${here.formulas}","Charts ${here.charts}","Sparklines ${here.sparklines}","Notes ${here.notes}",
+        "Workbook: Sheets ${b.pages.len()}","Cells with data ${all.cells}","Tables ${all.tables}","PivotTables ${all.pivots}",
+        "Formulas ${all.formulas}","Charts ${all.charts}","Notes ${all.notes}","Defined names $names",
+        "Macros ${if macro_has_project(b.macros) { "yes" } else { "no" }}",
+    ]
+}
+
+priv fn statistics_buttons(b: Book,mut strip: RibbonStrip,normal: ui.StyleId,accent: ui.StyleId) {
+    ribbon_button(mut strip,"statsOk","OK",accent,.Ribbon { name: "Review" })
+    let lines = workbook_statistics(b)
+    for i in 0..lines.len() {
+        ribbon_button(mut strip,"stat$i",lines[i],normal,.Ribbon { name: "Workbook Statistics" })
+    }
+}
+
+test "Zoom to Selection fits the selected range and scrolls to it" {
+    let b = Book { pages: [page("Z")] }
+    navigate(mut b,"C10:D12")
+    assert zoom_command(mut b,"zoom:fit:880:390")
+    // Two 110-point columns fit four times; three 27-point rows more often.
+    assert b.pages[0].zoom==200 && b.pages[0].scroll_row==.Some(9)
+    navigate(mut b,"A1:L40")
+    assert zoom_command(mut b,"zoom:fit:880:600")
+    assert b.pages[0].zoom==60
+    navigate(mut b,"A1:J10")
+    assert zoom_command(mut b,"zoom:fit:881:600")
+    assert b.pages[0].zoom==80 && !b.dirty
+}
+
+test "Workbook Statistics counts the sheet and the workbook" {
+    let a = page("One")
+    put(mut a,0,"1")
+    put(mut a,16384*4+2,"=A1*2")
+    a.notes.items.insert(0,CellNote { author: "A",text: "n" })
+    let b = Book { pages: [a,page("Two")] }
+    put(mut b.pages[1],0,"x")
+    b.pages[0].data.names.insert(":RATE","One!$$A$$1")
+    let lines = workbook_statistics(b)
+    assert lines[0]=="One: End of sheet C5" && lines[1]=="Cells with data 2" && lines[4]=="Formulas 1" && lines[7]=="Notes 1"
+    assert lines[8]=="Workbook: Sheets 2" && lines[9]=="Cells with data 3" && lines[15]=="Defined names 1"
+}
