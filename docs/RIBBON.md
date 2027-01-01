@@ -21,7 +21,7 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 84 | 18 | 38 |
+| Ribbon commands (below) | 85 | 19 | 36 |
 | Windows shortcuts | 131 | 3 | 14 |
 | Mac shortcuts | 93 | 8 | 5 |
 
@@ -64,8 +64,8 @@ two-letter key tips. Before the change the counts were:
 | Font | Fill Color, Font Color | yes | |
 | Alignment | Top, Middle, Bottom | yes | |
 | Alignment | Left, Center, Right | yes | |
-| Alignment | Orientation | missing | |
-| Alignment | Increase and decrease indent | missing | |
+| Alignment | Orientation | partial | All five angles save as textRotation; vertical, up and down text draw stacked, angled text draws level |
+| Alignment | Increase and decrease indent | yes | Levels 0 to 15, saved as the alignment indent |
 | Alignment | Wrap Text | yes | |
 | Alignment | Merge & Center, Merge Across, Merge Cells, Unmerge | yes | |
 | Number | Number format list | yes | |
