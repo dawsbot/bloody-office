@@ -37,7 +37,10 @@ test "Sub calls and whole-statement function calls run as session frames" {
     vba_session_continue(mut s)
     assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Paused(.Breakpoint)
     assert vba_session_stack(prog,s)[2].line==11
-    // The call inside a larger expression on line 12 runs natively and does not stop.
+    // The call inside a larger expression on line 12 gets a frame too.
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Paused(.Breakpoint)
+    let inside = vba_session_stack(prog,s)
+    assert inside.len()==2 && inside[0].procedure=="Twice" && inside[1].procedure=="T" && inside[1].line==12
     assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Done
     assert s.outcome.ok && vba_describe(prog,rt,s.outcome.value)=="Integer:22" && rt.depth==0
     // Recursion through frames still honors the depth limit.
@@ -133,11 +136,16 @@ test "Interactive MsgBox and InputBox pause the session until answered" {
     let assert .Some(b) = s.dialog
     assert b.prompt=="b"
     vba_session_answer(mut rt,mut s,"2")
+    // The dialog inside a function called mid-expression waits too, in its own frame.
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Paused(.MsgBox)
+    let assert .Some(q) = s.dialog
+    assert q.prompt=="inner" && vba_session_stack(prog,s)[0].procedure=="Quiet"
+    vba_session_answer(mut rt,mut s,"3")
     assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Done
-    assert s.outcome.ok && vba_describe(prog,rt,s.outcome.value)=="String:7|Ada|8|1"
-    // The dialog inside a function called mid-expression used the default.
+    assert s.outcome.ok && vba_describe(prog,rt,s.outcome.value)=="String:7|Ada|8|3"
+    // Each dialog is listed once, though its statement ran again.
     assert s.outcome.dialogs==["Go?","Name","a","b","inner"]
-    assert s.outcome.shown[0].asked && s.outcome.shown[0].reply=="7" && !s.outcome.shown[4].asked
+    assert s.outcome.shown[0].asked && s.outcome.shown[0].reply=="7" && s.outcome.shown[4].asked && s.outcome.shown[4].reply=="3"
 }
 
 test "Stopping a paused session ends it without running more statements" {
@@ -152,4 +160,81 @@ test "Stopping a paused session ends it without running more statements" {
     rt.cancel = true
     assert vba_session_resume(prog,mut rt,mut running,std.u64.MAX)==.Done
     assert !running.outcome.ok && running.outcome.error_number==18
+}
+
+
+test "A breakpoint inside a function called mid-expression stops, and the statement finishes once" {
+    let code = "Dim calls As Long\nFunction F(n)\nF = n * 10\nEnd Function\nFunction Count()\ncalls = calls + 1\nDebug.Print \"count\"\nCount = calls\nEnd Function\nFunction T()\nDim y, s As String\ny = Count() + 1 + F(2)\nIf F(1) = 10 Then s = \"ten\"\ny = y + F(F(1))\nT = y & s & calls\nEnd Function"
+    let prog = vba_session_program(code)
+    let rt = vba_start(prog)?
+    let s = vba_session_start(prog,mut rt,"T",[])
+    let _ = vba_session_toggle_breakpoint(mut s,"Module1",3)
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Paused(.Breakpoint)
+    let stack = vba_session_stack(prog,s)
+    assert stack.len()==2 && stack[0].procedure=="F" && stack[1].procedure=="T" && stack[1].line==12
+    // Count ran before F was reached and does not run again when line 12 resumes.
+    assert vba_immediate(rt)=="count" && vba_session_locals(prog,rt,s)[0].value=="2"
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Paused(.Breakpoint)
+    assert vba_session_stack(prog,s)[1].line==13
+    let _ = vba_session_toggle_breakpoint(mut s,"Module1",3)
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Done
+    assert s.outcome.ok && vba_describe(prog,rt,s.outcome.value)=="String:122ten1" && vba_immediate(rt)=="count" && rt.depth==0
+    // A breakpoint on the calling line stops once, not again when the statement resumes.
+    let rt2 = vba_start(prog)?
+    let b = vba_session_start(prog,mut rt2,"T",[])
+    let _ = vba_session_toggle_breakpoint(mut b,"Module1",12)
+    let _ = vba_session_toggle_breakpoint(mut b,"Module1",3)
+    assert vba_session_resume(prog,mut rt2,mut b,std.u64.MAX)==.Paused(.Breakpoint) && vba_session_line(prog,b)==12
+    assert vba_session_resume(prog,mut rt2,mut b,std.u64.MAX)==.Paused(.Breakpoint) && vba_session_line(prog,b)==3
+    assert vba_session_resume(prog,mut rt2,mut b,std.u64.MAX)==.Paused(.Breakpoint) && vba_session_stack(prog,b)[1].line==13
+}
+
+test "Step Into, Over and Out move through calls nested in expressions" {
+    let code = "Function Inc(n)\nDebug.Print \"inc\"\nInc = n + 1\nEnd Function\nSub Main()\nDim v\nv = 1 + Inc(Inc(1))\nv = 2 * Inc(v)\nDebug.Print v\nEnd Sub"
+    let prog = vba_session_program(code)
+    let rt = vba_start(prog)?
+    let s = vba_session_start(prog,mut rt,"Main",[])
+    vba_session_step_into(mut s)
+    let _ = vba_session_resume(prog,mut rt,mut s,std.u64.MAX)
+    assert vba_session_line(prog,s)==7
+    // Into the inner call first, then the outer one.
+    let _ = vba_session_resume(prog,mut rt,mut s,std.u64.MAX)
+    assert vba_session_line(prog,s)==2 && vba_session_stack(prog,s).len()==2
+    // Step Out returns to the calling line, which still has the outer call to make.
+    vba_session_step_out(mut s)
+    let _ = vba_session_resume(prog,mut rt,mut s,std.u64.MAX)
+    assert vba_session_line(prog,s)==7 && vba_session_stack(prog,s).len()==1 && vba_immediate(rt)=="inc"
+    vba_session_step_into(mut s)
+    let _ = vba_session_resume(prog,mut rt,mut s,std.u64.MAX)
+    assert vba_session_line(prog,s)==2 && vba_session_stack(prog,s).len()==2
+    let _ = vba_session_resume(prog,mut rt,mut s,std.u64.MAX)
+    assert vba_session_line(prog,s)==3
+    // Step Over at the function's last line returns to the caller too.
+    vba_session_step_over(mut s)
+    let _ = vba_session_resume(prog,mut rt,mut s,std.u64.MAX)
+    assert vba_session_line(prog,s)==7 && vba_session_stack(prog,s).len()==1 && vba_immediate(rt)=="inc\ninc"
+    let _ = vba_session_resume(prog,mut rt,mut s,std.u64.MAX)
+    assert vba_session_line(prog,s)==8 && vba_session_locals(prog,rt,s)[0].value=="4"
+    // Step Over runs the nested call without stopping inside it.
+    vba_session_step_over(mut s)
+    let _ = vba_session_resume(prog,mut rt,mut s,std.u64.MAX)
+    assert vba_session_line(prog,s)==9 && vba_session_locals(prog,rt,s)[0].value=="10"
+    vba_session_continue(mut s)
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Done && vba_immediate(rt)=="inc\ninc\ninc\n 10 "
+}
+
+test "Nested frames keep ByRef, recursion, errors and Class_Terminate as native calls do" {
+    let cls = "Public Name\nPrivate Sub Class_Terminate()\nDebug.Print \"bye \" & Name\nEnd Sub"
+    let code = "Function Fact(n)\nIf n <= 1 Then Fact = 1 Else Fact = n * Fact(n - 1)\nEnd Function\nFunction Bump(ByRef x)\nx = x + 1\nBump = x * 100\nEnd Function\nFunction Bad()\nBad = 1 / 0\nEnd Function\nFunction Make(s)\nDim o As New Thing\no.Name = s\nSet Make = o\nEnd Function\nFunction Handled()\nOn Error Resume Next\nHandled = 5 + Bad()\nHandled = Err.Number\nEnd Function\nFunction T()\nDim a, r\na = 1\nr = a + Bump(a) + a\nr = r & \",\" & Fact(5) & \",\" & Handled() & \",\" & Make(\"x\").Name & \",\" & Err.Number\nOn Error GoTo H\nr = r & 1 + Bad()\nT = r\nExit Function\nH:\nT = r & \",e\" & Err.Number\nEnd Function"
+    let prog = vba_program([VbaSource { name: "Module1.bas", text: code },VbaSource { name: "Thing.cls", class_module: true, text: cls }])
+    let native = vba_start(prog)?
+    let expected = vba_call_macro(prog,mut native,"T",[])
+    assert expected.ok && vba_describe(prog,native,expected.value)=="String:203,120,11,x,11,e11" && vba_immediate(native)=="bye x"
+    let rt = vba_start(prog)?
+    let s = vba_session_start(prog,mut rt,"T",[])
+    // A breakpoint elsewhere turns on nested frames for every call.
+    let _ = vba_session_toggle_breakpoint(mut s,"Module1",30)
+    s.interactive = true
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Done
+    assert s.outcome.ok && vba_describe(prog,rt,s.outcome.value)=="String:203,120,11,x,11,e11" && vba_immediate(rt)=="bye x" && rt.depth==0
 }

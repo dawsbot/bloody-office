@@ -8,10 +8,16 @@ namespace sheets
 //
 // Sub calls made by a statement (`Foo 1`, `Call Foo(1)`) and function calls
 // that are a whole assignment right side (`x = F(1)`, `Set o = F()`) push a
-// frame. Other calls inside expressions (`x = F(1) + 1`, property
-// procedures, Class_Initialize, default members) still run natively to
-// completion within their statement: they do not stop at breakpoints, Step
-// Into passes over them and their dialogs use the headless default answer.
+// frame. While the session debugs or waits for dialogs (vba_session_nests),
+// a user procedure called inside an expression (`x = F(1) + 1`, `If F()`,
+// `G(F())`) also gets a frame: the statement stops when evaluation reaches
+// the call, and runs again when the call returns, taking the nodes it had
+// finished (variables read, calls, dialogs, New) and the call's result
+// from a memo so none of them run twice. Headless runs call these natively.
+// Class methods, property procedures, Class_Initialize, default members
+// and event procedures always run natively to completion within their
+// statement: they do not stop at breakpoints, Step Into passes over them
+// and their dialogs use the headless default answer.
 
 @derive(Copy, Eq)
 priv enum VbaPause { Breakpoint, Step, MsgBox, InputBox, Form }
@@ -33,6 +39,14 @@ priv struct VbaActivation {
     assign: bool = false,
     // The caller's temporaries when the call began, released on return.
     mark: u64 = 0,
+    // The call is inside an expression of the caller's statement, whose
+    // memo receives the result.
+    nested: bool = false,
+    // This frame's statement stopped part way (for a nested call or a
+    // dialog): its temporaries from `smark` and the memo of finished nodes
+    // stay until it completes; `site` is the node the nested call answers.
+    partial: bool = false, smark: u64 = 0, site: u64 = 0,
+    memo: Map<u64,VbaValue> = Map.new(),
 }
 
 priv struct VbaSession {
@@ -142,7 +156,8 @@ priv fn vba_session_resume(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession
         left -= 1
         let m = prog.modules[module]
         let stmt = m.statements[pc]
-        rt.steps += 1
+        let partial = s.frames[top].partial
+        if !partial { rt.steps += 1 }
         if rt.cancel {
             rt.cancel = false
             let e = VbaError { number: 18, description: vba_error_text(18), fatal: true, line: vba_statement_line(m,stmt), module: m.name.clone(), procedure: s.frames[top].call.frame.name.clone() }
@@ -154,21 +169,55 @@ priv fn vba_session_resume(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession
             continue
         }
         s.frames[top].call.frame.line = pc
-        let mark = rt.temps.len()
+        let mark = if partial { s.frames[top].smark } else { rt.temps.len() }
         let recorded = (rt.dialogs.len(),rt.shown.len())
         rt.ask = s.interactive
         rt.ask_depth = rt.depth
         rt.ask_calls = rt.calls
+        rt.nest = partial || vba_session_nests(s)
+        if rt.nest {
+            let fr = s.frames[top].call.frame
+            rt.nest_base = fr.base
+            rt.nest_proc = fr.proc
+            rt.nest_module = fr.module
+            rt.open = 0
+            rt.memo = std.mem.take(mut s.frames[top].memo)
+        }
         let entering: Option<(VbaCall,bool)> = .None
         let step = try vba_session_statement(prog,mut rt,mut s.frames[top].call.frame,stmt,pc,mut entering)
         rt.ask = false
+        let nested = rt.nest
+        rt.nest = false
+        if step.is_err() && rt.entering.is_some() {
+            // A user procedure called inside the statement's expressions
+            // runs as a frame; the statement runs again when it returns.
+            let .Some(call) = std.mem.take(mut rt.entering) else { continue }
+            s.frames[top].partial = true
+            s.frames[top].smark = mark
+            s.frames[top].site = rt.site
+            s.frames[top].memo = std.mem.take(mut rt.memo)
+            // Answers the statement used are in the memo with their dialogs.
+            rt.answers.clear()
+            rt.answered = 0
+            let start = call.start
+            s.frames.push(VbaActivation { call, pc: start, nested: true, mark })
+            continue
+        }
         if step.is_err() && rt.asking.is_some() {
             // A dialog waits for the user. The statement runs again with the answer.
-            vba_release_temps_from(mut rt,mark)
-            // Dialogs already answered in this statement are shown again when it reruns.
-            let (dialogs,shown) = recorded
-            rt.dialogs.truncate(dialogs)
-            rt.shown.truncate(shown)
+            if nested {
+                // Finished nodes, answered dialogs included, come from the memo.
+                s.frames[top].partial = true
+                s.frames[top].smark = mark
+                s.frames[top].memo = std.mem.take(mut rt.memo)
+                rt.answers.clear()
+            } else {
+                vba_release_temps_from(mut rt,mark)
+                // Dialogs already answered in this statement are shown again when it reruns.
+                let (dialogs,shown) = recorded
+                rt.dialogs.truncate(dialogs)
+                rt.shown.truncate(shown)
+            }
             rt.answered = 0
             s.dialog = std.mem.take(mut rt.asking)
             let kind = if s.dialog is .Some(d) && d.kind=="InputBox" { VbaPause.InputBox }
@@ -179,6 +228,10 @@ priv fn vba_session_resume(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession
         }
         if !rt.answers.is_empty() { rt.answers.clear() }
         rt.answered = 0
+        if nested {
+            rt.memo.clear()
+            s.frames[top].partial = false
+        }
         match step {
             .Ok(next) => {
                 if next==VBA_ENTER {
@@ -201,6 +254,12 @@ priv fn vba_session_resume(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession
     }
 }
 
+// Whether expressions call user procedures as frames: while debugging or
+// when dialogs wait for the user. Headless runs call them natively.
+priv fn vba_session_nests(s: VbaSession) -> bool {
+    s.interactive || s.mode!=.Run || !s.breakpoints.is_empty()
+}
+
 // Run a statement, entering a procedure it calls as a new frame when the
 // call is the whole statement or the whole right side of an assignment.
 priv fn vba_session_statement(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,stmt: VbaStatement,pc: u64,mut entering: Option<(VbaCall,bool)>) -> u64 fails { VbaError } {
@@ -208,7 +267,7 @@ priv fn vba_session_statement(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFram
         let e = stmt.expressions[0]
         if vba_direct_call(prog,rt,f,e,false) is .Some(p) {
             let args = if e.nodes[e.root].kind==.Call { vba_eval_args(prog,mut rt,mut f,e,e.root)? } else { [] }
-            entering = .Some((vba_enter(prog,mut rt,p,f.me,args)?,false))
+            entering = .Some((vba_session_enter(prog,mut rt,p,f.me,args)?,false))
             return VBA_ENTER
         }
     }
@@ -216,11 +275,21 @@ priv fn vba_session_statement(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFram
         let e = stmt.expressions[1]
         if vba_direct_call(prog,rt,f,e,true) is .Some(p) {
             let args = if e.nodes[e.root].kind==.Call { vba_eval_args(prog,mut rt,mut f,e,e.root)? } else { [] }
-            entering = .Some((vba_enter(prog,mut rt,p,f.me,args)?,true))
+            entering = .Some((vba_session_enter(prog,mut rt,p,f.me,args)?,true))
             return VBA_ENTER
         }
     }
     vba_step(prog,mut rt,mut f,stmt,pc)?
+}
+
+// Enter a procedure; its optional parameters' defaults are not part of the
+// caller's memoized statement.
+priv fn vba_session_enter(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: Vec<VbaArg>) -> VbaCall fails { VbaError } {
+    let nest = rt.nest
+    rt.nest = false
+    let c = try vba_enter(prog,mut rt,p,me,args)
+    rt.nest = nest
+    c?
 }
 
 // The user procedure an expression calls at its root, resolved the way
@@ -270,6 +339,7 @@ priv fn vba_session_return(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession
     let .Ok(a) = try s.frames.pop() else { return }
     let assign = a.assign
     let mark = a.mark
+    let nested = a.nested
     let result = try vba_leave(prog,mut rt,move a.call,outcome)
     if s.frames.is_empty() {
         vba_session_finish(prog,mut rt,mut s,result)
@@ -277,6 +347,24 @@ priv fn vba_session_return(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession
     }
     let top = s.frames.len()-1
     let pc = s.frames[top].pc
+    if nested {
+        s.frames[top].partial = false
+        let memo = std.mem.take(mut s.frames[top].memo)
+        match move result {
+            .Ok(v) => {
+                // The caller's statement runs again, with this result at its call.
+                memo.insert(s.frames[top].site,v)
+                s.frames[top].memo = memo
+                s.frames[top].partial = true
+            },
+            .Err(e) => {
+                vba_release_temps_from(mut rt,mark)
+                if rt.terminable>0 { vba_statement_done(prog,mut rt) }
+                vba_session_trap(prog,mut rt,mut s,e,pc)
+            },
+        }
+        return
+    }
     let stmt = prog.modules[s.frames[top].call.frame.module].statements[pc]
     let done: Result<(),VbaError> = match move result {
         .Ok(v) => {
@@ -313,10 +401,20 @@ priv fn vba_session_finish(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession
 }
 
 priv fn vba_session_pause_at(prog: VbaProgram,mut s: VbaSession,pc: u64) -> Option<VbaPause> {
-    let f = s.frames[s.frames.len()-1].call.frame
+    let a = s.frames[s.frames.len()-1]
+    let f = a.call.frame
     let m = prog.modules[f.module]
     let st = m.statements[pc]
     if !vba_pausable(st.kind) { return .None }
+    if a.partial {
+        // Back in a statement after a call nested in it returned: stepping
+        // into or out of the call stops here, as VBA shows the calling line.
+        return match s.mode {
+            .Into => .Some(.Step),
+            .Over(depth) | .Out(depth) => if s.frames.len()<depth { .Some(.Step) } else { .None },
+            _ => .None,
+        }
+    }
     let first = vba_statement_line(m,st)
     let last = vba_statement_last_line(m,st)
     if !s.breakpoints.is_empty() {
