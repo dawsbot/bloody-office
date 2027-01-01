@@ -7,15 +7,23 @@ priv struct CellLines {
     wrapped: bool = false,
     set_vertical: bool = false,
     set_wrap: bool = false,
+    // Indent levels 0..15 and Excel's textRotation: 1..90 up, 91..180
+    // down and 255 for stacked vertical text.
+    indent: u64 = 0,
+    rotation: u64 = 0,
+    set_indent: bool = false,
+    set_rotation: bool = false,
 }
+
+priv fn stacked(lines: CellLines) -> bool { lines.rotation==255 || lines.rotation==90 || lines.rotation==180 }
 
 priv fn assign_lines(mut p: Page,k: u64,lines: CellLines) {
     let old = p.lines.get(k) ?? CellLines {}
     if old==lines { return }
     if lines==(CellLines {}) { let _ = p.lines.remove(k) }
     else { p.lines.insert(k,lines) }
-    if lines.wrapped==old.wrapped { return }
-    track_height(mut p,k,lines.wrapped || (p.fonts.get(k) ?? CellFont {}).half_points>22)
+    if lines.wrapped==old.wrapped && stacked(lines)==stacked(old) { return }
+    track_height(mut p,k,lines.wrapped || stacked(lines) || (p.fonts.get(k) ?? CellFont {}).half_points>22)
 }
 
 priv fn track_height(mut p: Page,k: u64,needed: bool) {
@@ -32,8 +40,15 @@ priv fn line_flags(lines: CellLines) -> u64 {
     vertical+4*wrap
 }
 
+// Indent and rotation ride above the 32-bit decoration flags.
+priv fn line_extra(lines: CellLines) -> u64 {
+    let indent = if lines.set_indent { lines.indent+1 } else { 0 }
+    let rotation = if lines.set_rotation { lines.rotation+1 } else { 0 }
+    indent+32*rotation
+}
+
 priv fn import_lines(mut p: Page,k: u64,code: u64) {
-    let lines = CellLines { vertical: code%4,wrapped: code/4%2==1 }
+    let lines = CellLines { vertical: code%4,wrapped: code/4%2==1,indent: code/16%16,rotation: if code>=256 { code/256-1 } else { 0 } }
     if lines!=(CellLines {}) { assign_lines(mut p,k,lines) }
 }
 
@@ -43,7 +58,10 @@ priv fn alignment_flags(tag: xml.Token,xf: str) -> u64 {
     let wrap = attr(tag,xf,"wrapText")
     let horizontal: u64 = if h=="left" { 1 } else if h=="center" { 2 } else if h=="right" { 3 } else { 0 }
     let vertical: u64 = if v=="top" { 1 } else if v=="center" { 2 } else if v=="bottom" { 3 } else { 0 }
-    horizontal+vertical*16+(if wrap=="1" || wrap=="true" { 64 } else { 0 })
+    let indent = std.num.min(std.num.parse_u64(attr(tag,xf,"indent")) ?? 0,15)
+    let turn = std.num.parse_u64(attr(tag,xf,"textRotation")) ?? 0
+    let rotation: u64 = if turn>0 && (turn<=180 || turn==255) { turn+1 } else { 0 }
+    horizontal+vertical*16+(if wrap=="1" || wrap=="true" { 64 } else { 0 })+indent*256+rotation*4096
 }
 
 priv fn apply_alignment(source: str,flags: u64) -> str fails { Invalid } {
@@ -63,6 +81,9 @@ priv fn apply_alignment(source: str,flags: u64) -> str fails { Invalid } {
         text = set_text_attr(text,element(text,"alignment")?.tag,"vertical",name)
     }
     if wrap!=0 { text = set_attr(text,element(text,"alignment")?.tag,"wrapText",wrap-1) }
+    let extra = flags/4294967296
+    if extra%32>0 { text = set_attr(text,element(text,"alignment")?.tag,"indent",extra%32-1) }
+    if extra/32>0 { text = set_attr(text,element(text,"alignment")?.tag,"textRotation",extra/32-1) }
     text
 }
 
@@ -74,20 +95,52 @@ priv fn line_buttons(p: Page,mut commands: RibbonStrip,normal: ui.StyleId,marked
     ribbon_button(mut commands,"alignBottom","Bottom",if lines.vertical==0 || lines.vertical==3 { marked } else { normal },.Decorate { op: "alignBottom" })
 }
 
+// Appended after the older Alignment commands so their pages stay put.
+priv fn indent_buttons(p: Page,mut commands: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId) {
+    let lines = p.lines.get(p.selected) ?? CellLines {}
+    ribbon_button(mut commands,"indentLess","Decrease Indent",normal,.Decorate { op: "indentLess" })
+    ribbon_button(mut commands,"indentMore",if lines.indent>0 { "Increase Indent (${lines.indent})" } else { "Increase Indent" },if lines.indent>0 { marked } else { normal },.Decorate { op: "indentMore" })
+    ribbon_button(mut commands,"orientation","Orientation",if lines.rotation>0 { marked } else { normal },.Ribbon { name: "Orientation" })
+}
+
+priv fn orientation_buttons(p: Page,mut commands: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId) {
+    let now = (p.lines.get(p.selected) ?? CellLines {}).rotation
+    let names = ["Angle Counterclockwise","Angle Clockwise","Vertical Text","Rotate Text Up","Rotate Text Down"]
+    let angles: Vec<u64> = [45,135,255,90,180]
+    for i in 0..5 {
+        ribbon_button(mut commands,"rotate${angles[i]}",names[i],if now==angles[i] { marked } else { normal },.Decorate { op: "rotate:${angles[i]}" })
+    }
+    ribbon_button(mut commands,"rotate0","No Rotation",if now==0 { marked } else { normal },.Decorate { op: "rotate:0" })
+}
+
 priv fn line_command(op: str) -> bool {
-    op=="wrapText" || op=="alignTop" || op=="alignMiddle" || op=="alignBottom"
+    op=="wrapText" || op=="alignTop" || op=="alignMiddle" || op=="alignBottom" || op=="indentMore" || op=="indentLess" || rotation_command(op)
+}
+
+priv fn rotation_command(op: str) -> bool {
+    op=="rotate:0" || op=="rotate:45" || op=="rotate:135" || op=="rotate:255" || op=="rotate:90" || op=="rotate:180"
 }
 
 priv fn line_change(look: CellLook,op: str,wrap: bool) -> CellLook {
     let lines = look.lines
+    let alignment = look.alignment
     if op=="wrapText" {
         lines.wrapped = wrap
         lines.set_wrap = true
+    } else if op=="indentMore" || op=="indentLess" {
+        lines.indent = if op=="indentMore" { std.num.min(lines.indent+1,15) } else { lines.indent-std.num.min(lines.indent,1) }
+        lines.set_indent = true
+        // Excel indents General and centered text from the left.
+        if op=="indentMore" && (alignment==0 || alignment==2) { alignment = 1 }
+    } else if op.starts_with("rotate:") {
+        let angle = std.num.parse_u64(op[7..op.len()]) ?? 0
+        lines.rotation = if lines.rotation==angle { 0 } else { angle }
+        lines.set_rotation = true
     } else {
         lines.vertical = if op=="alignTop" { 1 } else if op=="alignMiddle" { 2 } else { 3 }
         lines.set_vertical = true
     }
-    CellLook { lines,change_alignment: true,..look.clone() }
+    CellLook { lines,alignment,change_alignment: true,..look.clone() }
 }
 
 // Word boundaries and Unicode clusters are shared between row sizing
@@ -118,11 +171,26 @@ priv fn wrapped_height(p: Page,row: u64) -> f32 {
         if p.hidden_cols.contains(x) || merge_at(p,k).is_some() { continue }
         let width = if p.sizing is .Some(g) && g.col && g.index==x { g.preview } else { p.widths.get(x) ?? 109.0 }
         let ratio = (p.fonts.get(k) ?? CellFont {}).half_points.to_f32()/22.0
-        let n = if (p.lines.get(k) ?? CellLines {}).wrapped { cell_lines(formatted(p,k),16.0+(width-16.0)/ratio,p.bold.contains(k)).len() } else { 1 }
+        let lines = p.lines.get(k) ?? CellLines {}
+        let n = if lines.wrapped { cell_lines(formatted(p,k),16.0+(width-16.0)/ratio,p.bold.contains(k)).len() }
+            else if stacked(lines) { std.num.min(stacked_text(formatted(p,k)).len(),30) } else { 1 }
         height = std.num.min(546.0,std.num.max(height,n.to_f32()*18.0*ratio+6.0))
         if height>=546.0 { break }
     }
     height
+}
+
+// Vertical text is drawn one character per line.
+priv fn stacked_text(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i<text.len() && out.len()<30 {
+        let j = i+1
+        while j<text.len() && !text.is_char_boundary(j) { j += 1 }
+        out.push(text[i..j].clone())
+        i = j
+    }
+    out
 }
 
 priv fn draw_cell_lines(mut v: ui.View<Msg>,p: Page,k: u64,text: str,width: f32,height: f32,style: ui.StyleId,face: CellFont,font: ui.Font) {
@@ -130,9 +198,9 @@ priv fn draw_cell_lines(mut v: ui.View<Msg>,p: Page,k: u64,text: str,width: f32,
     let scale = magnification(p)
     let ratio = face.half_points.to_f32()/22.0
     let pitch = 18.0*scale*ratio
-    if !face.underline && !face.strike && !lines.wrapped && lines.vertical==0 && height<=26.0*scale { v.text_box("value",text,.Fill,.Fill,style)
+    if !face.underline && !face.strike && !lines.wrapped && !stacked(lines) && lines.vertical==0 && height<=26.0*scale { v.text_box("value",text,.Fill,.Fill,style)
         return }
-    let parts: Vec<str> = if lines.wrapped { cell_lines(text,16.0+(width/scale-16.0)/ratio,p.bold.contains(k)) } else { [text.clone()] }
+    let parts: Vec<str> = if stacked(lines) { stacked_text(text) } else if lines.wrapped { cell_lines(text,16.0+(width/scale-16.0)/ratio,p.bold.contains(k)) } else { [text.clone()] }
     let align: ui.Justify = if lines.vertical==1 { .Start } else if lines.vertical==2 { .Center } else { .End }
     v.col("textLines",ui.Box { w: .Fill,h: .Fill,justify: align,pad: ui.Insets.xy(0.0,2.0*scale) }) { mut v =>
         for i in 0..parts.len() {

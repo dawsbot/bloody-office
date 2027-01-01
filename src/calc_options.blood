@@ -1,0 +1,230 @@
+namespace sheets
+
+// Formulas → Calculation Options: Automatic, Automatic Except for Data
+// Tables and Manual, saved as workbook.xml calcPr/@calcMode. The mode lives
+// on the first page with the other workbook settings.
+//
+// Manual mode keeps the last calculated results. A command that edits cells
+// still runs normally; afterwards every formula whose text did not change
+// gets its previous result back, so only the formulas you entered are new
+// until Calculate Now (F9) or Calculate Sheet (Shift+F9). In Automatic
+// Except for Data Tables, only What-If data table results wait.
+
+priv fn calc_mode_name(mode: u64) -> str {
+    match mode { 1 => "autoNoTable", 2 => "manual", _ => "auto" }
+}
+
+priv fn calc_mode_label(mode: u64) -> str {
+    match mode { 1 => "Automatic Except for Data Tables", 2 => "Manual", _ => "Automatic" }
+}
+
+priv fn read_calc_mode(workbook: str) -> u64 {
+    let .Ok(found) = try elements(workbook,"calcPr") else { return 0 }
+    if found.len()!=1 { return 0 }
+    match attr(found[0].tag,workbook,"calcMode") { "manual" => 2, "autoNoTable" => 1, _ => 0 }
+}
+
+// Messages that only move, scroll or redraw never calculate. Typing does:
+// the grid previews the draft's effect on dependent formulas.
+priv fn calculation_free(msg: Msg) -> bool {
+    msg is .Tick | .Wheel { .. } | .Left | .Right | .Up | .Down | .Prev | .Next | .Jump { .. } | .Extend { .. } | .Press { .. } | .Drag { .. } |
+        .Release | .CancelDrag | .Ribbon { .. } | .RibbonPage { .. } | .Setting { .. } | .Focus | .GridReady |
+        .FeedChanged | .Header { .. } | .HeaderDrag { .. } | .Choose { .. } | .Tab { .. } | .Collapse | .Copy | .KeyTip { .. } |
+        .Picker { .. } | .ChoiceIndex { .. } | .FileMenu | .Pane { .. } | .InCell | .ToggleBar
+}
+
+priv fn calculation_request(msg: Msg) -> bool {
+    if msg is .ViewOption { name } { return name=="calculate" || name=="calculateSheet" }
+    if msg is .Run { op } { return op.starts_with("calc:") }
+    msg is .NewBook | .NewExample | .Open | .Demo | .Path { .. }
+}
+
+// Results and formula text per page, taken before a command in Manual.
+priv struct CalcSnapshot {
+    answers: Vec<Map<u64,str>> = [],
+    formulas: Vec<Map<u64,str>> = [],
+    spills: Vec<Map<u64,Atom>> = [],
+}
+
+priv fn calc_snapshot(b: Book) -> CalcSnapshot {
+    let snap = CalcSnapshot {}
+    let mode = b.pages[0].calc_mode
+    for p in b.pages {
+        let answers: Map<u64,str> = Map.new()
+        let formulas: Map<u64,str> = Map.new()
+        for k in p.formulas.items_view() {
+            if mode==1 && !in_data_table(p,k) { continue }
+            if p.answers.lookup(k) is .Some(v) { answers.insert(k,v) }
+            formulas.insert(k,p.data.raw.get(k) ?? "")
+        }
+        snap.answers.push(move answers)
+        snap.formulas.push(move formulas)
+        snap.spills.push(if mode==2 { p.data.spills.clone() } else { Map.new() })
+    }
+    snap
+}
+
+priv fn in_data_table(p: Page,k: u64) -> bool {
+    for id in p.data.what_if.keys_view() {
+        if p.data.what_if.lookup(id) is .Some(t) && contains_cell(t.area,k) { return true }
+    }
+    false
+}
+
+// Put back the earlier results of formulas the command did not rewrite.
+// Return true when any result would have changed, so the status bar can
+// say Calculate.
+priv fn restore_results(mut b: Book,snap: CalcSnapshot) -> bool {
+    if snap.answers.len()!=b.pages.len() { return false }
+    let stale = false
+    for i in 0..b.pages.len() {
+        let rewritten = false
+        for k in snap.formulas[i].keys_view() {
+            let before = snap.formulas[i].get(k) ?? ""
+            if (b.pages[i].data.raw.get(k) ?? "")!=before || !b.pages[i].formulas.contains(k) {
+                rewritten = true
+                continue
+            }
+            let old = snap.answers[i].lookup(k)
+            if b.pages[i].answers.lookup(k)==old { continue }
+            stale = true
+            if old is .Some(v) { b.pages[i].answers.insert(k,v) } else { let _ = b.pages[i].answers.remove(k) }
+        }
+        if b.pages[0].calc_mode==2 && !rewritten && b.pages[i].data.spills!=snap.spills[i] {
+            stale = true
+            b.pages[i].data.spills = snap.spills[i].clone()
+        }
+    }
+    stale
+}
+
+// Called first by `on`. Returns true when it ran the command itself.
+priv fn manual_dispatch(mut b: Book,msg: Msg,mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    if b.calc_holding || b.pages.is_empty() || b.pages[0].calc_mode==0 { return false }
+    if calculation_free(msg) { return false }
+    if calculation_request(msg) {
+        b.calc_pending = false
+        return false
+    }
+    let snap = calc_snapshot(b)
+    b.calc_holding = true
+    on(mut b,msg.clone(),mut cmds)
+    b.calc_holding = false
+    if b.pages.len()==snap.answers.len() && restore_results(mut b,snap) { b.calc_pending = true }
+    true
+}
+
+priv fn calc_command(mut b: Book,op: str) -> bool {
+    if op.starts_with("calc:mode:") {
+        let mode = std.num.parse_u64(op[10..op.len()]) ?? 0
+        if mode>2 { return true }
+        if b.pages[0].calc_mode!=mode {
+            b.pages[0].calc_mode = mode
+            b.pages[0].calc_changed = true
+            b.dirty = true
+        }
+        // Switching back to Automatic calculates, as in Excel.
+        if mode==0 && b.calc_pending { calculate_book(mut b) }
+        b.info = "Calculation: ${calc_mode_label(mode)}"
+        return true
+    }
+    if op=="calc:sheet" {
+        calculate_sheet(mut b)
+        return true
+    }
+    false
+}
+
+priv fn calculate_book(mut b: Book) {
+    for i in 0..b.pages.len() { recalc(mut b.pages[i]) }
+    recalc_links(mut b.pages,false)
+    b.calc_pending = false
+    b.info = "Calculated"
+}
+
+// Calculate Sheet: the active sheet, then formulas that read other sheets.
+priv fn calculate_sheet(mut b: Book) {
+    recalc(mut b.pages[b.tab])
+    if b.pages[b.tab].linked || !b.pages[b.tab].links.is_empty() { recalc_links(mut b.pages,false) }
+    b.calc_pending = false
+    b.info = "Calculated ${b.pages[b.tab].name}"
+}
+
+priv fn calc_buttons(b: Book,mut strip: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId) {
+    let mode = b.pages[0].calc_mode
+    for n in 0..3 {
+        let key = ["calcAuto","calcNoTables","calcManual"]
+        ribbon_button(mut strip,key[n],calc_mode_label(n),if mode==n { marked } else { normal },.Run { op: "calc:mode:$n" })
+    }
+    ribbon_button(mut strip,"calcNow","Calculate Now",normal,.ViewOption { name: "calculate" })
+    ribbon_button(mut strip,"calcSheet","Calculate Sheet",normal,.Run { op: "calc:sheet" })
+}
+
+priv fn save_calc_mode(mut z: zip.Archive,pages: Vec<Page>) fails { Invalid } {
+    if pages.is_empty() || !pages[0].calc_changed { return }
+    let text = xml_part(z,"xl/workbook.xml")?
+    let mode = calc_mode_name(pages[0].calc_mode)
+    let found = elements(text,"calcPr")?
+    if found.len()>1 { fail .File }
+    if found.is_empty() {
+        if mode=="auto" { return }
+        text = insert_xml(text,"workbook",["oleSize","customWorkbookViews","pivotCaches","smartTagPr","smartTagTypes","webPublishing","fileRecoveryPr","webPublishObjects","extLst"],"<calcPr calcMode=\"$mode\"/>")?
+    } else { text = set_text_attr(text,found[0].tag,"calcMode",mode) }
+    store_part(mut z,"xl/workbook.xml",text)?
+}
+
+test "Calculation mode round-trips through calcPr and keeps its other attributes" {
+    let b = Book { pages: [sample()] }
+    assert calc_command(mut b,"calc:mode:2") && b.dirty
+    let .Ok(data) = try pack(b.pages) else { assert false
+        return }
+    let .Ok(saved) = try unpack(data) else { assert false
+        return }
+    assert saved[0].calc_mode==2
+    let text = "<workbook><sheets/><calcPr calcId='191029' fullCalcOnLoad='1'/></workbook>"
+    assert read_calc_mode(text)==0
+    let z = zip.Archive.new()
+    let .Ok(_) = try store_part(mut z,"xl/workbook.xml",text) else { assert false
+        return }
+    let pages: Vec<Page> = [page("A")]
+    pages[0].calc_mode = 1
+    pages[0].calc_changed = true
+    let .Ok(_) = try save_calc_mode(mut z,pages) else { assert false
+        return }
+    let .Ok(out) = try xml_part(z,"xl/workbook.xml") else { assert false
+        return }
+    assert out.contains("calcId='191029'") && out.contains("fullCalcOnLoad='1'") && read_calc_mode(out)==1
+}
+
+test "Manual calculation keeps old results until Calculate Now or Calculate Sheet" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [sample(),page("Other")] }
+            put(mut b.pages[1],0,"=Budget!B2*2")
+            recalc(mut b.pages[1])
+            recalc_links(mut b.pages,false)
+            assert shown(b.pages[1],0)=="4800"
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Run { op: "calc:mode:2" },mut cmds)
+            navigate(mut b,"B2")
+            on(mut b,.Start { text: "3000" },mut cmds)
+            on(mut b,.Traverse { vertical: true,reverse: false },mut cmds)
+            assert shown(b.pages[0],16385)=="3000" && shown(b.pages[0],16387)=="320"
+            assert shown(b.pages[0],5*16384+1)=="4810" && b.calc_pending
+            // A formula you enter is calculated on entry.
+            navigate(mut b,"E2")
+            on(mut b,.Start { text: "=B2+1" },mut cmds)
+            on(mut b,.Traverse { vertical: true,reverse: false },mut cmds)
+            assert shown(b.pages[0],16388)=="3001"
+            on(mut b,.Run { op: "calc:sheet" },mut cmds)
+            assert shown(b.pages[0],16387)=="920" && shown(b.pages[0],5*16384+1)=="5410"
+            on(mut b,.ViewOption { name: "calculate" },mut cmds)
+            assert shown(b.pages[1],0)=="6000" && !b.calc_pending
+            on(mut b,.Run { op: "calc:mode:0" },mut cmds)
+            navigate(mut b,"B2")
+            on(mut b,.Start { text: "100" },mut cmds)
+            on(mut b,.Traverse { vertical: true,reverse: false },mut cmds)
+            assert shown(b.pages[0],16387)=="-1980"
+        }
+    }
+}
