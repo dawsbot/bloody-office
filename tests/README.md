@@ -169,6 +169,10 @@ Add `--excel` after `--samples` to send edited public samples to the lab. Excel 
 To check a local directory offline, run `python3 scripts/check-corpus.py /path/to/workbooks`. Local user workbooks stay on the machine.
 
 
+### Power Query workbooks
+
+[sales.xlsx](power_query/sales.xlsx) holds three Get & Transform queries: a grouped summary of the Orders table, a connection-only lookup and a merged report. `python3 scripts/power-query-fixtures.py tests/power_query` regenerates it. The generator writes the parts in the layout Excel uses (a DataMashup custom XML part, connections, query tables and the tables bound to them). It also computes the cached results in Python. Desktop Excel has not opened, refreshed or saved this fixture yet, so it is still unverified. `blood test -k "Power Query"` checks that Sheets shows the cached tables and keeps the query parts byte for byte when it saves edits.
+
 ## Additional numerical checks
 
 Six separate analytic checks cover known numerical differences outside the main fixture count. Excel rounds STEYX to zero for two large trends with small residuals. Sheets computes the residuals directly. Excel returned #NUM! for two zero-rate loans over 720 and 1,000 periods where Sheets recovers zero. Two XIRR cases differ at a same-day cancellation and a one-year loss of exactly 50%. See the tests in [statistics](../src/statistics.blood) and [finance](../src/finance_extra.blood).
