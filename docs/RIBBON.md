@@ -71,7 +71,7 @@ shortcuts.
 | Font | Fill Color, Font Color | yes | |
 | Alignment | Top, Middle, Bottom | yes | |
 | Alignment | Left, Center, Right | yes | |
-| Alignment | Orientation | partial | All five angles save as textRotation; vertical, up and down text draw stacked, angled text draws level |
+| Alignment | Orientation | partial | All five angles save as textRotation; vertical, up and down text draw stacked. The ui package cannot rotate glyphs on the desktop, so angled text (1-89 and 91-179 degrees) draws each character upright along the slanted baseline, and the row grows to fit |
 | Alignment | Increase and decrease indent | yes | Levels 0 to 15, saved as the alignment indent |
 | Alignment | Wrap Text | yes | |
 | Alignment | Merge & Center, Merge Across, Merge Cells, Unmerge | yes | |
