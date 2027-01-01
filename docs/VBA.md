@@ -1,14 +1,73 @@
-# Inspect VBA source
+# Edit, inspect and run VBA
 
 Open **Developer → Visual Basic** or press **Alt+F11** on Windows or **Option+F11** on Mac. Pick a module or project. Select a procedure to jump to its source or a diagnostic to locate an issue. Press **Ctrl+F** on Windows or **Cmd+F** on Mac to find text in the current module. Use **Enter** or **F3** to advance, and hold **Shift** to go back. **Ctrl+G** or **Cmd+G** jumps to a line. **Esc** closes the search panel first, then returns to the worksheet.
 
-The viewer is read-only. It never invokes a macro, executes a declared library routine, evaluates compiler directives, or changes Excel trust settings. It reads source text only. A successful parse does not establish that a project compiles, works in Excel, or is safe to run.
+Opening Visual Basic never invokes a macro, executes a declared library routine or evaluates compiler directives. When the open workbook has a VBA project, Visual Basic shows that project for editing. A workbook without one gets a new project with ThisWorkbook and one document module per sheet, as in Excel. A file opened with **Inspect VBA Project** is shown read-only. A successful parse does not establish that a project compiles, works in Excel, or is safe to run.
+
+## Edit code
+
+Click in the code to place the caret, or drag to select. Double-click selects a word and triple-click a line. Type to insert text.
+
+- **Enter** splits the line and keeps its indentation. **Tab** indents by four spaces and **Shift+Tab** outdents; with several lines selected they indent or outdent together.
+- Arrows, **Home** (first non-blank character, then column 1), **End**, **Page Up** and **Page Down** move the caret, and **Shift** extends the selection. Ctrl+Arrow on Windows or Option+Arrow on Mac moves by word. Ctrl+Home and Ctrl+End, or Command+Up and Command+Down on Mac, go to the start and end of the module.
+- **Ctrl+A**, **Ctrl+C**, **Ctrl+X** and **Ctrl+V** (Command on Mac) select all, copy, cut and paste through the system clipboard. **Ctrl+Z** undoes and **Ctrl+Y** or **Ctrl+Shift+Z** redoes (Command+Z and Command+Shift+Z on Mac). Each module keeps its own undo history of up to 500 steps while Visual Basic stays open. Typing in a row is one step.
+- When the caret leaves a line, Sheets lists it the way the Visual Basic Editor does: keywords get their standard case (`end sub` becomes `End Sub`), common library names such as `Debug.Print` and `MsgBox` are cased, and names declared in the module take the case of their declaration. Strings and comments are left alone.
+- Procedures and diagnostics update as you type. Modules over 64 KB are re-parsed when you leave the line or run code instead.
+- The `Attribute` lines at the top of a module are shown in gray and can't be edited.
+
+**Find and Replace.** Press **Ctrl+H** on Windows or **Command+Option+F** on Mac, or choose **Replace**, to open the Replace row under the search field. **Replace** changes the current match and moves to the next one. **Replace All** changes every match in the module as one undo step.
+
+**Modules.** Under the module list, **Module** inserts a standard module (Module1, Module2, and so on), **Class** inserts a class module, and **Remove** deletes the selected standard or class module after you confirm. To rename a standard or class module, type a new name in the field above the code and press Enter. Names follow VBA rules: up to 31 letters, digits and underscores, starting with a letter, not a keyword, and not already used. ThisWorkbook, sheet modules and forms can't be removed or renamed.
+
+Macro runs from the Macros dialog, **F5** and the Immediate Window use the code as edited, before you save. Editing marks the workbook unsaved.
+
+## Run macros
+
+Open a macro-enabled workbook (.xlsm or .xltm) with File → Open. Sheets opens the grid and reads the VBA project, but runs nothing. With the default Trust Center setting a yellow bar reads **SECURITY WARNING Macros have been disabled.** Choose **Enable Content** to allow macros in this workbook until you close it or open another.
+
+- **Developer → Macros**, **Alt+F8** on Windows or **Option+F8** on Mac, lists the public Sub procedures without parameters in standard modules (Macros in: This Workbook). Private procedures, Functions, procedures with parameters, class, form and document modules, and modules marked `Option Private Module` are left out. A name that appears in two modules is shown as `Module.Name`.
+- **Run** runs the selected macro. If content is not yet enabled, a security notice asks first; **Enable Macros and Run** enables content for the session. **Edit** opens the Visual Basic viewer at the procedure. **Step Into** and **Delete** are unavailable. **Cancel** or Escape closes the dialog. Up and Down choose a macro and Enter runs it.
+- In Visual Basic, **Run Macro** or **F5** runs the Sub that contains the cursor. It works only for the open workbook's project, not for a file opened for inspection.
+- A run-time error opens a **Run-time error 'N':** dialog with the description and line. Only **End** is available; Continue, Debug and Help are disabled.
+- Runs are synchronous. MsgBox and InputBox do not wait for an answer: MsgBox returns its default button (OK, or Yes for Yes/No prompts) and InputBox returns its default text. After the run, each MsgBox prompt is shown in order, then any error.
+- A run stops after 5,000,000 statements with run-time error 18 and a note to check for an endless loop. Esc and Ctrl+Break cannot interrupt a run. Call depth is limited to 512.
+- Cell changes from a macro apply to the workbook, mark it unsaved and undo as one step on each sheet they changed. Formatting changes are not part of that undo step. Changes made before a run-time error are kept, as in Excel.
+- A macro-enabled workbook is saved as .xlsm with its VBA project, including edits made in Visual Basic.
+- Workbook_Open, Auto_Open and other event procedures never run when a workbook opens, and enabling content does not run them either.
+
+### Immediate Window
+
+In Visual Basic choose **Immediate**, or press **Ctrl+Shift+G** on Windows or **Control+Command+G** on Mac. (Ctrl+G and Command+G go to a line in this viewer.) The window lists Debug.Print output from recent runs. Type `? expression`, `Print expression` or a single statement and press Enter or **Run**. Each line runs as a temporary Sub in a fresh copy of the project, so module-level variables start empty every time. Procedure headers and Public or Private declarations are refused. Lines can call the workbook's procedures, so a workbook with a project asks you to enable content first.
+
+### Trust Center
+
+**File → Options** on Windows or **Settings** on Mac, then **Trust Center Settings…**:
+
+| Setting | Effect |
+|---|---|
+| Disable all macros with notification (default) | Shows the message bar. Running a macro needs Enable Content or the security notice. |
+| Disable all macros without notification | No bar. Macros and project code in the Immediate Window cannot run. |
+| Enable macros for this session only after prompt | Asks when a workbook with macros opens. Nothing runs until you choose a macro. |
+
+Four separate checkboxes, all off by default, let macros read and write files, start processes with Shell, use the network and call native libraries through Declare. Enabling content never turns them on. While one is off, a macro that tries it stops with run-time error 70, **Permission denied**, and names the blocked capability. The interpreter does not perform these operations yet. Allowing file access changes the error to 75 (Path/File access error), Shell to 5 and Declare calls to 453. The interpreter has no network operations, so that setting is reserved. Settings are saved with the other preferences on this computer. **Restore Defaults** in Options also resets them.
+
+The interpreter covers the core VBA language, Collection, Dictionary and class modules. The Excel object model (Range, Cells, Worksheets) is not connected yet, so macros that use it stop with a run-time error.
 
 ## Inputs
 
 - Exported .bas, .cls, .frm and .vba text in UTF-8 or Windows-1252.
 - .xlsm, .xlsb, .xlam and .xltm containers with a single internal VBA project relationship, or a raw file named vbaProject.bin.
 - The project reader skips compiled data. Embedded modules support UTF-8 and selected Windows, Mac and DOS single-byte encodings. Protected projects, unsupported encodings and malformed containers can be refused. Limits include 32 MiB per project file, 8 MiB of decoded source and 256 modules. A single module is limited to 4 MiB and 250,000 tokens. Project analysis accepts up to 500,000 tokens across modules.
+
+## Macro-enabled workbooks
+
+Open an .xlsm, .xltm or .xlam file and it opens as a workbook. **Developer → Visual Basic** then shows its project. Save As offers .xlsm first for a workbook with a VBA project. If you haven't edited the code, the project is saved unchanged, byte for byte, as `xl/vbaProject.bin`. The save also keeps its relationship, any signature parts, the `codeName` attributes that bind ThisWorkbook and the sheet modules, customUI ribbons and ActiveX control parts. Templates and add-ins are saved as macro-enabled workbooks.
+
+If you save such a workbook as .xlsx, Sheets shows Excel's warning first: "The following features cannot be saved in macro-free workbooks". Choose No to keep the project, then pick .xlsm. Choose Yes to write the file without its project and signatures. Save a Copy keeps the project in the open workbook. Sheets refuses to save Excel 4.0 macro sheets as .xlsx.
+
+After you edit the code, the save writes the project with the writer in `src/vba_writer.blood`. `vba_project_update` takes the full module list. It keeps the references, PROJECT properties and designer storages, writes changed text, adds and removes standard and class modules in the dir stream, the PROJECT stream and PROJECTwm, and renames them. Each module is stored as source compressed per MS-OVBA 2.4.1 in a new compound file. The SRP caches are dropped and `_VBA_PROJECT` is written with version 0xFFFF, so Excel recompiles the modules instead of running stale p-code. Changing the project inside an .xlsm also removes its signature, which no longer matches.
+
+A workbook that had no project gets one from `vba_project_new`: PROJECT, PROJECTwm, `VBA/dir` with references to stdole and the Office library, `VBA/_VBA_PROJECT` and one stream per module. The save adds the `vbaProject.bin` part, its relationship and content type, and the `codeName` attributes that bind ThisWorkbook and each sheet to its document module. New projects use code page 1252, so code with characters outside Windows-1252 can't be saved into them.
 
 ## Command line
 
@@ -61,9 +120,10 @@ The parser tracks nested single-line If statements, colon-separated branches and
 ```sh
 blood test -k VBA --show-output
 SHEETS_VBA_FIXTURE=build/Inspection.xlsm blood test -k "VBA CLI fixture generation"
+python3 scripts/verify-xlsm.py
 python3 scripts/verify-vba.py --host "$(git config sheets.excelHost)"
 ```
 
-The last check compares both packaged apps against the same seven exported modules and a generated two-module container. It checks procedure names, loop and Exit targets, cross-module links, syntax diagnostic locations, input file integrity and identical JSON output. It never launches Excel.
+The second-to-last check is `python3 scripts/verify-xlsm.py`, covered in the [macro-enabled workbook check](../tests/README.md#verify-macro-enabled-workbooks). The last check compares both packaged apps against the same seven exported modules and a generated two-module container. It checks procedure names, loop and Exit targets, cross-module links, syntax diagnostic locations, input file integrity and identical JSON output. It never launches Excel.
 
 The grammar follows the Microsoft references for [Sub](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/sub-statement), [Property Get](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/property-get-statement), [Declare](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/declare-statement) and [conditional statements](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/ifthenelse-statement).

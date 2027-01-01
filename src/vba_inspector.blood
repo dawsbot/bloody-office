@@ -12,12 +12,17 @@ priv struct VbaInspectorModule {
     source: str,
     procedures: Vec<VbaInspectorProcedure> = [],
     diagnostics: Vec<VbaDiagnostic> = [],
+    class_module: bool = false,
+    // Declared names by uppercase spelling, for pretty listing.
+    names: Map<str,str> = Map.new(),
 }
 
 priv struct VbaInspectorProcedure { name: str, kind: str = "", line: u64 }
 
 priv struct VbaInspector {
     search: VbaSearch = VbaSearch {},
+    // True when the project belongs to the open workbook, so its macros can run.
+    workbook: bool = false,
     file: str = "",
     project: VbaInspection = VbaInspection {},
     module: u64 = 0,
@@ -32,6 +37,22 @@ priv struct VbaInspector {
     module_page: u64 = 0,
     procedure_page: u64 = 0,
     issue_page: u64 = 0,
+    // Editing (see vba_editor.blood). The anchor is the other end of a
+    // selection; anchor_line 0 means none.
+    anchor_line: u64 = 0,
+    anchor_column: u64 = 0,
+    goal: u64 = 0,
+    histories: Vec<VbaHistory> = [],
+    typing: u64 = 0,
+    // Procedures, diagnostics and the workbook's project lag the text.
+    pending: bool = false,
+    // A workbook project shown before it has any code. It becomes part of
+    // the workbook with the first edit or inserted module.
+    template: bool = false,
+    removing: bool = false,
+    dragging: bool = false,
+    rename: str = "",
+    notice: str = "",
 }
 
 @derive(Copy)
@@ -42,7 +63,13 @@ priv enum VbaInspectAction {
 
 priv fn vba_show_module(mut state: VbaInspector,index: u64) {
     if index>=state.project.modules.len() { return }
+    vbe_store(mut state)
     state.module = index
+    state.anchor_line = 0
+    state.goal = 0
+    state.typing = 0
+    state.removing = false
+    state.rename = state.project.modules[index].name.clone()
     state.procedure_page = 0
     state.issue_page = 0
     state.top = 0
@@ -52,13 +79,8 @@ priv fn vba_show_module(mut state: VbaInspector,index: u64) {
     state.columns = 0
     state.wheel_x = 0.0
     state.wheel_y = 0.0
-    state.lines.clear()
-    let source = state.project.modules[index].source.replace("\r\n","\n").replace("\r","\n")
-    for row in source.lines() {
-        let text = row.replace("\t","    ")
-        state.columns = std.num.max(state.columns,std.text.char_count(text))
-        state.lines.push(row.clone())
-    }
+    state.lines = vbe_lines_of(state.project.modules[index].source)
+    for row in state.lines { state.columns = std.num.max(state.columns,std.text.char_count(row.replace("\t","    "))) }
     state.search.target = ""
     state.search.invalid = false
     vba_find_matches(mut state)
@@ -71,6 +93,7 @@ priv fn vba_inspector_open(path: str,move project: VbaInspection) -> VbaInspecto
 }
 
 priv fn vba_jump(mut state: VbaInspector,line: u64,column: u64) {
+    state.anchor_line = 0
     state.line = line
     state.column = column
     state.top = std.num.min(if line>3 { line-3 } else { 0 },state.lines.len())
@@ -118,7 +141,31 @@ priv fn vba_inspector_move(mut state: VbaInspector,action: VbaInspectAction) {
 }
 
 priv fn vba_inspector_action(mut b: Book,action: VbaInspectAction) needs { std.sys.Fs, ui.desktop.Host } {
+    if action is .Open && macro_has_project(b.macros) && b.inspector.is_none() {
+        let state = vba_inspector_open(if b.path.is_empty() { "VBAProject" } else { b.path },vba_inspect_sources(b.macros.sources))
+        state.workbook = true
+        b.inspector = .Some(move state)
+        return
+    }
+    if action is .Open && b.inspector.is_none() && !package_has_vba(b.original_xlsx) {
+        // A workbook without code shows ThisWorkbook and its sheets, ready
+        // for code or an inserted module, as the Visual Basic Editor does.
+        let state = vba_inspector_open(if b.path.is_empty() { "VBAProject" } else { b.path },vba_inspect_sources(vbe_template(b.pages)))
+        state.workbook = true
+        state.template = true
+        b.inspector = .Some(move state)
+        return
+    }
     if action is .Open {
+        // From the grid, inspect the open macro-enabled workbook itself.
+        if b.inspector.is_none() && package_has_vba(b.original_xlsx) {
+            let view = match (try vba_sources(b.original_xlsx)) {
+                .Ok(files) => vba_inspect_sources(files),
+                .Err(issue) => VbaInspection { error: vba_import_message(issue) },
+            }
+            b.inspector = .Some(vba_inspector_open(b.path,view))
+            return
+        }
         let options = ui.desktop.OpenFileOptions { allowed_extensions: ["bas","cls","frm","vba","xlsm","xlam","xltm","xlsb","bin"] }
         let .Some(paths) = ui.desktop.open_files(options) ?? .None else { return }
         if paths.is_empty() { return }

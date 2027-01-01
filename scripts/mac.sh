@@ -11,8 +11,8 @@ cat > "$bundle/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Sheets</string>
 <key>CFBundleIconFile</key><string>Sheets.icns</string>
 <key>CFBundleIdentifier</key><string>com.bloodyoffice.sheets.desktop</string>
-<key>CFBundleVersion</key><string>94</string>
-<key>CFBundleShortVersionString</key><string>0.2.92</string>
+<key>CFBundleVersion</key><string>95</string>
+<key>CFBundleShortVersionString</key><string>0.2.93</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleDocumentTypes</key><array>
 <dict>
@@ -21,6 +21,12 @@ cat > "$bundle/Info.plist" <<'PLIST'
 <key>LSHandlerRank</key><string>Alternate</string>
 <key>LSItemContentTypes</key><array><string>org.openxmlformats.spreadsheetml.sheet</string></array>
 <key>CFBundleTypeExtensions</key><array><string>xlsx</string></array>
+</dict>
+<dict>
+<key>CFBundleTypeName</key><string>Macro-enabled spreadsheet</string>
+<key>CFBundleTypeRole</key><string>Editor</string>
+<key>LSHandlerRank</key><string>Alternate</string>
+<key>CFBundleTypeExtensions</key><array><string>xlsm</string></array>
 </dict>
 <dict>
 <key>CFBundleTypeName</key><string>Delimited text</string>

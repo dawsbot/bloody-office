@@ -1,0 +1,207 @@
+namespace sheets
+
+// A macro-enabled package with document module bindings, a signature,
+// a customUI ribbon and an ActiveX control part.
+priv fn macro_test_book() -> Vec<u8> fails { Invalid } {
+    let .Ok(z) = try zip.Archive.from_bytes(vba_test_workbook()?) else { fail .File }
+    let workbook = xml_part(z,"xl/workbook.xml")?
+    let root = element(workbook,"sheets")?
+    store_part(mut z,"xl/workbook.xml",splice(workbook,root.tag.start,root.tag.start,"<workbookPr codeName=\"ThisWorkbook\"/>"))?
+    let sheet = xml_part(z,"xl/worksheets/sheet1.xml")?
+    let data = element(sheet,"sheetData")?
+    store_part(mut z,"xl/worksheets/sheet1.xml",splice(sheet,data.tag.start,data.tag.start,"<sheetPr codeName=\"Sheet1\"/>"))?
+    store_part(mut z,"xl/vbaProjectSignature.bin","signed")?
+    store_part(mut z,"xl/vbaProjectSignatureAgile.bin","agile")?
+    let ns = "http://schemas.microsoft.com/office"
+    store_part(mut z,"xl/_rels/vbaProject.bin.rels","<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$ns/2006/relationships/vbaProjectSignature\" Target=\"vbaProjectSignature.bin\"/><Relationship Id=\"rId2\" Type=\"$ns/2014/relationships/vbaProjectSignatureAgile\" Target=\"vbaProjectSignatureAgile.bin\"/></Relationships>")?
+    store_part(mut z,"customUI/customUI14.xml","<customUI xmlns=\"$ns/2009/07/customui\"><ribbon/></customUI>")?
+    let top = append_xml(xml_part(z,"_rels/.rels")?,"Relationships","<Relationship Id=\"ui\" Type=\"$ns/2007/relationships/ui/extensibility\" Target=\"customUI/customUI14.xml\"/>")?
+    store_part(mut z,"_rels/.rels",top)?
+    store_part(mut z,"xl/activeX/activeX1.xml","<ax:ocx xmlns:ax=\"$ns/2006/activeX\" ax:classid=\"{8BD21D40-EC42-11CE-9E0D-00AA006002F3}\"/>")?
+    store_part(mut z,"xl/activeX/activeX1.bin","control")?
+    let types = xml_part(z,"[Content_Types].xml")?
+    let extra = "<Override PartName=\"/xl/vbaProjectSignature.bin\" ContentType=\"application/vnd.ms-office.vbaProjectSignature\"/><Override PartName=\"/xl/vbaProjectSignatureAgile.bin\" ContentType=\"application/vnd.ms-office.vbaProjectSignatureAgile\"/><Override PartName=\"/xl/activeX/activeX1.xml\" ContentType=\"application/vnd.ms-office.activeX+xml\"/><Override PartName=\"/xl/activeX/activeX1.bin\" ContentType=\"application/vnd.ms-office.activeX\"/>"
+    store_part(mut z,"[Content_Types].xml",append_xml(types,"Types",extra)?)?
+    z.to_bytes()
+}
+
+priv fn macro_test_types(z: zip.Archive) -> str fails { Invalid } { xml_part(z,"[Content_Types].xml")? }
+
+test "macro workbooks keep the VBA project, bindings, signatures and ribbon across edits" {
+    let data = macro_test_book()?
+    let original = zip.Archive.from_bytes(data)?
+    let b = Book { pages: unpack(data)?,original_xlsx: data.clone() }
+    assert workbook_bytes(b)?==data
+    assert macro_package(data,true)?==data
+    put(mut b.pages[0],16384,"Saved")
+    b.pages.push(page("Added"))
+    let saved = macro_package(workbook_bytes(b)?,true)?
+    let z = zip.Archive.from_bytes(saved)?
+    for name in ["xl/vbaProject.bin","xl/vbaProjectSignature.bin","xl/vbaProjectSignatureAgile.bin","xl/_rels/vbaProject.bin.rels","customUI/customUI14.xml","_rels/.rels","xl/activeX/activeX1.bin"] {
+        assert part(z,name)?==part(original,name)?
+    }
+    let types = macro_test_types(z)?
+    assert types.contains("application/vnd.ms-excel.sheet.macroEnabled.main+xml")
+    assert types.contains("application/vnd.ms-office.vbaProject")
+    assert xml_part(z,"xl/_rels/workbook.xml.rels")?.contains("relationships/vbaProject")
+    assert xml_part(z,"xl/workbook.xml")?.contains("<workbookPr codeName=\"ThisWorkbook\"/>")
+    assert xml_part(z,"xl/worksheets/sheet1.xml")?.contains("<sheetPr codeName=\"Sheet1\"/>")
+    assert vba_sources(saved)?.len()==2
+    let pages = unpack(saved)?
+    assert pages.len()==2 && shown(pages[0],16384)=="Saved"
+}
+
+test "macro-free packages drop only the VBA project and its signatures" {
+    let data = macro_test_book()?
+    assert package_has_vba(data) && !package_has_macro_sheets(data)
+    let plain = macro_package(data,false)?
+    assert !package_has_vba(plain)
+    let z = zip.Archive.from_bytes(plain)?
+    for name in ["xl/vbaProject.bin","xl/vbaProjectSignature.bin","xl/vbaProjectSignatureAgile.bin","xl/_rels/vbaProject.bin.rels"] {
+        assert z.find(name).is_none()
+    }
+    let types = macro_test_types(z)?
+    assert !types.contains("vbaProject") && !types.contains("macroEnabled")
+    assert types.contains("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")
+    assert types.contains("/xl/activeX/activeX1.bin")
+    assert !xml_part(z,"xl/_rels/workbook.xml.rels")?.contains("vbaProject")
+    assert z.find("customUI/customUI14.xml").is_some()
+    assert xml_part(z,"xl/workbook.xml")?.contains("codeName=\"ThisWorkbook\"")
+    assert unpack(plain)?.len()==1
+    assert macro_package(plain,false)?==plain
+    // A plain workbook saved as .xlsm only changes its content type.
+    let promoted = macro_package(pack([page("Data")])?,true)?
+    assert macro_test_types(zip.Archive.from_bytes(promoted)?)?.contains("sheet.macroEnabled.main+xml")
+    assert !package_has_vba(promoted)
+}
+
+test "templates and add-ins save as macro-enabled workbooks" {
+    for kind in ["template","addin"] {
+        let z = zip.Archive.from_bytes(macro_test_book()?)?
+        let types = macro_test_types(z)?.replace("sheet.macroEnabled.main","$kind.macroEnabled.main")
+        store_part(mut z,"[Content_Types].xml",types)?
+        let saved = macro_package(z.to_bytes(),true)?
+        let out = zip.Archive.from_bytes(saved)?
+        assert macro_test_types(out)?.contains("application/vnd.ms-excel.sheet.macroEnabled.main+xml")
+        assert part(out,"xl/vbaProject.bin")?==part(z,"xl/vbaProject.bin")?
+    }
+    let z = zip.Archive.from_bytes(macro_test_book()?)?
+    let rels = append_xml(xml_part(z,"xl/_rels/workbook.xml.rels")?,"Relationships","<Relationship Id=\"m1\" Type=\"http://schemas.microsoft.com/office/2006/relationships/xlMacrosheet\" Target=\"macrosheets/sheet1.xml\"/>")?
+    store_part(mut z,"xl/_rels/workbook.xml.rels",rels)?
+    assert package_has_macro_sheets(z.to_bytes())
+}
+
+test "saving a macro workbook as xlsx asks before removing its project" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let (pid,nonce) = std.sys.Fs.temp_seed("macro")
+            let base = std.path.join(std.sys.temp_dir(),"macro-$pid-$nonce")
+            let source = "$base.xlsm"
+            let plain = "$base-plain.xlsx"
+            let kept = "$base-kept.xlsm"
+            defer {
+                for f in [source,plain,kept,"$kept.backup-1.xlsm"] { let _ = try std.sys.Fs.remove(f) }
+            }
+            let data = macro_test_book()?
+            std.sys.Fs.write_atomic(source,data.clone())?
+            let b = Book { pages: [page("Start")] }
+            load(mut b,source)
+            assert b.inspector.is_none() && b.pages[0].worksheet_path=="xl/worksheets/sheet1.xml"
+            assert b.original_xlsx==data && macro_suggested_path(suggested_filename(b.path,.SaveAs))==std.path.file_name(source)?
+            assert save_extensions(.SaveAs,true)==["xlsm","xlsx"]
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Inspect { action: .Open },mut cmds)
+            assert b.inspector is .Some(state) && state.project.modules.len()==2
+            on(mut b,.Inspect { action: .Back },mut cmds)
+            edit(mut b.pages[0],"changed")
+            b.dirty = true
+            save_to(mut b,.SaveAs,plain)
+            assert b.macro_question.is_some() && !std.sys.Fs.exists(plain)?
+            let scene = ui.Scene.new<Msg>(700.0,500.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let buttons = ui.key("macroAlert").child("dialog").child("buttons")
+            let events = menu_click(scene,buttons.child("no"),700.0)
+            assert !events.is_empty()
+            for ev in events {
+                scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                    { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                        move cmds })
+            }
+            assert b.macro_question.is_none() && !std.sys.Fs.exists(plain)? && b.dirty
+            save_to(mut b,.SaveAs,plain)
+            on(mut b,.Run { op: "macro:yes" },mut cmds)
+            assert b.macro_question.is_none() && !b.dirty && b.path==plain
+            let written = std.sys.Fs.read(plain)?
+            assert !package_has_vba(written) && !package_has_vba(b.original_xlsx)
+            assert shown(unpack(written)?[0],0)=="changed"
+            // Reopen the macro workbook and keep its project in a new .xlsm.
+            load(mut b,source)
+            edit(mut b.pages[0],"kept")
+            save_to(mut b,.SaveAs,kept)
+            save_to(mut b,.Save,kept)
+            assert b.macro_question.is_none() && std.sys.Fs.exists("$kept.backup-1.xlsm")?
+            let again = std.sys.Fs.read(kept)?
+            let z = zip.Archive.from_bytes(again)?
+            assert part(z,"xl/vbaProject.bin")?==part(zip.Archive.from_bytes(data)?,"xl/vbaProject.bin")?
+            assert shown(unpack(again)?[0],0)=="kept"
+            // Save a Copy as .xlsx leaves the open workbook's project intact.
+            save_to(mut b,.SaveCopy,plain)
+            on(mut b,.Run { op: "macro:yes" },mut cmds)
+            assert package_has_vba(b.original_xlsx) && b.path==kept
+            assert !package_has_vba(std.sys.Fs.read(plain)?)
+        }
+    }
+}
+
+// Set SHEETS_XLSM_IN to an Excel workbook to write the packages that
+// scripts/verify-xlsm.py sends back to desktop Excel. Without it the
+// test checks the same flow with the checked-in Excel fixture.
+test "Excel xlsm round trip" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let input = std.sys.Env.var("SHEETS_XLSM_IN") ?? "tests/xlsm/Fixture.xlsm"
+            let (pid,nonce) = std.sys.Fs.temp_seed("xlsm")
+            let scratch = std.path.join(std.sys.temp_dir(),"xlsm-$pid-$nonce")
+            let out = std.sys.Env.var("SHEETS_XLSM_OUT") ?? "$scratch-saved.xlsm"
+            let edited = std.sys.Env.var("SHEETS_XLSM_EDIT_OUT") ?? "$scratch-edited.xlsm"
+            let plain = std.sys.Env.var("SHEETS_XLSM_PLAIN_OUT") ?? "$scratch-plain.xlsx"
+            defer {
+                if std.sys.Env.var("SHEETS_XLSM_OUT").is_none() {
+                    for f in [out,edited,plain] { let _ = try std.sys.Fs.remove(f) }
+                }
+            }
+            let original = std.sys.Fs.read(input)?
+            let b = Book { pages: [page("Start")] }
+            load(mut b,input)
+            assert b.original_xlsx==original && package_has_vba(original)
+            put(mut b.pages[0],4*16384,"Saved by Sheets")
+            let added = page("Added")
+            put(mut added,0,"New tab")
+            b.pages.push(move added)
+            b.dirty = true
+            save_to(mut b,.SaveAs,out)
+            assert !b.dirty && b.macro_question.is_none()
+            let saved = std.sys.Fs.read(out)?
+            let bin = part(zip.Archive.from_bytes(saved)?,"xl/vbaProject.bin")?
+            assert bin==part(zip.Archive.from_bytes(original)?,"xl/vbaProject.bin")?
+            let sources = vba_sources(saved)?
+            let names: Vec<str> = []
+            for s in sources { names.push(s.name.clone()) }
+            assert names.contains("Module1") && names.contains("Sheet1") && names.contains("ThisWorkbook")
+            let text = "Attribute VB_Name = \"Module1\"\nOption Explicit\n' Rebuilt for 5 € at the café\n\nPublic Function Answer() As Long\n    Answer = 43\nEnd Function\n\nPublic Function Edited() As String\n    Edited = \"rebuilt by Sheets \" & Chr(233)\nEnd Function\n\nPublic Function CountTo(ByVal n As Long) As Long\n    Dim c As New Counter\n    Dim i As Long\n    For i = 1 To n\n        c.Increment\n    Next i\n    CountTo = c.Value\nEnd Function\n"
+            let rebuilt = xlsm_replace_sources(saved,[VbaSource { name: "Module1",text }])?
+            let check = vba_sources(rebuilt)?
+            assert check.len()==sources.len()
+            for i in 0..check.len() {
+                if check[i].name=="Module1" { assert check[i].text.contains("Answer = 43") }
+                else { assert check[i].text==sources[i].text }
+            }
+            std.sys.Fs.write_atomic(edited,rebuilt)?
+            save_to(mut b,.SaveCopy,plain)
+            on(mut b,.Run { op: "macro:yes" },mut ui.Cmds.new<Msg>())
+            assert !package_has_vba(std.sys.Fs.read(plain)?)
+        }
+    }
+}

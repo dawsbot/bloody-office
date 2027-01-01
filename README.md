@@ -56,7 +56,7 @@ The [function inventory](tests/functions.md) lists the supported and missing fun
 - **Data → Group Rows or Group Columns** opens the outline controls. Select a rectangle, choose Group, then use Level 1 to collapse the details and higher levels to reveal them. Ungroup removes one level. Clear Outline removes the groups for that axis. The ribbon supports up to eight levels. Expanding an outline can also show manually hidden details.
 - **Error Checking** finds calculation errors, numbers stored as text, empty local references, two-digit text dates, inconsistent formulas, omitted cells and unlocked formulas. Click the green corner or amber badge for available repairs. Expanding a formula range is limited to simple aggregates with one range. Saved workbooks keep ignored warnings.
 - **Move charts** by dragging the chart or drag the lower right handle to resize. Supported charts snap to visible cells. Use Chart Design → Size and Position for exact cell bounds. Locked and unsupported anchors stay unchanged.
-- **File → Options** on Windows (Alt+F, T) or **Settings** on Mac (Command+comma) saves the direction Enter moves, formula suggestions, argument tips, reference highlighting, initial sheet count and default zoom. Sheet count and zoom apply to new blank workbooks.
+- **File → Options** on Windows (Alt+F, T) or **Settings** on Mac (Command+comma) saves the direction Enter moves, formula suggestions, argument tips, reference highlighting, initial sheet count and default zoom. Sheet count and zoom apply to new blank workbooks. **Trust Center Settings** holds the macro setting and the separate file, process, network and native library permissions for macros.
 - **Reference colors** match the formula and its cells as you type. Try `=SUM(Orders[Units],Costs,A7#,C2:C5)` with a local table, a static name and a spilled formula.
 - **Place on This Sheet** adds a linked chart beside your data. Select a chart and use Ctrl+D or Command+D to duplicate supported charts with independent formatting. Press Delete to remove a selected, independently owned chart. Protected, shared and primary report charts stay in place. Embedded charts preserve neighboring images and drawing shapes.
 - **Formula suggestions** include functions, visible range names, named LAMBDAs and table columns. Press Up or Down to change the choice, then Tab to accept. Enter commits the cell.
@@ -101,7 +101,7 @@ Use `=SORT(A1:D5,{1,3},{1,-1})` to sort rows by the first column ascending and t
 
 Sheets supports standard dynamic array metadata for SEQUENCE, SORT, FILTER, UNIQUE, TAKE, DROP, CHOOSECOLS, CHOOSEROWS and TRANSPOSE. If a nested formula fails to calculate, unrelated edits and formatting preserve its original array and cached results in the XLSX. Sheets may still display an error or blank results until Excel recalculates. Other metadata layouts or array expressions may not round-trip.
 
-Use [Developer → Visual Basic](docs/VBA.md) for read-only source inspection. Sheets does not run macros or follow links to other workbooks.
+Use [Developer → Visual Basic](docs/VBA.md) to edit macro source and add or remove modules. Open an .xlsm workbook to [run its macros](docs/VBA.md#run-macros) from **Developer → Macros** (Alt+F8 on Windows, Option+F8 on Mac) after you enable content. Macros never run when a workbook opens, and they cannot reach files, processes, the network or native libraries unless you allow it in the Trust Center. Sheets does not follow links to other workbooks.
 
 ### Work with your data
 
@@ -287,7 +287,9 @@ In implementation order. Each box covers the full item.
 - [x] Copy validation settings and move notes and What-If inputs on row and column edits.
 - [x] Add pinned recent workbooks, Quick Access commands and a prompt before replacing unsaved work.
 - [x] [Inspect and parse VBA source](docs/VBA.md) from the Developer tab or the command line.
-- [ ] Execute VBA and support the Excel object model.
+- [x] [Edit VBA code](docs/VBA.md#edit-code), insert, rename and remove modules, and save the project into .xlsm workbooks.
+- [x] [Run VBA macros](docs/VBA.md#run-macros) from the Macros dialog and the Immediate Window in a sandbox with Trust Center settings.
+- [ ] Support the Excel object model in macros.
 - [ ] Support Power Query.
 
 ### Working so far

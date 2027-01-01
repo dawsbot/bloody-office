@@ -1,0 +1,225 @@
+namespace sheets
+
+priv fn vba_test_noise(n: u64,seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let x = seed
+    for _ in 0..n {
+        x = (x*1103515245+12345)%2147483648
+        out.push((x/65536%256).to_u8())
+    }
+    out
+}
+
+test "MS-OVBA compression matches the specification examples" {
+    let plain = vba_compress("abcdefghijklmnopqrstuv.")?
+    let expected: Vec<u8> = [1,25,176,0,97,98,99,100,101,102,103,104,0,105,106,107,108,109,110,111,112,0,113,114,115,116,117,118,46]
+    assert plain==expected
+    let repeated = "#aaabcdefaaaaghijaaaaaklaaamnopqaaaaaaaaaaaarstuvwxyzaaa"
+    let packed = vba_compress(repeated)?
+    // Nearest-match ties can pick a different equally long copy token
+    // from the published stream, so compare the decompressed result.
+    assert packed.len()==51
+    assert vba_expand(packed,0,4096)?==std.bytes.of_str(repeated)
+}
+
+test "MS-OVBA compression round trips text, runs, chunk edges and incompressible chunks" {
+    let text = std.bytes.Bytes.new()
+    for i in 0..700 { text.push_str("Public Function Row$i() As Long\r\n    Row$i = $i * 2\r\nEnd Function\r\n") }
+    let source = std.bytes.Bytes.into_vec(move text)
+    let cases: Vec<Vec<u8>> = [[],std.bytes.of_str("a"),std.bytes.of_str("aaa"),Vec.filled(4096,65),Vec.filled(4097,66),Vec.filled(12000,0),source.clone()]
+    let noise = vba_test_noise(8192,7)
+    noise.push_bytes("tail text after two raw chunks")
+    cases.push(noise)
+    for data in cases {
+        let packed = vba_compress(data.view_of())?
+        assert vba_expand(packed,0,std.u64.MAX)?==data
+    }
+    let packed = vba_compress(source.view_of())?
+    assert packed.len()*3<source.len()
+    // A short incompressible final chunk cannot be stored raw.
+    let short = vba_test_noise(4000,11)
+    assert (try vba_compress(short.view_of())) is .Err(.Limit)
+}
+
+// Check the BST order and equal black height of one sibling tree.
+priv fn cfb_test_tree(dir: Vec<u8>,id: u64,lower: str,upper: str) -> u64 fails { VbaImportError } {
+    if id==CFB_NONE { return 1 }
+    let at = 512+id*128
+    let name = cfb_name(dir,at)?
+    if !lower.is_empty() && !(cfb_order(lower,name) is .Less) { fail .Malformed }
+    if !upper.is_empty() && !(cfb_order(name,upper) is .Less) { fail .Malformed }
+    let black = dir[at+67]==1
+    let left = vba_dword(dir.view_of(),at+68)?
+    let right = vba_dword(dir.view_of(),at+72)?
+    if !black {
+        for child in [left,right] {
+            if child!=CFB_NONE && dir[512+child*128+67]==0 { fail .Malformed }
+        }
+    }
+    let a = cfb_test_tree(dir,left,lower,name)?
+    let b = cfb_test_tree(dir,right,name,upper)?
+    if a!=b { fail .Malformed }
+    a+if black { 1 } else { 0 }
+}
+
+test "compound file writer output reads back with valid sibling trees" {
+    let entries: Vec<CfbEntry> = [CfbEntry { path: "",storage: true }]
+    entries.push(CfbEntry { path: "PROJECT",data: std.bytes.of_str("ID=\"{00}\"\r\n") })
+    entries.push(CfbEntry { path: "VBA/dir",data: vba_test_noise(70,1) })
+    entries.push(CfbEntry { path: "VBA/Empty" })
+    entries.push(CfbEntry { path: "VBA/Edge",data: vba_test_noise(4095,2) })
+    entries.push(CfbEntry { path: "VBA/Large",data: vba_test_noise(4096,3) })
+    entries.push(CfbEntry { path: "VBA/Larger",data: vba_test_noise(70000,4) })
+    let meta: Vec<u8> = Vec.filled(36,0)
+    meta[0] = 9
+    entries.push(CfbEntry { path: "Form",storage: true,meta })
+    for i in 0..23 { entries.push(CfbEntry { path: "Form/s${i*7%23}",data: vba_test_noise(i*37,i) }) }
+    let bin = cfb_write(entries)?
+    assert bin.len()%512==0
+    let back = cfb_entries(bin)?
+    assert back.len()==entries.len()+1
+    let found: Map<str,Vec<u8>> = Map.new()
+    for e in back { found.insert(e.path.clone(),e.data.clone()) }
+    for e in entries {
+        if e.storage { continue }
+        assert found.get(e.path)?==e.data
+    }
+    for e in back { if e.path=="Form" { assert e.meta[0]==9 } }
+    // Walk the root, VBA and Form sibling trees.
+    let dir_at = 512+vba_dword(bin.view_of(),48)?*512
+    let dir = bin.slice(dir_at-512,bin.len())
+    let root_child = vba_dword(dir.view_of(),512+76)?
+    let _ = cfb_test_tree(dir,root_child,"","")?
+    for id in 1..back.len() {
+        let at = 512+id*128
+        if dir[at+66]==1 { let _ = cfb_test_tree(dir,vba_dword(dir.view_of(),at+76)?,"","")? }
+    }
+    let duplicate: Vec<CfbEntry> = [CfbEntry { path: "A" },CfbEntry { path: "a" }]
+    assert (try cfb_write(duplicate)) is .Err(.Malformed)
+}
+
+test "replacing module source keeps the project and marks compiled state stale" {
+    let bin = vba_test_project()
+    let before = vba_project_sources(bin)?
+    let edited = "Option Explicit\nPublic Function Answer() As Long\n    Answer = 43\nEnd Function\n"
+    let out = vba_project_replace_sources(bin,[VbaSource { name: "example",text: edited }])?
+    let after = vba_project_sources(out)?
+    assert after.len()==2
+    assert after[0].name=="Example" && !after[0].class_module
+    assert after[0].text=="Attribute VB_Name = \"Example\"\r\nOption Explicit\r\nPublic Function Answer() As Long\r\n    Answer = 43\r\nEnd Function\r\n"
+    assert after[1].text==before[1].text && after[1].class_module
+    let cf = vba_container(out)?
+    assert vba_stream(mut cf,out,"VBA/_VBA_PROJECT")?==vba_stale_project()
+    let (_,modules) = vba_dir_modules(vba_expand(vba_stream(mut cf,out,"VBA/dir")?,0,2097152)?)?
+    assert modules.len()==2 && modules[0].stream=="Example"
+    let original = vba_container(bin)?
+    assert vba_stream(mut cf,out,"PROJECT")?==vba_stream(mut original,bin,"PROJECT")?
+    assert (try vba_project_replace_sources(bin,[VbaSource { name: "Missing",text: "" }])) is .Err(.Missing)
+    assert (try vba_project_replace_sources(bin,[VbaSource { name: "Example",text: "Sub A()\nMsgBox \"中\"\nEnd Sub" }])) is .Err(.Unsupported)
+    let latin = vba_project_replace_sources(out,[VbaSource { name: "Sheet1",text: "Attribute VB_Name = \"Sheet1\"\r\nConst Price = \"€5 café\"\r\n" }])?
+    let again = vba_project_sources(latin)?
+    assert again[1].text=="Attribute VB_Name = \"Sheet1\"\r\nConst Price = \"€5 café\"\r\n"
+    assert again[0].text==after[0].text
+}
+
+test "replacing module source inside an xlsm removes stale signatures" {
+    let z = zip.Archive.from_bytes(vba_test_workbook()?)?
+    store_part(mut z,"xl/vbaProjectSignature.bin","signature")?
+    store_part(mut z,"xl/_rels/vbaProject.bin.rels","<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'><Relationship Id='rId1' Type='http://schemas.microsoft.com/office/2006/relationships/vbaProjectSignature' Target='vbaProjectSignature.bin'/></Relationships>")?
+    let types = append_xml(xml_part(z,"[Content_Types].xml")?,"Types","<Override PartName='/xl/vbaProjectSignature.bin' ContentType='application/vnd.ms-office.vbaProjectSignature'/>")?
+    store_part(mut z,"[Content_Types].xml",types)?
+    let out = xlsm_replace_sources(z.to_bytes(),[VbaSource { name: "Example",text: "Function Answer()\nAnswer = 7\nEnd Function" }])?
+    let sources = vba_sources(out)?
+    assert sources[0].text.contains("Answer = 7")
+    let archive = zip.Archive.from_bytes(out)?
+    assert archive.find("xl/vbaProjectSignature.bin").is_none()
+    assert archive.find("xl/_rels/vbaProject.bin.rels").is_none()
+    let saved = xml_part(archive,"[Content_Types].xml")?
+    assert !saved.contains("vbaProjectSignature") && saved.contains("vnd.ms-office.vbaProject")
+}
+
+priv fn vba_test_stream(bin: Vec<u8>,name: str) -> str fails { VbaImportError } {
+    let cf = vba_container(bin)?
+    std.text.from_utf8_lossy(vba_stream(mut cf,bin,name)?.view_of())
+}
+
+test "project updates add, remove and rename standard and class modules" {
+    let bin = vba_test_project()
+    let sheet = vba_project_sources(bin)?[1].clone()
+    let added = VbaSource { name: "Added",text: "Attribute VB_Name = \"Added\"\r\nPublic Function Seven() As Long\r\n    Seven = 7\r\nEnd Function\r\n" }
+    let class = VbaSource { name: "Thing",text: "${vba_module_header("Thing",.Class,"")}Public Value As Long\r\n",class_module: true }
+    let out = vba_project_update(bin,[sheet.clone(),added.clone(),class.clone()])?
+    let after = vba_project_sources(out)?
+    assert after.len()==3
+    assert after[0].name=="Sheet1" && after[0].text==sheet.text
+    assert after[1].name=="Added" && !after[1].class_module && after[1].text==added.text
+    assert after[2].name=="Thing" && after[2].class_module && after[2].text.contains("Public Value As Long")
+    let project = vba_test_stream(out,"PROJECT")?
+    assert !project.contains("Module=Example") && project.contains("Module=Added\r\n") && project.contains("Class=Thing\r\n")
+    assert project.contains("Document=Sheet1/&H00000000")
+    let map = vba_test_stream(out,"PROJECTwm")?
+    assert map.contains("Sheet1") && map.contains("Added") && !map.contains("Example")
+    let cf = vba_container(out)?
+    assert (try vba_stream(mut cf,out,"VBA/Example")) is .Err(_)
+    assert vba_stream(mut cf,out,"VBA/_VBA_PROJECT")?==vba_stale_project()
+    // A rename is a removal and an addition; text follows the new name.
+    let renamed = vba_project_update(out,[sheet.clone(),VbaSource { name: "Better",text: "Attribute VB_Name = \"Better\"\r\nSub Go()\r\nEnd Sub\r\n" },class.clone()])?
+    let names: Vec<str> = []
+    for s in vba_project_sources(renamed)? { names.push(s.name.clone()) }
+    assert names==["Sheet1","Thing","Better"]
+    assert vba_test_stream(renamed,"PROJECT")?.contains("Module=Better")
+    // Document modules stay bound to their sheets.
+    assert (try vba_project_update(bin,[added.clone()])) is .Err(.Unsupported)
+    let document = VbaSource { name: "Sheet9",text: vba_module_header("Sheet9",.Document,VBA_BASE_SHEET),class_module: true }
+    assert (try vba_project_update(bin,[sheet.clone(),document])) is .Err(.Unsupported)
+    assert (try vba_project_update(bin,[sheet.clone(),added.clone(),added.clone()])) is .Err(.Malformed)
+}
+
+test "new projects read back with document, standard and class modules" {
+    let sources: Vec<VbaSource> = [
+        vba_document("ThisWorkbook",VBA_BASE_WORKBOOK),vba_document("Sheet1",VBA_BASE_SHEET),
+        VbaSource { name: "Module1",text: "Attribute VB_Name = \"Module1\"\r\nPublic Function Answer() As Long\r\n    Answer = 42\r\nEnd Function\r\n" },
+        VbaSource { name: "Class1",text: vba_module_header("Class1",.Class,""),class_module: true },
+    ]
+    let bin = vba_project_new(sources,12345)?
+    let back = vba_project_sources(bin)?
+    assert back.len()==4
+    for i in 0..4 {
+        assert back[i].name==sources[i].name && back[i].class_module==sources[i].class_module
+        assert back[i].text==sources[i].text
+    }
+    assert vba_source_kind(back[0])==.Document && vba_source_kind(back[3])==.Class && vba_source_kind(back[2])==.Standard
+    let project = vba_test_stream(bin,"PROJECT")?
+    assert project.starts_with("ID=\"{") && project.contains("\r\nDocument=ThisWorkbook/&H00000000\r\nDocument=Sheet1/&H00000000\r\nModule=Module1\r\nClass=Class1\r\nName=\"VBAProject\"")
+    // Every seed gives public markers the reader accepts.
+    for seed in [0u64,1,6,255,70000,std.u64.MAX] { assert vba_project_sources(vba_project_new(sources,seed)?)?.len()==4 }
+    let update = vba_project_update(bin,[sources[0].clone(),sources[1].clone(),sources[3].clone()])?
+    assert vba_project_sources(update)?.len()==3
+}
+
+test "macro-enabled packages gain a project bound to the workbook and its sheets" {
+    let b = Book { pages: [page("Data"),page("More")] }
+    let plain = macro_package(workbook_bytes(b)?,true)?
+    let module = VbaSource { name: "Module1",text: "Attribute VB_Name = \"Module1\"\r\nPublic Function Answer() As Long\r\n    Answer = 42\r\nEnd Function\r\n" }
+    let out = xlsm_write_project(plain,[module.clone()],9)?
+    let sources = vba_sources(out)?
+    let names: Vec<str> = []
+    for s in sources { names.push(s.name.clone()) }
+    assert names==["ThisWorkbook","Sheet1","Sheet2","Module1"]
+    let z = zip.Archive.from_bytes(out)?
+    assert xml_part(z,"xl/workbook.xml")?.contains("codeName=\"ThisWorkbook\"")
+    assert xml_part(z,"xl/worksheets/sheet2.xml")?.contains("<sheetPr codeName=\"Sheet2\"")
+    assert xml_part(z,"[Content_Types].xml")?.contains("application/vnd.ms-office.vbaProject")
+    assert package_has_vba(out.view_of())
+    assert unpack(out)?.len()==2
+    // A kept document module keeps its name and code on the next save.
+    let edited = vba_document("Sheet1",VBA_BASE_SHEET)
+    edited.text.push("Sub Hello()\r\nEnd Sub\r\n")
+    let again = xlsm_write_project(plain,[edited.clone(),module.clone()],9)?
+    let back = vba_sources(again)?
+    assert back[1].name=="Sheet1" && back[1].text.contains("Sub Hello()")
+    // Updating an existing project removes a module.
+    let next = xlsm_write_project(out,[sources[0].clone(),sources[1].clone(),sources[2].clone()],9)?
+    assert vba_sources(next)?.len()==3
+    assert xlsm_write_project(plain,[],9)?==plain
+}
