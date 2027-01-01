@@ -1,0 +1,124 @@
+namespace sheets
+
+// Excel's Find dialog consumes UTF-16 units and treats ~ as quoting the
+// following unit, including ordinary letters. These are not regex patterns.
+priv fn find_pattern(needle: str) -> Vec<u32> {
+    let tokens: Vec<u32> = []
+    if !needle.contains("*") && !needle.contains("?") && !needle.contains("~") { return tokens }
+    let quoted = false
+    for n in std.utf16.utf8_to_utf16(needle) {
+        if quoted { tokens.push(n.to_u32())
+            quoted = false }
+        else if n==126 { quoted = true }
+        else if n==63 { tokens.push(SINGLE) }
+        else if n==42 {
+            if tokens.is_empty() || tokens[tokens.len()-1]!=STAR { tokens.push(STAR) }
+        } else { tokens.push(n.to_u32()) }
+    }
+    // An unmatched final tilde contributes no character in Excel.
+    if tokens.is_empty() { tokens.push(std.u32.MAX) }
+    tokens
+}
+
+// For each possible start, compute the end of the first valid match.
+// An internal star consumes as little as possible. A trailing star consumes
+// the remainder of the cell. One suffix row bounds memory and a shared work
+// budget aborts the entire operation before any workbook changes.
+priv fn wildcard_ends(s: Search,tokens: Vec<u32>,text: str,mut budget: u64) -> Vec<u64> fails { Invalid } {
+    if text.is_empty() { return [] }
+    let value = if s.sensitive { text.clone() } else { std.text.upper(text) }
+    let units = std.utf16.utf8_to_utf16(value)
+    let n = units.len()
+    if n>131068 || tokens.len()>budget/(n+1) { fail .File }
+    budget -= tokens.len()*(n+1)
+    let ends: Vec<u64> = []
+    let miss = std.u64.MAX
+    for i in 0..=n { ends.push(if s.exact && i<n { miss } else { i }) }
+    for step in 0..tokens.len() {
+        let t = tokens[tokens.len()-step-1]
+        if t==STAR {
+            for j in 0..n {
+                let i = n-j-1
+                if step==0 || ends[i]==miss { ends[i] = ends[i+1] }
+            }
+        } else {
+            for i in 0..n {
+                ends[i] = if t==SINGLE || units[i].to_u32()==t { ends[i+1] } else { miss }
+            }
+            ends[n] = miss
+        }
+    }
+    ends
+}
+
+priv fn find_matches(options: Search,needle: str,tokens: Vec<u32>,value: str,mut budget: u64) -> bool fails { Invalid } {
+    if tokens.is_empty() { return search_match(options,needle,value) }
+    let ends = wildcard_ends(options,tokens,value,mut budget)?
+    if ends.is_empty() { return false }
+    if options.exact { return ends[0]!=std.u64.MAX }
+    for i in 0..ends.len()-1 { if ends[i]!=std.u64.MAX { return true } }
+    false
+}
+
+priv fn wildcard_replacement(s: Search,tokens: Vec<u32>,text: str,mut budget: u64) -> Option<str> fails { Invalid } {
+    let ends = wildcard_ends(s,tokens,text,mut budget)?
+    if ends.is_empty() { return .None }
+    if s.exact { return if ends[0]==std.u64.MAX { .None } else { .Some(s.replacement.clone()) } }
+    let src = std.utf16.utf8_to_utf16(text)
+    if src.len()+1!=ends.len() { fail .File }
+    let insert = std.utf16.utf8_to_utf16(s.replacement)
+    let out: Vec<u16> = []
+    let at: u64 = 0
+    let changed = false
+    while at<src.len() {
+        let end = ends[at]
+        if end==std.u64.MAX || end<=at {
+            out.push(src[at])
+            at += 1
+        } else {
+            if out.len()+insert.len()>32767 { fail .File }
+            for n in insert { out.push(n) }
+            changed = true
+            at = end
+        }
+    }
+    if !changed { return .None }
+    let .Ok(result) = try std.utf16.utf16_to_utf8_strict(out.view_of()) else { fail .File }
+    .Some(result)
+}
+
+test "Find and Replace wildcard matching agrees with desktop Excel Range.Replace partial matches" {
+    let rows = [
+        ["a*b","a1ba2b","##"],["a*","ba1X","b#"],["*","",""],["*","ABC","#"],
+        ["?","茶🍏","###"],["~*","*?~z","#?~z"],["~~","*?~z","*?#z"],["~z","*?~z","*?~#"],
+        ["*b","a1ba2b","##"],["b*","abbcd","a#"],["a?","a1a2a3","###"],["*a*","abaca","#"],
+        ["*","a b","#"],["**","xyz","#"],["a*","a","#"],["~~*","~dx","#"],
+        ["a~","a~","#~"],["a~","aaa","###"],["~","foo~bar","foo~bar"],["~?","a?b","a#b"],["~","aaa","aaa"],["~","~","~"],
+    ]
+    for row in rows {
+        let b = Book { pages: [page("Wild")],search: Search { query: row[0].clone(),replacement: "#" } }
+        put(mut b.pages[0],0,row[1])
+        search_action(mut b,"findAll")
+        assert b.found.hits.len()==if row[1].is_empty() || row[0]=="~" { 0 } else { 1 }
+        replace_cells(mut b,true)
+        assert visible_input(b.pages[0],0)==row[2]
+    }
+}
+
+test "Whole cell, literal replacement, formulas, casing and failed Unicode wildcards keep edits atomic" {
+    let b = Book { pages: [page("Wild")],search: Search { query: "a?~*",replacement: "$$1",exact: true,sensitive: true } }
+    put(mut b.pages[0],0,"a茶*")
+    put(mut b.pages[0],1,"Aa*")
+    put(mut b.pages[0],2,"a5**")
+    put(mut b.pages[0],3,"=2*4")
+    search_action(mut b,"findAll")
+    assert b.found.hits==[0]
+    replace_cells(mut b,true)
+    assert visible_input(b.pages[0],0)=="$$1" && visible_input(b.pages[0],1)=="Aa*" && visible_input(b.pages[0],2)=="a5**"
+    assert visible_input(b.pages[0],3)=="=2*4"
+    put(mut b.pages[0],4,"🍏!")
+    put(mut b.pages[0],5,"z!")
+    b.search = Search { query: "?!",replacement: "changed" }
+    replace_cells(mut b,true)
+    assert visible_input(b.pages[0],4)=="🍏!" && visible_input(b.pages[0],5)=="z!"
+}

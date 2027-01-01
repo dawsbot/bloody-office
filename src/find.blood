@@ -7,6 +7,7 @@ priv struct Search {
     formulas: bool = false,
     exact: bool = false,
     sensitive: bool = false,
+    columns: bool = false,
 }
 
 priv fn search_match(options: Search, needle: str, text: str) -> bool {
@@ -16,12 +17,10 @@ priv fn search_match(options: Search, needle: str, text: str) -> bool {
 
 // Sort sparse hits by sheet, row and column so forward and backward searches
 // wrap in the same order regardless of map iteration or edit history.
-priv fn find_cells(mut b: Book, previous: bool) {
-    if b.search.query.is_empty() { b.info = "Enter text to find"
-        return }
+priv fn search_hits(b: Book) -> Vec<u64> fails { Invalid } {
     let needle = if b.search.sensitive { b.search.query.clone() } else { std.text.upper(b.search.query) }
-    let stride: u64 = 1048576*16384
-    let here = b.tab*stride+b.pages[b.tab].selected
+    let tokens = find_pattern(needle)
+    let budget: u64 = 100000000
     let hits: Vec<u64> = []
     let replacing = b.ribbon=="Replace"
     for i in 0..b.pages.len() {
@@ -30,17 +29,26 @@ priv fn find_cells(mut b: Book, previous: bool) {
         for k in p.data.raw.keys_view() {
             let value = if b.search.formulas || replacing { visible_input(p,k) } else { formatted(p,k) }
             if replacing && !b.search.formulas && value.starts_with("=") { continue }
-            if search_match(b.search,needle,value) { hits.push(i*stride+k) }
+            if find_matches(b.search,needle,tokens,value,mut budget)? { hits.push(find_order(i,k,b.search.columns)) }
         }
         if !b.search.formulas && !replacing {
             for k in p.data.spills.keys_view() {
-                if !p.data.raw.contains(k) && search_match(b.search,needle,formatted(p,k)) { hits.push(i*stride+k) }
+                if !p.data.raw.contains(k) && find_matches(b.search,needle,tokens,formatted(p,k),mut budget)? { hits.push(find_order(i,k,b.search.columns)) }
             }
         }
     }
+    hits.sort()
+    hits
+}
+
+priv fn find_cells(mut b: Book, previous: bool) {
+    if b.search.query.is_empty() { b.info = "Enter text to find"
+        return }
+    let here = find_order(b.tab,b.pages[b.tab].selected,b.search.columns)
+    let .Ok(hits) = try search_hits(b) else { b.info = "Narrow the wildcard search"
+        return }
     if hits.is_empty() { b.info = "No matches"
         return }
-    hits.sort()
     let index: u64 = 0
     if previous {
         index = hits.len()-1
@@ -54,21 +62,23 @@ priv fn find_cells(mut b: Book, previous: bool) {
                 break }
         }
     }
-    let hit = hits[index]
-    b.tab = hit/stride
-    let id = hit%stride
-    b.pages[b.tab].selected = id
-    b.pages[b.tab].anchor = .None
-    b.pages[b.tab].extra_ranges.clear()
-    b.pages[b.tab].scroll_row = .None
-    b.pages[b.tab].wheel = 0.0
-    b.pages[b.tab].editing = false
-    b.pages[b.tab].highlights.clear()
-    b.info = "Match ${index+1} of ${hits.len()}   ${label(id)}"
+    select_match(mut b,hits[index],index,hits.len())
 }
 
 priv fn search_action(mut b: Book, op: str) {
+    b.clip_notice = true
+    if op=="findAll" { find_all(mut b)
+        return }
+    if op=="earlier" { b.found.first = std.num.max(4,b.found.first)-4
+        return }
+    if op=="later" {
+        if b.found.first+4<b.found.hits.len() { b.found.first += 4 }
+        return
+    }
+    if op!="next" && op!="previous" { b.found = FindResults {} }
     match op {
+        "close" => {}
+        "order" => b.search.columns = !b.search.columns,
         "replace" => replace_cells(mut b,false),
         "all" => replace_cells(mut b,true),
         "case" => b.search.sensitive = !b.search.sensitive,
@@ -164,52 +174,95 @@ priv fn replace_cells(mut b: Book, all: bool) {
     if b.search.query.is_empty() { b.info = "Enter text to find"
         return }
     let needle = if b.search.sensitive { b.search.query.clone() } else { std.text.upper(b.search.query) }
-    let changes: Vec<Edit> = []
-    let batch = b.pages[tab].batch+1
-    for k in b.pages[tab].data.raw.keys_view() {
-        if !all && k!=b.pages[tab].selected { continue }
-        if concealed(b.pages[tab],k) { continue }
-        let before = b.pages[tab].data.raw.get(k) ?? ""
-        if !b.search.formulas && before.starts_with("=") { continue }
-        if !search_match(b.search,needle,before) { continue }
-        if !can_edit(b.pages[tab],k) { b.info = "Protected sheet"
-            return }
-        let .Ok(after) = try replacement_text(b.search,before,needle) else {
-            b.info = "Cannot safely replace this match"
-            return
-        }
-        if before==after { continue }
-        if after.starts_with("=") && !b.search.formulas {
-            b.info = "Enable Formulas to enter a formula"
-            return
-        }
-        if std.text.char_count(after)>32767 || changes.len()>=200000 {
-            b.info = "Replacement exceeds size limits"
-            return
-        }
-        for def in b.pages[0].data.tables {
-            if def.area.t/1048576==tab && def.headers!=0 && def.area.t%1048576==k/16384 && k%16384>=def.area.l && k%16384<=def.area.r {
-                b.info = "Edit table headers directly"
+    let tokens = find_pattern(needle)
+    let budget: u64 = 100000000
+    let groups: Vec<Vec<Edit>> = []
+    let total: u64 = 0
+    let participants: u64 = 0
+    let first = b.pages.len()
+    let protected = false
+    for tab in 0..b.pages.len() {
+        groups.push([])
+        if !(b.pages[tab].state is .Visible) || tab!=b.tab && (!all || !b.search.workbook) { continue }
+        for k in b.pages[tab].data.raw.keys_view() {
+            if !all && k!=b.pages[tab].selected { continue }
+            if concealed(b.pages[tab],k) { continue }
+            let before = b.pages[tab].data.raw.get(k) ?? ""
+            if !b.search.formulas && before.starts_with("=") { continue }
+            let after = ""
+            if tokens.is_empty() {
+                if !search_match(b.search,needle,before) { continue }
+                let .Ok(text) = try replacement_text(b.search,before,needle) else {
+                    b.info = "Cannot safely replace this match"
+                    return
+                }
+                after = move text
+            } else {
+                let .Ok(result) = try wildcard_replacement(b.search,tokens,before,mut budget) else {
+                    b.info = "Cannot safely replace this wildcard match"
+                    return
+                }
+                let .Some(text) = result else { continue }
+                after = move text
+            }
+            if !can_edit(b.pages[tab],k) { b.info = "Protected sheet"
+                return }
+            if before==after { continue }
+            if after.starts_with("=") && !b.search.formulas {
+                b.info = "Enable Formulas to enter a formula"
                 return
             }
+            if std.text.char_count(after)>32767 || total>=200000 {
+                b.info = "Replacement exceeds size limits"
+                return
+            }
+            for def in b.pages[0].data.tables {
+                if def.area.t/1048576==tab && def.headers!=0 && def.area.t%1048576==k/16384 && k%16384>=def.area.l && k%16384<=def.area.r {
+                    b.info = "Edit table headers directly"
+                    return
+                }
+            }
+            groups[tab].push(Edit { id: k, before, after })
+            total += 1
         }
-        changes.push(Edit { id: k, before, after, batch })
+        if !groups[tab].is_empty() {
+            participants += 1
+            first = std.num.min(first,tab)
+            if b.pages[tab].locked { protected = true }
+        }
     }
-    if changes.is_empty() { b.info = "No editable matches"
-        return }
-    let status = validate_changes(b,tab,changes)
+    if total==0 {
+        if all { b.info = "No editable matches" }
+        else { find_cells(mut b,false) }
+        return
+    }
+    if participants>1 && protected {
+        b.info = "Unprotect the matching sheets before replacing across sheets"
+        return
+    }
+    let status = validate_move(b,groups)
     if !status.error.is_empty() { b.info = status.error
         return }
-    b.pages[tab].batch = batch
-    for change in changes {
-        put(mut b.pages[tab],change.id,change.after)
-        b.pages[tab].undo.push(change.clone())
+    let id: u64 = 0
+    if participants>1 {
+        id = std.sync.next_unique_id()
+        if id==0 { id = std.sync.next_unique_id() }
     }
-    b.pages[tab].redo.clear()
-    recalc(mut b.pages[tab])
+    if groups[tab].is_empty() {
+        b.tab = first
+        b.pages[first].selected = groups[first][0].id
+        b.pages[first].anchor = .None
+        b.pages[first].extra_ranges.clear()
+        b.pages[first].scroll_row = .None
+        b.pages[first].wheel = 0.0
+    }
+    for i in 0..groups.len() {
+        if !groups[i].is_empty() { apply_clip_edits(mut b,i,groups[i],id,participants,false) }
+    }
     recalc_links(mut b.pages,false)
-    b.dirty = true
-    b.info = if status.notice.is_empty() { "Replaced ${changes.len()} cells" } else { status.notice.clone() }
+    if !all { find_cells(mut b,false) }
+    let scope = if participants>1 { " across $participants sheets" } else { "" }
+    b.info = if status.notice.is_empty() { "Replaced $total cells$scope" } else { status.notice.clone() }
 }
 
 priv fn check_replace() -> bool {

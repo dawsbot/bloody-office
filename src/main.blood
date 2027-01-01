@@ -85,6 +85,9 @@ priv struct Page {
 }
 priv struct Book {
     pivot_dates: str = "",
+    series_index: u64 = 0,
+    series_x: str = "",
+    series_y: str = "",
     chart_index: u64 = 0,
     chart_title: str = "",
     pivot_rows: u64 = 1,
@@ -135,6 +138,7 @@ priv struct Book {
     formula_expanded: bool = false,
     show_formulas: bool = false,
     search: Search = Search {},
+    found: FindResults = FindResults {},
     ribbon: str = "Home",
     ribbon_page: u64 = 0,
     font_panel: FontPanel = FontPanel {},
@@ -146,6 +150,7 @@ priv struct Book {
     file_menu: bool = false,
     question: Option<SaveQuestion> = .None,
     print_options: PrintNavigation = PrintNavigation {},
+    details: FileDetails = FileDetails {},
     recent: RecentBooks = RecentBooks {},
     pane: FilePane = .Home,
     file_path: str = "",
@@ -157,7 +162,7 @@ priv enum Msg {
     FormulaChange { tab: u64,id: u64,change: ui.FieldChange },
     Inspect { action: VbaInspectAction },
     FeedChanged,
-    Find { op: str }, Picker { kind: str }, Pick { value: str }, ChoiceIndex { index: u64 },
+    Match { index: u64 }, Find { op: str }, Picker { kind: str }, Pick { value: str }, ChoiceIndex { index: u64 },
     Setting { key: str, text: str }, Run { op: str }, ReportView { chart: bool, mode: u64 },
     SizeStart { column: bool, index: u64, point: f32 }, SizeMove { point: f32, commit: bool },
     Header { column: bool, index: u64, add: bool, extend: bool, menu: bool }, HeaderDrag { column: bool, index: u64 },
@@ -173,7 +178,7 @@ priv enum Msg {
     ToggleBar, BarJump { id: u64, at: u64 }, LineEdit { op: str }, InCell, Painter, GridReady, Tick, All, Copy, Cut, Paste, PasteValues, PasteFormats, PasteFormulas, TransposeValues, SkipBlanks, Collapse, Start { text: str },
     RequestQuit, QuestionPath { text: str }, AnswerSave { answer: Answer },
     PrintLayout { op: str }, PrintOption { name: str }, PrintConfigured,
-    Recent { op: str,index: u64 }, FileMenu, Print, PrintRange, SaveAs, NewBook, NewExample, CloseBook, Pane { pane: FilePane },
+    FileInfo { copy: bool }, Recent { op: str,index: u64 }, FileMenu, Print, PrintRange, SaveAs, NewBook, NewExample, CloseBook, Pane { pane: FilePane },
 }
 
 priv fn page(name: str) -> Page { Page { name: name.clone(), data: blank() } }
@@ -309,6 +314,18 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
     if msg is .Inspect { action } { vba_inspector_action(mut b,action)
         return }
     if b.inspector.is_some() { return }
+    if msg is .Match { index } {
+        if index<b.found.hits.len() {
+            let hit = b.found.hits[index]
+            let count = b.found.hits.len()
+            select_match(mut b,hit,index,count)
+        }
+        return
+    }
+    if !b.found.hits.is_empty() && !(msg is .Tick | .Wheel { .. } | .Find { .. } | .RibbonPage { .. } | .Release) {
+        b.found = FindResults {}
+        if msg is .Collapse { return }
+    }
     if msg is .FeedChanged {
         update_topics(mut b.pages,read_topics(b.feed_path))
         return
@@ -424,6 +441,8 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             "rulePrimary" => b.rule_editor.primary = text.clone(),
             "ruleHigh" => b.rule_editor.secondary = text.clone(),
             "refers" => b.refers_to = text.clone(),
+            "seriesX" => b.series_x = text.clone(),
+            "seriesY" => b.series_y = text.clone(),
             "chartTitle" => b.chart_title = text.clone(),
             "sheetName" => b.sheet_name = text.clone(),
             "address" => b.go_reference = text.clone(),
@@ -447,7 +466,8 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         return
     }
     if msg is .Ribbon { name } && name=="Chart Design" { select_design(mut b,0) }
-    if b.ribbon=="Chart Design" && msg is .Tab { .. } | .Add | .Demo | .Open { b.ribbon = "Home" }
+    if msg is .Ribbon { name } && name=="Select Data" { choose_series(mut b,0) }
+    if (b.ribbon=="Chart Design" || b.ribbon=="Select Data") && msg is .Tab { .. } | .Add | .Demo | .Open { b.ribbon = "Home" }
     if msg is .Ribbon { name } && name=="Data Table" {
         b.info = "Select the table including the headers. Enter row or column input cells"
         cmds.focus(ui.key("root").child("tools").child("tableRow"))
@@ -487,7 +507,6 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
     if msg is .Find { op } { search_action(mut b,op)
         return }
     if msg is .Ribbon { name } && (name=="Find" || name=="Replace") {
-        if name=="Replace" { b.search.workbook = false }
         cmds.focus(ui.key("root").child("tools").child("query"))
     }
     if msg is .Collapse && !b.file_menu && b.area_move.is_some() {
@@ -499,6 +518,9 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         return }
     if msg is .PrintOption { name } { print_option(mut b,name)
         return }
+    if msg is .FileInfo { copy } { file_info_action(mut b,copy)
+        return }
+    if msg is .Pane { pane } && pane==.Info { b.details = file_details(b.path) }
     if msg is .Recent { op,index } {
         recent_command(mut b,op,index,mut cmds)
         return
@@ -690,6 +712,14 @@ pub fn main() -> u8 {
                     b.dirty = false
                 }
                 else if path=="--preview-recent" { b = preview_recent() }
+                else if path=="--preview-series" {
+                    let demo = design_example()
+                    if (try workbook_bytes(demo)) is .Ok(data) && (try unpack(data)) is .Ok(pages) {
+                        b = Book { pages: pages.clone(),tab: 1,original_xlsx: data.clone(),ribbon: "Select Data" }
+                        select_design(mut b,0)
+                        choose_series(mut b,0)
+                    }
+                }
                 else if path=="--preview-chart" {
                     b = design_example()
                     b.ribbon = "Chart Design"

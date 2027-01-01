@@ -1,0 +1,111 @@
+namespace sheets
+
+// A sheet span is an ordered collection of ranges, not one rectangle that
+// includes the unused rows between sheets. Keep these semantics separate
+// from ordinary reference arithmetic and dynamic range endpoints.
+priv fn direct_span(sh: Sheet,part: str,env: Vec<Binding>) -> Option<Rect> fails { Fault } {
+    if part.contains("!") && part.contains(":") { return sheet_span(sh,part)? }
+    if sh.names.is_empty() || part.contains("(") || part.contains("!") { return .None }
+    if !env.is_empty() {
+        let token = std.text.upper(part)
+        for item in env { if item.name==token { return .None } }
+    }
+    if formula_target(sh,part) is .Some(target) && target.contains("!") && target.contains(":") {
+        return sheet_span(sh,target)?
+    }
+    .None
+}
+
+priv fn span_slice(span: Rect,tab: u64) -> Rect {
+    Rect { t: tab*1048576+span.t%1048576,b: tab*1048576+span.b%1048576,..span }
+}
+
+priv fn span_sample(mut sh: Sheet,span: Rect,depth: u64) -> Grid fails { Fault } {
+    let items: Vec<Atom> = []
+    for tab in span.t/1048576..=span.b/1048576 {
+        let g = total_grid(mut sh,span_slice(span,tab),depth)?
+        for item in g.items { items.push(item.clone()) }
+    }
+    Grid { width: 1,items,from_range: true }
+}
+
+priv fn span_argument(mut sh: Sheet,name: str,part: str,depth: u64,env: Vec<Binding>,ordinary: bool,mut args: Vec<Grid>) -> bool fails { Fault } {
+    let .Some(span) = direct_span(sh,part,env)? else { return false }
+    let at = args.len()
+    match name {
+        "PERCENTOF" => fail .Value,
+        "MODE" | "MODE.SNGL" | "MODE.MULT" | "CONCATENATE" | "ARRAYTOTEXT" | "UNIQUE" |
+        "SORT" | "SUMPRODUCT" | "EXPAND" | "WRAPROWS" | "WRAPCOLS" => fail .Ref,
+        "VSTACK" | "HSTACK" | "TEXTJOIN" => {
+            if name=="TEXTJOIN" && at<2 { fail .Value }
+            let sheets = span.b/1048576-span.t/1048576+1
+            let height = span.b%1048576-span.t%1048576+1
+            let width = span.r-span.l+1
+            if name=="VSTACK" && height*sheets>1048576 || name=="HSTACK" && width*sheets>16384 { fail .Num }
+            let sparse = name=="TEXTJOIN" && (array_switch(one(args[1])?) ?? false)
+            for tab in span.t/1048576..=span.b/1048576 {
+                let area = span_slice(span,tab)
+                if sparse { args.push(total_grid(mut sh,area,depth)?) }
+                else { args.push(read_area(mut sh,area,depth)?) }
+            }
+        },
+        "CONCAT" | "AND" | "OR" | "XOR" => add_span(mut sh,mut args,span,depth)?,
+        "RANK" | "RANK.AVG" | "RANK.EQ" | "PERCENTILE" | "PERCENTILE.INC" | "PERCENTILE.EXC" |
+        "PERCENTRANK" | "PERCENTRANK.INC" | "PERCENTRANK.EXC" | "QUARTILE" | "QUARTILE.INC" |
+        "QUARTILE.EXC" | "LARGE" | "SMALL" | "TRIMMEAN" | "FREQUENCY" => {
+            if !sparse_sample(name,at) { fail .Value }
+            args.push(span_sample(mut sh,span,depth)?)
+        },
+        _ => {
+            if !ordinary { return false }
+            add_span(mut sh,mut args,span,depth)?
+        },
+    }
+    true
+}
+
+// Column scanning restarts on each sheet. Flattening a prior VSTACK would
+// scan the first columns across all sheets before the second columns.
+priv fn flatten_span(mut sh: Sheet,row: bool,span: Rect,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    if parts.len()>3 { fail .Syntax }
+    let ignore = if parts.len()>1 && !parts[1].is_empty() { std.f64.trunc(numeric(expr(mut sh,parts[1],depth,mut env)?)?) } else { 0.0 }
+    if ignore<0.0 || ignore>3.0 { fail .Value }
+    let column_first = parts.len()>2 && !parts[2].is_empty() && numeric(expr(mut sh,parts[2],depth,mut env)?)?!=0.0
+    let items: Vec<Atom> = []
+    for tab in span.t/1048576..=span.b/1048576 {
+        let area = span_slice(span,tab)
+        let width = area.r-area.l+1
+        let height = area.b-area.t+1
+        let skip = ignore==1.0 || ignore==3.0
+        let g = if skip {
+            let ids = total_ids(mut sh,area)?
+            if column_first { ids.sort_by { a,b =>
+                let x = a%16384
+                let y = b%16384
+                if x==y { a.cmp(b) } else { x.cmp(y) }
+            } }
+            let values: Vec<Atom> = []
+            for id in ids {
+                match (try cell(mut sh,id,depth)) {
+                    .Ok(value) => values.push(value),
+                    .Err(err) => {
+                        if err is .Limit | .Cycle { fail err }
+                        values.push(.Error(err))
+                    },
+                }
+            }
+            Grid { width: 1,items: values }
+        } else {
+            if (row && width*height>16384) || width*height>1048576 { fail .Num }
+            read_area(mut sh,area,depth)?
+        }
+        for i in 0..g.items.len() {
+            let j = if column_first && !skip { (i%height)*width+i/height } else { i }
+            if skip && g.items[j] is .Blank || ignore>=2.0 && g.items[j] is .Error(_) { continue }
+            items.push(g.items[j].clone())
+            if (row && items.len()>16384) || items.len()>1048576 { fail .Num }
+        }
+    }
+    if items.is_empty() { fail .Empty }
+    Grid { width: if row { items.len() } else { 1 },items,array_value: true }
+}

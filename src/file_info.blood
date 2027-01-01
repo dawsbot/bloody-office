@@ -1,0 +1,103 @@
+namespace sheets
+
+priv struct FileDetails {
+    path: str = "",
+    size: str = "",
+    notice: str = "",
+}
+
+priv fn file_details(path: str) -> FileDetails needs { std.sys.Fs } {
+    if path.is_empty() { return FileDetails {} }
+    let absolute = if std.path.OsPath.from_str(path).is_absolute() { path.clone() } else { std.sys.Fs.resolve(path) ?? "" }
+    if absolute.is_empty() { return FileDetails { notice: "File location unavailable" } }
+    let .Ok(stat) = try std.sys.Fs.stat(absolute) else {
+        return FileDetails { path: absolute,notice: "File not found on disk" }
+    }
+    let size = if stat.len<1024 { "${stat.len} bytes" }
+        else if stat.len<1048576 { "${std.text.fmt_f64_fixed(stat.len.to_f64()/1024.0,1)} KB" }
+        else { "${std.text.fmt_f64_fixed(stat.len.to_f64()/1048576.0,1)} MB" }
+    FileDetails { path: absolute,size }
+}
+
+priv fn file_info_action(mut b: Book,copy: bool) needs { std.sys.Fs,ui.WindowHost,ui.desktop.Host } {
+    if !b.file_menu || b.pane!=.Info { return }
+    b.details = file_details(b.path)
+    let path = b.details.path.clone()
+    if path.is_empty() { b.details.notice = "Save the workbook to choose its location"
+        return }
+    if copy {
+        if !ui.engine.host_clipboard_write(b.host,path) { b.details.notice = "Could not copy path"
+            return }
+        clear_copy(mut b)
+        b.details.notice = "Path copied"
+    } else if !b.details.size.is_empty() {
+        b.details.notice = if (try ui.desktop.reveal_file(path)).is_ok() { "File location opened" } else { "Could not show the file location" }
+    }
+}
+
+priv fn file_info(b: Book,mut v: ui.View<Msg>,title: ui.StyleId,body: ui.StyleId,muted: ui.StyleId,action: ui.StyleId) {
+    let name = std.path.file_name(b.path) ?? "Book1"
+    let info = b.details
+    let hidden: u64 = 0
+    for p in b.pages { if !(p.state is .Visible) { hidden += 1 } }
+    let style = v.style(ui.Style { bg: color(0xf2f7f4),hover_bg: color(0xe1f1e7),color: color(0x125030),radius: 4.0,font: ui.Font { align: .Center,face: ui.FACE_MEDIUM,size_pt: 13.0 } })
+    let compact = v.width()<650.0
+    let state = if b.dirty { "Unsaved changes" } else if b.path.is_empty() { "Not saved yet" } else { "Saved" }
+    v.col("info",ui.Box { h: .Fill,gap: 10.0 }) { mut v =>
+        v.text_box("book",name,.Fill,.Fixed(28.0),title)
+        v.text_box("state",if info.size.is_empty() { state } else { "$state     ${info.size} on disk" },.Fill,.Fixed(24.0),muted)
+        if !info.path.is_empty() {
+            v.text_box("location",info.path,.Fill,.Fixed(24.0),body)
+            v.row("actions",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+                v.button_box("copy","Copy Path",.Fill,.Fill,style,.FileInfo { copy: true })
+                if !info.size.is_empty() {
+                    let reveal = if std.os.macos() { "Show in Finder" } else if compact { "Show in Folder" } else { "Open File Location" }
+                    v.button_box("show",reveal,.Fill,.Fill,style,.FileInfo { copy: false })
+                }
+            }
+        }
+        if !info.notice.is_empty() { v.text_box("notice",info.notice,.Fill,.Fixed(24.0),muted) }
+        v.text_box("active","Active sheet    ${b.pages[b.tab].name}",.Fill,.Fixed(22.0),body)
+        v.text_box("count","Worksheets    ${b.pages.len()}   ($hidden hidden)",.Fill,.Fixed(22.0),body)
+        if b.pages[0].structure_locked { v.text_box("protected","Workbook structure protected",.Fill,.Fixed(22.0),muted) }
+        v.row("save",ui.Box { h: .Fixed(36.0),gap: 8.0 }) { mut v =>
+            v.button_box("as","Save As…",.Fill,.Fill,action,.Pane { pane: .SaveAs })
+            if !std.os.linux() { v.button_box("copy","Save a Copy…",.Fill,.Fill,style,.SaveCopy) }
+        }
+    }
+}
+
+test "File Info retains dirty workbook, reveals only saved paths and preserves the clipboard on failure" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let (pid,nonce) = std.sys.Fs.temp_seed("info")
+            let path = std.path.join(std.sys.temp_dir(),"info-$pid-$nonce.csv")
+            std.sys.Fs.write_atomic(path,"ab,cd")?
+            defer { let _ = try std.sys.Fs.remove(path) }
+            let b = Book { pages: [page("Local")],path: path.clone(),dirty: true,clipboard_text: "keep" }
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Pane { pane: .Info },mut cmds)
+            assert b.file_menu && b.details.path==path && b.details.size=="5 bytes"
+            let scene = ui.Scene.new<Msg>(520.0,540.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let info = ui.key("backstage").child("content").child("info")
+            let actions = info.child("actions")
+            assert scene.rect_of(actions.child("show")).is_some()
+            let assert .Some(save) = scene.rect_of(info.child("save").child("as"))
+            assert save.y+save.h<=540.0
+            for ev in menu_click(scene,actions.child("copy"),520.0) {
+                scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                    { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                        move cmds })
+            }
+            assert b.details.notice=="Could not copy path" && b.clipboard_text=="keep" && b.dirty
+            b.path = ""
+            on(mut b,.Pane { pane: .Info },mut cmds)
+            scene.invalidate()
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            assert b.details.path.is_empty() && scene.rect_of(actions.child("copy")).is_none()
+        }
+    }
+}

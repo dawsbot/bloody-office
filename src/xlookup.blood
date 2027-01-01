@@ -4,9 +4,10 @@ namespace sheets
 // Approximate lookups can cross the numeric, text and logical type boundaries.
 priv fn x_order(a: Atom,b: Atom) -> Ordering {
     if (a is .Blank)!=(b is .Blank) { return if a is .Blank { .Greater } else { .Less } }
+    if (a is .Error(_))!=(b is .Error(_)) { return if a is .Error(_) { .Greater } else { .Less } }
     let x = lookup_kind(a)
     let y = lookup_kind(b)
-    if x<y { .Less } else if x>y { .Greater } else { compare(a,b) }
+    if x<y { .Less } else if x>y { .Greater } else { classic_order(a,b) }
 }
 
 priv fn x_index(n: u64,reverse: bool,i: u64) -> u64 {
@@ -21,6 +22,9 @@ priv struct XSource {
     width: u64,
     height: u64,
     depth: u64,
+    positions: Vec<u64> = [],
+    exact: Map<str,u64> = Map.new(),
+    indexed: bool = false,
 }
 
 priv fn x_source(mut sh: Sheet,part: str,depth: u64,mut env: Vec<Binding>) -> XSource fails { Fault } {
@@ -51,6 +55,43 @@ priv fn x_key(mut sh: Sheet,keys: XSource,i: u64) -> Atom fails { Fault } {
     }
 }
 
+// Keep both ends of each gap, since a blank can itself match a query
+// and forward and reverse searches resolve duplicate blanks differently.
+priv fn x_gap(mut keys: XSource,start: u64,end: u64) {
+    if end>start { keys.positions.push(start) }
+    if end>start+1 { keys.positions.push(end-1) }
+}
+
+priv fn x_hash(key: Atom) -> str {
+    if key is .Blank { return "blank" }
+    classic_key(key)
+}
+
+priv fn x_prepare(mut sh: Sheet,mut keys: XSource,indexed: bool,reverse: bool) fails { Fault } {
+    let length = keys.width*keys.height
+    if length>=16384 && keys.area is .Some(area) {
+        let start: u64 = 0
+        for id in total_ids(mut sh,area)? {
+            let i = if keys.width==1 { id/16384-area.t } else { id%16384-area.l }
+            x_gap(mut keys,start,i)
+            keys.positions.push(i)
+            start = i+1
+        }
+        x_gap(mut keys,start,length)
+    }
+    if !indexed { return }
+    keys.indexed = true
+    let n = if keys.positions.is_empty() { length } else { keys.positions.len() }
+    for j in 0..n {
+        let i = if keys.positions.is_empty() { j } else { keys.positions[j] }
+        let value = x_key(mut sh,keys,i)?
+        if value is .Error(_) { continue }
+        if value is .Text(s) { charge(mut sh,s.len()/16)? }
+        let hash = x_hash(value)
+        if reverse || !keys.exact.contains(hash) { keys.exact.insert(hash,i) }
+    }
+}
+
 priv fn x_project(mut sh: Sheet,mut out: Grid,values: XSource,i: u64,horizontal: bool,single: bool) fails { Fault } {
     let count = if !single { 1 } else if horizontal { values.height } else { values.width }
     if single && !horizontal { out.width = count }
@@ -76,24 +117,28 @@ priv fn x_binary(mut sh: Sheet,keys: XSource,key: Atom,mode: f64,reverse: bool) 
     let n = keys.width*keys.height
     let lo: u64 = 0
     let hi = n
+    let exact: Option<u64> = .None
     while lo<hi {
-        let mid = lo+(hi-lo-1)/2
+        let mid = lo+(if reverse { hi-lo } else { hi-lo-1 })/2
         let item = x_key(mut sh,keys,x_index(n,reverse,mid))?
-        if item is .Error(_) || x_order(item,key)!=.Less { hi = mid }
+        let order = x_order(item,key)
+        if order==.Equal { exact = .Some(x_index(n,reverse,mid)) }
+        if order!=.Less { hi = mid }
         else { lo = mid+1 }
     }
-    if lo<n {
-        let i = x_index(n,reverse,lo)
-        let item = x_key(mut sh,keys,i)?
-        if !(item is .Error(_)) && (x_order(item,key)==.Equal || mode>0.0 && !(item is .Blank)) { return .Some(i) }
-    }
+    if !exact.is_none() { return exact }
+    if lo<n && mode>0.0 { return .Some(x_index(n,reverse,lo)) }
     if mode<0.0 && lo>0 { return .Some(x_index(n,reverse,lo-1)) }
     .None
 }
 
 priv fn x_position(mut sh: Sheet,keys: XSource,key: Atom,mode: f64,direction: f64) -> Option<u64> fails { Fault } {
     if key is .Error(e) { fail e }
-    let n = keys.width*keys.height
+    if keys.indexed && mode==0.0 {
+        if keys.exact.lookup(x_hash(key)) is .Some(i) { return .Some(i) }
+        return .None
+    }
+    let n = if keys.positions.is_empty() { keys.width*keys.height } else { keys.positions.len() }
     let reverse = direction<0.0
     if direction.abs()==2.0 { return x_binary(mut sh,keys,key,mode,reverse)? }
     if mode==3.0 {
@@ -102,7 +147,8 @@ priv fn x_position(mut sh: Sheet,keys: XSource,key: Atom,mode: f64,direction: f6
         let options = regex.PcreOptions { case_insensitive: false, need_captures: false }
         let .Ok(m) = try regex.compile_pcre_with(pattern,options) else { fail .Value }
         for step in 0..n {
-            let i = x_index(n,reverse,step)
+            let j = x_index(n,reverse,step)
+            let i = if keys.positions.is_empty() { j } else { keys.positions[j] }
             let item = x_key(mut sh,keys,i)?
             if item is .Error(_) | .Blank { continue }
             let text = as_text(item)
@@ -114,14 +160,17 @@ priv fn x_position(mut sh: Sheet,keys: XSource,key: Atom,mode: f64,direction: f6
     }
     let pattern: Vec<u32> = []
     if mode==2.0 {
-        if key is .Text(s) { pattern = criterion(.Text("=$s")).pattern }
+        if key is .Text(s) {
+            pattern = classic_pattern(s)
+            if !s.is_empty() && pattern.is_empty() { return .None }
+        }
     }
     let best: Option<u64> = .None
     let candidate: Atom = .Blank
     for step in 0..n {
-        let i = x_index(n,reverse,step)
+        let j = x_index(n,reverse,step)
+        let i = if keys.positions.is_empty() { j } else { keys.positions[j] }
         let item = x_key(mut sh,keys,i)?
-        if item is .Error(_) { continue }
         if !pattern.is_empty() {
             if item is .Text(t) {
                 if wildcard(mut sh,pattern,t)? { return .Some(i) }
@@ -130,7 +179,7 @@ priv fn x_position(mut sh: Sheet,keys: XSource,key: Atom,mode: f64,direction: f6
         }
         let order = x_order(item,key)
         if order==.Equal { return .Some(i) }
-        if mode.abs()!=1.0 || item is .Blank { continue }
+        if mode.abs()!=1.0 { continue }
         let target = if mode<0.0 { Ordering.Less } else { Ordering.Greater }
         if order!=target { continue }
         if !best.is_none() && x_order(candidate,item)!=target { continue }
@@ -147,15 +196,27 @@ priv fn x_modes(mut sh: Sheet,parts: Vec<str>,opt: u64,depth: u64,mut env: Vec<B
     let direction = if parts.len()>opt+1 && !parts[opt+1].is_empty() {
         std.f64.trunc(numeric(expr(mut sh,parts[opt+1],depth,mut env)?)?)
     } else { 1.0 }
+    validate_x_modes(mode,direction)?
+    (mode,direction)
+}
+
+priv fn validate_x_modes(mode: f64,direction: f64) fails { Fault } {
     if mode< -1.0 || mode>3.0 || direction.abs()!=1.0 && direction.abs()!=2.0 ||
        mode>=2.0 && direction.abs()==2.0 { fail .Value }
-    (mode,direction)
+}
+
+priv fn x_search(mut sh: Sheet,keys: XSource,key: Atom,match_mode: Atom,search_mode: Atom) -> Option<u64> fails { Fault } {
+    if key is .Error(e) { fail e }
+    let mode = std.f64.trunc(number(match_mode)?)
+    let direction = std.f64.trunc(number(search_mode)?)
+    validate_x_modes(mode,direction)?
+    x_position(mut sh,keys,key,mode,direction)?
 }
 
 priv fn modern_lookup(mut sh: Sheet,position: bool,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
     let opt: u64 = if position { 2 } else { 4 }
     if parts.len()<2 || !position && parts.len()<3 || parts.len()>opt+2 { fail .Syntax }
-    let query = if parts[0].is_empty() { scalar(.Blank) } else { expr(mut sh,parts[0],depth,mut env)? }
+    let query = branch_grid(mut sh,parts[0],depth,mut env)?
     let keys = x_source(mut sh,parts[1],depth,mut env)?
     let n = keys.width*keys.height
     if keys.width!=1 && keys.height!=1 { fail .Value }
@@ -167,16 +228,34 @@ priv fn modern_lookup(mut sh: Sheet,position: bool,parts: Vec<str>,depth: u64,mu
         if (if horizontal { source.width } else { source.height })!=n { fail .Value }
         values = .Some(source)
     }
-    let (mode,direction) = x_modes(mut sh,parts,opt,depth,mut env)?
+    let mode = if parts.len()>opt && !parts[opt].is_empty() {
+        branch_grid(mut sh,parts[opt],depth,mut env)?
+    } else { scalar(.Num(0.0)) }
+    let direction = if parts.len()>opt+1 && !parts[opt+1].is_empty() {
+        branch_grid(mut sh,parts[opt+1],depth,mut env)?
+    } else { scalar(.Num(1.0)) }
 
-    // A single lookup projects the complete matching row or column. An
-    // array query instead keeps its own shape and uses one value per key.
-    let single = query.items.len()==1 && !query.array_value
-    let out = Grid { width: query.width, items: [],array_value: !single }
+    // Only scalar requests project a complete matching row or column.
+    let width = std.num.max(query.width,std.num.max(mode.width,direction.width))
+    let height = std.num.max(query.items.len()/query.width,
+        std.num.max(mode.items.len()/mode.width,direction.items.len()/direction.width))
+    reshape_charge(mut sh,width,height)?
+    let single = width*height==1 && !query.array_value && !mode.array_value && !direction.array_value
+    let out = Grid { width,items: [],array_value: !single }
     let fallback: Option<Grid> = .None
-    charge(mut sh,query.items.len())?
-    for key in query.items {
-        match (try x_position(mut sh,keys,key,mode,direction)) {
+    let indexed = false
+    let reverse = false
+    if width*height>1 && mode.items.len()==1 && direction.items.len()==1 &&
+       mode.items[0] is .Num(m) && m==0.0 && direction.items[0] is .Num(d) && d.abs()==1.0 {
+        indexed = true
+        reverse = d<0.0
+    }
+    x_prepare(mut sh,mut keys,indexed,reverse)?
+    for k in 0..width*height {
+        let x = k%width
+        let y = k/width
+        let key = broadcast_item(query,x,y)
+        match (try x_search(mut sh,keys,key,broadcast_item(mode,x,y),broadcast_item(direction,x,y))) {
             .Err(e) => {
                 if single || e is .Limit | .Cycle { fail e }
                 out.items.push(.Error(e))
@@ -198,6 +277,8 @@ priv fn modern_lookup(mut sh: Sheet,position: bool,parts: Vec<str>,depth: u64,mu
                 }
                 let .Some(g) = fallback else { fail .Syntax }
                 if single { return g.clone() }
+                // A nested reference in an array of results gives #CALC!.
+                if !g.origin.is_none() { fail .Empty }
                 append_entity_cell(mut out,entity_cell(g,0))
             },
             .Ok(.Some(i)) => {
@@ -236,4 +317,40 @@ priv fn check_xlookup() -> bool {
 test "XLOOKUP and XMATCH spills and match modes" {
     provide { std.sys.Host } { check_cases("tests/xlookup.tsv",137)? }
     assert check_xlookup()
+}
+
+test "Modern lookup compatibility" { provide { std.sys.Host } { check_cases("tests/modern_lookup.tsv",987)? } }
+
+test "modern lookups track sparse axes, implicit blanks and edits" {
+    let p = page("Sparse")
+    let end = 1048575*16384
+    put(mut p,0,"1")
+    put(mut p,end,"2")
+    put(mut p,end+1,"42")
+    put(mut p,4,"=XLOOKUP({2;3},A:A,B:B,99)")
+    put(mut p,5,"=XMATCH(,A:A,0,-1)")
+    put(mut p,6,"=XMATCH(,A:A)")
+    put(mut p,7,"=LOOKUP(3,A:B)")
+    put(mut p,8,"=XMATCH(9,5:5,0,-1)")
+    put(mut p,81919,"9")
+    recalc(mut p)
+    assert shown(p,4)=="42" && shown(p,16388)=="99"
+    assert shown(p,5)=="1048575" && shown(p,6)=="2"
+    assert shown(p,7)=="42" && shown(p,8)=="16384"
+    p.selected = end+1
+    edit(mut p,"50")
+    assert shown(p,4)=="50" && shown(p,7)=="50"
+    p.selected = end
+    edit(mut p,"3")
+    assert shown(p,4)=="99" && shown(p,16388)=="50"
+    p.selected = 16384
+    edit(mut p,"2")
+    assert shown(p,6)=="3"
+}
+
+test "modern exact array queries reuse the key index" {
+    let sh = blank()
+    sh.fuel = 80000
+    sh.raw.insert(0,"=SUM(XMATCH(SEQUENCE(2000),SEQUENCE(2000)))")
+    assert result(mut sh,0)=="2001000"
 }

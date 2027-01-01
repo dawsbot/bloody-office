@@ -1,6 +1,14 @@
 namespace sheets
 
-priv struct IndexInput { text: str, area: Option<Rect> = .None }
+priv struct IndexInput { text: str, areas: Vec<Rect>, selectors: Grid }
+
+priv fn index_member(source: IndexInput,y: u64,x: u64) -> Option<Rect> fails { Fault } {
+    let n = std.f64.trunc(number(broadcast_item(source.selectors,x,y))?)
+    if n<1.0 { fail .Value }
+    if n>std.num.max(1,source.areas.len()).to_f64() { fail .Ref }
+    if source.areas.is_empty() { return .None }
+    .Some(source.areas[n.to_u64()-1])
+}
 
 priv fn index_source(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> IndexInput fails { Fault } {
     if parts.len()<2 || parts.len()>4 { fail .Syntax }
@@ -8,33 +16,25 @@ priv fn index_source(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Bindi
     if parts[0].starts_with("(") && parts[0].ends_with(")") {
         sources = split_args(parts[0][1..parts[0].len()-1],44)?
     }
-    let area = 1.0
-    if parts.len()==4 {
-        if parts[3].is_empty() { fail .Value }
-        area = std.f64.trunc(numeric(expr(mut sh,parts[3],depth,mut env)?)?)
-    }
-    if area<1.0 { fail .Value }
-    if area>sources.len().to_f64() { fail .Ref }
-    let selected = area.to_u64()-1
-    let text = sources[selected].clone()
+    if sources.is_empty() { fail .Value }
+    let text = sources[0].clone()
+    let selectors = if parts.len()==4 { branch_grid(mut sh,parts[3],depth,mut env)? }
+        else { scalar(.Num(1.0)) }
+    let areas: Vec<Rect> = []
     if sources.len()==1 {
         let name = std.text.ascii_upper_str(text)
         if name.starts_with("OFFSET(") || name.starts_with("INDIRECT(") || name.ends_with("#") {
-            return IndexInput { text,area: .Some(endpoint_area(mut sh,sources[0],depth,mut env)?) }
+            areas.push(endpoint_area(mut sh,text,depth,mut env)?)
+        } else if (try subtotal_area(sh,text)) is .Ok(location) { areas.push(location) }
+    } else {
+        // Validate even unselected members once, before broadcasting area numbers.
+        for member in sources {
+            let next = endpoint_area(mut sh,member,depth,mut env)?
+            if !areas.is_empty() && areas[0].t/1048576!=next.t/1048576 { fail .Value }
+            areas.push(next)
         }
-        let location = (try subtotal_area(sh,text)).ok()
-        return IndexInput { text,area: location }
     }
-    // Excel requires every member of an INDEX union to be a rectangular
-    // reference on the same worksheet, including unselected members.
-    let first = endpoint_area(mut sh,sources[0],depth,mut env)?
-    let location = first
-    for i in 1..sources.len() {
-        let next = endpoint_area(mut sh,sources[i],depth,mut env)?
-        if first.t/1048576!=next.t/1048576 { fail .Value }
-        if i==selected { location = next }
-    }
-    IndexInput { text,area: .Some(location) }
+    IndexInput { text,areas,selectors }
 }
 
 priv fn index_arguments(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> (Grid,Grid) fails { Fault } {
@@ -57,9 +57,10 @@ priv fn index_coord(g: Grid,y: u64,x: u64) -> u64 fails { Fault } {
     n.to_u64()
 }
 
-priv fn index_slice(area: Rect,rows: Grid,cols: Grid,y: u64,x: u64,short: bool,reference: bool) -> Rect fails { Fault } {
+priv fn index_slice(source: IndexInput,bounds: Rect,rows: Grid,cols: Grid,y: u64,x: u64,short: bool,reference: bool) -> Rect fails { Fault } {
     let row = index_coord(rows,y,x)?
     let col = index_coord(cols,y,x)?
+    let area = index_member(source,y,x)? ?? bounds
     if short {
         if area.t==area.b {
             col = row
@@ -87,10 +88,10 @@ priv fn index_value(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Bindin
 // consumers can use that location without reading the selected cell.
 priv fn index_grid(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding>,metadata: bool) -> Grid fails { Fault } {
     let source = index_source(mut sh,parts,depth,mut env)?
-    let ref = source.area
+    let ref: Option<Rect> = .None
     let data = Grid { width: 1,items: [] }
     let bounds = rect(0,0)
-    if ref is .Some(area) { bounds = area }
+    if !source.areas.is_empty() { ref = .Some(source.areas[0]) }
     else {
         data = expr(mut sh,source.text,depth,mut env)?
         if data.items.is_empty() { fail .Value }
@@ -99,8 +100,8 @@ priv fn index_grid(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding
     }
     let (rows,cols) = index_arguments(mut sh,parts,depth,mut env)?
     let short = parts.len()==2
-    if !index_vector(rows) && !index_vector(cols) {
-        let slice = index_slice(bounds,rows,cols,0,0,short,!ref.is_none())?
+    if !index_vector(rows) && !index_vector(cols) && !index_vector(source.selectors) {
+        let slice = index_slice(source,bounds,rows,cols,0,0,short,!ref.is_none())?
         if !ref.is_none() {
             if metadata { return Grid { width: 1,items: [],origin: .Some(slice) } }
             return read_area(mut sh,slice,depth)?
@@ -114,11 +115,13 @@ priv fn index_grid(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding
     }
     let height = std.num.max(rows.items.len()/rows.width,cols.items.len()/cols.width)
     let width = std.num.max(rows.width,cols.width)
-    charge(mut sh,width*height)?
+    height = std.num.max(height,source.selectors.items.len()/source.selectors.width)
+    width = std.num.max(width,source.selectors.width)
+    reshape_charge(mut sh,width,height)?
     let out = Grid { width,items: [],array_value: true }
     for y in 0..height {
         for x in 0..width {
-            match (try index_slice(bounds,rows,cols,y,x,short,!ref.is_none())) {
+            match (try index_slice(source,bounds,rows,cols,y,x,short,!ref.is_none())) {
                 .Err(e) => {
                     if e is .Limit | .Cycle { fail e }
                     out.items.push(.Error(e))
@@ -136,3 +139,5 @@ priv fn index_grid(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding
     }
     out
 }
+
+test "INDEX reference areas and array selectors" { provide { std.sys.Host } { check_cases("tests/index_areas.tsv",244)? } }

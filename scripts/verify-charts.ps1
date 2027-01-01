@@ -27,7 +27,11 @@ try {
                 if ($chart.ChartType -ne $expected) { throw "Chart type $($chart.ChartType), expected $expected" }
             }
             $values = $chart.SeriesCollection(1).Values
-            if (($values -join ',') -ne '12,18,9') { throw "Series values changed for chart $i" }
+            $want = if ($edited -and $i -eq 3) { '12,18' } else { '12,18,9' }
+            if ($edited -and $i -eq 3) {
+                if ($chart.SeriesCollection(1).Formula -notmatch 'Sales' -or ($chart.SeriesCollection(1).XValues -join ',') -ne 'East,West') { throw 'Incorrect updated source' }
+            }
+            if (($values -join ',') -ne $want) { throw "Series values changed for chart $i" }
             if ($edited -and $i -eq 2) {
                 if ($chart.HasLegend -or $chart.HasTitle) { throw 'Expected title and legend removal' }
             } else {
