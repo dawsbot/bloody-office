@@ -1,0 +1,453 @@
+namespace sheets
+
+// Editing imported rules (ShownRule) in Manage Rules. The editor shows a
+// rule as "key=value; key=value" settings. Applying them changes the drawn
+// rule; saving patches only the changed parts of the rule's original XML,
+// so extension data (x14 ids, axis and border colors, inline x14 dxfs and
+// unknown attributes) is kept.
+
+priv fn flag_text(b: bool) -> str { if b { "1" } else { "0" } }
+
+priv fn text_kind(kind: str) -> bool {
+    kind=="containsText" || kind=="notContainsText" || kind=="beginsWith" || kind=="endsWith"
+}
+
+priv fn blank_kind(kind: str) -> bool {
+    kind=="containsBlanks" || kind=="notContainsBlanks" || kind=="containsErrors" || kind=="notContainsErrors"
+}
+
+priv fn scaled_kind(kind: str) -> bool { kind=="colorScale" || kind=="dataBar" || kind=="iconSet" }
+
+priv fn limits_text(limits: Vec<RuleThreshold>) -> str {
+    let out = ""
+    for t in limits {
+        if !out.is_empty() { out.push(" | ") }
+        out.push("${t.kind}:${t.value}")
+        if !t.gte { out.push(":gt") }
+    }
+    out
+}
+
+priv fn colors_text(colors: Vec<u32>) -> str {
+    let out = ""
+    for c in colors {
+        if !out.is_empty() { out.push(",") }
+        out.push(rule_hex(c))
+    }
+    out
+}
+
+priv fn joined(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    for s in items {
+        if !out.is_empty() { out.push(sep) }
+        out.push(s)
+    }
+    out
+}
+
+priv fn rule_spec(rule: ShownRule) -> str {
+    let parts: Vec<str> = ["type=${rule.kind}"]
+    let kind = rule.kind
+    if kind=="cellIs" || kind=="timePeriod" { parts.push("op=${rule.op}") }
+    if kind=="cellIs" || kind=="expression" { parts.push("f=${joined(rule.formulas," | ")}") }
+    if text_kind(kind) { parts.push("text=${rule.text}") }
+    if kind=="top10" { parts.push("rank=${rule.rank}; percent=${flag_text(rule.percent)}; bottom=${flag_text(rule.bottom)}") }
+    if kind=="aboveAverage" { parts.push("below=${flag_text(rule.bottom)}; equal=${flag_text(rule.equal)}; stddev=${rule.deviations}") }
+    if scaled_kind(kind) { parts.push("cfvo=${limits_text(rule.limits)}") }
+    if kind=="colorScale" || kind=="dataBar" { parts.push("colors=${colors_text(rule.colors)}") }
+    if kind=="dataBar" {
+        let bar = rule.bar
+        parts.push("min=${bar.min_length}; max=${bar.max_length}; axis=${bar.axis}; negative=${if bar.negative is .Some(c) { rule_hex(c) } else { "" }}; samenegative=${flag_text(bar.same_negative)}; rtl=${flag_text(bar.right_to_left)}")
+    }
+    if kind=="iconSet" { parts.push("icons=${rule.icons}; reverse=${flag_text(rule.reverse)}; custom=${joined(rule.custom,",")}") }
+    if kind=="iconSet" || kind=="dataBar" { parts.push("iconly=${flag_text(!rule.show_value)}") }
+    if !scaled_kind(kind) { parts.push("stop=${flag_text(rule.stop)}") }
+    joined(parts,"; ")
+}
+
+priv fn spec_flag(value: str) -> bool fails { Invalid } {
+    match value { "1" | "true" | "yes" => true, "0" | "false" | "no" | "" => false, _ => fail .File }
+}
+
+priv fn spec_limits(value: str) -> Vec<RuleThreshold> fails { Invalid } {
+    let out: Vec<RuleThreshold> = []
+    for part in value.split("|") {
+        let item = part.trim()
+        if item.is_empty() { continue }
+        let bits = item.split(":")
+        let kind = bits[0].trim()
+        if !(kind=="min" || kind=="max" || kind=="num" || kind=="percent" || kind=="percentile" || kind=="formula" || kind=="autoMin" || kind=="autoMax") { fail .File }
+        let gte = !(bits.len()>=3 && bits[bits.len()-1].trim()=="gt")
+        let end = if gte { bits.len() } else { bits.len()-1 }
+        let val = if end>1 { joined(bits[1..end].to_vec(),":").trim() } else { "" }
+        if (kind=="num" || kind=="percent" || kind=="percentile") && (try std.num.parse_f64(val)).is_err() && !val.starts_with("=") && !val.contains("$") { fail .File }
+        out.push(RuleThreshold { kind, value: val, gte })
+    }
+    out
+}
+
+priv fn spec_colors(value: str) -> Vec<u32> fails { Invalid } {
+    let out: Vec<u32> = []
+    for part in value.split(",") {
+        let s = part.trim()
+        if s.is_empty() { continue }
+        let .Some(c) = rule_rgb(s) else { fail .File }
+        out.push(c)
+    }
+    out
+}
+
+// The formula Excel saves for text, blank, error and date rules, relative
+// to the first cell of the rule's range.
+priv fn implied_formula(kind: str, op: str, text: str, cell: str) -> str {
+    let quoted = "\"${text.replace("\"","\"\"")}\""
+    let day = "FLOOR($cell,1)"
+    let down = "ROUNDDOWN($cell,0)"
+    match kind {
+        "containsText" => "NOT(ISERROR(SEARCH($quoted,$cell)))",
+        "notContainsText" => "ISERROR(SEARCH($quoted,$cell))",
+        "beginsWith" => "LEFT($cell,LEN($quoted))=$quoted",
+        "endsWith" => "RIGHT($cell,LEN($quoted))=$quoted",
+        "containsBlanks" => "LEN(TRIM($cell))=0",
+        "notContainsBlanks" => "LEN(TRIM($cell))>0",
+        "containsErrors" => "ISERROR($cell)",
+        "notContainsErrors" => "NOT(ISERROR($cell))",
+        "timePeriod" => match op {
+            "today" => "$day=TODAY()",
+            "yesterday" => "$day=TODAY()-1",
+            "tomorrow" => "$day=TODAY()+1",
+            "last7Days" => "AND(TODAY()-$day<=6,$day<=TODAY())",
+            "thisMonth" => "AND(MONTH($cell)=MONTH(TODAY()),YEAR($cell)=YEAR(TODAY()))",
+            "lastMonth" => "AND(MONTH($cell)=MONTH(EDATE(TODAY(),0-1)),YEAR($cell)=YEAR(EDATE(TODAY(),0-1)))",
+            "nextMonth" => "AND(MONTH($cell)=MONTH(EDATE(TODAY(),0+1)),YEAR($cell)=YEAR(EDATE(TODAY(),0+1)))",
+            "thisWeek" => "AND(TODAY()-$down<=WEEKDAY(TODAY())-1,$down-TODAY()<=7-WEEKDAY(TODAY()))",
+            "lastWeek" => "AND(TODAY()-$down>=(WEEKDAY(TODAY())),TODAY()-$down<(WEEKDAY(TODAY())+7))",
+            "nextWeek" => "AND($down-TODAY()>(7-WEEKDAY(TODAY())),$down-TODAY()<(15-WEEKDAY(TODAY())))",
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
+priv fn cell_operator(op: str) -> bool {
+    op=="between" || op=="notBetween" || op=="equal" || op=="notEqual" || op=="greaterThan" || op=="lessThan" || op=="greaterThanOrEqual" || op=="lessThanOrEqual"
+}
+
+// Apply settings text to a copy of the rule. The kind may change within
+// its family (cell value, text, blank/error, duplicate/unique).
+priv fn apply_rule_spec(rule: ShownRule, spec: str) -> ShownRule fails { Invalid } {
+    let out = rule.clone()
+    for part in spec.split(";") {
+        let item = part.trim()
+        if item.is_empty() { continue }
+        let .Ok(eq) = try item.find("=") else { fail .File }
+        let key = item[0..eq].trim()
+        let value = item[eq+1..item.len()].trim()
+        match key {
+            "type" => {
+                let same = value==rule.kind || text_kind(value) && text_kind(rule.kind) || blank_kind(value) && blank_kind(rule.kind) ||
+                    (value=="duplicateValues" || value=="uniqueValues") && (rule.kind=="duplicateValues" || rule.kind=="uniqueValues")
+                if !same { fail .File }
+                out.kind = value.clone()
+            },
+            "op" => out.op = value.clone(),
+            "f" => {
+                out.formulas = []
+                for f in value.split("|") {
+                    let s = f.trim()
+                    out.formulas.push(if s.starts_with("=") { s[1..s.len()].clone() } else { s.clone() })
+                }
+            },
+            "text" => out.text = value.clone(),
+            "rank" => {
+                let parsed: Option<u64> = try std.num.parse_u64(value)
+                let .Some(n) = parsed else { fail .File }
+                if n==0 || n>1000 { fail .File }
+                out.rank = n
+            },
+            "percent" => out.percent = spec_flag(value)?,
+            "bottom" | "below" => out.bottom = spec_flag(value)?,
+            "equal" => out.equal = spec_flag(value)?,
+            "stddev" => {
+                let parsed: Option<u64> = try std.num.parse_u64(value)
+                let .Some(n) = parsed else { fail .File }
+                if n>3 { fail .File }
+                out.deviations = n
+            },
+            "cfvo" => out.limits = spec_limits(value)?,
+            "colors" => out.colors = spec_colors(value)?,
+            "min" | "max" => {
+                let .Ok(n) = try std.num.parse_f64(value) else { fail .File }
+                if n<0.0 || n>100.0 { fail .File }
+                if key=="min" { out.bar.min_length = n } else { out.bar.max_length = n }
+            },
+            "axis" => {
+                if !(value=="automatic" || value=="middle" || value=="none") { fail .File }
+                out.bar.axis = value.clone()
+            },
+            "negative" => out.bar.negative = if value.is_empty() { .None } else { .Some(rule_rgb(value) ?? { fail .File }) },
+            "samenegative" => out.bar.same_negative = spec_flag(value)?,
+            "rtl" => out.bar.right_to_left = spec_flag(value)?,
+            "icons" => {
+                if value!="NoIcons" && icon_glyph(value,0).0==icon_glyph("3Arrows",0).0 && !value.contains("Arrows") { fail .File }
+                out.icons = value.clone()
+            },
+            "reverse" => out.reverse = spec_flag(value)?,
+            "custom" => {
+                out.custom = []
+                for c in value.split(",") { if !c.trim().is_empty() { out.custom.push(c.trim()) } }
+            },
+            "iconly" => out.show_value = !spec_flag(value)?,
+            "stop" => out.stop = spec_flag(value)?,
+            _ => fail .File,
+        }
+    }
+    let kind = out.kind
+    if kind=="cellIs" {
+        if !cell_operator(out.op) { fail .File }
+        let need: u64 = if out.op=="between" || out.op=="notBetween" { 2 } else { 1 }
+        if out.formulas.len()!=need { fail .File }
+    }
+    if kind=="expression" && out.formulas.len()!=1 { fail .File }
+    if kind=="colorScale" && (out.limits.len()<2 || out.limits.len()>3 || out.colors.len()!=out.limits.len()) { fail .File }
+    if kind=="dataBar" && (out.limits.len()!=2 || out.colors.is_empty() || out.bar.min_length>out.bar.max_length) { fail .File }
+    if kind=="iconSet" && out.limits.len()!=icon_count(out.icons) { fail .File }
+    let cell = label(out.areas[0].t*16384+out.areas[0].l)
+    if text_kind(kind) || blank_kind(kind) || kind=="timePeriod" {
+        let f = implied_formula(kind,out.op,out.text,cell)
+        if f.is_empty() { fail .File }
+        out.formulas = [f]
+        if text_kind(kind) { out.op = kind.clone() }
+    }
+    out.edited = true
+    out
+}
+
+// Elements with this local name that are not inside a cfvo.
+priv fn rule_formula_elements(node: str, name: str) -> Vec<Element> fails { Invalid } {
+    let limits = elements(node,"cfvo")?
+    let out: Vec<Element> = []
+    for e in elements(node,name)? {
+        let inside = for c in limits { if e.tag.start>c.tag.start && e.end<=c.end { break true } } else { false }
+        if !inside { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn drop_elements(node: str, list: Vec<Element>) -> str {
+    let out = node.clone()
+    for j in 0..list.len() { out = replace_element(out,list[list.len()-1-j],"") }
+    out
+}
+
+priv fn set_or_clear(node: str, tag: xml.Token, name: str, value: str, keep: bool) -> str {
+    if keep { return set_text_attr(node,tag,name,value) }
+    let .Some(a) = tag.attr_qualified(node,name) else { return node.clone() }
+    // Remove ` name="value"` including the leading space and quotes.
+    splice(node,a.value_start-name.len()-3,a.value_end+1,"")
+}
+
+// The rule's original XML with its settings replaced.
+priv fn patch_rule_node(source: str, rule: ShownRule, style: Option<u64>) -> str fails { Invalid } {
+    let x14 = rule.x14>0
+    let pre = if x14 { "x14:" } else { "" }
+    let node = source.clone()
+    let kind = rule.kind
+    let fs = rule_formula_elements(node,if x14 { "f" } else { "formula" })?
+    let at = if fs.is_empty() { element(node,"cfRule")?.tag.end } else { fs[0].tag.start }
+    let fresh = ""
+    for f in rule.formulas {
+        let body = escaped_attr(workbook_formula(f,true))
+        fresh.push(if x14 { "<xm:f>$body</xm:f>" } else { "<formula>$body</formula>" })
+    }
+    // Formulas come first in cfRule, so removing them keeps `at` in place.
+    node = splice(drop_elements(node,fs),at,at,fresh)
+    let tag = element(node,"cfRule")?.tag
+    node = set_text_attr(node,tag,"type",kind)
+    let pairs: Vec<(str,str,bool)> = [
+        ("operator",rule.op.clone(),kind=="cellIs" || text_kind(kind)),
+        ("timePeriod",rule.op.clone(),kind=="timePeriod"),
+        ("text",rule.text.clone(),text_kind(kind)),
+        ("rank","${rule.rank}",kind=="top10"),
+        ("percent","1",kind=="top10" && rule.percent),
+        ("bottom","1",kind=="top10" && rule.bottom),
+        ("aboveAverage","0",kind=="aboveAverage" && rule.bottom),
+        ("equalAverage","1",kind=="aboveAverage" && rule.equal),
+        ("stdDev","${rule.deviations}",kind=="aboveAverage" && rule.deviations>0),
+        ("stopIfTrue","1",!scaled_kind(kind) && rule.stop),
+    ]
+    for (name,value,keep) in pairs { node = set_or_clear(node,element(node,"cfRule")?.tag,name,value,keep) }
+    if style is .Some(id) && !x14 { node = set_text_attr(node,element(node,"cfRule")?.tag,"dxfId","$id") }
+    if !scaled_kind(kind) { return node }
+    let body = element(node,kind)?
+    let inner = node[body.tag.start..body.end].clone()
+    let drop: Vec<Element> = []
+    for name in ["cfvo","color","fillColor","negativeFillColor","cfIcon"] { for e in elements(inner,name)? { drop.push(e.clone()) } }
+    drop.sort_by { a,b => a.tag.start.cmp(b.tag.start) }
+    inner = drop_elements(inner,drop)
+    let head = ""
+    for t in rule.limits {
+        let gte = if kind=="iconSet" && !t.gte { " gte='0'" } else { "" }
+        if x14 {
+            let value = if t.kind=="min" || t.kind=="max" || t.kind=="autoMin" || t.kind=="autoMax" { "" } else { "<xm:f>${escaped_attr(workbook_formula(t.value,true))}</xm:f>" }
+            head.push(if value.is_empty() { "<x14:cfvo type='${t.kind}'$gte/>" } else { "<x14:cfvo type='${t.kind}'$gte>$value</x14:cfvo>" })
+        } else {
+            let val = if t.kind=="min" || t.kind=="max" { "" } else { " val='${escaped_attr(t.value)}'" }
+            head.push("<cfvo type='${t.kind}'$val$gte/>")
+        }
+    }
+    if kind=="colorScale" || kind=="dataBar" && !x14 {
+        for c in rule.colors { head.push("<color rgb='FF${rule_hex(c)}'/>") }
+    }
+    if kind=="dataBar" && x14 && !rule.colors.is_empty() { head.push("<x14:fillColor rgb='FF${rule_hex(rule.colors[0])}'/>") }
+    if kind=="iconSet" && x14 {
+        for c in rule.custom {
+            let bits = c.split(":")
+            if bits.len()==2 { head.push("<x14:cfIcon iconSet='${bits[0]}' iconId='${bits[1]}'/>") }
+        }
+    }
+    let start = element(inner,kind)?.tag
+    if start.kind is .EmptyTag {
+        let name = inner[start.start+1..start.name_end].clone()
+        inner = "${inner[0..start.end-2]}>$head</$name>"
+    } else { inner = splice(inner,start.end,start.end,head) }
+    if kind=="dataBar" && x14 && rule.bar.negative is .Some(c) {
+        let node_text = "<x14:negativeFillColor rgb='FF${rule_hex(c)}'/>"
+        let before = for name in ["negativeBorderColor","axisColor"] {
+            if (try element(inner,name)) is .Ok(e) { break Option<u64>.Some(e.tag.start) }
+        } else { .None }
+        let closing = element(inner,kind)?.close
+        let spot = before ?? closing
+        inner = splice(inner,spot,spot,node_text)
+    }
+    let t = element(inner,kind)?.tag
+    if kind=="iconSet" {
+        inner = set_text_attr(inner,t,"iconSet",rule.icons)
+        inner = set_or_clear(inner,element(inner,kind)?.tag,"reverse","1",rule.reverse)
+        inner = set_or_clear(inner,element(inner,kind)?.tag,"showValue","0",!rule.show_value)
+        if x14 { inner = set_or_clear(inner,element(inner,kind)?.tag,"custom","1",!rule.custom.is_empty()) }
+    }
+    if kind=="dataBar" {
+        inner = set_or_clear(inner,t,"showValue","0",!rule.show_value)
+        if x14 {
+            let bar = rule.bar
+            inner = set_text_attr(inner,element(inner,kind)?.tag,"minLength","${bar.min_length.to_u64()}")
+            inner = set_text_attr(inner,element(inner,kind)?.tag,"maxLength","${bar.max_length.to_u64()}")
+            inner = set_or_clear(inner,element(inner,kind)?.tag,"axisPosition",bar.axis,bar.axis!="automatic")
+            inner = set_or_clear(inner,element(inner,kind)?.tag,"direction","rightToLeft",bar.right_to_left)
+            inner = set_or_clear(inner,element(inner,kind)?.tag,"negativeBarColorSameAsPositive","1",bar.same_negative)
+        }
+    }
+    let _ = pre
+    replace_element(node,element(node,kind)?,inner)
+}
+
+// Write edited imported rules into the worksheet XML (main namespace) and
+// into their x14 block nodes. cfRule positions count every cfRule in the
+// part, main and x14 alike, as Rule.source_id does.
+priv fn write_shown_edits(mut z: zip.Archive, source: str, p: Page, mut x14: X14Rules) -> str fails { Invalid } {
+    let text = source.clone()
+    let all = elements(text,"cfRule")?
+    let edits: Vec<u64> = []
+    for i in 0..p.shown_rules.rules.len() { if p.shown_rules.rules[i].edited { edits.push(i) } }
+    if edits.is_empty() { return text }
+    edits.sort_by { a,b => p.shown_rules.rules[b].source.cmp(p.shown_rules.rules[a].source) }
+    for i in edits {
+        let rule = p.shown_rules.rules[i]
+        let style: Option<u64> = if rule.recolored && rule.x14==0 {
+            .Some(highlight_style(mut z,rule.paint ?? 0xffc7ce,rule.dxf,if rule.look is .Some(l) { look_at_index(p,l) } else { .None })?)
+        } else { .None }
+        if rule.x14>0 {
+            let n = rule.x14-1
+            if n>=x14.blocks.len() || x14.blocks[n].opaque { fail .File }
+            let block = x14.blocks[n].node
+            let rules = elements(block,"cfRule")?
+            let found = for e in rules { if attr(e.tag,block,"id")==rule.ext_id { break Option<Element>.Some(e.clone()) } } else { Option<Element>.None }
+            let .Some(e) = found else { fail .File }
+            let patched = patch_rule_node(block[e.tag.start..e.end].clone(),rule,.None)?
+            let next = replace_element(block,e,patched)
+            x14.blocks[n].formulas = read_x14_block(next).formulas
+            x14.blocks[n].node = next
+            x14.changed = true
+            continue
+        }
+        if rule.source==0 || rule.source>all.len() { fail .File }
+        let e = all[rule.source-1]
+        text = replace_element(text,e,patch_rule_node(text[e.tag.start..e.end].clone(),rule,style)?)
+        // A data bar's Excel 2010 settings live in its x14 twin.
+        if rule.kind=="dataBar" && !rule.ext_id.is_empty() {
+            for n in 0..x14.blocks.len() {
+                let block = x14.blocks[n].node
+                let .Ok(rules) = try elements(block,"cfRule") else { continue }
+                for f in rules {
+                    if attr(f.tag,block,"id")!=rule.ext_id { continue }
+                    let twin = rule.clone()
+                    twin.x14 = n+1
+                    let next = replace_element(block,f,patch_rule_node(block[f.tag.start..f.end].clone(),twin,.None)?)
+                    x14.blocks[n].formulas = read_x14_block(next).formulas
+                    x14.blocks[n].node = next
+                    x14.changed = true
+                    break
+                }
+            }
+        }
+    }
+    text
+}
+
+priv fn look_at_index(p: Page, i: u64) -> Option<RuleLook> {
+    if i<p.rule_looks.len() { .Some(p.rule_looks[i].clone()) } else { .None }
+}
+
+// Manage Rules lists editable rules first, then imported ones.
+priv fn imported_rule(b: Book) -> Option<u64> {
+    let p = b.pages[b.tab]
+    let i = b.rule_editor.index
+    if i>=p.rules.len() && i-p.rules.len()<p.shown_rules.rules.len() { .Some(i-p.rules.len()) } else { .None }
+}
+
+priv fn shown_label(rule: ShownRule) -> str {
+    "#${rule.priority}  ${x14_areas_text(rule.areas)}  Imported ${rule.kind}"
+}
+
+priv fn edit_imported(mut b: Book, i: u64, name: str) -> bool {
+    let tab = b.tab
+    let before = imported_state(b.pages[tab])
+    let rule = b.pages[tab].shown_rules.rules[i].clone()
+    if name=="ruleApply" {
+        let .Ok(next) = try apply_rule_spec(rule,b.rule_editor.settings) else {
+            b.info = "Check the rule settings"
+            return false
+        }
+        rule = next
+    } else if name=="ruleStop" {
+        if scaled_kind(rule.kind) { return false }
+        rule.stop = !rule.stop
+        rule.edited = true
+    } else if name=="rulePaint" {
+        if scaled_kind(rule.kind) || rule.x14>0 { b.info = "Edit colors in the rule settings"
+            return false }
+        let ed = b.rule_editor
+        if !ed.primary.is_empty() {
+            let .Some(c) = rule_rgb(ed.primary) else { b.info = "Enter a fill color as #RRGGBB"
+                return false }
+            rule.paint = .Some(c)
+        }
+        rule.look = .None
+        if editor_look(ed) is .Some(look) {
+            rule.look = .Some(b.pages[tab].rule_looks.len())
+            b.pages[tab].rule_looks.push(look)
+        }
+        rule.recolored = true
+        rule.edited = true
+    } else { return false }
+    b.pages[tab].shown_rules.rules[i] = rule
+    b.pages[tab].rules_changed = true
+    let after = imported_state(b.pages[tab])
+    let selected = b.pages[tab].selected
+    record_layout(mut b.pages[tab],selected,.RuleChange { before: move before,after: move after })
+    b.rule_editor.settings = rule_spec(b.pages[tab].shown_rules.rules[i])
+    b.dirty = true
+    true
+}

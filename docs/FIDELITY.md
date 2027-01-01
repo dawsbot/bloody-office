@@ -137,7 +137,7 @@ main-namespace rules unchanged.
 | [x] | x14 conditional formats and unsupported rules round trip unchanged | Unverified in Excel, tested in Sheets |
 | [x] | x14 rule ranges and formulas follow row and column inserts and deletes, Cut and Paste and Insert/Delete Cells; saved and reopened | Unverified |
 | [x] | Differential font color, bold, italic, underline, strikethrough, borders and number format, imported and set in Rule Colors | Unverified (`--rule-imports` covers a font-only dxf; lab unavailable) |
-| [ ] | Editing imported read-only rules in Manage Rules | Not started |
+| [x] | Editing imported rules in Manage Rules (settings text, Stop If True, Apply Colors), undoable, saved by patching the original XML | Unverified (`--rule-edits`; lab unavailable) |
 
 A rule's differential style is drawn property by property: the first
 rule by priority that sets a property (fill, font color, bold, italic,
@@ -149,6 +149,25 @@ draw solid. Print preview and the backstage thumbnail still use the fill
 only. Rule Colors sets font color, Bold, Italic, Underline, Strike, a thin
 border on all sides and a number format for new rules and for Apply
 Colors.
+
+Manage Rules lists imported rules after the editable ones (Next and
+Previous step through both). An imported rule shows its settings as
+`key=value` pairs separated by `;`, for example
+`type=cellIs; op=between; f=2 | 4; stop=0`. Keys: `type` (within its
+family: text rules, blank and error rules, duplicate and unique), `op`
+(cell value operators and date periods), `f` (formulas, `|` between them),
+`text`, `rank`/`percent`/`bottom`, `below`/`equal`/`stddev`, `cfvo`
+(`kind:value`, `:gt` for a strict threshold), `colors`, `min`/`max`/`axis`/
+`negative`/`samenegative`/`rtl` for data bars, `icons`/`reverse`/`custom`
+(`set:id`) and `iconly`, and `stop`. Text, blank, error and date rules get
+the formula Excel writes for them. Apply Settings is one Undo step. Saving
+patches only those attributes and children in the rule's XML, so x14 ids,
+inline x14 differential styles, border and axis colors and unknown
+attributes stay; a data bar's x14 twin gets the Excel 2010 settings.
+Apply Colors (fill and Rule Colors font, border and number format) works on
+main-namespace rules; x14-only rules keep their inline dxf. Ranges and
+priorities of imported rules cannot be edited, and cell moves over an
+edited x14 rule redraw it from the file's formulas until saved.
 
 Icons are drawn as text glyphs in Excel's colors, not Excel's bitmaps. The
 standard deviation rule uses the population standard deviation; Excel's
