@@ -46,7 +46,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 
 **[13,206 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
 
-- **Edit** with F2. Type `=SU` and click the SUM suggestion. The current argument turns bold green as you type at the end of a formula, including inside nested functions. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. The formula preview and grid use matching colors. F4 cycles the trailing cell or both ends of a range through absolute and mixed references. It also toggles anchors on whole rows, columns and spill references.
+- **Edit** with F2. Type `=SU` and click the SUM suggestion. The current argument turns bold green as you move the caret through a formula, including inside nested functions. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. The formula preview and grid use matching colors. Select part of a formula or place the caret where an operand belongs to pick a replacement cell, range, row or column, including on another sheet. The remaining formula stays in place. F4 cycles the reference at the caret or both ends of a range through absolute and mixed references. It also toggles anchors on whole rows, columns and spill references.
 - **Select** by dragging. Drag the right edge of a column header or the bottom edge of a row header to resize. Drag across column letters or row numbers to select whole columns or rows. When a formula expects a reference, the same gesture inserts a range like `B:D` or `3:5`. Clear visits only populated cells, even for whole columns. Clear, Bold and Fill each undo in one step across all selected ranges. The limit is 200,000 populated cells for Clear and 200,000 selected cells for copy and formatting. Shift extends a selection. Command-click or Ctrl-click adds another rectangle for Bold, Highlight or Clear. Right-click shows cell actions in the toolbar. Drag the lower-right handle down or right to fill. Scrolling moves the viewport independently of the selection.
 - **AutoSum** with Alt+= on Windows or Command+Shift+T on Mac. Select a blank cell below or to the right of a run of numbers, or select the range to total. Formulas also offers Average, Count Numbers, Min and Max. Ctrl+D and Ctrl+R (Command on Mac) fill down and right.
 - **Selection totals** appear on the status bar on Home, View, Formulas and Page Layout. Click Average, Count and Sum to switch to Numerical Count, Min and Max. Hidden rows are excluded, and overlapping selections count once.
@@ -141,7 +141,8 @@ In implementation order. Each box covers the full item.
 - [x] Add Find, Replace, Go To, AutoSum, directional fill and numeric series.
 - [x] Add Paste Special, aligned multi-area copy, tiled paste and grouped Undo.
 - [x] Add Save a Copy and TSV export to both desktop File menus.
-- [ ] Support arbitrary formula cursor insertion, inline syntax coloring and full multi-area clipboard operations.
+- [x] Insert references at the formula caret and replace selected text while keeping the rest of the formula.
+- [ ] Support inline syntax coloring and full multi-area clipboard operations.
 - [ ] Add nested row and column fields, date grouping, slicer synchronization and editing arbitrary imported charts.
 - [ ] Add custom conditional palettes, rule priority editing, additional validation types, individual cell permissions and general Solver constraints.
 - [x] [Inspect and parse VBA source](docs/VBA.md) from the Developer tab or the command line.

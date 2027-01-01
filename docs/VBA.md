@@ -34,6 +34,8 @@ Project links distinguish local symbols, other modules, public declarations, amb
 
 Token and byte ranges use an exclusive end. Each expression has a root index and an array of nodes whose children are indices in the same array. Array subscripts and calls can have identical syntax. External libraries, Excel object model types and runtime values remain unresolved. Some statements, designer metadata and compiler directives are retained without complete grammar validation.
 
+The parser tracks nested single-line If statements, colon-separated branches and block endings. It checks Option values, Exit scope, event calls and local label references. For statements such as On Error GoTo, Resume and computed GoSub, the targets array contains token indices into the logical line. Control transfers and handlers are never executed.
+
 ## Verification
 
 ```sh

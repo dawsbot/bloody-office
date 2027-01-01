@@ -73,13 +73,28 @@ priv fn vba_record_statement(mut m: VbaModule,mut state: VbaStructure,move stmt:
             vba_diagnose(mut m,token,"Conditional branch without #If")
         }
     }
-    if key=="Option" && stmt.name=="EXPLICIT" { m.explicit = true }
+    if key=="Option" {
+        if !m.procedures.is_empty() { vba_diagnose(mut m,token,"Option must precede procedures") }
+        else if state.directives.is_empty() && state.options.contains(stmt.name) {
+            vba_diagnose(mut m,token,"Duplicate Option statement")
+        } else {
+            if state.directives.is_empty() { state.options.insert(stmt.name.clone()) }
+            if stmt.name=="EXPLICIT" { m.explicit = true }
+        }
+    }
     if key=="Attribute" && std.text.upper(stmt.name)=="VB_NAME" && stmt.first+3<stmt.end {
         let raw = t[stmt.first+3].text
         if t[stmt.first+3].kind==.String && raw.len()>=2 { m.name = raw[1..raw.len()-1].clone() }
     }
+    if key=="Exit" || key=="GoTo" || key=="GoSub" || key=="On Error" || key=="On GoTo" ||
+        key=="On GoSub" || key=="Resume" || key=="RaiseEvent" || key=="Error" || key=="Return" || key=="Stop" {
+        vba_validate_transfer(mut m,stmt,token)
+    }
     if key=="Label" {
-        let symbol = std.text.upper(stmt.name)
+        if !stmt.name.is_empty() && std.text.is_ascii_digit(stmt.name.byte(0)) && !vba_line_number(stmt.name) {
+            vba_diagnose(mut m,token,"Expected a line number from 0 to 2147483647")
+        }
+        let symbol = vba_identifier(stmt.name)
         if state.labels.contains(symbol) { vba_diagnose(mut m,token,"Duplicate label ${stmt.name}") }
         state.labels.insert(symbol,id)
     }
@@ -93,6 +108,15 @@ priv fn vba_record_statement(mut m: VbaModule,mut state: VbaStructure,move stmt:
     if (key=="Case" || key=="Case Else") && parent_kind!="Select Case" { vba_diagnose(mut m,token,"Case outside Select Case") }
     if (key=="Else" || key=="ElseIf") && parent_kind!="If" && parent_kind!="Inline If" {
         vba_diagnose(mut m,token,"Unexpected conditional branch")
+    }
+    if stmt.parent is .Some(owner) {
+        let branch = key=="Case" || key=="Case Else" || key=="Else" || key=="ElseIf"
+        if branch && state.directives.is_empty() {
+            if state.final_branches.contains(owner) {
+                vba_diagnose(mut m,token,"No more branches allowed after Else")
+            }
+            if key=="Case Else" || key=="Else" { state.final_branches.insert(owner) }
+        }
     }
     let close = vba_closer(key)
     if !close.is_empty() {
@@ -124,6 +148,40 @@ priv fn vba_record_statement(mut m: VbaModule,mut state: VbaStructure,move stmt:
     m.statements.push(move stmt)
 }
 
+// Each Else closes the nearest inline If that has no Else yet. A
+// qualifier such as obj.Else is a member name, never a branch delimiter.
+priv fn vba_inline_else(t: Vec<VbaToken>,start: u64,end: u64) -> u64 {
+    let nested: u64 = 0
+    let at_start = true
+    for i in start..end {
+        if i>start && (t[i-1].text=="." || t[i-1].text=="!") {
+            at_start = false
+            continue
+        }
+        let key = vba_key(t,i,end)
+        if key=="ELSE" {
+            if nested==0 { return i }
+            nested -= 1
+        } else if at_start && key=="IF" { nested += 1 }
+        at_start = key==":" || key=="THEN" || key=="ELSE"
+    }
+    end
+}
+
+priv fn vba_line_segments(mut m: VbaModule,mut state: VbaStructure,t: Vec<VbaToken>,logical: u64,
+                          start: u64,end: u64,parent: Option<u64>,depth: u64) {
+    let i = start
+    while i<end {
+        if t[i].text==":" { i += 1
+            continue }
+        let next = if t[i].kind==.Label { i+1 } else { vba_boundary(t,i,end,":") }
+        // Only the single-line form owns the rest of the logical line.
+        if next<end && vba_key(t,i,next)=="IF" && vba_boundary(t,i+1,next,"THEN")+1<next { next = end }
+        vba_segment(mut m,mut state,t,logical,i,next,parent,depth)
+        i = next
+    }
+}
+
 priv fn vba_segment(mut m: VbaModule,mut state: VbaStructure,t: Vec<VbaToken>,logical: u64,
                     start: u64,end: u64,parent: Option<u64>,depth: u64) {
     if start>=end { return }
@@ -141,13 +199,14 @@ priv fn vba_segment(mut m: VbaModule,mut state: VbaStructure,t: Vec<VbaToken>,lo
     }
     if stmt.kind=="Inline If" {
         let then = vba_boundary(t,start+1,end,"THEN")
-        let split = vba_boundary(t,then+1,end,"ELSE")
+        let split = vba_inline_else(t,then+1,end)
         let owner = m.statements.len()
         vba_record_statement(mut m,mut state,move stmt,t)
-        vba_segment(mut m,mut state,t,logical,then+1,split,.Some(owner),depth+1)
+        vba_line_segments(mut m,mut state,t,logical,then+1,split,.Some(owner),depth+1)
         if split<end {
             vba_segment(mut m,mut state,t,logical,split,split+1,.Some(owner),depth+1)
-            vba_segment(mut m,mut state,t,logical,split+1,end,.Some(owner),depth+1)
+            if split+1==end { vba_diagnose(mut m,t[split],"Expected a statement after Else") }
+            vba_line_segments(mut m,mut state,t,logical,split+1,end,.Some(owner),depth+1)
         }
         return
     }
@@ -174,14 +233,7 @@ priv fn vba_parse(source: str) -> VbaModule {
         let t = m.lex.lines[logical].tokens.clone()
         let end = t.len()
         if end>0 && t[end-1].kind==.Comment { end -= 1 }
-        let i: u64 = 0
-        while i<end {
-            if t[i].text==":" { i += 1
-                continue }
-            let next = if t[i].kind==.Label { i+1 } else { vba_boundary(t,i,end,":") }
-            vba_segment(mut m,mut state,t,logical,i,next,.None,0)
-            i = next
-        }
+        vba_line_segments(mut m,mut state,t,logical,0,end,.None,0)
     }
     for id in state.stack { vba_missing_end(mut m,id) }
     for id in state.directives {

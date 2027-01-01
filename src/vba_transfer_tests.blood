@@ -1,0 +1,93 @@
+namespace sheets
+
+priv fn check_vba_transfers() -> bool {
+    let m = vba_parse("Public Event Changed(ByVal value As Long)\nSub Test(x As Long)\nOn Error GoTo failed\nOn x + 1 GoSub inc, 20\nRaiseEvent Changed(x + 2)\nExit Sub\ninc:\nReturn\n20:\nReturn\nfailed:\nResume Next\nEnd Sub")
+    if !m.lex.diagnostics.is_empty() || m.statements.len()!=13 { return false }
+    let b = vba_bind(m)
+    if !b.diagnostics.is_empty() || m.statements[2].kind!="On Error" || m.statements[2].targets.len()!=1 { return false }
+    if m.statements[3].kind!="On GoSub" || m.statements[3].targets.len()!=2 || m.statements[3].expressions.len()!=1 { return false }
+    if m.statements[4].kind!="RaiseEvent" || m.statements[4].name!="Changed" || m.statements[4].expressions.len()!=1 { return false }
+    if m.statements[11].kind!="Resume" || m.statements[11].name!="Next" { return false }
+    let labels: u64 = 0
+    let events: u64 = 0
+    for ref in b.references {
+        if ref.definition.is_none() { return false }
+        if ref.kind=="Label" { labels += 1 }
+        if ref.kind=="Event" { events += 1 }
+    }
+    labels==3 && events==1
+}
+
+test "VBA transfer syntax binds event, handler, selector and GoSub targets" { assert check_vba_transfers() }
+
+test "VBA handler resets, retry and Resume Next do not create label references" {
+    let m = vba_parse("Sub Test()\nOn Error Resume Next\nOn Error GoTo 0\nOn Error GoTo -1\nResume\nResume 0\nResume Next\nResume recovered\nrecovered:\nStop\nEnd Sub")
+    assert m.lex.diagnostics.is_empty()
+    assert m.statements[1].storage=="Resume Next"
+    assert m.statements[2].name=="0" && m.statements[3].name=="-1"
+    assert m.statements[4].name.is_empty()
+    for i in 1..7 { assert m.statements[i].targets.is_empty() }
+    let b = vba_bind(m)
+    assert b.diagnostics.is_empty()
+    assert b.references.len()==1 && b.references[0].kind=="Label"
+    let assert .Some(target) = b.references[0].definition
+    assert b.definitions[target].line==9
+}
+
+test "VBA computed GoTo preserves order, nested selectors, continuations and inline line numbers" {
+    let m = vba_parse("Sub Test(n As Long)\nOn Choose(n,1,2) GoTo _\n   100, done, 100\nIf n Then 100 Else 200\n100: GoTo done\n200: GoSub 100\ndone:\nEnd Sub")
+    assert m.lex.diagnostics.is_empty()
+    let stmt = m.statements[1]
+    assert stmt.kind=="On GoTo" && stmt.targets.len()==3
+    let t = m.lex.lines[stmt.logical].tokens
+    assert t[stmt.targets[0]].line==3
+    assert t[stmt.targets[1]].text=="done"
+    assert t[stmt.targets[2]].text=="100"
+    let expr = stmt.expressions[0]
+    assert expr.nodes[expr.root].kind==.Call
+    assert m.statements[3].kind=="GoTo" && m.statements[3].name=="100"
+    assert m.statements[5].kind=="GoTo" && m.statements[5].name=="200"
+    let b = vba_bind(m)
+    assert b.diagnostics.is_empty()
+    let labels: u64 = 0
+    for r in b.references {
+        if r.kind=="Label" { assert r.definition.is_some()
+            labels += 1 }
+    }
+    assert labels==7
+}
+
+test "VBA Exit validates the nearest matching loop or procedure through nested statements" {
+    let valid = vba_parse("Function Test(items)\nFor Each item In items\nDo\nIf item Then Exit For Else Exit Do\nLoop\nNext item\nExit Function\nEnd Function\nProperty Get Count() As Long\nExit Property\nEnd Property")
+    assert valid.lex.diagnostics.is_empty()
+    let invalid = vba_parse("Sub Test()\nExit Function\nExit Do\nExit For\nExit Property\nEnd Sub\nGoTo elsewhere")
+    assert invalid.lex.diagnostics.len()==5
+    for i in 0..4 { assert invalid.lex.diagnostics[i].line==i+2 }
+    assert invalid.lex.diagnostics[4].line==7
+}
+
+test "VBA RaiseEvent binds local declarations and diagnoses missing or mismatched event signatures" {
+    let m = vba_parse("Public Event Sample(x As Long, y As Long)\nPublic Event Ready()\nSub Test(n As Long)\nRaiseEvent Sample(n, n + 1)\nRaiseEvent Ready\nRaiseEvent Missing(n)\nRaiseEvent Sample(n)\nError 100 + n\nEnd Sub")
+    assert m.lex.diagnostics.is_empty()
+    assert m.statements[7].kind=="Error"
+    assert m.statements[7].expressions.len()==1
+    let b = vba_bind(m)
+    assert b.diagnostics.len()==2
+    assert b.diagnostics[0].line==6 && b.diagnostics[0].message.contains("Missing")
+    assert b.diagnostics[1].line==7 && b.diagnostics[1].message.contains("Sample")
+}
+
+test "VBA malformed transfers recover without consuming the next statement" {
+    for bad in ["GoTo","GoTo 12.5","GoTo 2147483648","GoTo x + 2","GoSub a, b","GoSub -1",
+        "On Error","On Error Resume","On Error Resume Later","On Error GoTo -2","On Error GoTo done, more",
+        "On Error GoSub target","On GoTo target","On x","On x GoTo","On x GoSub a,","On x GoTo a,,b",
+        "Resume a b","Resume Next 1","Exit While","Exit Sub extra","Exit","RaiseEvent","RaiseEvent x()",
+        "RaiseEvent e x","RaiseEvent obj.e(x)","RaiseEvent e(,x)","RaiseEvent e(key:=x)","Return x","Error","Stop 1"] {
+        let m = vba_parse("Sub Test()\n$bad\nx = 1\nEnd Sub")
+        assert m.lex.diagnostics.len()==1
+        assert m.lex.diagnostics[0].line==2
+        assert m.statements[2].kind=="Assignment"
+    }
+    let out = vba_parse("Sub Test()\n2147483648:\nEnd Sub")
+    assert out.lex.diagnostics.len()==1
+}

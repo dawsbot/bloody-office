@@ -1,0 +1,158 @@
+namespace sheets
+
+// Targets are token positions, not executable program counters. The binder
+// resolves each label in its containing procedure after seeing all labels.
+priv fn vba_line_number(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    (std.num.parse_u64(text) ?? 2147483648)<=2147483647
+}
+
+priv fn vba_target(t: Vec<VbaToken>,at: u64,end: u64) fails { VbaExpressionError } {
+    if at>=end { fail vba_expr_error(t,at,"Expected a statement label or line number") }
+    if t[at].kind==.Number {
+        if !vba_line_number(t[at].text) { fail vba_expr_error(t,at,"Expected a line number from 0 to 2147483647") }
+    } else if t[at].kind!=.Word || !vba_suffix_type(t[at].text).is_empty() {
+        fail vba_expr_error(t,at,"Expected a statement label or line number")
+    }
+    if at+1!=end { fail vba_expr_error(t,at+1,"Unexpected token after statement label") }
+}
+
+priv fn vba_direct_jump(t: Vec<VbaToken>,at: u64,mut stmt: VbaStatement) fails { VbaExpressionError } {
+    vba_target(t,at,stmt.end)?
+    stmt.targets.push(at)
+    stmt.name = t[at].text.clone()
+}
+
+// MS-VBAL 5.4.4.1 permits both GoTo 0 and GoTo -1. Neither names a label.
+priv fn vba_on_error(t: Vec<VbaToken>,at: u64,mut stmt: VbaStatement) fails { VbaExpressionError } {
+    let end = stmt.end
+    stmt.kind = "On Error"
+    let action = vba_key(t,at,end)
+    if action=="RESUME" {
+        if vba_key(t,at+1,end)!="NEXT" || at+2!=end {
+            fail vba_expr_error(t,at+1,"Expected Resume Next")
+        }
+        stmt.storage = "Resume Next"
+        return
+    }
+    if action!="GOTO" { fail vba_expr_error(t,at,"Expected GoTo or Resume Next after On Error") }
+    stmt.storage = "GoTo"
+    if at+3==end && t[at+1].text=="-" && t[at+2].text=="1" { stmt.name = "-1"
+        return }
+    if at+2==end && t[at+1].kind==.Number && vba_identifier(t[at+1].text)=="0" {
+        stmt.name = "0"
+        return
+    }
+    vba_direct_jump(t,at+1,mut stmt)?
+}
+
+priv fn vba_computed_jump(t: Vec<VbaToken>,at: u64,mut stmt: VbaStatement) fails { VbaExpressionError } {
+    let end = stmt.end
+    let jump = std.num.min(vba_boundary(t,at,end,"GOTO"),vba_boundary(t,at,end,"GOSUB"))
+    if jump==end { fail vba_expr_error(t,jump,"Expected GoTo or GoSub after selector") }
+    stmt.kind = if vba_key(t,jump,end)=="GOSUB" { "On GoSub" } else { "On GoTo" }
+    stmt.expressions.push(vba_expression(t,at,jump)?)
+    let i = jump+1
+    loop {
+        let next = vba_boundary(t,i,end,",")
+        vba_target(t,i,next)?
+        stmt.targets.push(i)
+        if next==end { break }
+        i = next+1
+    }
+}
+
+priv fn vba_parse_raise(t: Vec<VbaToken>,at: u64,mut stmt: VbaStatement) fails { VbaExpressionError } {
+    let end = stmt.end
+    stmt.kind = "RaiseEvent"
+    stmt.name = vba_name(t,at,end)?
+    let tree = vba_expression(t,at,end)?
+    let root = tree.nodes[tree.root]
+    if root.kind==.Call {
+        if tree.nodes[root.children[0]].kind!=.Name { fail vba_expr_error(t,at,"Expected an unqualified event name") }
+        if root.children.len()==1 { fail vba_expr_error(t,at+1,"Omit parentheses for an event without arguments") }
+        for j in 1..root.children.len() {
+            let arg = tree.nodes[root.children[j]]
+            if arg.kind is .Named | .Omitted { fail vba_expr_error(t,arg.first,"Expected a positional event argument") }
+        }
+    } else if root.kind!=.Name { fail vba_expr_error(t,at,"Expected an event name and optional argument list") }
+    stmt.expressions.push(move tree)
+}
+
+priv fn vba_transfer(t: Vec<VbaToken>,start: u64,mut stmt: VbaStatement) fails { VbaExpressionError } {
+    let end = stmt.end
+    let op = vba_key(t,start,end)
+    let at = start+1
+    let next = vba_key(t,at,end)
+    match op {
+        "ON" => {
+            if next=="ERROR" { vba_on_error(t,at+1,mut stmt)? }
+            else { vba_computed_jump(t,at,mut stmt)? }
+        },
+        "GOTO" | "GOSUB" => {
+            stmt.kind = if op=="GOTO" { "GoTo" } else { "GoSub" }
+            vba_direct_jump(t,at,mut stmt)?
+        },
+        "RESUME" => {
+            stmt.kind = "Resume"
+            if at==end { return }
+            if at+1==end && (next=="NEXT" || t[at].kind==.Number && vba_identifier(next)=="0") {
+                stmt.name = if next=="NEXT" { "Next" } else { "0" }
+            } else { vba_direct_jump(t,at,mut stmt)? }
+        },
+        "EXIT" => {
+            stmt.kind = "Exit"
+            stmt.name = match next {
+                "SUB" => "Sub", "FUNCTION" => "Function", "PROPERTY" => "Property", "DO" => "Do", "FOR" => "For",
+                _ => fail vba_expr_error(t,at,"Expected Sub, Function, Property, Do or For after Exit"),
+            }
+            if at+1!=end { fail vba_expr_error(t,at+1,"Unexpected token after Exit target") }
+        },
+        "RAISEEVENT" => vba_parse_raise(t,at,mut stmt)?,
+        "ERROR" => {
+            stmt.kind = "Error"
+            stmt.expressions.push(vba_expression(t,at,end)?)
+        },
+        _ => {
+            stmt.kind = if op=="RETURN" { "Return" } else { "Stop" }
+            if at!=end { fail vba_expr_error(t,at,"Unexpected argument") }
+        },
+    }
+}
+
+priv fn vba_validate_transfer(mut m: VbaModule,stmt: VbaStatement,token: VbaToken) {
+    let name = stmt.name
+    let matches = stmt.kind!="Exit"
+    let parent = stmt.parent
+    while parent is .Some(i) {
+        let kind = m.statements[i].kind
+        if stmt.kind=="Exit" && (kind==name || name=="For" && kind=="For Each" || name=="Property" && kind.starts_with("Property ")) {
+            matches = true
+        }
+        if vba_is_proc(kind) {
+            if !matches { vba_diagnose(mut m,token,"Exit $name outside a matching block") }
+            return
+        }
+        parent = m.statements[i].parent
+    }
+    vba_diagnose(mut m,token,"${stmt.kind} outside a procedure")
+}
+
+priv fn vba_check_event(m: VbaModule,mut names: VbaNames,stmt: u64,tree: VbaExpression,target: Option<u64>) {
+    if !m.lex.diagnostics.is_empty() || names.guarded.contains(stmt) { return }
+    let s = m.statements[stmt]
+    let node = tree.nodes[tree.root]
+    let token = m.lex.lines[s.logical].tokens[node.first]
+    let .Some(definition) = target else {
+        if names.guarded.len()==0 { vba_binding_error(mut names,token,"Undeclared event ${s.name}") }
+        return
+    }
+    let owner = names.result.definitions[definition].statement
+    if names.guarded.contains(owner) { return }
+    let parameters = m.statements[owner].parameters
+    let argc = if node.kind==.Call { node.children.len()-1 } else { 0 }
+    if argc!=parameters.len() {
+        vba_binding_error(mut names,token,"Event ${s.name} expects ${parameters.len()} arguments, received $argc")
+    }
+}

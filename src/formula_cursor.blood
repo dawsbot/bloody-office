@@ -1,0 +1,132 @@
+namespace sheets
+
+// ui.TextField selection endpoints are UTF-8 byte offsets. Keep the field
+// only for the cell it owns, and reject delayed messages from an old cell.
+priv struct FormulaCursor {
+    id: u64 = 0,
+    field: ui.TextField = ui.TextField {},
+}
+
+priv fn cursor_matches(p: Page,raw: str) -> bool {
+    p.editing && p.cursor.id==p.selected && p.cursor.field.value==raw
+}
+
+priv fn formula_selection(p: Page,raw: str) -> ReferenceSpan {
+    if cursor_matches(p,raw) {
+        let s = p.cursor.field.selection
+        return ReferenceSpan { start: std.num.min(s.anchor,s.caret),end: std.num.max(s.anchor,s.caret) }
+    }
+    ReferenceSpan { start: raw.len(),end: raw.len() }
+}
+
+priv fn formula_bar(p: Page,tab: u64,raw: str,input: ui.StyleId,mut v: ui.View<Msg>) {
+    let id = p.selected
+    let spec = ui.FieldSpec { style: input,h: .Fixed(30.0) }
+    if cursor_matches(p,raw) {
+        v.text_field("input","Value or formula",p.cursor.field,spec) { move change => .FormulaChange { tab,id,change } }
+    } else {
+        let field = ui.TextField { rev: p.cursor.field.rev }
+        field.set(raw)
+        v.text_field("input","Value or formula",field,spec) { move change => .FormulaChange { tab,id,change } }
+    }
+}
+
+priv fn position_formula(mut p: Page,text: str,at: u64) {
+    p.cursor.id = p.selected
+    p.cursor.field.set(text)
+    p.cursor.field.select(at,at)
+}
+
+priv fn formula_change(mut p: Page,change: ui.FieldChange) -> Option<str> {
+    let id = p.selected
+    let raw = p.data.raw.get(id) ?? ""
+    if !cursor_matches(p,raw) { position_formula(mut p,raw,raw.len()) }
+    let action = p.cursor.field.apply_change(change)
+    if action is .Changed { return .Some(p.cursor.field.value.clone()) }
+    if action is .Handled {
+        p.editing = true
+        p.highlights = formula_ranges(raw,p.name)
+    }
+    .None
+}
+
+priv struct FormulaSlot { prefix: str = "",suffix: str = "" }
+
+priv fn formula_slot(p: Page) -> FormulaSlot {
+    if p.locked || !p.editing { return FormulaSlot {} }
+    let raw = p.data.raw.get(p.selected) ?? ""
+    if !raw.starts_with("=") { return FormulaSlot {} }
+    let selected = formula_selection(p,raw)
+    let start = std.num.max(1,selected.start)
+    let stop = std.num.max(start,selected.end)
+    let prefix = raw[0..start].clone()
+    if selected.end==0 || !accepts_ref(prefix) { return FormulaSlot {} }
+    let (outside,_,_) = draft_context(raw[0..stop])
+    if !outside { return FormulaSlot {} }
+    FormulaSlot { prefix,suffix: raw[stop..raw.len()].clone() }
+}
+
+priv fn formula_insert(mut b: Book,text: str,suffix: str) {
+    let at = text.len()-suffix.len()
+    if text!=(b.pages[b.tab].data.raw.get(b.pages[b.tab].selected) ?? "") { draft(mut b,text) }
+    b.pages[b.tab].cursor.field.select(at,at)
+}
+
+priv fn formula_shortcut(mut b: Book,complete: bool) -> bool {
+    let p = b.pages[b.tab]
+    let raw = p.data.raw.get(p.selected) ?? ""
+    if !raw.starts_with("=") { return false }
+    let selected = formula_selection(p,raw)
+    let end = selected.end
+    let prefix = raw[0..selected.start].clone()
+    let replacement = ""
+    if complete {
+        let tip = formula_tip(prefix)
+        if tip.is_empty() { return false }
+        let j = prefix.len()
+        while j>0 && function_char(prefix.byte(j-1)) { j -= 1 }
+        replacement = splice(prefix,j,prefix.len(),"$tip(")
+    } else {
+        if selected.start==end && end>0 && reference_char(raw.byte(end-1)) {
+            while end<raw.len() && reference_char(raw.byte(end)) { end += 1 }
+        }
+        replacement = cycle_address(raw[0..end].clone())
+    }
+    let next = splice(raw,0,end,replacement)
+    if next==raw { return false }
+    formula_insert(mut b,next,raw[end..raw.len()])
+    true
+}
+
+// Native single-line fields move their caret locally for arrow keys and
+// pointer selection. Mirror the committed selection before the next gesture.
+priv fn sync_formula_cursor(mut b: Book,scene: ui.Scene<Msg>) -> bool {
+    if b.pick_origin.is_some() || b.inspector.is_some() || b.pages.is_empty() { return false }
+    let field = ui.key("root").child("formula").child("input")
+    if scene.focused()!=field { return false }
+    let .Some(c) = scene.eph.caret else { return false }
+    if c.field!=field { return false }
+    let anchor = c.at
+    if scene.eph.selection is .Some(sel) && sel.field==field { anchor = sel.anchor }
+    let p = b.pages[b.tab]
+    let raw = p.data.raw.get(p.selected) ?? ""
+    if p.locked || !raw.starts_with("=") || anchor.to_u64()>raw.len() || c.at.to_u64()>raw.len() { return false }
+    if raw.contains("\n") || raw.contains("\r") { return false }
+    if cursor_matches(p,raw) {
+        if p.cursor.field.selection.anchor==anchor.to_u64() && p.cursor.field.selection.caret==c.at.to_u64() { return false }
+    } else {
+        let highlights = formula_ranges(raw,p.name)
+        position_formula(mut b.pages[b.tab],raw,raw.len())
+        b.pages[b.tab].editing = true
+        b.pages[b.tab].highlights = move highlights
+    }
+    b.pages[b.tab].cursor.field.select(anchor.to_u64(),c.at.to_u64())
+    true
+}
+
+priv fn poll_formula_cursor(mut runner: ui.app.Runner<ui.app.Main,Msg>,mut b: Book) {
+    let .Some(ix) = runner.find_slot(ui.app.MAIN) else { return }
+    let .Some(window) = runner.take_slot(ix) else { return }
+    if sync_formula_cursor(mut b,window.session.scene) { window.session.invalidate() }
+    runner.restore_slot(ix,move window)
+}
