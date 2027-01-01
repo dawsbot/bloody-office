@@ -2,6 +2,16 @@ namespace sheets
 
 // A structural edit translates even anchored cells. A range shrinks or
 // expands as one unit, so deleting its first endpoint need not break it.
+//
+// `band_lo..=band_hi` limits the edit to a block of the other axis: Insert
+// or Delete Cells with a shift rather than whole rows or columns. For a row
+// shift (shift up or down) the band is the selected columns. Excel's rules:
+// - A cell in the band at or after `at` moves by `count`. A cell inside a
+//   deleted block, or pushed off the sheet, becomes #REF!.
+// - A range whose whole perpendicular span lies in the band shrinks,
+//   expands, moves or becomes #REF! exactly like a whole-line edit.
+// - A range partly or wholly outside the band is left unchanged, as is a
+//   whole-row or whole-column reference that crosses the band.
 priv struct LineShift {
     name: str,
     row: bool,
@@ -9,7 +19,17 @@ priv struct LineShift {
     count: u64 = 1,
     remove: bool,
     sheets: std.Set<str> = std.Set.new(),
+    band_lo: u64 = 0,
+    band_hi: u64 = std.u64.MAX,
 }
+
+// Whether a reference spanning `low..=high` across the edit takes part in it.
+priv fn line_in_band(ctx: LineShift,low: u64,high: u64) -> bool {
+    low>=ctx.band_lo && high<=ctx.band_hi
+}
+
+// The extent of the other axis, used for whole-row and whole-column endpoints.
+priv fn line_band_edge(ctx: LineShift) -> u64 { if ctx.row { 16383 } else { 1048575 } }
 
 priv fn line_deleted(ctx: LineShift,index: u64) -> bool {
     ctx.remove && index>=ctx.at && index<ctx.at+ctx.count
@@ -72,6 +92,11 @@ priv fn line_range(ctx: LineShift,a: LineEndpoint,b: LineEndpoint,operator: str)
     if (ctx.row && a.kind is .Column) || (!ctx.row && a.kind is .Row) { return old }
     let left = if ctx.row { a.id/16384 } else { a.id%16384 }
     let right = if ctx.row { b.id/16384 } else { b.id%16384 }
+    if a.kind is .Cell {
+        let x = if ctx.row { a.id%16384 } else { a.id/16384 }
+        let y = if ctx.row { b.id%16384 } else { b.id/16384 }
+        if !line_in_band(ctx,std.num.min(x,y),std.num.max(x,y)) { return old }
+    } else if !line_in_band(ctx,0,line_band_edge(ctx)) { return old }
     let high = std.num.max(left,right)
     let low = std.num.min(left,right)
     let .Some((lo,hi)) = line_span(low,high,ctx,false) else { return "#REF!" }
@@ -165,4 +190,35 @@ test "Row and column edits preserve trim operators, anchors and decimals" {
     ctx.remove = true
     assert line_formula("=SUM(A.:.C)+SUM(B2:.B3)",ctx,true)=="=SUM(A.:.B)+SUM(#REF!)"
     assert line_formula("=SUM(Data!B2.:C5)+Other!A1:.B2",ctx,false)=="=SUM(Data!B2.:B5)+Other!A1:.B2"
+}
+
+test "Delete Cells shift up adjusts only references in the deleted columns" {
+    // Delete B2:C3 and shift up: columns B..C, rows 2..3.
+    let ctx = LineShift { row: true,at: 1,count: 2,remove: true,name: "SHIFT",band_lo: 1,band_hi: 2 }
+    assert line_formula("=B5+C4+A5+D9",ctx,true)=="=B3+C2+A5+D9"
+    assert line_formula("=B2+C3",ctx,true)=="=#REF!+#REF!"
+    assert line_formula("=SUM(B2:C3)",ctx,true)=="=SUM(#REF!)"
+    assert line_formula("=SUM(B1:C5)+SUM(B3:B6)",ctx,true)=="=SUM(B1:C3)+SUM(B2:B4)"
+    assert line_formula("=SUM(B4:C6)+SUM($$B$$2:$$B$$9)",ctx,true)=="=SUM(B2:C4)+SUM($$B$$2:$$B$$7)"
+    assert line_formula("=SUM(A1:C5)+SUM(C2:D3)+SUM(2:4)+SUM(B:C)",ctx,true)=="=SUM(A1:C5)+SUM(C2:D3)+SUM(2:4)+SUM(B:C)"
+    ctx.sheets.insert("SHIFT")
+    assert line_formula("=Shift!B5+B5+Other!B5",ctx,false)=="=Shift!B3+B5+Other!B5"
+    assert line_formula("=Shift!B2",ctx,false)=="=Shift!#REF!"
+}
+
+test "Insert Cells shift down moves, expands and pushes references off the sheet" {
+    let ctx = LineShift { row: true,at: 1,count: 2,remove: false,name: "SHIFT",band_lo: 1,band_hi: 2 }
+    assert line_formula("=B2+C9+B1+A2",ctx,true)=="=B4+C11+B1+A2"
+    assert line_formula("=SUM(B1:C3)+SUM(B2:B3)",ctx,true)=="=SUM(B1:C5)+SUM(B4:B5)"
+    assert line_formula("=SUM(A1:C3)+SUM(B1:B1)",ctx,true)=="=SUM(A1:C3)+SUM(B1:B1)"
+    assert line_formula("=B1048575+A1048576",ctx,true)=="=#REF!+A1048576"
+}
+
+test "Shift left and right use the selected rows as the band" {
+    // Delete B2:B3 and shift left: rows 2..3, column B.
+    let ctx = LineShift { row: false,at: 1,count: 1,remove: true,name: "SHIFT",band_lo: 1,band_hi: 2 }
+    assert line_formula("=D2+D4+B3",ctx,true)=="=C2+D4+#REF!"
+    assert line_formula("=SUM(A2:D3)+SUM(A2:D4)+SUM(B2:B3)",ctx,true)=="=SUM(A2:C3)+SUM(A2:D4)+SUM(#REF!)"
+    ctx.remove = false
+    assert line_formula("=XFD2+XFD4+SUM(A2:B3)",ctx,true)=="=#REF!+XFD4+SUM(A2:C3)"
 }
