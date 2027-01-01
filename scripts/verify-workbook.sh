@@ -41,10 +41,13 @@ case ${1:-} in
     --links) probe='Excel cell links round trip'; runner=verify-links.ps1 ;;
     --multi-lines) probe='Excel bulk structural edits round trip'; runner=verify-multi-lines.ps1 ;;
     --filter-area-lines) probe='Excel worksheet filter lines round trip'; runner=verify-filter-area-lines.ps1 ;;
+    --note-lines) probe='Excel note lines round trip'; runner=verify-note-lines.ps1 ;;
+    --paste-validation) probe='Excel paste validation round trip'; runner=verify-paste-validation.ps1 ;;
+    --what-if-lines) probe='Excel what-if lines round trip'; runner=verify-what-if-lines.ps1 ;;
     --shared) probe='Excel shared formulas round trip'; runner=verify-shared.ps1 ;;
     --charts) probe='Excel chart edits round trip'; runner=verify-charts.ps1 ;;
     --date-groups) probe='Excel date groups round trip'; runner=verify-date-groups.ps1 ;;
-    *) echo "Usage: $0 [--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--names|--what-if|--print|--external-cache|--spans|--shared|--filter-area-lines|--multi-lines|--links|--notes|--order|--line-defaults|--elements|--merge-lines|--ranking|--feature-lines|--comparisons|--implicit|--filter-lines|--range-filter|--trim|--table-lines|--lines|--sort|--moves|--chart-groups]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--names|--what-if|--print|--external-cache|--spans|--shared|--what-if-lines|--paste-validation|--note-lines|--filter-area-lines|--multi-lines|--links|--notes|--order|--line-defaults|--elements|--merge-lines|--ranking|--feature-lines|--comparisons|--implicit|--filter-lines|--range-filter|--trim|--table-lines|--lines|--sort|--moves|--chart-groups]" >&2; exit 2 ;;
 esac
 SHEETS_PROBE_OUT="$work/input.xlsx" blood test -k "$probe"
 verify_excel_package() {

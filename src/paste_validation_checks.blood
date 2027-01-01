@@ -1,0 +1,107 @@
+namespace sheets
+
+priv fn validation_paste_fixture() -> Book {
+    let b = Book { pages: [page("Target"),page("Source")] }
+    for y in 2..4 { for x in 1..7 { put(mut b.pages[1],y*16384+x,"42") } }
+    for y in 4..11 { for x in 6..20 { put(mut b.pages[0],y*16384+x,"9") } }
+    b.pages[1].lists.push(Validation { area: rect(32769,49154),kind: "custom",first: "AND(B3>$$A3,C4<$$A$$1)",
+        prompt_on: true,prompt_title: "Check",prompt: "Use a valid amount",title: "Incorrect",message: "Outside limits" })
+    b.pages[1].lists.push(Validation { area: rect(32771,49155),kind: "whole",first: "$$A3",second: "B$$1",style: "warning" })
+    b.pages[1].lists.push(Validation { area: rect(32772,49156),choices: "East,West",style: "information" })
+    b.pages[1].lists.push(Validation { area: rect(32774,49158),first: "$$A$$10:$$A$$15" })
+    b.pages[0].lists.push(Validation { area: rect(65542,163859),kind: "decimal",first: "G4",second: "12" })
+    for i in 0..2 {
+        b.pages[i].lists_changed = true
+        recalc(mut b.pages[i])
+    }
+    navigate(mut b,"G5:T11")
+    let _ = apply_number_format(mut b.pages[0],"0.000")
+    b
+}
+
+priv fn validation_paste_case(mut b: Book,src: str,target: u64,dst: str) -> bool {
+    b.tab = 1
+    navigate(mut b,src)
+    let .Ok(plan) = try copy_plan(b.pages[1]) else { return false }
+    let text = copy_text(b.pages[1],plan)
+    snapshot_copy(mut b,plan,text,false)
+    b.tab = target
+    navigate(mut b,dst)
+    paste_text(mut b,text,.PasteExtra { mode: .Validation })
+    b.info=="Pasted validation"
+}
+
+priv fn pasted_rule(p: Page,ref: str,kind: str,pair: (str,str)) -> bool {
+    let (f1,f2) = pair
+    let .Ok(id) = try address(ref) else { return false }
+    let .Some(i) = validation_at(p,id) else { return kind.is_empty() }
+    let v = p.lists[i]
+    let base = v.origin ?? line_anchor(v.area)
+    if kind!=v.kind || validation_shift(v.first,base,id)!=f1 || validation_shift(v.second,base,id)!=f2 { return false }
+    if kind=="custom" { return v.prompt_on && v.prompt_title=="Check" && v.prompt=="Use a valid amount" && v.title=="Incorrect" && v.message=="Outside limits" }
+    if kind=="whole" { return v.style=="warning" }
+    if kind=="list" && f1.is_empty() { return v.choices=="East,West" && v.style=="information" }
+    true
+}
+
+priv fn validation_paste_result(pages: Vec<Page>) -> bool {
+    let p = pages[0]
+    if shown(p,81927)!="9" || formatted(p,81927)!="9.000" { return false }
+    for ref in ["B3","L6","R8"] { if !pasted_rule(p,ref,"",("","")) { return false } }
+    for ref in ["B2","B4","K6","Q9"] { if !pasted_rule(p,ref,"list",("","")) { return false } }
+    for ref in ["M6","S9"] { if !pasted_rule(p,ref,"list",("$$A$$10:$$A$$15","")) { return false } }
+    pasted_rule(p,"H6","custom",("AND(H6>$$A6,I7<$$A$$1)","")) &&
+        pasted_rule(p,"I7","custom",("AND(I7>$$A7,J8<$$A$$1)","")) &&
+        pasted_rule(p,"N6","custom",("AND(N6>$$A6,O7<$$A$$1)","")) &&
+        pasted_rule(p,"J6","whole",("$$A6","H$$1")) && pasted_rule(p,"P8","whole",("$$A8","N$$1")) &&
+        pasted_rule(p,"T10","decimal",("T9","12")) && pasted_rule(pages[1],"I7","custom",("AND(I7>$$A7,J8<$$A$$1)",""))
+}
+
+priv fn check_paste_validation() -> bool {
+    let b = validation_paste_fixture()
+    if !validation_paste_case(mut b,"B3:G4",0,"H6:S9") || !validation_paste_case(mut b,"C4",1,"H6:I7") { return false }
+    if !validation_paste_case(mut b,"E3",0,"B2:B4") || !validation_paste_case(mut b,"F3",0,"B3") { return false }
+    if !validation_paste_result(b.pages) || !replay(mut b.pages[0],true) || !pasted_rule(b.pages[0],"B3","list",("","")) { return false }
+    replay(mut b.pages[0],false) && validation_paste_result(b.pages)
+}
+
+test "Excel paste validation round trip" {
+    assert check_paste_validation()
+    provide { std.sys.Host } {
+        let bytes = workbook_bytes(validation_paste_fixture())?
+        let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+        assert validation_paste_case(mut b,"B3:G4",0,"H6:S9")
+        assert validation_paste_case(mut b,"C4",1,"H6:I7")
+        assert validation_paste_case(mut b,"E3",0,"B2:B4")
+        assert validation_paste_case(mut b,"F3",0,"B3")
+        assert validation_paste_result(b.pages)
+        let out = workbook_bytes(b)?
+        assert validation_paste_result(unpack(out)?)
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,out)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { assert validation_paste_result(unpack(std.sys.Fs.read(path)?)?) }
+    }
+}
+
+test "Validation paste snapshots the source and rejects stale or protected targets atomically" {
+    let b = validation_paste_fixture()
+    b.tab = 1
+    snapshot_copy(mut b,CopyPlan { rows: [2],cols: [4] },"42",false)
+    b.pages[1].lists.clear()
+    b.tab = 0
+    let msg = Msg.PasteExtra { mode: .Validation }
+    navigate(mut b,"A2:A1001,C2:C1001")
+    paste_text(mut b,"44",msg)
+    assert b.pages[0].lists.len()==1
+    b.pages[0].locked = true
+    paste_text(mut b,"42",msg)
+    assert b.pages[0].lists.len()==1
+    b.pages[0].locked = false
+    b.pages[0].opaque_validation = true
+    paste_text(mut b,"42",msg)
+    assert b.pages[0].lists.len()==1
+    b.pages[0].opaque_validation = false
+    paste_text(mut b,"42",msg)
+    assert b.pages[0].lists.len()==3 && pasted_rule(b.pages[0],"C1001","list",("",""))
+    assert pasted_rule(b.pages[0],"B3","",("","")) && replay(mut b.pages[0],true)
+    assert b.pages[0].lists.len()==1
+}

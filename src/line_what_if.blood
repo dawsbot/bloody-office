@@ -1,0 +1,85 @@
+namespace sheets
+
+priv fn line_input(id: u64,ctx: LineShift) -> u64 fails { Invalid } {
+    let .Some(cell) = line_rect(rect(id,id),ctx,false) else { fail .File }
+    line_anchor(cell)
+}
+
+// A data table also depends on its adjacent header row and column. Never
+// split that rectangle or leave part of the result beyond the sheet edge.
+priv fn shifted_what_if(t: WhatIfTable,ctx: LineShift) -> WhatIfTable fails { Invalid } {
+    let a = t.area
+    let lo = if ctx.row { a.t-1 } else { a.l-1 }
+    let hi = if ctx.row { a.b } else { a.r }
+    if ctx.at<=hi && (ctx.at>lo || ctx.remove && ctx.at+ctx.count>lo) { fail .File }
+    let .Some(area) = line_rect(a,ctx,false) else { fail .File }
+    if area.b-area.t!=a.b-a.t || area.r-area.l!=a.r-a.l { fail .File }
+    let next = WhatIfTable { area }
+    if t.col is .Some(id) { next.col = .Some(line_input(id,ctx)?) }
+    if t.row is .Some(id) { next.row = .Some(line_input(id,ctx)?) }
+    if !what_if_valid(next) { fail .File }
+    next
+}
+
+priv fn plan_line_what_if(p: Page,ctx: LineShift,mut plan: LineEdits,tab: u64,mut budget: u64) fails { Invalid } {
+    if p.opaque_what_if { fail .File }
+    let tables: Map<u64,WhatIfTable> = Map.new()
+    let moved = false
+    for id in p.data.what_if.keys_view() {
+        if !what_if_anchor(p,id) { continue }
+        move_charge(mut budget,128)?
+        let .Some(t) = p.data.what_if.lookup(id) else { fail .File }
+        let next = shifted_what_if(t,ctx)?
+        let dest = line_anchor(next.area)
+        tables.insert(dest,next)
+        if id!=dest || t.row!=next.row || t.col!=next.col {
+            plan.source.insert(id,what_if_formula(next))
+            moved = true
+        }
+    }
+    if moved {
+        let change = LayoutChange.LineWhatIf { before: p.data.what_if.clone(),after: move tables }
+        plan.groups[tab].push(Edit { id: p.selected,before: "",after: "",layout: .Some(move change) })
+    }
+    for i in 0..p.scenarios.entries.len() {
+        let s = p.scenarios.entries[i]
+        if s.opaque { fail .File }
+        move_charge(mut budget,128+s.original.len()+s.ids.len()*64)?
+        let next = s.clone()
+        for j in 0..s.ids.len() { next.ids[j] = line_input(s.ids[j],ctx)? }
+        if next.ids==s.ids { continue }
+        let edit = ScenarioDelta { index: i,before: .Some(s.clone()),after: .Some(move next),active: p.scenarios.active.clone(),
+            shown: p.scenarios.active.clone(),changed: p.scenarios.changed }
+        plan.groups[tab].push(Edit { id: p.selected,before: "",after: "",layout: .Some(.ScenarioChange { edit: move edit }) })
+    }
+}
+
+// Keep manager actions in the same history as structural changes. Otherwise
+// undoing a row insert after a later scenario update could lose that update.
+priv struct ScenarioDelta {
+    index: u64,
+    before: Option<Scenario>,
+    after: Option<Scenario>,
+    active: str,
+    shown: str,
+    changed: bool,
+}
+
+priv fn restore_scenario(mut items: Scenarios,edit: ScenarioDelta,undo: bool) {
+    items.active = if undo { edit.active.clone() } else { edit.shown.clone() }
+    items.changed = !undo || edit.changed
+    let target = if undo { edit.before.clone() } else { edit.after.clone() }
+    if edit.before.is_some() && edit.after.is_some() {
+        if target is .Some(item) && edit.index<items.entries.len() { items.entries[edit.index] = item.clone() }
+        return
+    }
+    let out: Vec<Scenario> = []
+    for i in 0..=items.entries.len() {
+        if i==edit.index {
+            if target is .Some(item) { out.push(item.clone()) }
+            else { continue }
+        }
+        if i<items.entries.len() { out.push(items.entries[i].clone()) }
+    }
+    items.entries = move out
+}

@@ -1,0 +1,201 @@
+namespace sheets
+
+priv struct ValidationCopy {
+    rules: Vec<Validation> = [],
+    by_cell: Map<u64,u64> = Map.new(),
+}
+
+priv fn validation_lower_index(ids: Vec<u64>,target: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = ids.len()
+    while lo<hi {
+        let mid = (lo+hi)/2
+        if ids[mid]<target { lo = mid+1 }
+        else { hi = mid }
+    }
+    lo
+}
+
+priv fn validation_cost(v: Validation) -> u64 {
+    256+v.first.len()+v.second.len()+v.message.len()+v.prompt.len()+v.title.len()+v.prompt_title.len()+v.choices.len()
+}
+
+// Snapshot only rules covering the source. A copy of a blank source must
+// still clear validation without replacing the destination value.
+priv fn copy_validation(p: Page,plan: CopyPlan) -> ValidationCopy fails { Invalid } {
+    if p.opaque_validation { fail .File }
+    let out = ValidationCopy {}
+    let budget: u64 = 32000000
+    for v in p.lists {
+        let r = v.area
+        let x0 = validation_lower_index(plan.cols,r.l)
+        let x1 = validation_lower_index(plan.cols,r.r+1)
+        if x0==x1 { continue }
+        let y0 = validation_lower_index(plan.rows,r.t)
+        let y1 = validation_lower_index(plan.rows,r.b+1)
+        if y0==y1 { continue }
+        move_charge(mut budget,validation_cost(v)+(x1-x0)*(y1-y0))?
+        let index = out.rules.len()
+        for row in y0..y1 {
+            for col in x0..x1 {
+                let k = plan.rows[row]*16384+plan.cols[col]
+                if plan.gaps.contains(k) { continue }
+                if out.by_cell.contains(k) { fail .File }
+                out.by_cell.insert(k,index)
+            }
+        }
+        out.rules.push(v.clone())
+    }
+    out
+}
+
+@derive(Copy)
+priv struct ValidationPiece {
+    area: Rect,
+    rule: u64,
+}
+
+// Coalesce horizontal runs and then equal runs on adjacent rows. Pasting
+// one validation down 200,000 rows still produces one range.
+priv fn validation_pieces(ids: Vec<u64>,index: Map<u64,u64>,mask: bool) -> Vec<ValidationPiece> {
+    let parts: Vec<ValidationPiece> = []
+    let latest: Map<u64,u64> = Map.new()
+    let i: u64 = 0
+    while i<ids.len() {
+        let first = ids[i]
+        let rule = if mask { 0u64 } else { index.get(first) ?? std.u64.MAX }
+        i += 1
+        while i<ids.len() && ids[i]==ids[i-1]+1 && ids[i]/16384==first/16384 && (mask || (index.get(ids[i]) ?? std.u64.MAX)==rule) { i += 1 }
+        if rule==std.u64.MAX { continue }
+        let area = rect(first,ids[i-1])
+        if latest.lookup(area.l) is .Some(j) && parts[j].rule==rule && parts[j].area.b+1==area.t && parts[j].area.r==area.r {
+            parts[j].area.b = area.b
+        } else {
+            latest.insert(area.l,parts.len())
+            parts.push(ValidationPiece { area,rule })
+        }
+    }
+    parts
+}
+
+priv fn validation_remainder(r: Rect,cut: Rect,mut pieces: Vec<Rect>) {
+    if !intersects(r,cut) { pieces.push(r)
+        return }
+    if r.l<cut.l { pieces.push(Rect { r: cut.l-1,..r }) }
+    if r.r>cut.r { pieces.push(Rect { l: cut.r+1,..r }) }
+    let left = std.num.max(r.l,cut.l)
+    let right = std.num.min(r.r,cut.r)
+    if r.t<cut.t { pieces.push(Rect { l: left,r: right,t: r.t,b: cut.t-1 }) }
+    if r.b>cut.b { pieces.push(Rect { l: left,r: right,t: cut.b+1,b: r.b }) }
+}
+
+priv fn validation_shift(formula: str,from_id: u64,to_id: u64) -> str {
+    if from_id==to_id || formula.is_empty() { return formula.clone() }
+    let shifted = translate_formula("=$formula",from_id,to_id)
+    shifted[1..shifted.len()].clone()
+}
+
+priv fn validation_fragment(old: Validation,area: Rect,fresh: bool) -> Validation {
+    let v = old.clone()
+    let src = old.origin ?? line_anchor(old.area)
+    let dst = line_anchor(area)
+    v.area = area
+    v.first = validation_shift(old.first,src,dst)
+    v.second = validation_shift(old.second,src,dst)
+    v.origin = if fresh { .None } else { .Some(dst) }
+    v.grouped = false
+    v.fresh = fresh
+    v.relocated = false
+    if fresh { v.source = 0 }
+    v
+}
+
+priv fn validation_paste_state(p: Page,source: ValidationCopy,positions: Map<u64,u64>) -> ValidationState fails { Invalid } {
+    if p.opaque_validation { fail .File }
+    let ids = positions.keys_view().to_vec()
+    ids.sort()
+    let index: Map<u64,u64> = Map.new()
+    for id in ids {
+        if source.by_cell.lookup(positions.get(id) ?? std.u64.MAX) is .Some(i) { index.insert(id,i) }
+    }
+    let cuts = validation_pieces(ids,index,true)
+    let after = ValidationState { lists: [],removed: p.removed_validations.clone(),changed: false }
+    let first: Map<u64,u64> = Map.new()
+    let touched: std.Set<u64> = std.Set.new()
+    let budget: u64 = 32000000
+    for m in p.merges {
+        move_charge(mut budget,cuts.len())?
+        for c in cuts { if intersects(m,c.area) { fail .File } }
+    }
+    for old in p.lists {
+        let pieces: Vec<Rect> = [old.area]
+        for cut in cuts {
+            move_charge(mut budget,1)?
+            if !intersects(old.area,cut.area) { continue }
+            move_charge(mut budget,pieces.len())?
+            let next: Vec<Rect> = []
+            for r in pieces { validation_remainder(r,cut.area,mut next) }
+            pieces = move next
+            after.changed = true
+            if !old.fresh { let _ = touched.insert(old.source) }
+            if pieces.is_empty() { break }
+        }
+        for area in pieces {
+            move_charge(mut budget,validation_cost(old))?
+            let v = validation_fragment(old,area,old.fresh)
+            if !old.fresh {
+                if first.lookup(v.source) is .Some(i) {
+                    let head = after.lists[i]
+                    let src = line_anchor(head.area)
+                    let dst = line_anchor(v.area)
+                    if condition_match(head.first,v.first,src,dst) && condition_match(head.second,v.second,src,dst) {
+                        v.first = head.first.clone()
+                        v.second = head.second.clone()
+                        v.origin = head.origin
+                        v.grouped = true
+                        after.lists[i].grouped = true
+                    } else {
+                        v.fresh = true
+                        let _ = touched.insert(old.source)
+                    }
+                } else {
+                    v.relocated = old.relocated
+                    first.insert(v.source,after.lists.len())
+                }
+            }
+            after.lists.push(move v)
+        }
+    }
+    for j in touched.items_view() {
+        if first.lookup(j) is .Some(i) { after.lists[i].relocated = true }
+        else { let _ = after.removed.insert(j) }
+    }
+    for piece in validation_pieces(ids,index,false) {
+        let old = source.rules[piece.rule]
+        move_charge(mut budget,validation_cost(old))?
+        after.lists.push(validation_fragment(old,piece.area,true))
+        after.changed = true
+    }
+    if after.lists.len()>65534 { fail .File }
+    after
+}
+
+priv fn paste_validation(mut b: Book,positions: Map<u64,u64>) {
+    let i = b.tab
+    if b.pages[i].locked { b.info = "Protected sheet"
+        return }
+    let .Some(source) = b.copied_validation else { b.info = "Copy cells with supported validation settings"
+        return }
+    let .Ok(after) = try validation_paste_state(b.pages[i],source,positions) else {
+        b.info = "Select a smaller unmerged range with supported validation settings"
+        return
+    }
+    if !after.changed { b.info = "No validation changed"
+        return }
+    let before = validation_state(b.pages[i])
+    let id = b.pages[i].selected
+    restore_validations(mut b.pages[i],after)
+    record_layout(mut b.pages[i],id,.ValidationChange { before: move before,after: move after })
+    b.dirty = true
+    b.info = "Pasted validation"
+}

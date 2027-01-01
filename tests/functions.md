@@ -1,6 +1,6 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. Sheets recognizes 533 entries. 533 appear in 30,645 native formula cases. Of these, 512 entries appear in 30,368 formulas in the Windows Excel comparison suite.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. Sheets recognizes 533 entries. 533 appear in 32,812 native formula cases. Of these, 512 entries appear in 32,535 formulas in the Windows Excel comparison suite.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.
 
@@ -31,7 +31,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `AND` | Implemented | 229 | 229 |
 | `ARABIC` | Implemented | 30 | 30 |
 | `AREAS` | Implemented | 184 | 184 |
-| `ARRAYTOTEXT` | Implemented | 14709 | 14709 |
+| `ARRAYTOTEXT` | Implemented | 16869 | 16869 |
 | `ASC` | Implemented | 11 | 11 |
 | `ASIN` | Implemented | 53 | 53 |
 | `ASINH` | Implemented | 8 | 8 |
@@ -82,8 +82,8 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `CHISQ.TEST` | Implemented | 4 | 4 |
 | `CHITEST` | Implemented | 4 | 4 |
 | `CHOOSE` | Implemented | 188 | 188 |
-| `CHOOSECOLS` | Implemented | 137 | 137 |
-| `CHOOSEROWS` | Implemented | 149 | 149 |
+| `CHOOSECOLS` | Implemented | 183 | 183 |
+| `CHOOSEROWS` | Implemented | 195 | 195 |
 | `CLEAN` | Implemented | 20 | 20 |
 | `CODE` | Implemented | 15 | 15 |
 | `COLUMN` | Implemented | 257 | 257 |
@@ -190,7 +190,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `FALSE` | Implemented | 102 | 102 |
 | `FDIST` | Implemented | 10 | 10 |
 | `FIELDVALUE` | Implemented | 3 | 0 |
-| `FILTER` | Implemented | 206 | 206 |
+| `FILTER` | Implemented | 494 | 494 |
 | `FILTERXML` | Implemented | 37 | 36 |
 | `FIND` | Implemented | 24 | 24 |
 | `FINDB` | Implemented | 2 | 2 |
@@ -293,7 +293,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `ISTEXT` | Implemented | 87 | 86 |
 | `JIS` | Implemented | 6 | 6 |
 | `KURT` | Implemented | 6 | 6 |
-| `LAMBDA` | Implemented | 2015 | 2015 |
+| `LAMBDA` | Implemented | 2024 | 2024 |
 | `LARGE` | Implemented | 197 | 197 |
 | `LCM` | Implemented | 67 | 67 |
 | `LEFT` | Implemented | 230 | 230 |
@@ -339,7 +339,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `MULTINOMIAL` | Implemented | 65 | 65 |
 | `MUNIT` | Implemented | 107 | 107 |
 | `N` | Implemented | 102 | 102 |
-| `NA` | Implemented | 231 | 231 |
+| `NA` | Implemented | 240 | 240 |
 | `NEGBINOM.DIST` | Implemented | 18 | 18 |
 | `NEGBINOMDIST` | Implemented | 10 | 10 |
 | `NETWORKDAYS` | Implemented | 11 | 11 |
@@ -445,8 +445,8 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `SLN` | Implemented | 5 | 5 |
 | `SLOPE` | Implemented | 10 | 10 |
 | `SMALL` | Implemented | 32 | 32 |
-| `SORT` | Implemented | 234 | 234 |
-| `SORTBY` | Implemented | 53 | 53 |
+| `SORT` | Implemented | 570 | 570 |
+| `SORTBY` | Implemented | 184 | 184 |
 | `SQRT` | Implemented | 26 | 26 |
 | `SQRTPI` | Implemented | 52 | 52 |
 | `STANDARDIZE` | Implemented | 11 | 11 |
@@ -485,10 +485,10 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `TBILLYIELD` | Implemented | 5 | 5 |
 | `TDIST` | Implemented | 16 | 16 |
 | `TEXT` | Implemented | 61 | 61 |
-| `TEXTAFTER` | Implemented | 28 | 28 |
-| `TEXTBEFORE` | Implemented | 36 | 36 |
+| `TEXTAFTER` | Implemented | 403 | 403 |
+| `TEXTBEFORE` | Implemented | 411 | 411 |
 | `TEXTJOIN` | Implemented | 88 | 82 |
-| `TEXTSPLIT` | Implemented | 12 | 12 |
+| `TEXTSPLIT` | Implemented | 582 | 582 |
 | `TIME` | Implemented | 63 | 63 |
 | `TIMEVALUE` | Implemented | 41 | 41 |
 | `TINV` | Implemented | 8 | 8 |
@@ -504,7 +504,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `TRUE` | Implemented | 110 | 110 |
 | `TRUNC` | Implemented | 31 | 31 |
 | `TTEST` | Implemented | 26 | 26 |
-| `TYPE` | Implemented | 626 | 624 |
+| `TYPE` | Implemented | 633 | 631 |
 | `UNICHAR` | Implemented | 9 | 9 |
 | `UNICODE` | Implemented | 15 | 15 |
 | `UNIQUE` | Implemented | 245 | 245 |
