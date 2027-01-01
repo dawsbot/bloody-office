@@ -1,0 +1,144 @@
+namespace sheets
+
+// Apostrophes in structured references escape punctuation. Double
+// apostrophes represent literal apostrophes, so only odd runs escape a
+// following bracket. Keep this rule shared by formula readers and writers.
+priv fn structured_depth(s: str,i: u64,depth: u64) -> u64 {
+    let c = s.byte(i)
+    if c!=91 && c!=93 { return depth }
+    if depth>0 {
+        let start = i
+        while start>0 && s.byte(start-1)==39 { start -= 1 }
+        if (i-start)%2!=0 { return depth }
+    }
+    if c==91 { return depth+1 }
+    if depth==0 { 0 } else { depth-1 }
+}
+
+priv fn structured_end(s: str,open: u64) -> u64 fails { Fault } {
+    if open>=s.len() || s.byte(open)!=91 { fail .Ref }
+    let level: u64 = 1
+    for i in open+1..s.len() {
+        level = structured_depth(s,i,level)
+        if level==0 { return i+1 }
+    }
+    fail .Ref
+}
+
+priv fn structured_escape(c: u8) -> bool {
+    c==91 || c==93 || c==39 || c==35 || c==64
+}
+
+priv fn field_decode(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i+1<text.len() {
+        if text.byte(i)==39 && structured_escape(text.byte(i+1)) {
+            out.push(text[start..i])
+            start = i+1
+            i += 1
+        }
+        i += 1
+    }
+    out.push(text[start..text.len()])
+    out
+}
+
+priv fn field_encode(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if !structured_escape(text.byte(i)) { continue }
+        out.push(text[start..i])
+        out.push("'")
+        start = i
+    }
+    out.push(text[start..text.len()])
+    out
+}
+
+@derive(Copy)
+priv struct StructuredField { start: u64,end: u64 }
+
+priv struct StructuredSelection {
+    all: bool = false,
+    headers: bool = false,
+    data: bool = false,
+    totals: bool = false,
+    current: bool = false,
+    fields: Vec<StructuredField> = [],
+}
+
+priv fn structured_component(mut sel: StructuredSelection,s: str,start: u64,end: u64) fails { Fault } {
+    if start>=end { fail .Ref }
+    if s.byte(start)!=35 {
+        if sel.fields.len()>=2 { fail .Ref }
+        sel.fields.push(StructuredField { start,end })
+        return
+    }
+    if !sel.fields.is_empty() { fail .Ref }
+    let token = std.text.upper(s[start..end])
+    match token {
+        "#ALL" => sel.all = true,
+        "#HEADERS" => sel.headers = true,
+        "#DATA" => sel.data = true,
+        "#TOTALS" => sel.totals = true,
+        "#THIS ROW" => sel.current = true,
+        _ => fail .Ref,
+    }
+}
+
+// Field spans point into the original selector so a rename or fill can
+// rewrite a field without reconstructing punctuation or item specifiers.
+priv fn structured_selection(s: str) -> StructuredSelection fails { Fault } {
+    let sel = StructuredSelection {}
+    if s.is_empty() || s=="[]" { return sel }
+    if structured_end(s,0)?!=s.len() { fail .Ref }
+    let i: u64 = 1
+    let end = s.len()-1
+    if s.byte(i)==64 {
+        sel.current = true
+        i += 1
+        if i==end { return sel }
+    }
+    if s.byte(i)!=91 {
+        structured_component(mut sel,s,i,end)?
+        return sel
+    }
+    while i<end {
+        let after = structured_end(s,i)?
+        if after>end { fail .Ref }
+        structured_component(mut sel,s,i+1,after-1)?
+        i = after
+        while i<end && s.byte(i)==32 { i += 1 }
+        if i==end { break }
+        if sel.fields.is_empty() {
+            if s.byte(i)!=44 { fail .Ref }
+        } else if sel.fields.len()!=1 || s.byte(i)!=58 { fail .Ref }
+        i += 1
+        while i<end && s.byte(i)==32 { i += 1 }
+        if i==end { fail .Ref }
+    }
+    if sel.all && (sel.headers || sel.data || sel.totals || sel.current) ||
+        sel.current && (sel.headers || sel.data || sel.totals) || sel.headers && sel.totals { fail .Ref }
+    sel
+}
+
+// Excel's formula bar accepts [@Field] but XML formulas require the
+// explicit #This Row specifier. The enclosing formula scanner handles
+// quoted strings, worksheet names and nested selectors before reaching here.
+priv fn structured_formula(s: str,writing: bool) -> Option<str> {
+    let .Ok(sel) = try structured_selection(s) else { return .None }
+    if !sel.current { return .None }
+    if sel.fields.is_empty() { return if writing { .Some("[#This Row]") } else { .Some("[@]") } }
+    let first = sel.fields[0]
+    let name = s[first.start..first.end].clone()
+    if sel.fields.len()==1 {
+        if writing { return .Some("[[#This Row],[$name]]") }
+        return .Some("[@${structured_column_title(field_decode(name),true)}]")
+    }
+    let second = sel.fields[1]
+    let last = s[second.start..second.end].clone()
+    if writing { .Some("[[#This Row],[$name]:[$last]]") } else { .Some("[@[$name]:[$last]]") }
+}

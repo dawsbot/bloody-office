@@ -151,6 +151,15 @@ try {
         if ($style -isnot [string]) { $style = $style.Name }
         if ($style -ne 'TableStyleMedium4') { throw "Table style $style" }
         if ($metrics.Range("C4").Value2 -ne 60 -or $metrics.Range("C5").Value2 -ne 120) { throw 'Calculated column or totals' }
+        $structured = @(180,60,180,60,60,17)
+        for ($j = 0; $j -lt $structured.Count; $j++) {
+            $probe = $metrics.Cells.Item(2+$j,6)
+            if (!$probe.HasFormula -or $probe.Value2 -ne $structured[$j]) {
+                throw "Structured reference $j failed. $($probe.Formula2) got $($probe.Text)"
+            }
+        }
+        if ($metrics.Range("C4").Formula2 -notmatch 'Units') { throw 'Structured calculated column lost its unit reference' }
+        Write-Output 'Verified structured references, current row, absolute range and cross-sheet lookup'
         if ($metrics.Range("E2").Validation.Type -ne 3) { throw 'Dropdown' }
         $types = @(3,4,6,2)
         for ($i=0;$i -lt 4;$i++) {

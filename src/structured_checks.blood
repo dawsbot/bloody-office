@@ -1,0 +1,132 @@
+namespace sheets
+
+// Mirrors the ListObject created only for structured.tsv by the Excel runner.
+priv fn structured_fixture(mut sh: Sheet) {
+    let headers = ["Region","Units","Net sales","Unit #","Tax[USD]","O'Brien","@Rate","Flag:ok","#All","Ro,w","A1","Gross.Amount"]
+    let regions = ["East","West","North","South"]
+    sh.tabs.insert("SHEET1",0)
+    sh.tabs.insert("SALES DATA",1)
+    let cols: Map<str,u64> = Map.new()
+    for col in 0..headers.len() {
+        cols.insert(std.text.upper(headers[col]),col)
+        sh.raw.insert(TAB_SIZE+col,headers[col].clone())
+        for row in 1..5 {
+            let value = if col==0 { regions[row-1].clone() } else { "${10*row+col+1}" }
+            sh.raw.insert(TAB_SIZE+row*16384+col,value)
+        }
+        sh.raw.insert(TAB_SIZE+5*16384+col,if col==0 { "Totals" } else { "${100+4*(col+1)}" })
+    }
+    sh.tables.push(TableRef { name: "ORDERS",title: "Orders",headers: 1,totals: 1,columns: cols,
+        area: rect(TAB_SIZE,TAB_SIZE+5*16384+headers.len()-1) })
+}
+
+test "structured tables agree with an Excel ListObject on a separate sheet" {
+    provide { std.sys.Host } { check_cases("tests/structured.tsv",168)? }
+}
+
+priv fn structured_book() -> Book {
+    let data = page("Sales Data")
+    put(mut data,0,"Region")
+    put(mut data,1,"Units")
+    put(mut data,2,"Net sales")
+    put(mut data,3,"Tax[USD]")
+    put(mut data,4,"Amount")
+    put(mut data,16384,"East")
+    put(mut data,16385,"2")
+    put(mut data,16386,"10")
+    put(mut data,16387,"7")
+    put(mut data,16388,"=[@Units]*[@[Net sales]]")
+    put(mut data,32768,"West")
+    put(mut data,32769,"3")
+    put(mut data,32770,"20")
+    put(mut data,32771,"8")
+    put(mut data,32772,"=[@Units]*[@[Net sales]]")
+    recalc(mut data)
+    let report = page("Report")
+    put(mut report,0,"=SUM(Orders[Units])")
+    put(mut report,16384,"=SUM(Orders[[#Data],[Units]:[Units]])")
+    put(mut report,32768,"=SUM(Orders[@Units])")
+    put(mut report,49152,"=SUM('Sales Data'!Orders[[#Headers],[#Data],[Units]:[Tax'[USD']]])")
+    put(mut report,65536,"=XLOOKUP(\"West\",Orders[Region],Orders[Units])")
+    put(mut report,81920,"=SUM(Orders[Units])+LEN(\"Orders[Units]\")")
+    recalc(mut report)
+    let b = Book { pages: [data,report], range_name: "Orders" }
+    b.pages[0].anchor = .Some(0)
+    b.pages[0].selected = 32772
+    let _ = define_selection(mut b,true)
+    b.tab = 1
+    b
+}
+
+priv fn check_structured() -> bool {
+    let b = structured_book()
+    if b.pages[0].data.tables.is_empty() { return false }
+    if shown(b.pages[1],0)!="5" || shown(b.pages[1],49152)!="50" || shown(b.pages[1],65536)!="3" { return false }
+    b.pages[1].anchor = .Some(0)
+    b.pages[1].selected = 32773
+    grid_tool_seed(mut b,.SeriesRight,1)
+    if shown(b.pages[1],1)!="30" || shown(b.pages[1],2)!="15" || shown(b.pages[1],3)!="80" ||
+        shown(b.pages[1],4)!="0" || shown(b.pages[1],5)!="5" { return false }
+    if shown(b.pages[1],16385)!="5" || shown(b.pages[1],32769)!="20" || shown(b.pages[1],32770)!="8" { return false }
+    b.pages[1].selected = 1
+    grid_tool(mut b,.FillRight)
+    if shown(b.pages[1],1)!="5" { return false }
+    translate_formula("=SUM(Orders[[#Data],[Tax'[USD']]:[A1]])+A1",0,1)=="=SUM(Orders[[#Data],[Tax'[USD']]:[A1]])+B1"
+}
+
+test "structured range AutoFill, nested header rename and workbook round trip" {
+    assert check_structured()
+    let b = structured_book()
+    b.tab = 0
+    b.pages[0].data.tables[0].calculated.insert(4,"=[@Units]*[@[Net sales]]")
+    b.pages[0].selected = 1
+    edit(mut b.pages[0],"O'Brien #1 [units]")
+    grow_ranges(mut b.pages,0,1)
+    recalc_links(mut b.pages,false)
+    let label = "O''Brien '#1 '[units']"
+    assert b.pages[1].data.raw.get(16384)?=="=SUM(Orders[[#Data],[$label]:[$label]])"
+    assert b.pages[1].data.raw.get(81920)?=="=SUM(Orders[$label])+LEN(\"Orders[Units]\")"
+    assert b.pages[0].data.tables[0].calculated.get(4)?=="=[@[$label]]*[@[Net sales]]"
+    assert shown(b.pages[1],49152)=="50"
+    let bytes = workbook_bytes(b)?
+    let z = zip.Archive.from_bytes(bytes)?
+    assert xml_part(z,"xl/worksheets/sheet2.xml")?.contains("_xlfn.XLOOKUP(")
+    let pages = unpack(bytes)?
+    assert shown(pages[0],32772)=="60"
+    assert shown(pages[1],0)=="5"
+    assert shown(pages[1],49152)=="50"
+    assert shown(pages[1],65536)=="3"
+    put(mut pages[0],49152,"East")
+    grow_ranges(mut pages,0,49152)
+    put(mut pages[0],49153,"4")
+    put(mut pages[0],49154,"12")
+    recalc(mut pages[0])
+    recalc_links(mut pages,false)
+    assert shown(pages[0],49156)=="48"
+    assert shown(pages[1],0)=="9"
+}
+
+test "Excel XML expands shorthand in cell, rule and calculated column formulas" {
+    let raw = "SUM(Orders[@[Units]:[Tax'[USD']]],[@Units],[@[Net sales]],[@],\"[@Units]\")"
+    let xml = "SUM(Orders[[#This Row],[Units]:[Tax'[USD']]],[[#This Row],[Units]],[[#This Row],[Net sales]],[#This Row],\"[@Units]\")"
+    assert workbook_formula(raw,true)==xml
+    assert workbook_formula(xml,true)==xml
+    assert workbook_formula(xml,false)==raw
+    assert workbook_formula("Orders['@Rate]+Orders['#This Row]",true)=="Orders['@Rate]+Orders['#This Row]"
+    let b = structured_book()
+    b.pages[0].data.tables[0].calculated.insert(4,"=[@Units]*[@[Net sales]]")
+    b.pages[0].rules_changed = true
+    b.pages[0].rules.push(Rule { area: rect(16388,32772),op: "expression",formula: "[@Units]>0" })
+    let bytes = workbook_bytes(b)?
+    let z = zip.Archive.from_bytes(bytes)?
+    let worksheet = xml_part(z,"xl/worksheets/sheet1.xml")?
+    let table = xml_part(z,"xl/tables/table1.xml")?
+    assert worksheet.contains("<f>[[#This Row],[Units]]*[[#This Row],[Net sales]]</f>")
+    assert worksheet.contains("<formula>[[#This Row],[Units]]")
+    assert table.contains("<calculatedColumnFormula>[[#This Row],[Units]]*[[#This Row],[Net sales]]</calculatedColumnFormula>")
+    let pages = unpack(bytes)?
+    assert pages[0].data.raw.lookup(16388)==.Some("=[@Units]*[@[Net sales]]")
+    assert pages[0].data.tables[0].calculated.lookup(4)==.Some("=[@Units]*[@[Net sales]]")
+    assert pages[0].rules[0].formula=="[@Units]>0"
+    assert shown(pages[0],32772)=="60"
+}

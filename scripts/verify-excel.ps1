@@ -46,6 +46,27 @@ try {
                 $cells.Item(2,$i+11).Value2 = [string]($key*10)
             }
         }
+        if ($name -eq 'structured') {
+            $tableSheet = $book.Worksheets.Add()
+            $tableSheet.Name = 'Sales Data'
+            $headings = @('Region','Units','Net sales','Unit #','Tax[USD]',"O'Brien",'@Rate','Flag:ok','#All','Ro,w','A1','Gross.Amount')
+            for ($j = 0; $j -lt $headings.Count; $j++) {
+                $tableSheet.Cells.Item(1,$j+1).Value2 = $headings[$j]
+            }
+            for ($i = 1; $i -le 4; $i++) {
+                $tableSheet.Cells.Item($i+1,1).Value2 = @('East','West','North','South')[$i-1]
+                for ($j = 2; $j -le $headings.Count; $j++) {
+                    $tableSheet.Cells.Item($i+1,$j).Value2 = [double](10*$i+$j)
+                }
+            }
+            $orders = $tableSheet.ListObjects.Add(1,$tableSheet.Range('A1:L5'),$null,1)
+            $orders.Name = 'Orders'
+            $orders.ShowTotals = $true
+            $tableSheet.Cells.Item(6,1).Value2 = 'Totals'
+            for ($j = 2; $j -le $headings.Count; $j++) {
+                $orders.ListColumns.Item($j).TotalsCalculation = 1
+            }
+        }
         $total = 0
         $matches = 0
         foreach ($line in $fixtures[$name]) {
@@ -80,6 +101,11 @@ try {
             }
         }
         Write-Output "$name.tsv matched $matches of $total"
+        if ($name -eq 'structured') {
+            $tableSheet.Delete()
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($orders)
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($tableSheet)
+        }
         if (!$total) { throw "Empty fixture $name" }
     }
     if ($bad) { throw "$bad Excel compatibility checks failed" }

@@ -1,0 +1,152 @@
+namespace sheets
+
+@derive(Copy)
+priv enum FinanceGroup {
+    Loan, Flows, Pairs, Growth, Asset, Irregular,
+    DayCount, Bill, Discount, Maturity, Vdb, Coupon, Bond,
+    Duration, Accrued, OddFirst, OddLast, Amort,
+}
+
+priv fn financial_group(name: str) -> Option<FinanceGroup> {
+    match name {
+        "PMT" | "PV" | "FV" | "NPER" | "RATE" | "IPMT" | "PPMT" | "CUMIPMT" | "CUMPRINC" => .Some(.Loan),
+        "NPV" | "MIRR" | "IRR" | "FVSCHEDULE" => .Some(.Flows),
+        "DOLLARDE" | "DOLLARFR" | "EFFECT" | "NOMINAL" => .Some(.Pairs),
+        "PDURATION" | "RRI" | "SLN" => .Some(.Growth),
+        "DB" | "DDB" | "SYD" | "ISPMT" => .Some(.Asset),
+        "XIRR" | "XNPV" => .Some(.Irregular),
+        "DAYS360" | "YEARFRAC" => .Some(.DayCount),
+        "TBILLEQ" | "TBILLPRICE" | "TBILLYIELD" => .Some(.Bill),
+        "DISC" | "INTRATE" | "RECEIVED" | "PRICEDISC" | "YIELDDISC" | "ACCRINTM" => .Some(.Discount),
+        "PRICEMAT" | "YIELDMAT" => .Some(.Maturity),
+        "VDB" => .Some(.Vdb),
+        "COUPDAYBS" | "COUPDAYS" | "COUPDAYSNC" | "COUPNCD" | "COUPNUM" | "COUPPCD" => .Some(.Coupon),
+        "PRICE" | "YIELD" => .Some(.Bond),
+        "DURATION" | "MDURATION" => .Some(.Duration),
+        "ACCRINT" => .Some(.Accrued),
+        "ODDFPRICE" | "ODDFYIELD" => .Some(.OddFirst),
+        "ODDLPRICE" | "ODDLYIELD" => .Some(.OddLast),
+        "AMORDEGRC" | "AMORLINC" => .Some(.Amort),
+        _ => .None,
+    }
+}
+
+// Rates, periods and guesses define scenarios. Payment schedules, dates
+// and cash flows are shared in full by all scenarios.
+priv fn finance_series(name: str,i: u64) -> bool {
+    match name {
+        "IRR" | "MIRR" => i==0,
+        "NPV" | "XNPV" => i>0,
+        "FVSCHEDULE" => i==1,
+        "XIRR" => i<2,
+        _ => false,
+    }
+}
+
+priv fn financial_value(mut sh: Sheet,group: FinanceGroup,name: str,args: Vec<Grid>) -> f64 fails { Fault } {
+    let value = match group {
+        .Loan => fin_loan(name,args)?,
+        .Flows => fin_flows(name,args)?,
+        .Pairs => fin_pairs(name,args)?,
+        .Growth => fin_growth(name,args)?,
+        .Asset => fin_asset(name,args)?,
+        .Irregular => fin_irregular(name,args)?,
+        .DayCount => fin_day_count(name,args)?,
+        .Bill => fin_bill(name,args)?,
+        .Discount => fin_discount(name,args)?,
+        .Maturity => fin_at_maturity(name,args)?,
+        .Vdb => fin_vdb(mut sh,args)?,
+        .Coupon => fin_coupon_value(name,args)?,
+        .Bond => fin_bond_value(name,args)?,
+        .Duration => fin_duration(mut sh,name,args)?,
+        .Accrued => fin_accrued(mut sh,args)?,
+        .OddFirst => fin_odd_first(mut sh,name,args)?,
+        .OddLast => fin_odd_last(mut sh,name,args)?,
+        .Amort => fin_amort(mut sh,name,args)?,
+    }
+    if !value.is_finite() { fail .Num }
+    value
+}
+
+priv fn finance_arg(mut sh: Sheet,name: str,i: u64,part: str,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    if part.is_empty() {
+        if name=="ACCRINT" && i==4 { return scalar(.Num(1000.0)) }
+        return scalar(.Num(0.0))
+    }
+    let g = expr(mut sh,part,depth,mut env)?
+    if name=="NPV" && i>0 { return fin_npv_input(sh,part,move g)? }
+    g
+}
+
+priv fn finance_array(mut sh: Sheet,group: FinanceGroup,name: str,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let width: u64 = 1
+    let height: u64 = 1
+    let cost: u64 = 0
+    let args: Vec<Grid> = []
+    let grids: Vec<Grid> = []
+    let slots: Vec<u64> = []
+    let fault: Option<Fault> = .None
+    for i in 0..parts.len() {
+        let g = match (try finance_arg(mut sh,name,i,parts[i],depth,mut env)) {
+            .Ok(data) => move data,
+            .Err(e) => {
+                if e is .Limit | .Cycle | .Syntax { fail e }
+                scalar(.Error(e))
+            },
+        }
+        if finance_series(name,i) {
+            cost += g.items.len()
+            for a in g.items { if a is .Error(e) && fault.is_none() { fault = .Some(e) } }
+        } else if g.items.len()>1 {
+            width = std.num.max(width,g.width)
+            height = std.num.max(height,g.items.len()/g.width)
+            grids.push(move g)
+            slots.push(i)
+            args.push(scalar(.Blank))
+            continue
+        }
+        args.push(move g)
+    }
+    if fault is .Some(e) { return numeric_fault_grid(mut sh,width,height,e)? }
+    if grids.is_empty() { return scalar(.Num(financial_value(mut sh,group,name,args)?)) }
+    reshape_charge(mut sh,width,height)?
+    // Bound the repeated schedule scans and interest-rate iterations
+    // before allocating the output of a row-by-column expansion.
+    let effort = match name {
+        "RATE" | "YIELD" | "ODDFYIELD" => 128,
+        "IRR" => cost*64,
+        "XIRR" => cost*100,
+        _ => cost,
+    }
+    charge(mut sh,effort*width*height)?
+    let items: Vec<Atom> = []
+    for y in 0..height {
+        for x in 0..width {
+            for i in 0..slots.len() { args[slots[i]].items[0] = broadcast_item(grids[i],x,y) }
+            match (try financial_value(mut sh,group,name,args)) {
+                .Ok(n) => items.push(.Num(n)),
+                .Err(e) => {
+                    if e is .Limit | .Cycle | .Syntax { fail e }
+                    items.push(.Error(e))
+                },
+            }
+        }
+    }
+    Grid { width,items }
+}
+
+test "Finance arrays compatibility" { provide { std.sys.Host } { check_cases("tests/finance_arrays.tsv",125)? } }
+
+test "Finance spills keep the principal schedule and bound repeated scans" {
+    let p = page("Payments")
+    put(mut p,0,"=PMT({0;0.01},{6,12,0},1200)")
+    put(mut p,3,"=NPV({0;1},{100,200})")
+    recalc(mut p)
+    assert shown(p,0)=="-200" && shown(p,1)=="-100" && shown(p,2)=="#NUM!"
+    assert shown(p,3)=="300" && shown(p,16387)=="100"
+    let s = blank()
+    s.fuel = 50
+    let env: Vec<Binding> = []
+    let r = try finance_array(mut s,.Vdb,"VDB",["1000","0","100","0","{20,40,60}"],0,mut env)
+    assert r is .Err(.Limit)
+}
