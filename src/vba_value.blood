@@ -5,12 +5,13 @@ namespace sheets
 // whereas typed operands raise run-time error 6 instead.
 // https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/variant-data-type
 @derive(Copy, Eq, std.Json)
-priv enum VbaTag { Empty, Null, Boolean, Byte, Integer, Long, LongLong, Single, Double, Currency, Date, String, Object, Error, Array, Missing }
+priv enum VbaTag { Empty, Null, Boolean, Byte, Integer, Long, LongLong, Single, Double, Currency, Date, String, Object, Error, Array, Missing, Decimal }
 
 // Integers, Booleans (-1 or 0), Currency (scaled by 10,000), error codes
 // and object or array handles use `i`. Single, Double and Date use `f`.
+// Decimal uses `i` and `d` (src/vba_decimal.blood).
 @derive(Eq, std.Json)
-priv struct VbaValue { tag: VbaTag = .Empty, i: i64 = 0, f: f64 = 0.0, s: str = "", boxed: bool = false }
+priv struct VbaValue { tag: VbaTag = .Empty, i: i64 = 0, f: f64 = 0.0, s: str = "", boxed: bool = false, d: u64 = 0 }
 
 // `module` and `procedure` name where the error was raised; `line` is the
 // one-based source line there.
@@ -124,7 +125,7 @@ priv fn vba_error_text(number: i64) -> str {
 }
 
 priv fn vba_is_numeric_tag(t: VbaTag) -> bool {
-    t is .Byte | .Integer | .Long | .LongLong | .Single | .Double | .Currency | .Boolean | .Date
+    t is .Byte | .Integer | .Long | .LongLong | .Single | .Double | .Currency | .Boolean | .Date | .Decimal
 }
 priv fn vba_is_integral_tag(t: VbaTag) -> bool { t is .Byte | .Integer | .Long | .LongLong | .Boolean }
 
@@ -134,7 +135,7 @@ priv fn vba_typename_of(v: VbaValue) -> str {
         .Integer => "Integer", .Long => "Long", .LongLong => "LongLong", .Single => "Single",
         .Double => "Double", .Currency => "Currency", .Date => "Date", .String => "String",
         .Object => if v.i==0 { "Nothing" } else { "Object" }, .Error => "Error", .Array => "Variant()",
-        .Missing => "Error",
+        .Missing => "Error", .Decimal => "Decimal",
     }
 }
 
@@ -143,7 +144,7 @@ priv fn vba_var_type(v: VbaValue) -> i64 {
     match v.tag {
         .Empty => 0, .Null => 1, .Integer => 2, .Long => 3, .Single => 4, .Double => 5,
         .Currency => 6, .Date => 7, .String => 8, .Object => 9, .Error => 10, .Missing => 10,
-        .Boolean => 11, .Byte => 17, .LongLong => 20, .Array => 8204,
+        .Boolean => 11, .Decimal => 14, .Byte => 17, .LongLong => 20, .Array => 8204,
     }
 }
 
@@ -176,6 +177,7 @@ priv fn vba_num(v: VbaValue) -> f64 fails { VbaError } {
         .Boolean | .Byte | .Integer | .Long | .LongLong => v.i.to_f64(),
         .Currency => v.i.to_f64()/10000.0,
         .Single | .Double | .Date => v.f,
+        .Decimal => vba_dec_f64(v),
         .String => vba_parse_number(v.s)?,
         .Null => fail vba_fail(94),
         _ => fail vba_fail(13),
@@ -251,7 +253,19 @@ priv fn vba_parse_number(s: str) -> f64 fails { VbaError } {
 // Coerce a scalar to a numeric subtype, with banker's rounding and range
 // checks. Booleans become -1 or 0.
 priv fn vba_to_tag(v: VbaValue,tag: VbaTag) -> VbaValue fails { VbaError } {
-    if v.tag==tag { return VbaValue { tag, i: v.i, f: v.f, s: v.s.clone() } }
+    if v.tag==tag { return VbaValue { tag, i: v.i, f: v.f, s: v.s.clone(), d: v.d } }
+    if tag==.Decimal { return vba_to_decimal(v)? }
+    if v.tag==.Decimal {
+        match tag {
+            .Byte | .Integer | .Long | .LongLong => {
+                let n = vba_dec_scaled_i64(v,0)?
+                if !vba_fits(tag,n.to_f64()) { fail vba_fail(6) }
+                return VbaValue { tag, i: n }
+            },
+            .Currency => return vba_currency_scaled(vba_dec_scaled_i64(v,4)?),
+            _ => {},
+        }
+    }
     match tag {
         .Byte | .Integer | .Long | .LongLong => {
             if v.tag==.LongLong && tag==.LongLong { return VbaValue { tag, i: v.i } }
@@ -382,6 +396,7 @@ priv fn vba_truth(v: VbaValue) -> bool fails { VbaError } {
         .Boolean | .Byte | .Integer | .Long | .LongLong | .Currency => v.i!=0,
         .Empty => false,
         .Single | .Double | .Date => v.f!=0.0,
+        .Decimal => !vba_dec_is_zero(v),
         .String => {
             let u = std.text.ascii_upper_str(v.s.trim())
             if u=="TRUE" || u=="#TRUE#" { return true }
@@ -453,6 +468,7 @@ priv fn vba_text(v: VbaValue) -> str fails { VbaError } {
         .Single => vba_double_text(v.f,7),
         .Double => vba_double_text(v.f,15),
         .Currency => vba_currency_text(v.i),
+        .Decimal => vba_dec_text(v),
         .Date => vba_date_text(v.f),
         .Error | .Missing => "Error ${v.i}",
         .Null => fail vba_fail(94),
