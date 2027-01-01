@@ -46,6 +46,29 @@ Event procedures never run when a workbook opens, and never while content is dis
 
 Events never start while another macro is running, in break mode or waiting for a dialog. A macro that sets `Application.EnableEvents = False` turns them off until a later macro turns them on again. The setting lasts for the session and is not saved with the file. Target is a Range, so a handler can read `Target.Address` and `Target.Value`. Sheet modules are matched to sheets by `codeName`, or as Sheet1, Sheet2, … in tab order when the file has none. Each event starts a fresh run, so module-level variables do not keep their values between events.
 
+### UserForms
+
+A macro can show the workbook's UserForms. `UserForm1.Show` draws the form over the workbook at its designer size, with each control at its designer position, and the macro waits on that line until the form is hidden or unloaded, as a modal form does in Excel. While it waits:
+
+- Typing in a TextBox or an editable ComboBox changes its Text and raises its Change event on every edit. A password box shows its PasswordChar.
+- Clicking a CommandButton raises Click. Enter presses the Default button and Escape the Cancel button. Without a Cancel button Escape closes the form.
+- Clicking a CheckBox or ToggleButton flips it. Clicking an OptionButton turns off the others in its frame and GroupName. Both raise Change then Click.
+- A ComboBox list drops down from its arrow. A ListBox shows the rows that fit. Choosing a row raises Change then Click; in a MultiSelect ListBox it toggles the row's Selected state.
+- Clicking the form surface raises UserForm_Click. The close box, or closing the window, raises UserForm_QueryClose(Cancel, CloseMode = vbFormControlMenu). If Cancel stays False, the form unloads and UserForm_Terminate runs.
+
+Each event procedure runs as its own step of the macro, so a MsgBox or InputBox in a Click handler waits too. Breakpoints in event procedures stop there. A run-time error or `End` in an event procedure stops the whole macro, and its error dialog names the event's line. Esc or Stop while the form waits resets the macro and closes its forms without running more code.
+
+From code:
+
+- The form module's name is its default instance, loaded when first used; `Dim f As New UserForm1` makes another one. `Load`, `Unload`, `Me.Hide`, `Show` and `Show vbModeless` work. Loading raises UserForm_Initialize, Show raises UserForm_Activate, and `Unload` raises QueryClose (CloseMode = vbFormCode) and Terminate. After `Unload UserForm1`, the next use of `UserForm1` loads a fresh copy from the designer.
+- Form members: Caption, Name, Tag, Visible, InsideWidth, InsideHeight, Width, Height (approximate border), Left, Top, BackColor, ActiveControl, Controls (Count, Item by name or index, For Each) and each control by name (`Me.txtName`, `UserForm1.txtName`, or just `txtName` inside the form).
+- Control members: Value, Text, Caption, Name, Enabled, Visible, Locked, Tag, ControlTipText, GroupName, TabIndex, TabStop, Default, Cancel, Left, Top, Width, Height, BackColor, ForeColor, MaxLength, MultiLine, PasswordChar, ColumnCount, MultiSelect, Style, RowSource, ControlSource, Font (Name, Size, Bold, Italic, Underline), SetFocus and Parent. ListBox and ComboBox add AddItem (with an index), RemoveItem, Clear, ListCount, ListIndex, List (as an array or `List(row, column)`), Column, Selected, ListRows and TopIndex. Setting RowSource fills the list from a worksheet range.
+- Setting Text, Value or ListIndex from code raises Change (and Click for lists, check boxes and option buttons) at once, inside the statement, as Excel does. `TypeName(txtName)` is "TextBox" and `TypeOf c Is MSForms.OptionButton` works.
+
+A macro run without a window (the command line and the Immediate Window) cannot wait: Show raises Activate and returns at once, as if the user had hidden the form, and the form is listed with the run's dialogs.
+
+Limits: forms are always modal in the app (vbModeless returns at once and the form closes when the macro ends); Enter, Exit, BeforeUpdate, AfterUpdate, KeyDown, KeyPress, MouseDown and DblClick events are not raised by the app (DblClick only in scripted runs); ControlSource does not link a control to a cell; MultiPage, TabStrip, Image, SpinButton and ScrollBar controls are drawn as placeholders; Tab does not move focus between controls; list boxes do not scroll; the drawn fonts and frame borders approximate Windows Forms. The event order above follows the Microsoft Forms documentation and has not been compared with desktop Excel. The form runtime is in `src/vba_userforms.blood` and the window in `src/macro_userform_view.blood`.
+
 ### Debug macros
 
 Visual Basic is also the debugger for the open workbook's project.
@@ -80,7 +103,9 @@ In Visual Basic choose **Immediate**, or press **Ctrl+Shift+G** on Windows or **
 
 Four separate checkboxes, all off by default, let macros read and write files, start processes with Shell, use the network and call native libraries through Declare. Enabling content never turns them on. While one is off, a macro that tries it stops with run-time error 70, **Permission denied**, and names the blocked capability. The interpreter does not perform these operations yet. Allowing file access changes the error to 75 (Path/File access error), Shell to 5 and Declare calls to 453. The interpreter has no network operations, so that setting is reserved. Settings are saved with the other preferences on this computer. **Restore Defaults** in Options also resets them.
 
-The interpreter covers the core VBA language, Collection, Dictionary and class modules. The Excel object model (Range, Cells, Worksheets) is not connected yet, so macros that use it stop with a run-time error.
+The interpreter covers the core VBA language, Collection, Dictionary, class modules and UserForms, and much of the Excel object model: Application, Workbooks, Worksheets and Sheets, Range and Cells (Value, Formula, NumberFormat, Font, Interior, Borders, Find, Replace, Sort, Copy, SpecialCells, End, Offset, Resize, CurrentRegion and more) and WorksheetFunction. A member outside it stops the macro with run-time error 438. Borders draw as the grid's thin cell box: any line style turns it on and xlNone turns it off, while weight, color and single edges are not kept apart. Range.Replace matches `*`, `?` and `~` literally, where Excel treats them as wildcards, and ignores SearchFormat and ReplaceFormat.
+
+[Fifteen business macros](../tests/vba_real/README.md) (summary sheets, Dictionary de-duplication, find and replace across sheets, report formatting, copying filtered rows, a UserForm data-entry loop, error-handled imports, class-based invoices, date aging buckets and more) run in the test suite with the cells they should leave behind. Those expected values were worked out by hand and have not been verified against desktop Excel yet; `scripts/verify-vba-real.py` measures them on the Windows lab.
 
 ## Inputs
 
@@ -93,6 +118,8 @@ The interpreter covers the core VBA language, Collection, Dictionary and class m
 Open an .xlsm, .xltm or .xlam file and it opens as a workbook. **Developer → Visual Basic** then shows its project. Save As offers .xlsm first for a workbook with a VBA project. If you haven't edited the code, the project is saved unchanged, byte for byte, as `xl/vbaProject.bin`. The save also keeps its relationship, any signature parts, the `codeName` attributes that bind ThisWorkbook and the sheet modules, customUI ribbons and ActiveX control parts. Templates and add-ins are saved as macro-enabled workbooks.
 
 If you save such a workbook as .xlsx, Sheets shows Excel's warning first: "The following features cannot be saved in macro-free workbooks". Choose No to keep the project, then pick .xlsm. Choose Yes to write the file without its project and signatures. Save a Copy keeps the project in the open workbook. Sheets refuses to save Excel 4.0 macro sheets as .xlsx.
+
+UserForm designers are read from the project: each form's storage (the `\x03VBFrame` header text, the `f` FormControl stream, the `o` control data and an `iNN` storage per Frame, per [MS-OFORMS](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-oforms/)) gives the form's caption and client size and each control's type, name, position, size, caption, value, group, tag, tip text, visibility, Enabled and Locked state, Default and Cancel flags, column count, list style and font (name, size, bold, italic, underline). Labels, TextBoxes, CommandButtons, CheckBoxes, OptionButtons, ToggleButtons, ComboBoxes, ListBoxes and Frames are read; Image, SpinButton, ScrollBar, TabStrip and MultiPage controls are listed by name and position only. An exported `.frm` opened for inspection reads its `.frx` from the same folder. The designer bytes are kept as read, so saving after code edits keeps every form storage byte for byte (`src/vba_forms.blood`). The binary layout follows the specification and was cross-checked with the oletools `oleform` parser; it has not yet been compared with a form saved by desktop Excel.
 
 After you edit the code, the save writes the project with the writer in `src/vba_writer.blood`. `vba_project_update` takes the full module list. It keeps the references, PROJECT properties and designer storages, writes changed text, adds and removes standard and class modules in the dir stream, the PROJECT stream and PROJECTwm, and renames them. Each module is stored as source compressed per MS-OVBA 2.4.1 in a new compound file. The SRP caches are dropped and `_VBA_PROJECT` is written with version 0xFFFF, so Excel recompiles the modules instead of running stale p-code. Changing the project inside an .xlsm also removes its signature, which no longer matches.
 

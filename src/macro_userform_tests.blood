@@ -1,0 +1,99 @@
+namespace sheets
+
+priv fn userform_book() -> Book {
+    let form = vba_form_sample()
+    let form_code = "Private Sub UserForm_Initialize()\ncboRegion.AddItem \"North\"\ncboRegion.AddItem \"South\"\ntxtName.Text = \"\"\nEnd Sub\nPrivate Sub cmdOK_Click()\nIf txtName.Text = \"\" Then\nMsgBox \"Enter a name\"\nExit Sub\nEnd If\nDim r As Long\nr = Sheets(1).Cells(Rows.Count, 1).End(xlUp).Row + 1\nSheets(1).Cells(r, 1).Value = txtName.Text\nSheets(1).Cells(r, 2).Value = cboRegion.Value\nUnload Me\nEnd Sub\n"
+    let sources: Vec<VbaSource> = [
+        VbaSource { name: "EntryForm",text: "${vba_form_attributes(form.name)}$form_code",class_module: true,designer: vba_form_designer(form) },
+        VbaSource { name: "Module1",text: "Attribute VB_Name = \"Module1\"\nSub AddEntry()\n    EntryForm.Show\n    Debug.Print \"done\"\nEnd Sub\n" },
+    ]
+    let b = Book { pages: [page("Entry")],path: "Entry.xlsm" }
+    b.macros = MacroSession { macros: macro_list(sources),package: true,enabled: true }
+    b.macros.sources = move sources
+    b
+}
+
+priv fn userform_near(a: f32,e: f32) -> bool { std.f32.abs(a-e)<0.1 }
+
+priv fn userform_control(b: Book,name: str) -> u64 {
+    let .Some(slot) = macro_form_slot(b.macros) else { return std.u64.MAX }
+    let .Some(run) = b.macros.run else { return std.u64.MAX }
+    vba_form_find(run.rt,slot,vba_key_of(name)) ?? std.u64.MAX
+}
+
+test "A UserForm shown by a macro takes input and writes to the sheet" {
+    provide { std.sys.Host } {
+        let b = userform_book()
+        let cmds = ui.Cmds.new<Msg>()
+        macro_action(mut b,.RunNamed("Module1.AddEntry"),mut cmds)
+        let assert .Some(d) = macro_dialog(b.macros)
+        assert d.kind=="UserForm" && macro_modal(b) && macro_form_slot(b.macros).is_some()
+        // Enter presses the Default button; the empty name fails validation.
+        macro_action(mut b,.FormKey(true),mut cmds)
+        let assert .Some(m) = macro_dialog(b.macros)
+        assert m.kind=="MsgBox" && m.prompt=="Enter a name"
+        macro_action(mut b,.Answer("1"),mut cmds)
+        let assert .Some(back) = macro_dialog(b.macros)
+        assert back.kind=="UserForm"
+        macro_action(mut b,.FormText(userform_control(b,"txtName"),"Ada"),mut cmds)
+        macro_action(mut b,.FormDrop(userform_control(b,"cboRegion")),mut cmds)
+        let assert .Some(run) = b.macros.run
+        assert run.drop>=0
+        macro_action(mut b,.FormPick(userform_control(b,"cboRegion"),1),mut cmds)
+        macro_action(mut b,.FormClick(userform_control(b,"cmdOK")),mut cmds)
+        assert b.macros.run.is_none() && b.macros.report.is_none() && b.macros.log==["done"]
+        assert shown(b.pages[0],16384)=="Ada" && shown(b.pages[0],16385)=="South"
+        // The window close box cancels the next entry without writing.
+        macro_action(mut b,.RunNamed("Module1.AddEntry"),mut cmds)
+        macro_modal_input(mut b,.Collapse,mut cmds)
+        assert b.macros.run.is_none() && b.macros.log==["done","done"] && shown(b.pages[0],16384*2)==""
+    }
+}
+
+test "Esc stops a macro waiting on a UserForm without a Cancel button" {
+    provide { std.sys.Host } {
+        let b = userform_book()
+        let cmds = ui.Cmds.new<Msg>()
+        macro_action(mut b,.RunNamed("Module1.AddEntry"),mut cmds)
+        // The sample's Cancel button is hidden, so Escape closes the form.
+        macro_action(mut b,.FormKey(false),mut cmds)
+        assert b.macros.run.is_none() && b.macros.log==["done"]
+        macro_action(mut b,.RunNamed("Module1.AddEntry"),mut cmds)
+        macro_action(mut b,.Stop,mut cmds)
+        assert b.macros.run.is_none() && b.macros.log==["done"]
+    }
+}
+
+test "A shown UserForm is drawn at its designer size with controls in place" {
+    provide { std.sys.Host } {
+        let b = userform_book()
+        let cmds = ui.Cmds.new<Msg>()
+        macro_action(mut b,.RunNamed("Module1.AddEntry"),mut cmds)
+        let scene = ui.Scene.new<Msg>(1000.0,700.0)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+        let client = ui.key("userform").child("window").child("client")
+        let assert .Some(area) = scene.rect_of(client)
+        assert area.w==240.0 && area.h==180.0
+        let ok = userform_control(b,"cmdOK")
+        let assert .Some(button) = scene.rect_of(client.child("at$ok").child("button"))
+        // HIMETRIC storage rounds to about 0.03 pt.
+        assert userform_near(button.x-area.x,120.0) && userform_near(button.y-area.y,140.0) && userform_near(button.w,54.0) && userform_near(button.h,24.0)
+        // The hidden Cancel button is not drawn; option buttons sit inside their frame.
+        assert scene.rect_of(client.child("at${userform_control(b,"cmdCancel")}").child("button")).is_none()
+        let assert .Some(air) = scene.rect_of(client.child("at${userform_control(b,"optAir")}").child("check"))
+        assert air.x-area.x>100.0 && air.y-area.y>80.0
+        let x = button.x+button.w/2.0
+        let y = button.y+button.h/2.0
+        let clicked: Vec<u64> = []
+        let events: Vec<ui.Input> = [.Down { x,y },.Up { x,y }]
+        for ev in events {
+            scene.input_with(mut clicked,ev,{ _,mut view => draw(b,mut view) },
+                { mut seen,move msg,move cmds =>
+                    if msg is .Macro { op } && op is .FormClick(i) { seen.push(i) }
+                    move cmds })
+        }
+        assert clicked==[ok]
+    }
+}
