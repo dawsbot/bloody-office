@@ -1,0 +1,349 @@
+namespace sheets
+
+// Statements a macro runs per slice. The app runs one slice when a macro
+// starts and one per timer tick after that (shell.every in main.blood), so
+// a long macro leaves the window responsive and Esc can stop it.
+priv const MACRO_SLICE: u64 = 50000
+
+// Work that waits for a run to finish: a save that Workbook_BeforeSave
+// may cancel.
+priv enum MacroThen { Nothing, Save { msg: Msg, path: str } }
+
+// One macro or event procedure to run against the workbook.
+priv struct MacroJob {
+    // Title for reports and the status line.
+    name: str,
+    // Macro name as vba_macro_proc resolves it, Module.Procedure or Procedure.
+    target: str,
+    args: Vec<VbaValue> = [],
+    // Pass the arguments ByRef, so the procedure can set them (Cancel).
+    byref: bool = false,
+    // Stop before the first statement (Step Into) or at a line (Run to Cursor).
+    debug: bool = false,
+    cursor: Option<(str,u64)> = .None,
+    event: bool = false,
+    // Sheet the run starts on, for worksheet events.
+    sheet: Option<u64> = .None,
+    then: MacroThen = .Nothing,
+}
+
+// A macro that started and has not finished: running in slices, stopped
+// in break mode, or waiting for a MsgBox or InputBox answer.
+//
+// The runtime's Excel host owns a copy of the pages for the whole run. The
+// book keeps showing its own pages, refreshed from the host whenever the run
+// pauses; the pages from before the run are kept in `before` for undo.
+priv struct MacroRun {
+    job: MacroJob,
+    prog: VbaProgram,
+    rt: VbaRuntime,
+    session: VbaSession,
+    before: Option<Vec<Page>> = .None,
+    places: Vec<VbaPlace> = [],
+    status: VbaStatus = .Running,
+    // Text typed into an InputBox.
+    input: str = "",
+    // What break mode shows: variables, call stack and watch values.
+    locals: Vec<VbaLocal> = [],
+    stack: Vec<VbaStackEntry> = [],
+    watched: Vec<str> = [],
+}
+
+priv fn macro_running(s: MacroSession) -> bool {
+    s.run is .Some(r) && r.status==.Running
+}
+
+// Stopped at a breakpoint or step, with the inspector showing the line.
+priv fn macro_breaking(s: MacroSession) -> bool {
+    s.run is .Some(r) && r.status is .Paused(.Breakpoint | .Step)
+}
+
+priv fn macro_dialog(s: MacroSession) -> Option<VbaDialog> {
+    let .Some(r) = s.run else { return .None }
+    r.session.dialog.clone()
+}
+
+priv fn macro_enqueue(mut b: Book,move job: MacroJob) {
+    b.macros.queue.push(job)
+    macro_pump(mut b)
+}
+
+// Start queued jobs while nothing runs. Each job gets its first slice at
+// once, so short macros finish within the message that started them.
+priv fn macro_pump(mut b: Book) {
+    loop {
+        if b.macros.run.is_some() || b.macros.queue.is_empty() { return }
+        let .Ok(job) = try b.macros.queue.remove(0) else { return }
+        macro_begin(mut b,job)
+        if b.macros.run.is_some() { macro_slice(mut b) }
+    }
+}
+
+priv fn macro_begin(mut b: Book,move job: MacroJob) {
+    let prog = vba_program(b.macros.sources)
+    let rt = match move try vba_start(prog) {
+        .Ok(started) => started,
+        .Err(e) => {
+            macro_finish(mut b,job.name,VbaOutcome { ok: false, error_number: e.number, error_description: e.description.clone(), error_line: e.line })
+            return
+        },
+    }
+    let .Some(p) = vba_macro_proc(prog,job.target) else {
+        macro_finish(mut b,job.name,VbaOutcome { ok: false, error_number: 35, error_description: "Cannot run the macro '${job.name}'. The macro may not be available in this workbook." })
+        return
+    }
+    rt.step_limit = MACRO_STEP_LIMIT
+    rt.permissions = macro_permissions(b.preferences)
+    let tab = job.sheet ?? b.tab
+    macro_attach(mut rt,b.pages.clone(),if tab<b.pages.len() { tab } else { b.tab })
+    macro_events_restore(prog,mut rt,b.macros.events_off)
+    let args: Vec<VbaArg> = []
+    let places: Vec<VbaPlace> = []
+    for v in job.args {
+        if !job.byref {
+            args.push(VbaArg { value: v.clone() })
+            continue
+        }
+        let place = vba_alloc_stack(mut rt,if v.tag==.Boolean { "BOOLEAN" } else { "" },0)
+        vba_slot_put(mut rt,place,v.clone())
+        places.push(place)
+        args.push(VbaArg { value: v.clone(), place: .Some(place) })
+    }
+    let session = vba_session_start_proc(prog,mut rt,p,args)
+    session.interactive = true
+    session.breakpoints = b.macros.breakpoints.clone()
+    if job.debug { vba_session_step_into(mut session) }
+    if job.cursor is .Some((module,line)) {
+        if prog.module_index.lookup(vba_key_of(module)) is .Some(m) { vba_session_run_to(mut session,m,line) }
+    }
+    if !job.event { b.info = "Running ${job.name}…" }
+    b.macros.run = .Some(MacroRun { job, prog, rt, session, places })
+}
+
+// Run the current macro for one slice and react to where it stopped.
+priv fn macro_slice(mut b: Book) {
+    let .Some(run) = std.mem.take(mut b.macros.run) else { return }
+    run.status = vba_session_resume(run.prog,mut run.rt,mut run.session,MACRO_SLICE)
+    match run.status {
+        .Running => { b.macros.run = .Some(move run) },
+        .Paused(reason) => {
+            macro_refresh(mut b,mut run)
+            if reason is .InputBox {
+                if run.session.dialog is .Some(d) { run.input = d.default_text.clone() }
+            }
+            let breaking = reason is .Breakpoint | .Step
+            b.macros.run = .Some(move run)
+            if breaking { macro_show_position(mut b) }
+        },
+        _ => macro_complete(mut b,move run),
+    }
+}
+
+// Show the workbook as the paused macro left it and gather what break
+// mode displays.
+priv fn macro_refresh(mut b: Book,mut run: MacroRun) {
+    let (pages,active) = macro_peek(run.rt)
+    if !pages.is_empty() {
+        if run.before.is_none() { run.before = .Some(std.mem.take(mut b.pages)) }
+        b.pages = pages
+        b.tab = if active<b.pages.len() { active } else { std.num.min(b.tab,b.pages.len()-1) }
+    }
+    run.locals = vba_session_locals(run.prog,run.rt,run.session)
+    run.stack = vba_session_stack(run.prog,run.session)
+    run.watched.clear()
+    for w in b.macros.watches { run.watched.push(vba_session_watch(run.prog,mut run.rt,mut run.session,w)) }
+}
+
+// Open the workbook's project in the inspector at the line the macro
+// stopped before.
+priv fn macro_show_position(mut b: Book) {
+    let .Some(run) = b.macros.run else { return }
+    let .Some((module,line)) = vba_session_position(run.prog,run.session) else { return }
+    let name = run.prog.modules[module].name.clone()
+    let reuse = b.inspector is .Some(open) && open.workbook
+    let state = if reuse && move std.mem.take(mut b.inspector) is .Some(open) { open } else {
+        let fresh = vba_inspector_open(if b.path.is_empty() { "VBAProject" } else { b.path },vba_inspect_sources(b.macros.sources))
+        fresh.workbook = true
+        fresh
+    }
+    for i in 0..state.project.modules.len() {
+        if vba_key_of(state.project.modules[i].name)==vba_key_of(name) && state.module!=i { vba_show_module(mut state,i) }
+    }
+    vba_jump(mut state,line,1)
+    b.inspector = .Some(move state)
+    b.macros.status = "Break mode    •    F8 Step Into, Shift+F8 Step Over, F5 Continue, Esc Stop"
+}
+
+priv fn macro_complete(mut b: Book,move run: MacroRun) {
+    let out = run.session.outcome.clone()
+    let cancel = false
+    if run.places.len()>1 {
+        cancel = (try vba_truth(vba_slot_get(run.rt,run.places[run.places.len()-1]))).ok() ?? false
+    }
+    b.macros.events_off = macro_events_state(run.prog,mut run.rt,b.macros.events_off)
+    let (pages,active) = macro_detach(mut run.rt)
+    let before = if move std.mem.take(mut run.before) is .Some(old) { old } else { std.mem.take(mut b.pages) }
+    if pages.is_empty() {
+        b.pages = move before
+    } else {
+        b.pages = move pages
+        b.tab = if active<b.pages.len() { active } else { std.num.min(b.tab,b.pages.len()-1) }
+        macro_apply_changes(mut b,before)
+    }
+    if b.macros.status.starts_with("Break mode") { b.macros.status = "" }
+    macro_finish(mut b,run.job.name,out)
+    if run.job.then is .Save { msg, path } {
+        if cancel { b.info = "Workbook_BeforeSave canceled the save" }
+        else { b.macros.after = .Some(MacroThen.Save { msg: msg.clone(), path: path.clone() }) }
+    }
+}
+
+// Carry out work that waited for a run, once nothing runs.
+priv fn macro_drain(mut b: Book) needs { std.sys.Fs } {
+    if b.macros.run.is_some() { return }
+    let .Some(then) = std.mem.take(mut b.macros.after) else { return }
+    if then is .Save { msg, path } {
+        b.macros.saving = true
+        save_to(mut b,msg,path)
+        b.macros.saving = false
+    }
+}
+
+// Esc or Ctrl+Break. A running macro stops with error 18 as in Excel; a
+// paused one resets without running more code, as the Reset button does.
+priv fn macro_stop(mut b: Book) {
+    let .Some(run) = std.mem.take(mut b.macros.run) else { return }
+    b.macros.queue.clear()
+    if run.status==.Running {
+        run.rt.cancel = true
+        b.macros.run = .Some(move run)
+        macro_slice(mut b)
+        return
+    }
+    vba_session_stop(run.prog,mut run.rt,mut run.session)
+    run.status = run.session.status
+    macro_complete(mut b,move run)
+}
+
+// Continue a paused run with a debugger command.
+priv fn macro_debug(mut b: Book,op: MacroOp) {
+    let .Some(run) = std.mem.take(mut b.macros.run) else { return }
+    if !(run.status is .Paused(.Breakpoint | .Step)) {
+        b.macros.run = .Some(move run)
+        return
+    }
+    match op {
+        .StepInto => vba_session_step_into(mut run.session),
+        .StepOver => vba_session_step_over(mut run.session),
+        .StepOut => vba_session_step_out(mut run.session),
+        .RunToCursor => {
+            if b.inspector is .Some(state) && state.module<state.project.modules.len() {
+                let name = state.project.modules[state.module].name
+                let line = if state.line>0 { state.line } else { state.top+1 }
+                if run.prog.module_index.lookup(vba_key_of(name)) is .Some(m) { vba_session_run_to(mut run.session,m,line) }
+            }
+        },
+        _ => vba_session_continue(mut run.session),
+    }
+    run.status = .Running
+    b.macros.run = .Some(move run)
+    macro_slice(mut b)
+}
+
+// Answer the MsgBox or InputBox the macro waits on and continue it.
+priv fn macro_answer_dialog(mut b: Book,reply: str) {
+    let .Some(run) = std.mem.take(mut b.macros.run) else { return }
+    if run.session.dialog.is_none() {
+        b.macros.run = .Some(move run)
+        return
+    }
+    vba_session_answer(mut run.rt,mut run.session,reply)
+    run.status = .Running
+    run.input = ""
+    b.macros.run = .Some(move run)
+    macro_slice(mut b)
+}
+
+// Toggle a breakpoint on a line of the inspector's module (the cursor line
+// for 0). Breakpoints last for the workbook session and apply at once to a
+// paused run.
+priv fn macro_toggle_breakpoint(mut b: Book,at: u64) {
+    let .Some(state) = b.inspector else { return }
+    if state.module>=state.project.modules.len() { return }
+    let module = state.project.modules[state.module].name.clone()
+    let line = if at>0 { at } else if state.line>0 { state.line } else { state.top+1 }
+    if line==0 || line>state.lines.len() { return }
+    let key = vba_breakpoint_key(module,line)
+    let on = !b.macros.breakpoints.contains(key)
+    if on { let _ = b.macros.breakpoints.insert(key.clone()) } else { let _ = b.macros.breakpoints.remove(key) }
+    if move std.mem.take(mut b.macros.run) is .Some(run) {
+        if on { let _ = run.session.breakpoints.insert(key.clone()) } else { let _ = run.session.breakpoints.remove(key) }
+        b.macros.run = .Some(move run)
+    }
+    b.macros.status = if on { "Breakpoint set on line $line" } else { "Breakpoint cleared on line $line" }
+}
+
+priv fn macro_has_breakpoint(s: MacroSession,module: str,line: u64) -> bool {
+    !s.breakpoints.is_empty() && s.breakpoints.contains(vba_breakpoint_key(module,line))
+}
+
+// The module and line a paused macro is about to run.
+priv fn macro_current_line(s: MacroSession) -> Option<(str,u64)> {
+    let .Some(run) = s.run else { return .None }
+    if !(run.status is .Paused(.Breakpoint | .Step)) { return .None }
+    let .Some((module,line)) = vba_session_position(run.prog,run.session) else { return .None }
+    .Some((run.prog.modules[module].name.clone(),line))
+}
+
+priv fn macro_add_watch(mut b: Book) {
+    let text = b.macros.watch_input.trim()
+    if text.is_empty() { return }
+    b.macros.watches.push(text.clone())
+    b.macros.watch_input = ""
+    macro_rewatch(mut b)
+}
+
+priv fn macro_remove_watch(mut b: Book,i: u64) {
+    if i>=b.macros.watches.len() { return }
+    let _ = try b.macros.watches.remove(i)
+    macro_rewatch(mut b)
+}
+
+priv fn macro_rewatch(mut b: Book) {
+    let .Some(run) = std.mem.take(mut b.macros.run) else { return }
+    if run.status is .Paused(_) {
+        run.watched.clear()
+        for w in b.macros.watches { run.watched.push(vba_session_watch(run.prog,mut run.rt,mut run.session,w)) }
+    }
+    b.macros.run = .Some(move run)
+}
+
+// ---------------------------------------------------------------------------
+// Application.EnableEvents through the object model, when it has one. The
+// setting outlives a run, as in Excel, so it is read after each run and
+// written before the next. Without an Application object it stays on.
+
+priv fn macro_application(prog: VbaProgram,mut rt: VbaRuntime) -> u64 {
+    let found = (try vba_excel_global(prog,mut rt,"APPLICATION",[])).ok() ?? .None
+    let .Some(app) = found else { return 0 }
+    if app.tag!=.Object || app.i<=0 { return 0 }
+    app.i.to_u64()
+}
+
+priv fn macro_events_restore(prog: VbaProgram,mut rt: VbaRuntime,off: bool) {
+    if !off { return }
+    let h = macro_application(prog,mut rt)
+    if h==0 { return }
+    let f = VbaFrame { module: 0, proc: 0 }
+    let _ = try vba_member_set(prog,mut rt,mut f,h,"ENABLEEVENTS",[],vba_bool(false))
+}
+
+// True when the macro left Application.EnableEvents False.
+priv fn macro_events_state(prog: VbaProgram,mut rt: VbaRuntime,was_off: bool) -> bool {
+    let h = macro_application(prog,mut rt)
+    if h==0 { return was_off }
+    let f = VbaFrame { module: 0, proc: 0 }
+    let .Ok(v) = try vba_member_args(prog,mut rt,mut f,h,"ENABLEEVENTS",[]) else { return was_off }
+    let on = (try vba_truth(v)).ok() ?? true
+    !on
+}

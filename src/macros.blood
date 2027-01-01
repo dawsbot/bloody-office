@@ -50,11 +50,30 @@ priv struct MacroSession {
     input: str = "",
     status: str = "",
     trust: bool = false,
+    // The run waiting for Enable Content in the confirmation.
+    pending: Option<MacroJob> = .None,
+    // Running macros (macro_run.blood): the current run, runs waiting for
+    // it and work to do once it finishes.
+    run: Option<MacroRun> = .None,
+    queue: Vec<MacroJob> = [],
+    after: Option<MacroThen> = .None,
+    saving: bool = false,
+    // Debugger state kept across runs: "MODULE:line" breakpoints and watch
+    // expressions, with the watch being typed.
+    breakpoints: std.Set<str> = std.Set.new(),
+    watches: Vec<str> = [],
+    watch_input: str = "",
+    // A macro set Application.EnableEvents = False.
+    events_off: bool = false,
 }
 
 priv enum MacroOp {
     Open, Pick(u64), Up, Down, Run, Edit, Cancel,
     RunNamed(str), RunSelected,
+    // Running and debugging (macro_run.blood).
+    Slice, Stop, StepMacro, Continue, StepInto, StepOver, StepOut, RunToCursor, Breakpoint(u64),
+    Answer(str), DialogInput(str), DialogOk, DialogCancel,
+    WatchInput(str), AddWatch, RemoveWatch(u64),
     Enable, Dismiss, Confirm, Decline, Next, End,
     Immediate, Input(str), Evaluate, Clear,
     Trust(u64), Allow(u64), TrustCenter,
@@ -63,7 +82,8 @@ priv enum MacroOp {
 priv fn macro_has_project(s: MacroSession) -> bool { !s.sources.is_empty() }
 
 priv fn macro_modal(b: Book) -> bool {
-    b.macros.report.is_some() || b.macros.picker || !b.macros.confirm.is_empty() || b.macros.prompt
+    b.macros.report.is_some() || b.macros.picker || !b.macros.confirm.is_empty() || b.macros.prompt ||
+        macro_running(b.macros) || macro_dialog(b.macros).is_some()
 }
 
 priv fn macro_module_name(m: VbaModule,source: VbaSource) -> str {
@@ -151,6 +171,11 @@ priv fn macro_detach(mut rt: VbaRuntime) -> (Vec<Page>,u64) {
     (std.mem.take(mut rt.excel.pages),active)
 }
 
+// A copy of the pages as a paused macro has them, for display.
+priv fn macro_peek(rt: VbaRuntime) -> (Vec<Page>,u64) {
+    (rt.excel.pages.clone(),rt.excel.active)
+}
+
 // Run one macro against the workbook. Cell changes apply to the workbook,
 // mark it dirty and undo as one step on each sheet they touched.
 priv fn book_run_macro(mut b: Book,name: str) -> VbaOutcome {
@@ -230,23 +255,33 @@ priv fn macro_blocked(b: Book) -> str {
 // workbook. Enabling content never grants file, process, network or
 // native library access.
 priv fn macro_request(mut b: Book,name: str) {
+    macro_request_job(mut b,MacroJob { name: name.clone(),target: name.clone() })
+}
+
+priv fn macro_request_job(mut b: Book,move job: MacroJob) {
     b.macros.picker = false
+    if b.macros.run.is_some() {
+        b.macros.status = "A macro is already running. Continue it (F5) or stop it (Esc) first."
+        return
+    }
     let blocked = macro_blocked(b)
     if !blocked.is_empty() {
-        b.macros.report = .Some(MacroReport { title: name.clone(),failed: true,number: 0,
-            description: "Cannot run the macro '$name'. $blocked" })
+        b.macros.report = .Some(MacroReport { title: job.name.clone(),failed: true,number: 0,
+            description: "Cannot run the macro '${job.name}'. $blocked" })
         return
     }
     if !b.macros.enabled {
-        b.macros.confirm = name.clone()
+        b.macros.confirm = job.name.clone()
+        b.macros.pending = .Some(job)
         return
     }
-    macro_execute(mut b,name)
+    macro_enqueue(mut b,job)
 }
 
+// Run a macro now. It finishes here unless it runs long, stops in the
+// debugger or waits for a dialog; then it continues from the timer.
 priv fn macro_execute(mut b: Book,name: str) {
-    let out = book_run_macro(mut b,name)
-    macro_finish(mut b,name,out)
+    macro_enqueue(mut b,MacroJob { name: name.clone(),target: name.clone() })
 }
 
 priv fn macro_log(mut s: MacroSession,text: str) {
@@ -263,7 +298,10 @@ priv fn macro_error_text(out: VbaOutcome) -> str {
 
 priv fn macro_finish(mut b: Book,name: str,out: VbaOutcome) {
     if !out.immediate.is_empty() { macro_log(mut b.macros,out.immediate) }
-    let report = MacroReport { title: name.clone(),messages: out.dialogs.clone() }
+    // Dialogs the user answered while the macro waited are not shown again.
+    let messages: Vec<str> = []
+    for d in out.shown { if !d.asked { messages.push(d.prompt.clone()) } }
+    let report = MacroReport { title: name.clone(),messages }
     if !out.ok {
         report.failed = true
         report.number = out.error_number
@@ -318,7 +356,8 @@ priv fn macro_action(mut b: Book,op: MacroOp,mut cmds: ui.Cmds<Msg>) needs { std
         },
         .RunNamed(name) => macro_request(mut b,name),
         .RunSelected => {
-            if macro_at_cursor(b) is .Some(e) { macro_request(mut b,e.qualified) }
+            if macro_breaking(b.macros) { macro_debug(mut b,.Continue) }
+            else if macro_at_cursor(b) is .Some(e) { macro_request(mut b,e.qualified) }
             else if b.inspector is .Some(state) && !state.workbook {
                 b.macros.status = "Run Macro works on the open workbook's project. Open the workbook to run its macros."
             } else { b.macros.status = "Place the cursor in a public Sub without parameters to run it" }
@@ -348,15 +387,18 @@ priv fn macro_action(mut b: Book,op: MacroOp,mut cmds: ui.Cmds<Msg>) needs { std
         .Decline => {
             b.macros.prompt = false
             b.macros.confirm = ""
+            b.macros.pending = .None
             b.info = "Macros remain disabled"
         },
         .Confirm => {
             let name = b.macros.confirm.clone()
+            let job = std.mem.take(mut b.macros.pending)
             b.macros.confirm = ""
             b.macros.enabled = true
             b.macros.bar = false
             macro_after_enable(mut b)
             if name==MACRO_IMMEDIATE_REQUEST { macro_immediate_run(mut b) }
+            else if move job is .Some(j) { macro_enqueue(mut b,j) }
             else if !name.is_empty() { macro_execute(mut b,name) }
         },
         .Next => {
@@ -382,6 +424,60 @@ priv fn macro_action(mut b: Book,op: MacroOp,mut cmds: ui.Cmds<Msg>) needs { std
         .Trust(mode) => macro_preference(mut b,"macros:$mode"),
         .Allow(bit) => macro_preference(mut b,"allow:$bit"),
         .TrustCenter => b.macros.trust = !b.macros.trust,
+        .Slice => {
+            macro_slice(mut b)
+            macro_pump(mut b)
+        },
+        .Stop => {
+            macro_stop(mut b)
+            macro_pump(mut b)
+        },
+        .StepMacro => {
+            // Step Into from the Macros dialog or the inspector starts the macro in break mode.
+            if b.macros.run.is_some() { macro_debug(mut b,.StepInto) }
+            else if b.macros.picker && b.macros.selected<b.macros.macros.len() {
+                let name = b.macros.macros[b.macros.selected].qualified.clone()
+                macro_request_job(mut b,MacroJob { name: name.clone(),target: name,debug: true })
+            } else if macro_at_cursor(b) is .Some(e) {
+                macro_request_job(mut b,MacroJob { name: e.qualified.clone(),target: e.qualified.clone(),debug: true })
+            } else { b.macros.status = "Place the cursor in a public Sub without parameters to step into it" }
+        },
+        .Continue => macro_debug(mut b,.Continue),
+        .StepInto => {
+            if b.macros.run.is_some() { macro_debug(mut b,.StepInto) }
+            else { macro_action(mut b,.StepMacro,mut cmds) }
+        },
+        .StepOver => macro_debug(mut b,.StepOver),
+        .StepOut => macro_debug(mut b,.StepOut),
+        .RunToCursor => {
+            if b.macros.run.is_some() { macro_debug(mut b,.RunToCursor) }
+            else if macro_at_cursor(b) is .Some(e) && b.inspector is .Some(state) && state.module<state.project.modules.len() {
+                let line = if state.line>0 { state.line } else { state.top+1 }
+                let module = state.project.modules[state.module].name.clone()
+                macro_request_job(mut b,MacroJob { name: e.qualified.clone(),target: e.qualified.clone(),cursor: .Some((module,line)) })
+            }
+        },
+        .Breakpoint(line) => macro_toggle_breakpoint(mut b,line),
+        .Answer(reply) => macro_answer_dialog(mut b,reply),
+        .DialogInput(text) => {
+            if move std.mem.take(mut b.macros.run) is .Some(run) {
+                run.input = text.clone()
+                b.macros.run = .Some(move run)
+            }
+        },
+        .DialogOk => {
+            let text = if b.macros.run is .Some(r) { r.input.clone() } else { "" }
+            macro_answer_dialog(mut b,text)
+        },
+        .DialogCancel => macro_answer_dialog(mut b,""),
+        .WatchInput(text) => b.macros.watch_input = text.clone(),
+        .AddWatch => macro_add_watch(mut b),
+        .RemoveWatch(i) => macro_remove_watch(mut b,i),
+    }
+    macro_pump(mut b)
+    macro_drain(mut b)
+    if macro_dialog(b.macros) is .Some(d) && d.kind=="InputBox" {
+        cmds.focus(ui.key("inputbox").child("dialog").child("field").child("input"))
     }
 }
 
@@ -395,6 +491,16 @@ priv fn macro_modal_input(mut b: Book,msg: Msg,mut cmds: ui.Cmds<Msg>) needs { s
     if msg is .Macro { op } { macro_action(mut b,op,mut cmds) }
     else if msg is .RequestQuit | .Collapse {
         if b.macros.report.is_some() { macro_action(mut b,.Next,mut cmds) }
+        else if macro_running(b.macros) { macro_action(mut b,.Stop,mut cmds) }
+        else if macro_dialog(b.macros) is .Some(d) {
+            if d.kind=="InputBox" { macro_action(mut b,.DialogCancel,mut cmds) }
+            else {
+                // Closing a MsgBox answers Cancel, or OK when OK is its only button.
+                let choices = macro_msgbox_buttons(d.buttons)
+                for (_,value) in choices { if value==2 { macro_action(mut b,.Answer("2"),mut cmds) } }
+                if choices.len()==1 { macro_action(mut b,.Answer("1"),mut cmds) }
+            }
+        }
         else { macro_action(mut b,.Cancel,mut cmds) }
     }
     if !macro_modal(b) && b.inspector.is_none() { cmds.focus(ui.key("root").child("grid")) }
