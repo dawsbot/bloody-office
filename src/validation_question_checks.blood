@@ -1,0 +1,177 @@
+namespace sheets
+
+priv fn warning_fixture() -> Book {
+    let b = Book { pages: [page("Input")] }
+    put(mut b.pages[0],0,"3")
+    put(mut b.pages[0],1,"=A1+1")
+    recalc(mut b.pages[0])
+    b.pages[0].lists.push(Validation { area: rect(0,0),kind: "whole",first: "1",second: "5",style: "warning",
+        title: "Unusual number",message: "Use a number from one to five.\nCheck the amount before continuing." })
+    b
+}
+
+priv fn check_validation_question() -> bool {
+    let b = warning_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    begin_entry(mut b)
+    preview_entry(mut b.pages[0],"7")
+    if finish_checked_entry(mut b,false,false,.Some(.Right)) || !b.pages[0].undo.is_empty() { return false }
+    let .Some(q) = b.validation_question else { return false }
+    if !q.warning || q.title!="Unusual number" || !q.message.contains("Check the amount") { return false }
+    let result = answer_validation(mut b,.Run { op: "validation:accept" },mut cmds)
+    if !(result is .Some(.Right)) || !b.dirty || b.pages[0].undo.len()!=1 || shown(b.pages[0],1)!="8" { return false }
+    replay(mut b.pages[0],true) && shown(b.pages[0],1)=="4"
+}
+
+test "Validation warning gives a live retry and accepts the original navigation exactly once" {
+    assert check_validation_question()
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = warning_fixture()
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.InCell,mut cmds)
+            on(mut b,.Type { text: "20" },mut cmds)
+            on(mut b,.Traverse { vertical: true,reverse: false },mut cmds)
+            assert b.validation_question.is_some() && b.pages[0].selected==0 && b.pages[0].entry.is_some()
+            on(mut b,.NewBook,mut cmds)
+            on(mut b,.Type { text: "30" },mut cmds)
+            assert shown(b.pages[0],0)=="20" && b.pages[0].undo.is_empty()
+            on(mut b,.Run { op: "validation:retry" },mut cmds)
+            assert b.validation_question.is_none() && inline_active(b.pages[0]) && shown(b.pages[0],0)=="20"
+            on(mut b,.Type { text: "5" },mut cmds)
+            on(mut b,.Traverse { vertical: true,reverse: false },mut cmds)
+            assert b.pages[0].selected==16384 && b.pages[0].undo.len()==1 && shown(b.pages[0],1)=="6"
+        }
+    }
+}
+
+test "Validation information can cancel a quit without losing the redo branch or dirty state" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = warning_fixture()
+            let cmds = ui.Cmds.new<Msg>()
+            b.pages[0].lists[0].style = "information"
+            on(mut b,.Bold,mut cmds)
+            on(mut b,.Undo,mut cmds)
+            b.dirty = false
+            on(mut b,.Start { text: "9" },mut cmds)
+            on(mut b,.RequestQuit,mut cmds)
+            assert b.validation_question is .Some(q) && !q.warning && b.question.is_none()
+            on(mut b,.Run { op: "validation:retry" },mut cmds)
+            assert b.validation_question.is_some()
+            on(mut b,.Run { op: "validation:cancel" },mut cmds)
+            assert !b.dirty && b.question.is_none() && b.validation_question.is_none()
+            assert b.pages[0].undo.is_empty() && b.pages[0].redo.len()==1 && shown(b.pages[0],0)=="3"
+            on(mut b,.Start { text: "9" },mut cmds)
+            on(mut b,.RequestQuit,mut cmds)
+            on(mut b,.Run { op: "validation:accept" },mut cmds)
+            assert b.validation_question.is_none() && b.question.is_some() && b.dirty
+            assert b.pages[0].undo.len()==1 && b.pages[0].redo.is_empty()
+        }
+    }
+}
+
+test "Keyboard validation prompts handle Escape, Enter and invalid data circles in the desktop view" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = warning_fixture()
+            let scene = ui.Scene.new<Msg>(1180.0,760.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let grid = ui.key("root").child("grid")
+            let events: Vec<ui.Input> = [.Focus { id: grid },.Commit { text: "9" },.Key { key: .Enter },.Key { key: .Escape },
+                .Commit { text: "7" },.Key { key: .Tab },.Key { key: .Enter }]
+            for i in 0..events.len() {
+                scene.input_with(mut b,events[i],{ book,mut view => draw(book,mut view) },
+                    { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                        move cmds })
+                let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                if i==2 || i==5 { assert b.validation_question.is_some() && b.pages[0].selected==0 }
+                if i==3 { assert b.validation_question.is_none() && shown(b.pages[0],0)=="3" && scene.focused()==grid }
+            }
+            assert b.validation_question.is_none() && b.pages[0].selected==1 && shown(b.pages[0],0)=="7"
+            assert b.pages[0].undo.len()==1 && scene.focused()==grid
+            validation_command(mut b,"validation:circle")
+            assert b.pages[0].circles.contains(0)
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+        }
+    }
+}
+
+test "Clicking away from a warning resumes selection without starting a drag" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = warning_fixture()
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Start { text: "9" },mut cmds)
+            on(mut b,.Press { id: 3,menu: false,add: false,extend: false,corner: false },mut cmds)
+            on(mut b,.Release,mut cmds)
+            assert b.validation_question.is_some() && b.pages[0].selected==0
+            on(mut b,.Run { op: "validation:accept" },mut cmds)
+            assert b.gesture.is_none() && b.pages[0].selected==3 && b.pages[0].undo.len()==1
+        }
+    }
+}
+
+priv fn range_warning_fixture() -> Book {
+    let b = Book { pages: [page("Range")] }
+    put(mut b.pages[0],0,"3")
+    put(mut b.pages[0],1,"2")
+    put(mut b.pages[0],2,"1")
+    recalc(mut b.pages[0])
+    b.pages[0].lists.push(Validation { area: rect(1,1),kind: "whole",style: "information",first: "1",second: "5" })
+    b.pages[0].lists.push(Validation { area: rect(2,2),kind: "whole",style: "warning",first: "1",second: "5",title: "Confirm change" })
+    navigate(mut b,"A1:C1")
+    begin_entry(mut b)
+    preview_entry(mut b.pages[0],"7")
+    b
+}
+
+priv fn check_range_validation_question() -> bool {
+    let b = range_warning_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    fill_entry(mut b,mut cmds)
+    let .Some(prompt) = b.validation_question else { return false }
+    if prompt.id!=2 || !prompt.warning || prompt.title!="Confirm change" || !b.pages[0].undo.is_empty() { return false }
+    if shown(b.pages[0],1)!="2" || shown(b.pages[0],2)!="1" { return false }
+    let _ = answer_validation(mut b,.Run { op: "validation:accept" },mut cmds)
+    if b.validation_question.is_some() || b.pages[0].entry.is_some() || !b.dirty { return false }
+    for i in 0..3 { if shown(b.pages[0],i)!="7" { return false } }
+    if !replay(mut b.pages[0],true) || !b.pages[0].undo.is_empty() { return false }
+    shown(b.pages[0],0)=="3" && shown(b.pages[0],1)=="2" && shown(b.pages[0],2)=="1"
+}
+
+test "Ctrl Enter checks all destinations before offering a single validation confirmation" {
+    assert check_range_validation_question()
+    let cmds = ui.Cmds.new<Msg>()
+    let b = range_warning_fixture()
+    fill_entry(mut b,mut cmds)
+    let _ = answer_validation(mut b,.Run { op: "validation:cancel" },mut cmds)
+    assert !b.dirty && b.pages[0].entry.is_none() && b.pages[0].undo.is_empty()
+    assert shown(b.pages[0],0)=="3" && shown(b.pages[0],1)=="2"
+    b = range_warning_fixture()
+    b.pages[0].lists[1].style = "stop"
+    fill_entry(mut b,mut cmds)
+    assert b.validation_question.is_none() && b.info.contains("C1")
+    assert !b.dirty && shown(b.pages[0],0)=="3" && shown(b.pages[0],1)=="2" && shown(b.pages[0],2)=="1"
+}
+
+test "Retry keeps the original multi-cell selection and formula draft for a corrected Ctrl Enter" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = range_warning_fixture()
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Type { text: "=3+4" },mut cmds)
+            on(mut b,.FillEntry,mut cmds)
+            assert b.validation_question.is_some() && b.pages[0].undo.is_empty()
+            on(mut b,.Run { op: "validation:retry" },mut cmds)
+            assert visible_input(b.pages[0],0)=="=3+4" && b.pages[0].entry.is_some()
+            assert selection(b.pages[0])==rect(0,2)
+            on(mut b,.Type { text: "=1+2" },mut cmds)
+            on(mut b,.FillEntry,mut cmds)
+            assert b.validation_question.is_none() && visible_input(b.pages[0],2)=="=1+2"
+            assert replay(mut b.pages[0],true) && shown(b.pages[0],2)=="1"
+        }
+    }
+}

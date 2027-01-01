@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[33,200 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. Use a space to intersect ranges, as in `=SUM(A1:B4 B2:C5)`. Parenthesized unions can include multiple areas, as in `=INDEX((A1:B4,D1:E4),2,1,2)`.
+**[33,930 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. Use a space to intersect ranges, as in `=SUM(A1:B4 B2:C5)`. Parenthesized unions can include multiple areas, as in `=INDEX((A1:B4,D1:E4),2,1,2)`.
 
 Use `=@C1:C5` for the cell in column C on the formula’s row. Some Excel files store implicit intersection without an explicit operator. Sheets recognizes direct multi-cell ranges, SEQUENCE and selected INDEX formulas in legacy cells. Ambiguous legacy expressions can still differ.
 
@@ -93,6 +93,8 @@ Use [Developer → Visual Basic](docs/VBA.md) for read-only source inspection. S
 
 Use the File tab on Windows or the File menu on macOS. On Windows use Alt+F, then O for Open, A for Save As or P for Print. Use **Inspect VBA Project** under Open on Windows or in File on Mac to read macro source. On narrow windows, **More** reveals commands that do not fit.
 
+Press F5 or Ctrl+G (Command+G on Mac), then choose **Special** to select cells with data validation or conditional formats. Choose All or Same to match the active cell.
+
 Press **Shift+F10** for commands specific to the selected cells, rows or columns. **Alt+Down** on Windows or **Option+Down** on Mac opens the active validation list or filter. Use the arrows to navigate, Space to toggle a filter item, Enter to accept and Esc to dismiss. Use **Ctrl+T** for tables and **Ctrl+F3** for names on Windows. Use Command in place of Ctrl on Mac.
 
 Press **F10** to display ribbon key tips. Use the displayed letter, Tab or arrow keys and Enter. Escape goes back. Windows also supports Alt+F/H/N/P/M/A/R/W/L to reach File, Home, Insert, Page Layout, Formulas, Data, Review, View or Developer. Pressing Alt alone does not open key tips. On macOS, use the system menus for workbook commands, including Edit, View, Insert, Format, Formulas, Data and Review.
@@ -104,7 +106,7 @@ Use **Formulas → Show Formulas** to switch between expressions and results. **
 | Home → Number Format | Select cells and choose Number, Currency, Percent or Date. Choose **Accounting**, **Comma**, **Long Date**, **Scientific** or **Fraction**. Increase or decrease decimal places across a selection. Accounting uses US dollar formatting with approximate spacing. Apply a custom mask like `000000`, `#,##0.00`, `0.0%` or `dd/mm/yyyy`. Formulas still use the numeric value. |
 | Data | Sort ↑ and ↓ use the active column, excluding headers only if you leave them out of the selection. **Sort…** takes up to eight keys and offers header and case options. Select entire records or click inside a table. Filter by value matches the selected cell’s displayed value. Add filters on other columns to narrow the results. **Clear Column** removes one filter, **Reapply** updates matches after edits and **Show all** clears the sheet’s filters. Choose **Filter** or press Ctrl+Shift+L or Command+Shift+L to toggle a range filter. Click a header arrow to select values. Worksheet and table value filters save to XLSX, including blank values. PivotTable filters last for the session. |
 | Home → Cells → Fill | Fill Down, Right, Up or Left copies the source edge with adjusted formula references. Series Down and Series Right extend two numbers. Choose Series to set a step and stop for linear, growth or date values. Drag the fill handle up, down, left or right. Double-click to extend down beside contiguous data. Auto Fill options switch between copying, series, formatting only and filling without formatting. Date options include weekdays, days, months and years. Pattern detection supports English lists, common date masks, US and ISO dates and padded numbers. |
-| Insert → Table or Formulas → Name Manager | Select a rectangle, enter a name and choose **Set table** or **Set name**. Repeat with the same name to resize. **Go to** selects the named rectangle. |
+| Insert → Table or Formulas → Name Manager | Select a rectangle, enter a name and choose **Set table** or **Define Name**. In Name Manager switch between Workbook and This Sheet. Select a name from the list to edit **Refers To**, jump to a range or delete the name. Undo and Redo restore definitions. A local name takes precedence on its own sheet. Use a qualified name like `=Orders!Price` from elsewhere. |
 | Home → Alignment | Choose **Borders** for outside, inside, individual edges, double bottom or thick outline. The grid approximates some imported line styles and colors. **Merge & Center** or **Merge Cells** keeps the upper-left value. **Merge Across** joins each row separately and keeps its first value, up to 10,000 rows. Sheets rejects a merge that would discard other values. **Unmerge Cells** separates all merged ranges touching the selection. Each operation supports Undo. |
 | View | Select B2 and choose **Freeze panes** to keep row 1 and column A visible. A2 freezes just row 1. B1 freezes just column A. Choose **Unfreeze** to reset. |
 | Home → Conditional Formatting | Choose **Color scale**, **Data bars** or **Icons**, enter a numeric threshold for `>`, `<` or `=`, or enter a formula like `=$B2>15` and click **Formula**. **Clear rules** removes whole supported rules intersecting the selection. |
@@ -138,6 +140,8 @@ For a **workbook name**, select the data cells, for example B2:B4, and name them
 For a **PivotTable**, select up to 13 columns with unique headers. Arrange row fields first, then column fields, then numeric values. In **Insert → PivotTable** choose the number of **Rows** fields, then **Columns**, then Sum, Count, Average, Min or Max. For example, with Region, Rep, Product and Sales, choose two row fields and one column field to compare sales by product for each rep. Nested reports repeat labels, omit subtotals and support up to 200,000 output cells. **Refresh** updates the report after source edits and checks for occupied cells before expanding. Use **Add slicer** on a new single-category pivot to create a native Excel slicer. **Slice by value** changes the report totals and GETPIVOTDATA results. Single and multiple selections persist in Excel for supported single-category reports with one linked slicer. Refresh the cache in Excel first if the set of imported categories changes.
 
 For date grouping, put a date-formatted column first, followed by numeric measures. In Insert → PivotTable → Dates choose years, quarters, months or a combination before creating the report.
+
+Choose **Insert → Charts → Radar** to compare series across categories. **Chart Design → Format Series** edits supported solid series colors. Chart Elements can show a data table below the chart, with optional legend keys.
 
 For a bubble chart, select three numeric columns with labels for X, Y and size. Choose **Insert → Charts → Bubble**. The preview uses positive sizes and shows up to 12 points. Imported bubble series require equal-length ranges. **Chart Design → Change Chart Type** converts supported 2D column, bar, line and area plots. Complex series overrides can prevent conversion. For imported 3D bar, column, line, area, pie and radar charts you can change sources while preserving chart type and series count. The preview is two-dimensional.
 
@@ -241,6 +245,9 @@ In implementation order. Each box covers the full item.
 - [x] Change category and value ranges on supported imported series and refresh the chart caches.
 - [x] Add Find All, search order, wildcard matching and grouped workbook replacements.
 - [x] Extend 3D references with 199 Excel-verified combinations.
+- [x] Manage worksheet-scoped names with shadowing, deletion and Undo.
+- [x] Select validation and conditional formatting with Go To Special.
+- [x] Create radar charts, format supported series colors and show chart data tables.
 - [x] Add bubble charts, switch standard 2D chart types and edit imported 3D and radar source ranges.
 - [x] Circle invalid data and move supported validation and conditional formats with Cut.
 - [x] Edit supported chart data ranges, linked series names and row or column orientation.
@@ -281,6 +288,7 @@ In implementation order. Each box covers the full item.
 - Split text with TEXTBEFORE, TEXTAFTER and TEXTSPLIT. Uneven TEXTSPLIT rows and stacked arrays put `#N/A` in missing cells. You can provide a pad value to TEXTSPLIT or replace individual errors with IFNA and IFERROR. Engineering functions cover base conversions, bitwise operations and complex arithmetic with i or j.
 - Array tools include HSTACK, VSTACK, EXPAND, TOCOL, TOROW, WRAPROWS, WRAPCOLS, TRIMRANGE and SORTBY. For multi-key SORTBY, specify the sort order for every key. Use MMULT, MINVERSE, MDETERM and MUNIT for matrix calculations.
 - Statistics include AVERAGEIF, rank, percentile, quartile, covariance and simple linear regression. Financial functions include PMT, PV, FV, IPMT, PPMT, NPV, IRR and RATE. Iterative rates can converge differently on unusual cash flows.
+- Use `TEXT` with numeric masks for grouping, percentages, conditional sections, currency, engineering notation and fractions. Sheets uses US separators. Spacing is approximate and mask colors may be ignored.
 - Use `TEXT` with date, clock and elapsed masks such as `yyyy-mm-dd`, `h:mm AM/PM` and `[h]:mm:ss.000`. Date names use English and the 1900 date system.
 - Use FIND for case-sensitive text searches and SEARCH for wildcards. CHAR and CODE use Windows-1252. DOLLAR uses US currency conventions. Mathematical functions include combinatorics, trigonometry and rounding to multiples.
 - Use `STDEV.S` and `VAR.S` for samples, or `STDEV.P` and `VAR.P` for populations. Legacy names `STDEV`, `VAR`, `STDEVP` and `VARP` are also supported.
@@ -290,11 +298,11 @@ In implementation order. Each box covers the full item.
 - Copying formulas within Sheets adjusts relative references and honors `$A1`, `A$1` and `$A$1`. Whole rows and columns work within calculation limits.
 - Arrays spill into empty cells. Try `=SEQUENCE(3,2)` in A1 and `=SUM(A1#)` in D1. Select a result to highlight the array and see its source formula. Use the Go to button beside the formula to select its source cell. A blocked spill returns `#SPILL!`.
 - Single-cell edits and value-only pastes recalculate dependent scalar formulas, including across sheets. Names, tables, volatile functions, spills, errors, complex edits and large range graphs can trigger a full recalculation.
-- **Data → Data Validation → Circle Invalid Data** scans up to 200,000 cells, marking up to 255 invalid cells. Choose Next Invalid to visit them. Clear or rerun the scan after edits. Circles are temporary. Validation checks completed entries, pasted values and replacements. Stop alerts reject invalid entries. Warning and information alerts display notices. Imported rules spanning disjoint areas remain in place. Date and time checks accept text without changing its storage type.
+- **Data → Data Validation → Circle Invalid Data** scans up to 200,000 cells, marking up to 255 invalid cells. Choose Next Invalid to visit them. Clear or rerun the scan after edits. Circles are temporary. Validation checks completed entries, pasted values and replacements. Stop alerts reject invalid entries. Direct entry and Ctrl+Enter prompt before accepting a warning or information alert. Bulk pastes and replacements display notices. Imported rules spanning disjoint areas remain in place. Date and time checks accept text without changing its storage type.
 
 ### Check against desktop Excel
 
-Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 33,200 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 33,930 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 

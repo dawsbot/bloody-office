@@ -1,0 +1,165 @@
+namespace sheets
+
+// Empty titles reserve opaque, hidden or macro-owned entries without
+// displaying or overwriting them in Name Manager.
+priv fn name_titles(workbook: str,names: Map<str,str>) -> Map<str,str> fails { Invalid } {
+    let titles: Map<str,str> = Map.new()
+    for e in elements(workbook,"definedName")? {
+        let name = attr(e.tag,workbook,"name")
+        let scope = attr(e.tag,workbook,"localSheetId")
+        let key = "$scope:${std.text.upper(name)}"
+        let hidden = attr(e.tag,workbook,"hidden")
+        if hidden=="1" || hidden=="true" || titles.contains(key) || !names.contains(key) { titles.insert(key,"") }
+        else { titles.insert(key,name) }
+    }
+    titles
+}
+
+priv fn manager_key(b: Book,name: str) -> str {
+    if b.sheet_name_scope { "${b.tab}:$name" } else { ":$name" }
+}
+
+priv fn manager_title(p: Page,key: str) -> str {
+    if p.name_titles.lookup(key) is .Some(title) { return title.clone() }
+    if p.edited_names.lookup(key) is .Some(title) { return title.clone() }
+    let i = key.find(":") ?? 0
+    key[i+1..key.len()].clone()
+}
+
+priv fn manager_allowed(mut b: Book,key: str) -> bool {
+    if b.pages[0].structure_locked || b.pages[b.tab].locked { b.info = "Workbook or sheet protected"
+        return false }
+    if b.pages[0].name_titles.lookup(key)==.Some("") {
+        b.info = "Reserved name. Choose another name"
+        return false
+    }
+    true
+}
+
+priv fn change_definition(mut b: Book,key: str,title: str,after: str) {
+    let before = b.pages[0].data.names.get(key) ?? ""
+    if before==after { return }
+    let tab = b.tab
+    b.pages[tab].batch += 1
+    let batch = b.pages[tab].batch
+    let change = LayoutChange.MoveName { key: key.clone(),before,after: after.clone() }
+    b.pages[tab].undo.push(Edit { id: b.pages[tab].selected,before: "",after: "",batch,layout: .Some(move change) })
+    b.pages[tab].redo.clear()
+    b.pages[0].edited_names.insert(key.clone(),title.clone())
+    if after.is_empty() { let _ = b.pages[0].data.names.remove(key) }
+    else { b.pages[0].data.names.insert(key.clone(),after.clone()) }
+    b.dirty = true
+}
+
+priv fn visible_names(b: Book) -> Vec<str> {
+    let prefix = manager_key(b,"")
+    let keys: Vec<str> = []
+    for key in b.pages[0].data.names.keys_view() {
+        if key.starts_with(prefix) && !manager_title(b.pages[0],key).is_empty() { keys.push(key.clone()) }
+    }
+    keys.sort()
+    keys
+}
+
+priv fn browse_definitions(mut b: Book,reverse: bool) {
+    let keys = visible_names(b)
+    if keys.is_empty() { b.info = "No names in this scope"
+        return }
+    let current = manager_key(b,std.text.upper(b.range_name.trim()))
+    let size = keys.len()
+    let index = if reverse { size-1 } else { 0 }
+    for i in 0..size {
+        if keys[i]==current { index = if reverse { (i+size-1)%size } else { (i+1)%size }
+            break }
+    }
+    b.range_name = manager_title(b.pages[0],keys[index])
+    let value = b.pages[0].data.names.get(keys[index]) ?? ""
+    b.info = "${index+1} of $size   ${b.range_name} = $value"
+}
+
+priv fn manager_action(mut b: Book,op: str) {
+    if op=="nameScope" {
+        b.sheet_name_scope = !b.sheet_name_scope
+        b.info = if b.sheet_name_scope { "Scope: ${b.pages[b.tab].name}" } else { "Workbook scope" }
+        return
+    }
+    if op=="nameNext" || op=="namePrevious" { browse_definitions(mut b,op=="namePrevious")
+        return }
+    let key = manager_key(b,std.text.upper(b.range_name.trim()))
+    if !manager_allowed(mut b,key) { return }
+    if !b.pages[0].data.names.contains(key) { b.info = "Choose an existing name"
+        return }
+    if op=="nameDelete" {
+        b.pending_name = key
+        b.ribbon = "Delete Name"
+        b.ribbon_page = 0
+        b.info = "Formulas using this name may return #NAME?"
+    } else if op=="nameRemove" && b.ribbon=="Delete Name" && b.pending_name==key {
+        let title = manager_title(b.pages[0],key)
+        change_definition(mut b,key,title,"")
+        recalc_links(mut b.pages,false)
+        b.pending_name = ""
+        b.ribbon = "Names"
+        b.ribbon_page = 0
+        b.info = "Deleted $title"
+    }
+}
+
+// A name such as Price or Rate shadows the bare built-in in its scope.
+// Keep these exceptions compact instead of copying every name to every sheet.
+priv fn refresh_shadowed(mut pages: Vec<Page>) {
+    for i in 0..pages.len() { pages[i].shadowed.clear() }
+    if pages[0].data.names.is_empty() && pages[0].data.tables.is_empty() { return }
+    let functions = " ${function_names()} "
+    let common: std.Set<str> = std.Set.new()
+    let local: Map<u64,Vec<str>> = Map.new()
+    for def in pages[0].data.tables {
+        if functions.contains(" ${def.name} ") { let _ = common.insert(def.name.clone()) }
+    }
+    for key in pages[0].data.names.keys_view() {
+        let i = key.find(":") ?? 0
+        let name = key[i+1..key.len()].clone()
+        if !functions.contains(" $name ") { continue }
+        if i==0 { let _ = common.insert(name) }
+        else { local.push_entry(std.num.parse_u64(key[0..i]) ?? std.u64.MAX,name) }
+    }
+    for i in 0..pages.len() {
+        if !common.is_empty() { pages[i].shadowed = common.clone() }
+        if local.get_view(i) is .Some(names) {
+            for name in names { let _ = pages[i].shadowed.insert(name.clone()) }
+        }
+    }
+}
+
+priv fn manager_list(b: Book,keys: Vec<str>,mut v: ui.View<Msg>,height: f32) {
+    let base = ui.Style { bg: color(0xffffff),color: color(0x20252b),pad: ui.Insets.xy(8.0,2.0),clip_children: true,font: ui.Font { size_pt: 13.0,align: .Left },hover_bg: color(0xe5f6ed) }
+    let normal = v.style(base)
+    let selected = v.style(ui.Style { bg: color(0xd4ecdf),color: color(0x075832),..base })
+    let header = v.style(ui.Style { bg: color(0xf3f5f4),color: color(0x075832),font: ui.Font { size_pt: 13.0,face: ui.FACE_MEDIUM },..base })
+    let current = manager_key(b,std.text.upper(b.range_name.trim()))
+    let first = for i in 0..keys.len() {
+        if keys[i]==current { break i/4*4 }
+    } else { 0 }
+    let end = std.num.min(first+4,keys.len())
+    let width = std.num.min(v.width()/4.0,210.0)
+    let scope = if b.sheet_name_scope { b.pages[b.tab].name.clone() } else { "Workbook" }
+    v.col("manager",ui.Box { h: .Fixed(height) }) { mut v =>
+        v.row("heading",ui.Box { h: .Fixed(30.0) }) { mut v =>
+            v.text_box("name","Name",.Fixed(width),.Fill,header)
+            v.text_box("scope","Scope",.Fixed(width),.Fill,header)
+            v.text_box("target","Refers To",.Fill,.Fill,header)
+            v.text_box("page","${first+1} to $end of ${keys.len()}",.Fixed(128.0),.Fill,header)
+            v.button_box("close","Close",.Fixed(60.0),.Fill,header,.Ribbon { name: "Formulas" })
+        }
+        for i in first..end {
+            let title = manager_title(b.pages[0],keys[i])
+            let value = b.pages[0].data.names.get(keys[i]) ?? ""
+            let style = if keys[i]==current { selected } else { normal }
+            v.row("row$i",ui.Box { h: .Fixed(26.0) }) { mut v =>
+                v.button_box("title",title,.Fixed(width),.Fill,style,.RangeName { text: title.clone() })
+                v.button_box("scope",scope,.Fixed(width),.Fill,style,.RangeName { text: title.clone() })
+                v.button_box("target","=$value",.Fill,.Fill,style,.RangeName { text: title.clone() })
+            }
+        }
+    }
+}

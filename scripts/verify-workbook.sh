@@ -53,10 +53,14 @@ case ${1:-} in
     --cut-rules) probe='Excel cut rules round trip'; runner=verify-cut-rules.ps1 ;;
     --circles) probe='Excel invalid data circles round trip'; runner=verify-circles.ps1 ;;
     --cut-names) probe='Excel cut names round trip'; runner=verify-cut-names.ps1 ;;
+    --go-to-special) probe='Excel Go To Special rules round trip'; runner=verify-go-to-special.ps1 ;;
+    --scoped-names) probe='Excel scoped names round trip'; runner=verify-scoped-names.ps1 ;;
+    --series-style) probe='Excel series style round trip'; runner=verify-series-style.ps1 ;;
+    --number-masks) probe='Excel number mask round trip'; runner=verify-number-masks.ps1 ;;
     --shared) probe='Excel shared formulas round trip'; runner=verify-shared.ps1 ;;
     --charts) probe='Excel chart edits round trip'; runner=verify-charts.ps1 ;;
     --date-groups) probe='Excel date groups round trip'; runner=verify-date-groups.ps1 ;;
-    *) echo "Usage: $0 [--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--names|--what-if|--print|--external-cache|--spans|--shared|--cut-names|--circles|--cut-rules|--bubble|--chart-3d|--chart-type|--cell-metadata|--paste-notes|--chart-source|--what-if-lines|--paste-validation|--note-lines|--filter-area-lines|--multi-lines|--links|--notes|--order|--line-defaults|--elements|--merge-lines|--ranking|--feature-lines|--comparisons|--implicit|--filter-lines|--range-filter|--trim|--table-lines|--lines|--sort|--moves|--chart-groups]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--names|--what-if|--print|--external-cache|--spans|--shared|--number-masks|--series-style|--scoped-names|--go-to-special|--cut-names|--circles|--cut-rules|--bubble|--chart-3d|--chart-type|--cell-metadata|--paste-notes|--chart-source|--what-if-lines|--paste-validation|--note-lines|--filter-area-lines|--multi-lines|--links|--notes|--order|--line-defaults|--elements|--merge-lines|--ranking|--feature-lines|--comparisons|--implicit|--filter-lines|--range-filter|--trim|--table-lines|--lines|--sort|--moves|--chart-groups]" >&2; exit 2 ;;
 esac
 SHEETS_PROBE_OUT="$work/input.xlsx" blood test -k "$probe"
 verify_excel_package() {
@@ -87,7 +91,7 @@ if result.returncode or not saved.exists():
 PY
 }
 verify_excel_package 0
-if [ "$runner" = verify-links.ps1 ] || [ "$runner" = verify-bubble.ps1 ] || [ "$runner" = verify-chart-3d.ps1 ] || [ "$runner" = verify-chart-type.ps1 ] || [ "$runner" = verify-chart-source.ps1 ] || [ "$runner" = verify-order.ps1 ] || [ "$runner" = verify-line-defaults.ps1 ] || [ "$runner" = verify-elements.ps1 ] || [ "$runner" = verify-range-filter.ps1 ] || [ "$runner" = verify-table-lines.ps1 ] || [ "$runner" = verify-charts.ps1 ] || [ "$runner" = verify-shared.ps1 ]; then
+if [ "$runner" = verify-links.ps1 ] || [ "$runner" = verify-series-style.ps1 ] || [ "$runner" = verify-bubble.ps1 ] || [ "$runner" = verify-chart-3d.ps1 ] || [ "$runner" = verify-chart-type.ps1 ] || [ "$runner" = verify-chart-source.ps1 ] || [ "$runner" = verify-order.ps1 ] || [ "$runner" = verify-line-defaults.ps1 ] || [ "$runner" = verify-elements.ps1 ] || [ "$runner" = verify-range-filter.ps1 ] || [ "$runner" = verify-table-lines.ps1 ] || [ "$runner" = verify-charts.ps1 ] || [ "$runner" = verify-shared.ps1 ]; then
     SHEETS_PROBE_IN="$work/saved.xlsx" SHEETS_EDIT_OUT="$work/input.xlsx" blood test -k "$probe"
     verify_excel_package 1
     export SHEETS_EDITED=1

@@ -1,6 +1,6 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. Sheets recognizes 533 entries. 533 appear in 33,477 native formula cases. Of these, 512 entries appear in 33,200 formulas in the Windows Excel comparison suite.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. Sheets recognizes 533 entries. 533 appear in 34,207 native formula cases. Of these, 512 entries appear in 33,930 formulas in the Windows Excel comparison suite.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.
 
@@ -31,7 +31,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `AND` | Implemented | 229 | 229 |
 | `ARABIC` | Implemented | 30 | 30 |
 | `AREAS` | Implemented | 184 | 184 |
-| `ARRAYTOTEXT` | Implemented | 17534 | 17534 |
+| `ARRAYTOTEXT` | Implemented | 18264 | 18264 |
 | `ASC` | Implemented | 11 | 11 |
 | `ASIN` | Implemented | 53 | 53 |
 | `ASINH` | Implemented | 8 | 8 |
@@ -484,7 +484,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `TBILLPRICE` | Implemented | 6 | 6 |
 | `TBILLYIELD` | Implemented | 5 | 5 |
 | `TDIST` | Implemented | 16 | 16 |
-| `TEXT` | Implemented | 624 | 624 |
+| `TEXT` | Implemented | 1354 | 1354 |
 | `TEXTAFTER` | Implemented | 403 | 403 |
 | `TEXTBEFORE` | Implemented | 411 | 411 |
 | `TEXTJOIN` | Implemented | 88 | 82 |
