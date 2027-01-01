@@ -1,0 +1,103 @@
+namespace sheets
+
+priv fn flash_sources(p: Page,example: u64) -> Vec<u64> {
+    let cols: Vec<u64> = []
+    let x = example%16384
+    for reverse in [true,false] {
+        for j in 1..=4 {
+            if reverse && j>x || !reverse && x+j>=16384 { break }
+            let k = if reverse { example-j } else { example+j }
+            if !occupied(p,k) { break }
+            cols.push(k%16384)
+        }
+    }
+    cols
+}
+
+priv fn flash_fields(p: Page,row: u64,cols: Vec<u64>) -> Vec<FlashField> {
+    let fields: Vec<FlashField> = []
+    for col in cols {
+        let id = row*16384+col
+        let text = formatted(p,id)
+        if text.len()>512 { return [] }
+        fields.push(flash_field(text))
+    }
+    fields
+}
+
+priv fn flash_has_input(p: Page,row: u64,cols: Vec<u64>) -> bool {
+    for col in cols { if occupied(p,row*16384+col) { return true } }
+    false
+}
+
+priv fn apply_flash_fill(mut b: Book) -> str {
+    let tab = b.tab
+    let area = selection(b.pages[tab])
+    if b.pages[tab].locked { return "Protected sheet" }
+    if area.l!=area.r || !b.pages[tab].extra_ranges.is_empty() { return "Select one output column" }
+    let first = area.t
+    let last_row = area.b
+    let x = area.l
+    let single = first==last_row
+    let missing = "Enter an example beside the source data, then select the output cells"
+    let conflict = "Flash Fill could not identify one pattern. Check your examples."
+    if !occupied(b.pages[tab],first*16384+x) && first>0 && occupied(b.pages[tab],(first-1)*16384+x) { first -= 1 }
+    if last_row-first>=20000 { return "Select up to 20,000 rows for Flash Fill" }
+    let example = first
+    while example<=last_row && !occupied(b.pages[tab],example*16384+x) { example += 1 }
+    if example>last_row { return missing }
+    let cols = flash_sources(b.pages[tab],example*16384+x)
+    if cols.is_empty() { return missing }
+    if single {
+        while last_row<1048575 && flash_has_input(b.pages[tab],last_row+1,cols) {
+            last_row += 1
+            if last_row-first>=20000 { return "Select up to 20,000 rows for Flash Fill" }
+        }
+    }
+    let r = rect(first*16384+x,last_row*16384+x)
+    let blocked = fill_destination(b,AutoFill { area: r,source: r,tab,vertical: true,reverse: false })
+    if !blocked.is_empty() { return blocked }
+    let samples: Vec<FlashSample> = []
+    for row in first..=last_row {
+        let id = row*16384+x
+        if !occupied(b.pages[tab],id) { continue }
+        let output = b.pages[tab].data.raw.get(id) ?? ""
+        if output.starts_with("=") || output.is_empty() || output.len()>256 { return conflict }
+        let fields = flash_fields(b.pages[tab],row,cols)
+        if fields.is_empty() { return conflict }
+        samples.push(FlashSample { fields: move fields,output })
+        if samples.len()>=8 { break }
+    }
+    if samples.is_empty() { return missing }
+    let tokens = flash_infer(mut samples)
+    if tokens.is_empty() { return conflict }
+    let edits: Vec<Edit> = []
+    let bytes: u64 = 0
+    for row in first..=last_row {
+        let id = row*16384+x
+        if !flash_has_input(b.pages[tab],row,cols) { continue }
+        let fields = flash_fields(b.pages[tab],row,cols)
+        if fields.is_empty() { return conflict }
+        let after = ""
+        for token in tokens {
+            let part = flash_value(fields,token)
+            if part.is_empty() { return conflict }
+            after.push(part)
+        }
+        if after.is_empty() || after.starts_with("=") || after.len()>2048 { return conflict }
+        if occupied(b.pages[tab],id) {
+            if b.pages[tab].data.raw.lookup(id)!=.Some(after) { return conflict }
+            continue
+        }
+        bytes += after.len()
+        if bytes>8388608 { return "Choose a smaller range for Flash Fill" }
+        edits.push(Edit { id,before: "",after: move after })
+    }
+    if edits.is_empty() { return "Select blank cells below an example" }
+    let status = validate_changes(b,tab,edits)
+    if !status.error.is_empty() { return status.error.clone() }
+    apply_clip_edits(mut b,tab,edits,0,0,false)
+    recalc_links(mut b.pages,false)
+    if !status.notice.is_empty() { return status.notice.clone() }
+    "Flash Fill completed ${edits.len()} cells"
+}

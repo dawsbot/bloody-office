@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[24,836 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
+**[25,136 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
 
 - **Edit** with F2. Type `=SU` and click the SUM suggestion. The current argument turns bold green as you move the caret through a formula, including inside nested functions. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. References in the formula bar have colored underlines that match their grid outlines. Select part of a formula or place the caret where an operand belongs to pick a replacement cell, range, row or column, including on another sheet. The remaining formula stays in place. F4 cycles the reference at the caret or both ends of a range through absolute and mixed references. It also toggles anchors on whole rows, columns and spill references.
 - **Enter data** with Tab to move across the selected cells or Enter to move down. Hold Shift to reverse direction. Escape cancels the draft. Press Ctrl+Enter on Windows or Command+Enter on Mac to fill all selected cells and adjust relative references. Undo reverses the fill in one step.
@@ -95,8 +95,8 @@ Use **Formulas → Show Formulas** to switch between expressions and results. **
 | Tab | Try it |
 |---|---|
 | Home → Number Format | Select cells and choose Number, Currency, Percent or Date. Choose **Accounting**, **Comma**, **Long Date**, **Scientific** or **Fraction**. Increase or decrease decimal places across a selection. Accounting uses US dollar formatting with approximate spacing. Apply a custom mask like `000000`, `#,##0.00`, `0.0%` or `dd/mm/yyyy`. Formulas still use the numeric value. |
-| Data | Select whole records without the header. Sort uses the active cell’s column. Filter by value matches the selected cell’s displayed value. Add filters on other columns to narrow the results. **Clear Column** removes one filter, **Reapply** updates matches after edits and **Show all** clears the sheet’s filters. Simple Excel table filters save to XLSX. Ordinary range and PivotTable filters last for the current session. |
-| Home → Cells → Fill | Fill Down, Right, Up or Left copies the source edge with adjusted formula references. Series Down and Series Right extend two numbers. Drag the fill handle up, down, left or right. Double-click to extend down beside contiguous data. Auto Fill options switch between copying, series, formatting only and filling without formatting. Date options include weekdays, days, months and years. Pattern detection supports English lists, common date masks, US and ISO dates and padded numbers. |
+| Data | Sort ↑ and ↓ use the active column, excluding headers only if you leave them out of the selection. **Sort…** takes up to eight keys and offers header and case options. Select entire records or click inside a table. Filter by value matches the selected cell’s displayed value. Add filters on other columns to narrow the results. **Clear Column** removes one filter, **Reapply** updates matches after edits and **Show all** clears the sheet’s filters. Simple Excel table filters save to XLSX. Ordinary range and PivotTable filters last for the current session. |
+| Home → Cells → Fill | Fill Down, Right, Up or Left copies the source edge with adjusted formula references. Series Down and Series Right extend two numbers. Choose Series to set a step and stop for linear, growth or date values. Drag the fill handle up, down, left or right. Double-click to extend down beside contiguous data. Auto Fill options switch between copying, series, formatting only and filling without formatting. Date options include weekdays, days, months and years. Pattern detection supports English lists, common date masks, US and ISO dates and padded numbers. |
 | Insert → Table or Formulas → Name Manager | Select a rectangle, enter a name and choose **Set table** or **Set name**. Repeat with the same name to resize. **Go to** selects the named rectangle. |
 | Home → Alignment | Choose **Borders** for outside, inside, individual edges, double bottom or thick outline. The grid approximates some imported line styles and colors. **Merge & Center** or **Merge Cells** keeps the upper-left value. **Merge Across** joins each row separately and keeps its first value, up to 10,000 rows. Sheets rejects a merge that would discard other values. **Unmerge Cells** separates all merged ranges touching the selection. Each operation supports Undo. |
 | View | Select B2 and choose **Freeze panes** to keep row 1 and column A visible. A2 freezes just row 1. B1 freezes just column A. Choose **Unfreeze** to reset. |
@@ -111,6 +111,8 @@ Protection keeps ordinary sheet edits within unlocked cells. Password changes an
 Use **Duplicate Values**, **Unique Values** or **Top/Bottom Rules** in Conditional Formatting to highlight repeated values, ranks, percentages or values above and below average. These rules skip blanks.
 
 In **Home → Conditional Formatting**, choose **Colors** to use a preset or enter a custom `#RRGGBB` value. For an existing rule, open **Manage Rules**, choose the rule, pick colors and use **Apply Colors**. Move rules up or down to change priority. **Stop If True** skips later rules when a comparison or formula matches. Theme and indexed colors may display differently from Excel.
+
+For **Flash Fill**, type an example beside a column of names, identifiers or other text. Select the result column and press Ctrl+E or Command+E. This local pattern matcher handles common initials, names, separators, email addresses and digit groups. It fills blank cells only, checks later examples and supports up to 20,000 rows. Review the values and use Undo to reverse the fill.
 
 For an **Excel table**, include one row of unique text headers and at least one data row. Type or paste values immediately below the table to extend it, or add a header immediately to its right to include another column. Editing a header updates structured references, including column ranges and escaped names. Combine selectors such as `Orders[[#Headers],[#Data],[Sales]]` or use `[@Sales]` for the current row. Sheets writes the full `#This Row` selector to XLSX. Horizontal fill shifts relative column references. Copy and paste keeps the field names. Use **Calculated column** on a formula to fill an otherwise empty column. **Totals row** adds filtered sums, **Table style** switches between two styles, and **Filter ▾ → Select Multiple** lets you combine displayed values and blanks in a column. Choose **Apply** to filter or **Close** to discard pending choices. Selected values save to XLSX. Complex imported filters are preserved and changes to them are session-only. Tables with totals rows or hidden headers cannot be resized here.
 
@@ -165,6 +167,9 @@ In implementation order. Each box covers the full item.
 - [x] Add list validation, dropdowns, bounded Goal Seek, local optimization and basic sheet protection.
 - [x] Highlight the current formula argument, select and resize headers, and summarize selected values.
 - [x] Add Find, Replace, Go To, AutoSum, directional fill and numeric series.
+- [x] Sort records with multiple keys, ordered ties and one Undo.
+- [x] Add Flash Fill for common examples and Series controls for step and stop values.
+- [x] Adjust qualified references, workbook names and local names during supported row and column edits.
 - [x] Add Paste Special, aligned multi-area copy, tiled paste and grouped Undo.
 - [x] Paste linked cells, column widths, transposed references, number formats and arithmetic operations.
 - [x] Move worksheets from Home → Cells → Move Sheet. Keep linked ranges, scoped names and tab identities. Move the tab back manually to reverse the change.
@@ -240,7 +245,7 @@ In implementation order. Each box covers the full item.
 
 ### Check against desktop Excel
 
-Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 24,836 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 25,136 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 

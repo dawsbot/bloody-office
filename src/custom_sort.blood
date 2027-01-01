@@ -1,0 +1,141 @@
+namespace sheets
+
+@derive(Copy)
+priv struct SortLevel { col: u64, descending: bool = false }
+priv struct SortDialog {
+    levels: Vec<SortLevel> = [],
+    level: u64 = 0,
+    header: bool = true,
+    sensitive: bool = false,
+    table: bool = false,
+    area: Rect,
+    tab: u64,
+}
+
+priv fn sort_class(a: Atom) -> u64 {
+    match a {
+        .Num(_) => 0,
+        .Text(_) | .Entity { .. } | .Picture(_) => 1,
+        .Bool(_) => 2,
+        .Error(_) => 3,
+        .Blank => 4,
+    }
+}
+
+priv fn compare_key(a: Atom,b: Atom,sensitive: bool,desc: bool) -> Ordering {
+    let rank = sort_class(a)
+    let other = sort_class(b)
+    if rank==4 || other==4 { return rank.cmp(other) }
+    let c = rank.cmp(other)
+    if c==.Equal {
+        if rank==1 {
+            let x = display(a)
+            let y = display(b)
+            c = if sensitive { std.text.cmp(x,y) } else { std.text.cmp(std.text.upper(x),std.text.upper(y)) }
+        } else if rank!=3 { c = compare(a,b) }
+    }
+    if desc { c.reverse() } else { c }
+}
+
+// Cache each sort key once, then use the original row for stable ties.
+priv fn sort_grid_records(p: Page,area: Rect,levels: Vec<SortLevel>,sensitive: bool,mut order: Vec<u64>) {
+    let keys: Vec<Vec<Atom>> = []
+    for key in levels {
+        let values: Vec<Atom> = []
+        for y in order { values.push(value_at(p,y*16384+key.col)) }
+        keys.push(move values)
+    }
+    order.sort_by { a,b =>
+        for i in 0..levels.len() {
+            let c = compare_key(keys[i][a-area.t],keys[i][b-area.t],sensitive,levels[i].descending)
+            if c!=.Equal { return c }
+        }
+        a.cmp(b)
+    }
+}
+
+priv fn begin_sort(mut b: Book) {
+    let i = b.tab
+    let p = b.pages[i]
+    let area = selection(p)
+    let table = false
+    let header = true
+    for def in b.pages[0].data.tables {
+        if contains_cell(def.area,i*TAB_SIZE+p.selected) {
+            area = local_area(def.area)
+            area.b -= def.totals
+            header = def.headers>0
+            table = true
+            break
+        }
+    }
+    if area.b==area.t || p.report.is_some() {
+        b.info = "Select at least two rows of worksheet data"
+        return
+    }
+    b.sort_dialog = .Some(SortDialog { area,tab: i,header,table,levels: [SortLevel { col: p.selected%16384 }] })
+    b.ribbon = "Custom Sort"
+    b.ribbon_page = 0
+}
+
+priv fn sort_input(mut b: Book,op: str) {
+    let .Some(s) = b.sort_dialog.clone() else { return }
+    let k = s.level
+    let r = s.area
+    if op=="sortApply" {
+        if b.tab!=s.tab || !contains_cell(r,b.pages[b.tab].selected) { b.info = "Select the records again"
+            return }
+        if s.header && r.b==r.t+1 { b.info = "Include at least two data rows"
+            return }
+        for i in 0..s.levels.len() {
+            for j in 0..i {
+                if s.levels[i].col==s.levels[j].col { b.info = "Use each column only once"
+                    return }
+            }
+        }
+        grid_tool(mut b,.CustomSort)
+        return
+    }
+    if op=="sortPlus" && s.levels.len()<8 {
+        for col in r.l..=r.r {
+            let used = false
+            for key in s.levels { if key.col==col { used = true } }
+            if used { continue }
+            s.levels.push(SortLevel { col })
+            s.level = s.levels.len()-1
+            break
+        }
+    }
+    if op=="sortRemove" && s.levels.len()>1 {
+        if (try s.levels.remove(k)) is .Err(_) { return }
+        s.level = std.num.min(k,s.levels.len()-1)
+    }
+    if op=="sortLevel" { s.level = (k+1)%s.levels.len() }
+    if op=="sortNext" { s.levels[k].col = if s.levels[k].col==r.r { r.l } else { s.levels[k].col+1 } }
+    if op=="sortPrev" { s.levels[k].col = if s.levels[k].col==r.l { r.r } else { s.levels[k].col-1 } }
+    if op=="sortDir" { s.levels[k].descending = !s.levels[k].descending }
+    if op=="sortHeader" && !s.table { s.header = !s.header }
+    if op=="sortCase" { s.sensitive = !s.sensitive }
+    b.sort_dialog = .Some(move s)
+}
+
+priv fn sort_controls(b: Book,mut buttons: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId,accent: ui.StyleId) {
+    let .Some(s) = b.sort_dialog else { return }
+    if s.tab!=b.tab { return }
+    let k = s.level
+    let key = s.levels[k]
+    let label = "Column ${column(key.col)}"
+    if s.header {
+        let name = shown(b.pages[s.tab],s.area.t*16384+key.col)
+        if !name.is_empty() && name.len()<=32 { label = name }
+    }
+    ribbon_button(mut buttons,"sortLevel","Level ${k+1}/${s.levels.len()}",normal,.ViewOption { name: "sortLevel" })
+    ribbon_button(mut buttons,"sortPrev","‹",normal,.ViewOption { name: "sortPrev" })
+    ribbon_button(mut buttons,"sortNext","$label ›",normal,.ViewOption { name: "sortNext" })
+    ribbon_button(mut buttons,"sortDir",if key.descending { "Z to A" } else { "A to Z" },normal,.ViewOption { name: "sortDir" })
+    ribbon_button(mut buttons,"sortPlus","Add Level",normal,.ViewOption { name: "sortPlus" })
+    ribbon_button(mut buttons,"sortRemove","Delete Level",normal,.ViewOption { name: "sortRemove" })
+    if !s.table { ribbon_button(mut buttons,"sortHeader","Headers",if s.header { marked } else { normal },.ViewOption { name: "sortHeader" }) }
+    ribbon_button(mut buttons,"sortCase","Case Sensitive",if s.sensitive { marked } else { normal },.ViewOption { name: "sortCase" })
+    ribbon_button(mut buttons,"sortApply","Apply",accent,.ViewOption { name: "sortApply" })
+}

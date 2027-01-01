@@ -1,0 +1,164 @@
+namespace sheets
+
+// Learn a sequence of fields and separators from examples, with no code,
+// formulas, or external inference. Parts are selected by word position,
+// including the final word, so a middle name can be present or absent.
+priv struct FlashField {
+    text: str,
+    words: Vec<str> = [],
+    digits: str = "",
+}
+
+priv struct FlashSample {
+    fields: Vec<FlashField>,
+    output: str,
+    offset: u64 = 0,
+}
+
+@derive(Copy,Eq)
+priv enum FlashPart { Field, Word, Last, Digits, Literal }
+@derive(Copy,Eq)
+priv enum FlashCase { Original, Lower, Upper, Proper }
+
+priv struct FlashToken {
+    field: u64 = 0,
+    part: FlashPart = .Field,
+    start: u64 = 0,
+    size: u64 = 0,
+    initial: bool = false,
+    casing: FlashCase = .Original,
+    literal: str = "",
+}
+
+priv fn flash_field(text: str) -> FlashField {
+    let f = FlashField { text: text.trim().clone() }
+    let word = ""
+    let numeric = false
+    for c in f.text.chars() {
+        let digit = c>=48 && c<=57
+        let letter = std.text.is_alphabetic(c)
+        if !word.is_empty() && (numeric!=digit || !digit && !letter) {
+            if f.words.len()<16 { f.words.push(move word) }
+            word = ""
+        }
+        if digit { std.text.push_scalar(mut f.digits,c) }
+        if digit || letter { std.text.push_scalar(mut word,c) }
+        numeric = digit
+    }
+    if !word.is_empty() { f.words.push(move word) }
+    f
+}
+
+priv fn flash_value(fields: Vec<FlashField>,token: FlashToken) -> str {
+    if token.part==.Literal { return token.literal.clone() }
+    let field = fields[token.field]
+    let text = match token.part {
+        .Field => field.text.clone(),
+        .Digits => {
+            if token.start+token.size>field.digits.len() { return "" }
+            field.digits[token.start..token.start+token.size].clone()
+        },
+        .Word | .Last => {
+            if token.start>=field.words.len() { return "" }
+            let i = if token.part==.Last { field.words.len()-1 } else { token.start }
+            field.words[i].clone()
+        },
+        .Literal => "",
+    }
+    if text.is_empty() { return "" }
+    if token.initial { text = std.text.from_scalar(std.text.decode_char(text,0).c) }
+    match token.casing {
+        .Original => move text,
+        .Lower => std.text.lower(text),
+        .Upper => std.text.upper(text),
+        .Proper => proper_text(text),
+    }
+}
+
+priv fn flash_options(fields: Vec<FlashField>) -> Vec<FlashToken> {
+    let options: Vec<FlashToken> = []
+    for j in 0..fields.len() {
+        let count = fields[j].words.len()
+        if fields[j].text.is_empty() { continue }
+        options.push(FlashToken { field: j })
+        for i in 0..count {
+            let token = FlashToken { field: j,part: .Word,start: i }
+            if i+1==count && i!=0 { token = FlashToken { field: j,part: .Last } }
+            options.push(token.clone())
+            options.push(FlashToken { initial: true,..token })
+        }
+    }
+    options
+}
+
+// A candidate must match the remaining prefix in every training example.
+// Longest matches favor complete words over sequences of short initials.
+priv fn flash_match(samples: Vec<FlashSample>,token: FlashToken) -> u64 {
+    let length: u64 = 0
+    for sample in samples {
+        let text = flash_value(sample.fields,token)
+        if text.is_empty() || !sample.output[sample.offset..sample.output.len()].starts_with(text) { return 0 }
+        length += text.len()
+    }
+    length
+}
+
+priv fn flash_infer(mut samples: Vec<FlashSample>) -> Vec<FlashToken> {
+    let options = flash_options(samples[0].fields)
+    let tokens: Vec<FlashToken> = []
+    let digit_cursor: Vec<u64> = Vec.filled(samples[0].fields.len(),0)
+    let dynamic = false
+    while samples[0].offset<samples[0].output.len() {
+        if tokens.len()>=32 { return [] }
+        let best: u64 = 0
+        let chosen = FlashToken {}
+        let at = samples[0].offset
+        let c = std.text.decode_char(samples[0].output,at).c
+        if c>=48 && c<=57 {
+            let end = at
+            while end<samples[0].output.len() && std.text.is_ascii_digit(samples[0].output.byte(end)) { end += 1 }
+            for j in 0..samples[0].fields.len() {
+                let first = samples[0].fields[j].digits
+                let count = end-at
+                if count>first.len() || first.len()>64 { continue }
+                for start in 0..=first.len()-count {
+                    let candidate = FlashToken { field: j,part: .Digits,start,size: count }
+                    let score = flash_match(samples,candidate)
+                    // Repeated phone groups may have identical digits.
+                    // Continue at the end of the preceding matched group.
+                    if score>best || score>0 && score==best && chosen.field==j && start==digit_cursor[j] {
+                        chosen = move candidate
+                        best = score }
+                }
+            }
+        }
+        for candidate in options {
+            for casing in [FlashCase.Original,.Lower,.Upper,.Proper] {
+                let token = FlashToken { casing,..candidate.clone() }
+                let score = flash_match(samples,token)
+                if score>best || score==best && score>0 && chosen.part==.Digits {
+                    chosen = move token
+                    best = score
+                }
+            }
+        }
+        if best==0 {
+            if std.text.is_alphabetic(c) || c>=48 && c<=57 { return [] }
+            let literal = std.text.from_scalar(c)
+            // A supplied email domain is fixed across the example rows.
+            if c==64 && dynamic && samples[0].output[at..samples[0].output.len()].contains(".") {
+                literal = samples[0].output[at..samples[0].output.len()].clone()
+            }
+            chosen = FlashToken { part: .Literal,literal: move literal }
+            if flash_match(samples,chosen)==0 { return [] }
+        } else { dynamic = true }
+        for j in 0..samples.len() {
+            let size = flash_value(samples[j].fields,chosen).len()
+            samples[j].offset += size
+        }
+        if chosen.part==.Digits { digit_cursor[chosen.field] = chosen.start+chosen.size }
+        tokens.push(move chosen)
+    }
+    for sample in samples { if sample.offset!=sample.output.len() { return [] } }
+    if dynamic { move tokens } else { [] }
+}

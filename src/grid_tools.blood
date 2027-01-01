@@ -2,7 +2,7 @@ namespace sheets
 
 @derive(Copy)
 priv enum Tool {
-    Asc, Desc, Filter, Unfilter, FillDown, FillRight, FillUp, FillLeft, SeriesDown, SeriesRight, InsertRow, RemoveRow, InsertCol, RemoveCol,
+    Asc, Desc, CustomSort, Filter, Unfilter, FillDown, FillRight, FillUp, FillLeft, SeriesDown, SeriesRight, InsertRow, RemoveRow, InsertCol, RemoveCol,
     Wider, Narrower, Taller, Shorter, Pivot, Chart, Refresh,
 }
 
@@ -123,24 +123,10 @@ priv fn replay_group(mut p: Page,undo: bool,move_id: u64) -> bool {
     true
 }
 
-priv fn sort_or_fill(mut p: Page, tool: Tool, area: Rect, seeds: u64, tab: u64, tables: Vec<StructuredEdit>) {
+priv fn sort_or_fill(mut p: Page, tool: Tool, area: Rect, seeds: u64, tab: u64, tables: Vec<StructuredEdit>,levels: Vec<SortLevel>,sensitive: bool) {
     let order: Vec<u64> = []
     for y in area.t..=area.b { order.push(y) }
-    let sort = tool is .Asc | .Desc
-    if sort {
-        let col = p.selected%16384
-        let keys: Vec<Atom> = []
-        for y in order { keys.push(value_at(p,y*16384+col)) }
-        order.sort_by { a,b =>
-            let left = keys[a-area.t]
-            let right = keys[b-area.t]
-            if left is .Blank && !(right is .Blank) { return .Greater }
-            if right is .Blank && !(left is .Blank) { return .Less }
-            let cmp = compare(left,right)
-            if cmp==.Equal { return a.cmp(b) }
-            if tool is .Desc { cmp.reverse() } else { cmp }
-        }
-    }
+    if !levels.is_empty() { sort_grid_records(p,area,levels,sensitive,mut order) }
     let values: Vec<str> = []
     let looks: Vec<CellLook> = []
     for y in area.t..=area.b {
@@ -197,7 +183,7 @@ priv fn shift_hidden(mut hidden: std.Set<u64>, mut edits: std.Set<u64>, at: u64,
 
 // Transform the populated cells using a snapshot, so insertion order cannot
 // overwrite a source before its destination has been computed.
-priv fn shift_line(mut p: Page, tool: Tool) -> bool {
+priv fn shift_line(mut p: Page, tool: Tool,updates: Map<u64,str>) -> bool {
     let row = tool is .InsertRow | .RemoveRow
     let remove = tool is .RemoveRow | .RemoveCol
     let at = if row { p.selected/16384 } else { p.selected%16384 }
@@ -210,6 +196,7 @@ priv fn shift_line(mut p: Page, tool: Tool) -> bool {
     for k in p.fill.items_view() { let _ = all.insert(k) }
     for k in p.formats.keys_view() { let _ = all.insert(k) }
     for k in p.style_ids.keys_view() { let _ = all.insert(k) }
+    for k in p.permissions.edits.keys_view() { let _ = all.insert(k) }
     for k in p.bordered.items_view() { let _ = all.insert(k) }
     for k in p.fonts.keys_view() { let _ = all.insert(k) }
     for k in p.lines.keys_view() { let _ = all.insert(k) }
@@ -221,11 +208,14 @@ priv fn shift_line(mut p: Page, tool: Tool) -> bool {
         let dest = if pos<at { k } else if remove { k-step } else { k+step }
         let raw = p.data.raw.get(k) ?? ""
         looks.insert(dest,look_at(p,k))
-        next.insert(dest,translate_tokens(raw,0,0,if row { 1 } else { 2 },at,remove))
+        next.insert(dest,updates.get(k) ?? raw)
     }
+    let before = if row { p.data.manual_hidden.clone() } else { p.hidden_cols.clone() }
     if row {
         if !shift_hidden(mut p.data.manual_hidden,mut p.visibility_edits,at,edge,remove) { return false }
     } else if !shift_hidden(mut p.hidden_cols,mut p.column_edits,at,edge,remove) { return false }
+    let after = if row { p.data.manual_hidden.clone() } else { p.hidden_cols.clone() }
+    line_visibility(mut p,!row,before,after)
     for k in all.items_view() { if !next.contains(k) { move_cell(mut p,k,"",CellLook {}) } }
     for k in next.keys_view() { move_cell(mut p,k,next.get(k) ?? "",looks.get(k) ?? CellLook {}) }
     p.anchor = .None
@@ -250,6 +240,15 @@ priv fn grid_tool_seed(mut b: Book, tool: Tool, seeds: u64) {
     let r = selection(b.pages[i])
     let col = id%16384
     let row = id/16384
+    let levels: Vec<SortLevel> = []
+    let sensitive = false
+    if tool is .CustomSort {
+        let .Some(s) = b.sort_dialog else { return }
+        r = s.area
+        if s.header { r.t += 1 }
+        levels = s.levels.clone()
+        sensitive = s.sensitive
+    } else if tool is .Asc | .Desc { levels.push(SortLevel { col,descending: tool is .Desc }) }
     if tool is .Filter | .Unfilter {
         filter_command(mut b,if tool is .Filter { "filter" } else { "clearAll" })
         return
@@ -281,6 +280,12 @@ priv fn grid_tool_seed(mut b: Book, tool: Tool, seeds: u64) {
     // Structural tools visit populated cells, not the entire column.
     if !structural && (r.r-r.l+1)*(r.b-r.t+1)>200000 { b.info = "Select up to 200,000 cells"
         return }
+    if !levels.is_empty() {
+        for id in b.pages[i].data.spills.keys() {
+            if contains_cell(r,id) { b.info = "Cannot sort a spilled array"
+                return }
+        }
+    }
     let row_edit = tool is .InsertRow | .RemoveRow
     if structural && moves_what_if(b.pages[i],row_edit,if row_edit { row } else { col }) ||
         !structural && what_if_intersects(b.pages[i],r,false) {
@@ -303,8 +308,14 @@ priv fn grid_tool_seed(mut b: Book, tool: Tool, seeds: u64) {
     }
     b.pages[i].batch += 1
     if tool is .InsertRow | .RemoveRow | .InsertCol | .RemoveCol {
-        if !shift_line(mut b.pages[i],tool) { b.info = "No room to insert"
+        let .Ok(plan) = try line_edits(b,tool) else {
+            b.info = "Cannot safely update references. Check protected sheets and formula sizes"
+            return
+        }
+        let old_size = b.pages[i].undo.len()
+        if !shift_line(mut b.pages[i],tool,plan.source) { b.info = "No room to insert"
             return }
+        apply_line_edits(mut b,old_size,plan.groups)
         for def in b.pages[0].data.tables {
             if def.area.t/1048576==i {
                 for f in def.criteria { b.pages[i].filters.push(f.clone()) }
@@ -312,11 +323,20 @@ priv fn grid_tool_seed(mut b: Book, tool: Tool, seeds: u64) {
         }
     } else {
         let tables: Vec<StructuredEdit> = if tool is .SeriesRight { fill_tables(b.pages) } else { [] }
-        sort_or_fill(mut b.pages[i],tool,r,seeds,i,tables)
+        sort_or_fill(mut b.pages[i],tool,r,seeds,i,tables,levels,sensitive)
     }
     b.pages[i].redo.clear()
     recalc(mut b.pages[i])
     recalc_links(mut b.pages,false)
+    if !levels.is_empty() {
+        reapply_filters(mut b.pages[i])
+        if tool is .CustomSort {
+            b.ribbon = "Data"
+            b.ribbon_page = 0
+            b.sort_dialog = .None
+            b.info = "Sorted ${r.b-r.t+1} rows"
+        }
+    }
     b.dirty = true
 }
 

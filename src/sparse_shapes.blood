@@ -1,0 +1,140 @@
+namespace sheets
+
+priv fn shape_options(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Vec<Grid> fails { Fault } {
+    let args: Vec<Grid> = [scalar(.Blank)]
+    for i in 1..parts.len() {
+        if parts[i].is_empty() { args.push(Grid { width: 1,items: [] }) }
+        else { args.push(expr(mut sh,parts[i],depth,mut env)?) }
+    }
+    args
+}
+
+// Project only requested records, including repetitions and reversed order.
+priv fn project_records(mut sh: Sheet,area: Rect,indices: Vec<u64>,columns: bool,depth: u64) -> Grid fails { Fault } {
+    let width = if columns { indices.len() } else { area.r-area.l+1 }
+    let height = if columns { area.b-area.t+1 } else { indices.len() }
+    reshape_charge(mut sh,width,height)?
+    let out = Grid { width,items: [],array_value: true }
+    if columns {
+        let data: Vec<Grid> = []
+        for i in indices {
+            let x = area.l+i
+            data.push(read_area(mut sh,Rect { l: x,r: x,t: area.t,b: area.b },depth)?)
+        }
+        for y in 0..height {
+            for g in data { append_entity_cell(mut out,entity_cell(g,y)) }
+        }
+    } else {
+        for i in indices {
+            let y = area.t+i
+            let g = read_area(mut sh,Rect { t: y,b: y,l: area.l,r: area.r },depth)?
+            for x in 0..width { append_entity_cell(mut out,entity_cell(g,x)) }
+        }
+    }
+    out
+}
+
+// Two empty records are enough to decide whether an otherwise unseen
+// blank record appears exactly once. Preserve its original order.
+priv fn sparse_unique(mut sh: Sheet,area: Rect,args: Vec<Grid>,depth: u64) -> Grid fails { Fault } {
+    if args.len()>3 { fail .Syntax }
+    let columns = array_option(args,1)?
+    let length = if columns { area.r-area.l+1 } else { area.b-area.t+1 }
+    let present = std.Set.new()
+    for id in total_ids(mut sh,area)? {
+        let _ = present.insert(if columns { id%16384-area.l } else { id/16384-area.t })
+    }
+    let records = present.items_view().to_vec()
+    records.sort()
+    records.push(length)
+    let indices: Vec<u64> = []
+    let start: u64 = 0
+    let blanks: u64 = 0
+    for i in records {
+        while start<i && blanks<2 {
+            indices.push(start)
+            blanks += 1
+            start += 1
+        }
+        if i<length { indices.push(i) }
+        start = i+1
+    }
+    let g = project_records(mut sh,area,indices,columns,depth)?
+    unique_records(g,args)?
+}
+
+priv fn sparse_flatten(mut sh: Sheet,row: bool,area: Rect,args: Vec<Grid>,depth: u64) -> Grid fails { Fault } {
+    if args.len()>3 { fail .Syntax }
+    let ignore = std.f64.trunc(reshape_option(args,1,0.0)?)
+    if ignore<0.0 || ignore>3.0 { fail .Value }
+    let by_col = reshape_option(args,2,0.0)?!=0.0
+    let width = area.r-area.l+1
+    let height = area.b-area.t+1
+    let limit: u64 = if row { 16384 } else { 1048576 }
+    if ignore==0.0 || ignore==2.0 {
+        if ignore==0.0 && width*height>limit { fail .Num }
+        let g = read_area(mut sh,area,depth)?
+        return flatten_array(mut sh,row,[g,scalar(.Num(ignore)),scalar(.Bool(by_col))])?
+    }
+    let ids = total_ids(mut sh,area)?
+    if by_col {
+        ids.sort_by { a,b =>
+            if a%16384<b%16384 || a%16384==b%16384 && a<b { .Less }
+            else if a==b { .Equal } else { .Greater }
+        }
+    }
+    let source = XSource { area: .Some(area),data: Grid { width: 1,items: [] },width,height,depth }
+    let items: Vec<Atom> = []
+    for id in ids {
+        let a = x_key(mut sh,source,(id/16384-area.t)*width+id%16384-area.l)?
+        if a is .Blank || ignore==3.0 && a is .Error(_) { continue }
+        if items.len()>=limit { fail .Num }
+        items.push(move a)
+    }
+    if items.is_empty() { fail .Empty }
+    Grid { width: if row { items.len() } else { 1 },items,array_value: true }
+}
+
+priv fn sparse_shape(mut sh: Sheet,name: str,area: Rect,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let args = shape_options(mut sh,parts,depth,mut env)?
+    if name=="UNIQUE" { return sparse_unique(mut sh,area,args,depth)? }
+    if name=="TOROW" || name=="TOCOL" { return sparse_flatten(mut sh,name=="TOROW",area,args,depth)? }
+    if args.len()<2 { fail .Syntax }
+    let width = area.r-area.l+1
+    let height = area.b-area.t+1
+    let columns = name=="CHOOSECOLS"
+    let indices = record_indices(args,if columns { width } else { height })?
+    project_records(mut sh,area,indices,columns,depth)?
+}
+
+// TAKE and DROP retain the identity of a rectangular input reference.
+// Compute its bounds without reading cells that will be discarded.
+priv fn sliced_area(mut sh: Sheet,name: str,area: Rect,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Rect fails { Fault } {
+    if parts.len()<2 || parts.len()>3 { fail .Syntax }
+    let args = shape_options(mut sh,parts,depth,mut env)?
+    let (top,h) = slice_axis(area.b-area.t+1,args,1,name=="DROP")?
+    let (left,w) = slice_axis(area.r-area.l+1,args,2,name=="DROP")?
+    let x = area.l+left
+    let y = area.t+top
+    Rect { l: x,t: y,r: x+w-1,b: y+h-1 }
+}
+
+test "Full-axis selections" { provide { std.sys.Host } { check_cases("tests/sparse_shapes.tsv",300)? } }
+
+test "sparse shape changes update blanks, selectable endpoints and order" {
+    let p = page("Projection")
+    put(mut p,0,"10")
+    put(mut p,32768,"10")
+    put(mut p,2,"=ARRAYTOTEXT(UNIQUE(A:A),1)")
+    put(mut p,3,"=ARRAYTOTEXT(TOCOL(A:A,1),1)")
+    put(mut p,4,"=ARRAYTOTEXT(CHOOSEROWS(A:A,{-1,1}),1)")
+    put(mut p,5,"=SUM(TAKE(A:A,-1))")
+    put(mut p,6,"=SUM(DROP(A:A,1048575))")
+    recalc(mut p)
+    assert shown(p,2)=="{10;}" && shown(p,3)=="{10;10}"
+    assert shown(p,4)=="{;10}" && shown(p,5)=="0" && shown(p,6)=="0"
+    p.selected = 1048575*16384
+    edit(mut p,"20")
+    assert shown(p,2)=="{10;;20}" && shown(p,3)=="{10;10;20}"
+    assert shown(p,4)=="{20;10}" && shown(p,5)=="20" && shown(p,6)=="20"
+}

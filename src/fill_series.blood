@@ -1,0 +1,135 @@
+namespace sheets
+
+priv struct SeriesSettings {
+    columns: bool = false,
+    kind: str = "Linear",
+    step: str = "",
+    stop: str = "",
+}
+
+priv fn series_defaults(p: Page) -> SeriesSettings {
+    let r = selection(p)
+    let date = calendar_seed(p,r.t*16384+r.l).is_some()
+    SeriesSettings { columns: r.b>r.t && r.b-r.t>=r.r-r.l,kind: if date { "Days" } else { "Linear" } }
+}
+
+priv fn series_buttons(settings: SeriesSettings,mut strip: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId,accent: ui.StyleId) {
+    ribbon_button(mut strip,"applySeries","OK",accent,.ViewOption { name: "series:apply" })
+    for label in ["Rows","Columns","Linear","Growth","Days","Weekdays","Months","Years"] {
+        let selected = label==settings.kind || label==if settings.columns { "Columns" } else { "Rows" }
+        ribbon_button(mut strip,label,label,if selected { marked } else { normal },.ViewOption { name: "series:$label" })
+    }
+    ribbon_button(mut strip,"cancelSeries","Cancel",normal,.Ribbon { name: "Fill" })
+}
+
+priv fn series_calendar(kind: str) -> AutoMode {
+    match kind {
+        "Days" => .Days,
+        "Weekdays" => .Weekdays,
+        "Months" => .Months,
+        "Years" => .Years,
+        _ => .Auto,
+    }
+}
+
+priv fn series_action(mut b: Book,name: str) {
+    if name=="series:Columns" || name=="series:Rows" {
+        b.series.columns = name=="series:Columns"
+        return
+    }
+    if name!="series:apply" { b.series.kind = name[7..name.len()].clone()
+        return }
+    b.clip_notice = true
+    let message = stage_series(mut b)
+    if !message.is_empty() { b.info = message
+        return }
+    b.ribbon = "Fill"
+    b.ribbon_page = 0
+}
+
+priv fn series_number(text: str,date: bool) -> Option<f64> {
+    if (try std.num.parse_f64(text)) is .Ok(v) && v.is_finite() { return .Some(v) }
+    if date && (try parse_calendar(text,0.0)) is .Ok(serial) { return .Some(serial.to_f64()) }
+    .None
+}
+
+// Bound extension from a single seed by both the sheet edge and the edit
+// budget. Existing entries outside the user's selection require an explicit
+// selection before replacement.
+priv fn stage_series(mut b: Book) -> str {
+    let tab = b.tab
+    let r = selection(b.pages[tab])
+    if !b.pages[tab].extra_ranges.is_empty() { return "Select one contiguous range" }
+    if b.pages[tab].locked { return "Protected sheet" }
+    let settings = b.series.clone()
+    let vertical = settings.columns
+    let origin = r.t*16384+r.l
+    let length = if vertical { r.b-r.t+1 } else { r.r-r.l+1 }
+    let lanes = if vertical { r.r-r.l+1 } else { r.b-r.t+1 }
+    let single = length==1 && lanes==1
+    if length==1 && !single { return "Select more than one cell in the fill direction" }
+    if length*lanes>200000 { return "Select up to 200,000 cells" }
+    let calendar = series_calendar(settings.kind)
+    let date = calendar_mode(calendar)
+    let growth = settings.kind=="Growth"
+    let step_text = settings.step.trim()
+    let .Some(step) = series_number(if step_text.is_empty() { "1" } else { step_text },false) else { return "Enter a numeric step value" }
+    if date && (step!=std.f64.trunc(step) || step.abs()>2958465.0) { return "Enter a whole number for the date step" }
+    let stop_text = settings.stop.trim()
+    let stop = series_number(stop_text,date)
+    if !stop_text.is_empty() && stop.is_none() { return "Enter a valid stop value" }
+    if single && stop.is_none() { return "Enter a stop value or select a range" }
+    if stop.is_some() && (if growth { step<=0.0 || step==1.0 } else { step==0.0 }) { return "Choose a step that moves toward the stop value" }
+    let stride: u64 = if vertical { 16384 } else { 1 }
+    let maximum = if vertical { 1048576-r.t } else { 16384-r.l }
+    let limit = if single { std.num.min(200001,maximum) } else { length }
+    let edits: Vec<Edit> = []
+    let end = origin
+    for lane in 0..lanes {
+        let src = origin+lane*(if vertical { 1 } else { 16384 })
+        let raw = b.pages[tab].data.raw.get(src) ?? ""
+        let .Some(first) = series_number(raw,date) else { return "Start each series with a number or date" }
+        if date && (first<1.0 || first>=2958466.0) { return "Enter a valid starting date" }
+        let pattern = calendar_seed(b.pages[tab],src) ?? FillPattern { calendar: "serial",serial: first }
+        let rising = if growth { first*(step-1.0)>0.0 } else { step>0.0 }
+        if stop is .Some(bound) && ((bound>first)!=rising && bound!=first || growth && first==0.0) { return "Choose a step that moves toward the stop value" }
+        let look = look_at(b.pages[tab],src)
+        let done = stop.is_none()
+        for n in 1..limit {
+            let dst = src+n*stride
+            let value = if growth { first*std.f64.pow(step,n.to_f64()) } else { first+step*n.to_f64() }
+            let offset = if date { n.to_i64()*step.to_i64() } else { 0 }
+            if date {
+                let .Ok(day) = try fill_calendar_day(pattern,calendar,offset) else { return "Date outside Excel's supported range" }
+                value = day.to_f64()+(first-first.to_i64().to_f64())
+            }
+            if !value.is_finite() { return "Series exceeds the numeric range" }
+            if stop is .Some(bound) {
+                if (value-bound).abs()<=std.num.max(value.abs(),bound.abs())*1e-14 { value = bound }
+                if rising && value>bound || !rising && value<bound { done = true
+                    break }
+            }
+            if n>=200000 { return "Select up to 200,000 cells" }
+            if single && occupied(b.pages[tab],dst) { return "Select the destination to replace existing cells" }
+            let before = b.pages[tab].data.raw.get(dst) ?? ""
+            let after = if date { fill_calendar(pattern,calendar,offset) ?? "" } else { display(.Num(value)) }
+            let old = look_at(b.pages[tab],dst)
+            let looks: Option<LookChange> = if look==old { .None } else { .Some(LookChange { before: old,after: look.clone() }) }
+            if before!=after || looks.is_some() { edits.push(Edit { id: dst,before,after,looks }) }
+            end = dst
+            if stop==.Some(value) { done = true
+                break }
+        }
+        if single && !done { return "Series exceeds the available cells" }
+    }
+    let area = if single { rect(origin,end) } else { r }
+    let blocked = fill_destination(b,AutoFill { area,source: r,tab,vertical,reverse: false })
+    if !blocked.is_empty() { return blocked }
+    let status = validate_changes(b,tab,edits)
+    if !status.error.is_empty() { return status.error.clone() }
+    apply_clip_edits(mut b,tab,edits,0,0,false)
+    if !edits.is_empty() { recalc_links(mut b.pages,false) }
+    set_fill_selection(mut b.pages[tab],area)
+    b.info = if status.notice.is_empty() { "Filled ${edits.len()} cells" } else { status.notice.clone() }
+    ""
+}

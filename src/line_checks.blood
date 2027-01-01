@@ -1,0 +1,155 @@
+namespace sheets
+
+// Excel canonicalizes reversed and full-axis addresses when the formula
+// is entered. Compare the resulting bounds for these equivalent spellings.
+priv fn line_equivalent(got: str,expected: str) -> bool {
+    if got==expected { return true }
+    if !got.starts_with("=SUM(Jan!") || !got.ends_with(")") || !expected.starts_with("=SUM(Jan!") { return false }
+    let left = got[9..got.len()-1].clone().split(":")
+    let right = expected[9..expected.len()-1].clone().replace("$","").split(":")
+    if left.len()!=2 || right.len()!=2 { return false }
+    let .Ok(a) = try reference_area(left[0],left[1]) else { return false }
+    let .Ok(b) = try reference_area(right[0],right[1]) else { return false }
+    a==b
+}
+
+test "Line reference translations match 96 desktop Excel formula edits" {
+    provide { std.sys.Host } {
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("tests/line-edits.tsv")?.lines() {
+            if line.is_empty() { continue }
+            let fields = line.split("\t")
+            let ctx = LineShift { row: fields[0].ends_with("Row"),at: 1,remove: fields[0].starts_with("remove"),name: "JAN" }
+            for title in ["JAN","FEB","MAR","APR"] { let _ = ctx.sheets.insert(title.clone()) }
+            let got = line_formula("=SUM(${fields[1]})",ctx,false)
+            if !line_equivalent(got,fields[2]) { std.sys.Stdio.eprintln("$line got $got") }
+            else { count += 1 }
+        }
+        assert count==96
+    }
+}
+
+priv fn line_fixture() -> Book {
+    let b = Book { pages: [page("Report"),page("O'Brien")],tab: 1 }
+    for i in 0..4 {
+        put(mut b.pages[1],i*16384+1,"${i*3+2}")
+        if i>0 { put(mut b.pages[1],i*16384+2,"${i*2+5}") }
+    }
+    put(mut b.pages[1],65539,"=SUM(B1:B4)")
+    let source = "'O''Brien'!"
+    b.pages[0].data.names.insert(":REVENUE","${source}$$B$$2:$$B$$4")
+    b.pages[0].edited_names.insert(":REVENUE","Revenue")
+    let formulas = [
+        "=SUM(${source}$$B$$2:B4)","=${source}B2","=SUM(Revenue)",
+        "=SUM(${source}B1:C3)","=SUM(${source}$$B:$$B)","=SUM(${source}2:3)",
+        "=IFERROR(SUM(LocalData),-1)","=SUM(${source}C2:C4)","=INDIRECT(\"'O''Brien'!B2\")",
+    ]
+    for i in 0..formulas.len() { put(mut b.pages[0],i*16384,formulas[i]) }
+    recalc(mut b.pages[0])
+    recalc(mut b.pages[1])
+    recalc_links(mut b.pages,false)
+    b
+}
+
+priv fn check_line_edits() -> bool {
+    let b = line_fixture()
+    b.pages[1].selected = 16385
+    b.pages[0].locked = true
+    grid_tool(mut b,.InsertRow)
+    if b.dirty || shown(b.pages[1],16385)!="5" { return false }
+    b.pages[0].locked = false
+    grid_tool(mut b,.InsertRow)
+    if shown(b.pages[0],0)!="24" || shown(b.pages[1],32769)!="5" { return false }
+    if b.pages[0].data.names.lookup(":REVENUE")!=.Some("'O''Brien'!$$B$$3:$$B$$5") { return false }
+    if !replay_move(mut b,true) || shown(b.pages[1],16385)!="5" || b.pages[0].data.names.lookup(":REVENUE")!=.Some("'O''Brien'!$$B$$2:$$B$$4") { return false }
+    if !replay_move(mut b,false) || shown(b.pages[1],32769)!="5" { return false }
+    b.pages[1].selected = 1
+    grid_tool(mut b,.InsertCol)
+    b.pages[1].selected = 49152
+    grid_tool(mut b,.RemoveRow)
+    b.pages[1].selected = 3
+    grid_tool(mut b,.RemoveCol)
+    shown(b.pages[0],0)=="16" && shown(b.pages[0],32768)=="16" &&
+        shown(b.pages[1],65539)=="18" && shown(b.pages[0],114688)=="#REF!"
+}
+
+test "Cross-sheet line edits, names, undo and protected dependents" {
+    assert check_line_edits()
+}
+
+test "Excel structural edits round trip" {
+    let initial = line_fixture()
+    provide { std.sys.Host } {
+        let id: u64 = 2
+        for line in std.sys.Fs.read_text("tests/line-edits.tsv")?.lines() {
+            if line.is_empty() { continue }
+            put(mut initial.pages[0],id,line)
+            id += 16384
+        }
+    }
+    let z = zip.Archive.from_bytes(workbook_bytes(initial)?)?
+    let path = "xl/workbook.xml"
+    let name = "<definedName name='LocalData' localSheetId='0'>'O''Brien'!$$C$$2:$$C$$4</definedName>"
+    store_part(mut z,path,append_xml(xml_part(z,path)?,"definedNames",name)?)?
+    let bytes = z.to_bytes()
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone(),tab: 1 }
+    assert shown(b.pages[0],98304)=="27"
+    b.pages[1].selected = 16385
+    grid_tool(mut b,.InsertRow)
+    grid_tool(mut b,.InsertCol)
+    b.pages[1].selected = 49152
+    grid_tool(mut b,.RemoveRow)
+    b.pages[1].selected = 3
+    grid_tool(mut b,.RemoveCol)
+    let out = workbook_bytes(b)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(target) { std.sys.Fs.write_atomic(target,out)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(source) { out = std.sys.Fs.read(source)? }
+    }
+    let after = unpack(out)?
+    let values = ["16","5","16","7","18","5","-1","#REF!","0"]
+    for i in 0..values.len() { assert shown(after[0],i*16384)==values[i] }
+    assert shown(after[1],65539)=="18"
+}
+
+test "Structural edits distinguish local names with matching text and keep history after reordering" {
+    let pages: Vec<Page> = [page("First"),page("Second")]
+    put(mut pages[0],0,"=Price")
+    put(mut pages[1],0,"=Price")
+    put(mut pages[1],16384,"8")
+    put(mut pages[0],16384,"3")
+    let z = zip.Archive.from_bytes(pack(pages)?)?
+    let path = "xl/workbook.xml"
+    let names = "<definedNames><definedName name='Price' localSheetId='0' comment='keep'>Second!$$A$$2</definedName><definedName name='Price' localSheetId='1'>First!$$A$$2</definedName><definedName name='Price'>First!$$A$$2</definedName></definedNames>"
+    store_part(mut z,path,append_xml(xml_part(z,path)?,"workbook",names)?)?
+    let data = z.to_bytes()
+    let b = Book { pages: unpack(data)?,original_xlsx: data.clone(),tab: 1 }
+    let _ = b.pages[1].data.manual_hidden.insert(1)
+    b.pages[1].selected = 16384
+    grid_tool(mut b,.InsertRow)
+    assert b.pages[1].data.manual_hidden.contains(2) && !b.pages[1].data.manual_hidden.contains(1)
+    assert shown(b.pages[0],0)=="8" && shown(b.pages[1],0)=="3"
+    assert move_worksheet(mut b,0)
+    let saved = workbook_bytes(b)?
+    let copy = unpack(saved)?
+    assert copy[0].data.names.lookup("1:PRICE")==.Some("Second!$$A$$3")
+    assert copy[0].data.names.lookup("0:PRICE")==.Some("First!$$A$$2")
+    assert copy[0].data.names.lookup(":PRICE")==.Some("First!$$A$$2")
+    assert xml_part(zip.Archive.from_bytes(saved)?,path)?.contains("comment='keep'")
+    assert replay_move(mut b,true)
+    assert b.pages[0].data.names.lookup("1:PRICE")==.Some("Second!$$A$$2")
+    assert b.pages[0].data.manual_hidden.contains(1) && !b.pages[0].data.manual_hidden.contains(2)
+    assert replay_move(mut b,false)
+    assert b.pages[0].data.manual_hidden.contains(2) && !b.pages[0].data.manual_hidden.contains(1)
+    assert b.pages[0].data.names.lookup("1:PRICE")==.Some("Second!$$A$$3")
+}
+
+test "Structural edits distinguish qualifiers from external books, structured columns and strings" {
+    let ctx = LineShift { row: true,remove: false,at: 1,name: "SHEET2" }
+    let _ = ctx.sheets.insert("SHEET1")
+    let _ = ctx.sheets.insert("SHEET2")
+    let same = "=LOG10(B1)+[1]Sheet2!A2+'[1]Sheet2'!B2+SUM(Sheet1:Sheet2!C2:C4)+SUM(Orders[A2])+INDIRECT(\"A2\")"
+    assert line_formula(same,ctx,true)==same
+    assert line_formula("=SUM(Sheet2!A1 : B3)+Sheet1!B2+Sheet2!C2+A2",ctx,false)=="=SUM(Sheet2!A1:B4)+Sheet1!B2+Sheet2!C3+A2"
+    assert line_formula("=Sheet2!A2+A2",ctx,true)=="=Sheet2!A3+A3"
+}
