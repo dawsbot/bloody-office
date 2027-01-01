@@ -1,0 +1,137 @@
+namespace sheets
+
+priv fn event_book(cancel: bool) -> Book {
+    let book = "Attribute VB_Name = \"ThisWorkbook\"\nPrivate Sub Workbook_Open()\n    Debug.Print \"open\"\nEnd Sub\nPrivate Sub Workbook_BeforeSave(ByVal SaveAsUI As Boolean, Cancel As Boolean)\n    Debug.Print \"save \" & SaveAsUI\n    Cancel = ${if cancel { "True" } else { "False" }}\nEnd Sub\n"
+    let sheet = "Attribute VB_Name = \"Sheet1\"\nPrivate Sub Worksheet_Change(ByVal Target As Range)\n    Debug.Print \"change\"\nEnd Sub\nPrivate Sub Worksheet_SelectionChange(ByVal Target As Range)\n    Debug.Print \"select\"\nEnd Sub\n"
+    let module = "Attribute VB_Name = \"Module1\"\nSub Auto_Open()\n    Debug.Print \"auto\"\nEnd Sub\n"
+    let sources: Vec<VbaSource> = [
+        VbaSource { name: "ThisWorkbook",text: book,class_module: true },
+        VbaSource { name: "Sheet1",text: sheet,class_module: true },
+        VbaSource { name: "Module1",text: module },
+    ]
+    let b = Book { pages: [sample()],path: "Events.xlsm" }
+    b.macros = MacroSession { macros: macro_list(sources),package: true }
+    b.macros.sources = move sources
+    macro_opened(mut b)
+    b
+}
+
+test "Workbook_Open and Auto_Open run only once content is enabled" {
+    provide { std.sys.Host } {
+        let b = event_book(false)
+        assert b.macros.bar && b.macros.log.is_empty() && !macro_events_ready(b)
+        let cmds = ui.Cmds.new<Msg>()
+        macro_action(mut b,.Dismiss,mut cmds)
+        assert b.macros.log.is_empty()
+        macro_action(mut b,.Enable,mut cmds)
+        assert b.macros.log==["open","auto"] && b.macros.report.is_none()
+        // Prompt mode: declining runs nothing.
+        let p = event_book(false)
+        p.preferences.macros = MACRO_PROMPT
+        macro_opened(mut p)
+        macro_action(mut p,.Cancel,mut cmds)
+        assert p.macros.log.is_empty() && !p.macros.enabled
+        let index = macro_event_index(b)
+        assert index.book=="ThisWorkbook" && index.sheets==["Sheet1"] && macro_has_handler(index,"sheet1","worksheet_change")
+        assert macro_code_name("<workbook><workbookPr codeName=\"Diese\" date1904=\"0\"/>","workbookPr")=="Diese"
+        assert macro_code_name("<worksheet><sheetPr/>","sheetPr")==""
+    }
+}
+
+test "User edits fire Worksheet_Change and selection moves fire Worksheet_SelectionChange" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = event_book(false)
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Start { text: "5" },mut cmds)
+            on(mut b,.Down,mut cmds)
+            // Nothing runs while content is disabled.
+            assert b.macros.log.is_empty() && shown(b.pages[0],0)=="5"
+            macro_action(mut b,.Enable,mut cmds)
+            b.macros.log.clear()
+            on(mut b,.Start { text: "7" },mut cmds)
+            on(mut b,.Down,mut cmds)
+            assert b.macros.log==["change","select"] && shown(b.pages[0],16384)=="7"
+            on(mut b,.Right,mut cmds)
+            assert b.macros.log==["change","select","select"]
+            // Application.EnableEvents = False keeps events off.
+            b.macros.events_off = true
+            on(mut b,.Right,mut cmds)
+            on(mut b,.Start { text: "8" },mut cmds)
+            on(mut b,.Down,mut cmds)
+            assert b.macros.log.len()==3
+            assert macro_range_address(rect(16384+1,3*16384+2))=="B2:C4" && macro_range_address(rect(5,5))=="F1"
+        }
+    }
+}
+
+test "Events never start while another macro runs or waits" {
+    provide { std.sys.Host } {
+        let b = event_book(false)
+        let cmds = ui.Cmds.new<Msg>()
+        macro_action(mut b,.Enable,mut cmds)
+        b.macros.log.clear()
+        macro_request_job(mut b,MacroJob { name: "Module1.Auto_Open",target: "Module1.Auto_Open",debug: true })
+        assert macro_breaking(b.macros) && !macro_events_ready(b)
+        let mark = MacroEventMark { undo: [0], runs: b.macros.runs }
+        b.pages[0].selected = 5
+        macro_event_check(mut b,mark)
+        assert b.macros.queue.is_empty()
+        macro_action(mut b,.Continue,mut cmds)
+        assert b.macros.log==["auto"] && macro_events_ready(b)
+        // Changes a macro made in the same message do not fire events.
+        let stale = macro_event_mark(b)
+        macro_execute(mut b,"Module1.Auto_Open")
+        b.pages[0].selected = 6
+        macro_event_check(mut b,stale)
+        assert b.macros.log==["auto","auto"]
+    }
+}
+
+test "Workbook_BeforeSave runs before saving and can cancel it" {
+    provide { std.sys.Host } {
+        let (pid,nonce) = std.sys.Fs.temp_seed("events")
+        let path = std.path.join(std.sys.temp_dir(),"sheets-events-$pid-$nonce.xlsx")
+        defer { let _ = try std.sys.Fs.remove(path) }
+        let kept = event_book(true)
+        let cmds = ui.Cmds.new<Msg>()
+        macro_action(mut kept,.Enable,mut cmds)
+        save_to(mut kept,.SaveAs,path)
+        assert kept.macros.log==["open","auto","save True"] && kept.info.contains("canceled") && !std.sys.Fs.exists(path)?
+        let b = event_book(false)
+        macro_action(mut b,.Enable,mut cmds)
+        save_to(mut b,.SaveAs,path)
+        assert b.macros.log==["open","auto","save True"] && std.sys.Fs.exists(path)? && b.info.starts_with("Saved")
+        // Without enabled content the save goes ahead and nothing runs.
+        let off = event_book(false)
+        save_to(mut off,.SaveAs,path)
+        assert off.macros.log.is_empty() && off.info.starts_with("Saved")
+    }
+}
+
+test "Event Target is a Range and Application.EnableEvents persists between runs" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let sheet = "Attribute VB_Name = \"Sheet1\"\nPrivate Sub Worksheet_Change(ByVal Target As Range)\n    Debug.Print \"change \" & Target.Address & \" \" & Target.Value\nEnd Sub\n"
+            let module = "Attribute VB_Name = \"Module1\"\nSub Quiet()\n    Application.EnableEvents = False\nEnd Sub\nSub Loud()\n    Application.EnableEvents = True\nEnd Sub\n"
+            let sources: Vec<VbaSource> = [VbaSource { name: "Sheet1",text: sheet,class_module: true },VbaSource { name: "Module1",text: module }]
+            let b = Book { pages: [sample()],path: "Events.xlsm" }
+            b.macros = MacroSession { macros: macro_list(sources),package: true,enabled: true }
+            b.macros.sources = move sources
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Start { text: "42" },mut cmds)
+            on(mut b,.Down,mut cmds)
+            assert b.macros.log==["change $$A$$1 42"]
+            macro_execute(mut b,"Quiet")
+            assert b.macros.events_off
+            on(mut b,.Start { text: "43" },mut cmds)
+            on(mut b,.Down,mut cmds)
+            assert b.macros.log.len()==1
+            macro_execute(mut b,"Loud")
+            assert !b.macros.events_off
+            on(mut b,.Start { text: "44" },mut cmds)
+            on(mut b,.Down,mut cmds)
+            assert b.macros.log==["change $$A$$1 42","change $$A$$3 44"]
+        }
+    }
+}

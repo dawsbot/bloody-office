@@ -1,0 +1,158 @@
+namespace sheets
+
+// Workbook and worksheet events. They run only after the user enabled
+// content for this workbook, never while another macro runs or waits, and
+// not while Application.EnableEvents is False. Nothing here runs when a
+// workbook opens with macros disabled: Workbook_Open runs when content is
+// enabled (macro_after_enable).
+//
+// Worksheet_Change fires after the user changes cells, with the changed
+// area as Target. Cells a macro writes do not fire it, so an event handler
+// that writes cells cannot start itself again.
+
+// The workbook's and each sheet's document module, from the codeName
+// attributes of the original package, and the event procedures they have.
+priv struct MacroEventIndex {
+    book: str = "ThisWorkbook",
+    sheets: Vec<str> = [],
+    // "MODULE.PROCEDURE" in upper case.
+    handlers: std.Set<str> = std.Set.new(),
+}
+
+// Message state before the app handles a message, to see afterwards what
+// the user changed.
+priv struct MacroEventMark { undo: Vec<u64> = [], tab: u64 = 0, selected: u64 = 0, anchor: Option<u64> = .None, runs: u64 = 0 }
+
+priv fn macro_events_ready(b: Book) -> bool {
+    b.macros.enabled && !b.macros.events_off && b.macros.run.is_none() && macro_has_project(b.macros)
+}
+
+// The codeName attribute inside the first `<element` of an XML part.
+priv fn macro_code_name(text: str,element: str) -> str {
+    let .Ok(at) = try text.find("<$element") else { return "" }
+    let end = (try text.find_from(">",at)).ok() ?? text.len()
+    let tag = text[at..end]
+    let .Ok(k) = try tag.find("codeName=\"") else { return "" }
+    let from = k+10
+    let .Ok(close) = try tag.find_from("\"",from) else { return "" }
+    tag[from..close].clone()
+}
+
+priv fn macro_event_index(b: Book) -> MacroEventIndex {
+    let index = MacroEventIndex {}
+    let archive: Option<zip.Archive> = if b.original_xlsx.is_empty() { .None } else { (try zip.Archive.from_bytes_with(b.original_xlsx,xlsx_limits())).ok() }
+    if archive is .Some(z) {
+        let name = macro_code_name(xml_part(z,"xl/workbook.xml") ?? "","workbookPr")
+        if !name.is_empty() { index.book = name }
+    }
+    for i in 0..b.pages.len() {
+        let name = ""
+        if archive is .Some(z) && !b.pages[i].worksheet_path.is_empty() {
+            name = macro_code_name(xml_part(z,b.pages[i].worksheet_path) ?? "","sheetPr")
+        }
+        index.sheets.push(if name.is_empty() { "Sheet${i+1}" } else { name })
+    }
+    for source in b.macros.sources {
+        if !source.class_module { continue }
+        let m = vba_parse(source.text)
+        let module = vba_key_of(macro_module_name(m,source))
+        for id in m.procedures {
+            let s = m.statements[id]
+            if s.kind=="Sub" { let _ = index.handlers.insert("$module.${vba_key_of(s.name)}") }
+        }
+    }
+    index
+}
+
+priv fn macro_events(mut b: Book) -> MacroEventIndex {
+    if b.macros.events.is_none() || (b.macros.events is .Some(e) && e.sheets.len()!=b.pages.len()) {
+        b.macros.events = .Some(macro_event_index(b))
+    }
+    b.macros.events.clone() ?? MacroEventIndex {}
+}
+
+priv fn macro_has_handler(index: MacroEventIndex,module: str,proc: str) -> bool {
+    index.handlers.contains("${vba_key_of(module)}.${vba_key_of(proc)}")
+}
+
+// Content was just enabled: run Workbook_Open, then any Auto_Open macro.
+priv fn macro_open_events(mut b: Book) {
+    if !macro_events_ready(b) { return }
+    let index = macro_events(mut b)
+    if macro_has_handler(index,index.book,"Workbook_Open") {
+        b.macros.queue.push(MacroJob { name: "${index.book}.Workbook_Open",target: "${index.book}.Workbook_Open",event: true })
+    }
+    for e in b.macros.macros {
+        if vba_key_of(e.proc)=="AUTO_OPEN" {
+            b.macros.queue.push(MacroJob { name: e.qualified.clone(),target: e.qualified.clone(),event: true })
+            break
+        }
+    }
+    macro_pump(mut b)
+}
+
+priv fn macro_event_mark(b: Book) -> MacroEventMark {
+    let mark = MacroEventMark { tab: b.tab, runs: b.macros.runs }
+    if !macro_events_ready(b) { return mark }
+    for p in b.pages { mark.undo.push(p.undo.len()) }
+    if b.tab<b.pages.len() {
+        mark.selected = b.pages[b.tab].selected
+        mark.anchor = b.pages[b.tab].anchor
+    }
+    mark
+}
+
+priv fn macro_range_address(r: Rect) -> str {
+    let first = label(r.t*16384+r.l)
+    if r.l==r.r && r.t==r.b { return first }
+    "$first:${label(r.b*16384+r.r)}"
+}
+
+// After a message: fire Worksheet_Change for cells the user changed and
+// Worksheet_SelectionChange when the selection moved on the same sheet.
+priv fn macro_event_check(mut b: Book,mark: MacroEventMark) {
+    if mark.undo.is_empty() || !macro_events_ready(b) || b.macros.runs!=mark.runs || b.pages.len()!=mark.undo.len() { return }
+    if b.inspector.is_some() || macro_modal(b) { return }
+    let index = macro_events(mut b)
+    for i in 0..b.pages.len() {
+        if i>=index.sheets.len() || !macro_has_handler(index,index.sheets[i],"Worksheet_Change") { continue }
+        let undo = b.pages[i].undo
+        if undo.len()<=mark.undo[i] { continue }
+        let area: Option<Rect> = .None
+        for k in mark.undo[i]..undo.len() {
+            let e = undo[k]
+            if e.looks.is_some() || e.layout.is_some() || e.before==e.after { continue }
+            let cell = rect(e.id,e.id)
+            area = match area {
+                .Some(a) => .Some(Rect { l: std.num.min(a.l,cell.l), t: std.num.min(a.t,cell.t), r: std.num.max(a.r,cell.r), b: std.num.max(a.b,cell.b) }),
+                .None => .Some(cell),
+            }
+        }
+        let .Some(a) = area else { continue }
+        let module = index.sheets[i].clone()
+        b.macros.queue.push(MacroJob { name: "$module.Worksheet_Change",target: "$module.Worksheet_Change",event: true,sheet: .Some(i),range: macro_range_address(a) })
+    }
+    if b.tab==mark.tab && b.tab<b.pages.len() && b.tab<index.sheets.len() {
+        let p = b.pages[b.tab]
+        if (p.selected!=mark.selected || p.anchor!=mark.anchor) && macro_has_handler(index,index.sheets[b.tab],"Worksheet_SelectionChange") {
+            let module = index.sheets[b.tab].clone()
+            let area = rect(p.anchor ?? p.selected,p.selected)
+            b.macros.queue.push(MacroJob { name: "$module.Worksheet_SelectionChange",target: "$module.Worksheet_SelectionChange",event: true,sheet: .Some(b.tab),range: macro_range_address(area) })
+        }
+    }
+    macro_pump(mut b)
+}
+
+// Workbook_BeforeSave(SaveAsUI, Cancel) runs before a save. The save waits
+// for it and is skipped when it sets Cancel or stops with an error.
+// Returns true when the save was handed to the event.
+priv fn macro_before_save(mut b: Book,msg: Msg,path: str) -> bool {
+    if b.macros.saving || !macro_events_ready(b) || !(msg is .Save | .SaveAs | .SaveCopy) { return false }
+    let index = macro_events(mut b)
+    if !macro_has_handler(index,index.book,"Workbook_BeforeSave") { return false }
+    let target = "${index.book}.Workbook_BeforeSave"
+    b.macros.queue.push(MacroJob { name: target.clone(),target,event: true,byref: true,
+        args: [vba_bool(msg is .SaveAs),vba_bool(false)],then: .Save { msg: msg.clone(),path: path.clone() } })
+    macro_pump(mut b)
+    true
+}
