@@ -42,7 +42,7 @@ priv fn fin_coupons(settlement: i64,maturity: i64,frequency: i64,basis: u64) -> 
     if fin_coupon_shift(b,-count*stride)>settlement { count += 1 }
     if count<1 { fail .Num }
     let previous = fin_coupon_shift(b,-count*stride)
-    let next_date = fin_coupon_shift(b,(1-count)*stride)
+    let next_date = if count==1 { maturity } else { fin_coupon_shift(b,(1-count)*stride) }
     // For Actual/Actual Excel measures the regular period by advancing
     // the previous coupon by one term. This can differ from the next
     // payment, which remains anchored to maturity after a short month.
@@ -53,11 +53,38 @@ priv fn fin_coupons(settlement: i64,maturity: i64,frequency: i64,basis: u64) -> 
     FinCoupons { previous, next_date, count, length, before, after, frequency: frequency.to_f64() }
 }
 
-priv fn fin_coupon_value(name: str,args: Vec<Grid>) -> f64 fails { Fault } {
+priv fn fin_coupon_value(name: str,args: Vec<Grid>,dates: DateSystem) -> f64 fails { Fault } {
     if args.len()<3 || args.len()>4 { fail .Syntax }
     let start = fin_date(numeric(args[0])?)?
     let end = fin_date(numeric(args[1])?)?
-    let c = fin_coupons(start,end,fin_frequency(numeric(args[2])?)?,fin_basis(args,3)?)?
+    let basis = fin_basis(args,3)?
+    let c = fin_coupons(start,end,fin_frequency(numeric(args[2])?)?,basis)?
+    if name=="COUPDAYS" && basis==1 {
+        // A final coupon uses the actual interval. Earlier payments
+        // use the next coupon as an anchor, including clipped month ends.
+        if c.count==1 && c.previous>0 { return (end-c.previous).to_f64() }
+        let stride = 12/c.frequency.to_i64()
+        let next = fin_civil(c.next_date)
+        let prior = if c.next_date==59 { fin_serial(std.time.add_months(next,-stride)) }
+            else { fin_coupon_shift(next,-stride) }
+        if prior==0 && start==0 {
+            // A coupon exactly at the epoch starts in the preceding term.
+            let zero = std.time.civil_from_days(-25568)
+            return (-fin_coupon_shift(zero,-stride)).to_f64()
+        }
+        if prior<=0 {
+            // Before serial one, use the civil calendar without its fake leap day.
+            let left = if prior==0 { std.time.civil_from_days(-25568) } else { fin_civil(prior) }
+            return (std.time.days_from_civil(next)-std.time.days_from_civil(left)).to_f64()
+        }
+        if c.frequency==1.0 { return (c.next_date-prior).to_f64() }
+        return (fin_serial(std.time.add_months(fin_civil(prior),stride))-prior).to_f64()
+    }
+    if c.previous<0 {
+        c.previous = 0
+        c.before = fin_days(0,start,basis)
+    }
+    if name=="COUPNUM" && c.previous<std.num.max(1,2*dates.offset) { fail .Num }
     match name {
         "COUPPCD" => c.previous.to_f64(),
         "COUPNCD" => c.next_date.to_f64(),
@@ -91,15 +118,22 @@ priv fn fin_bond_value(name: str,args: Vec<Grid>) -> f64 fails { Fault } {
     let rate = numeric(args[2])?
     let value = numeric(args[3])?
     let redemption = numeric(args[4])?
-    let c = fin_coupons(start,end,fin_frequency(numeric(args[5])?)?,fin_basis(args,6)?)?
+    let basis = fin_basis(args,6)?
+    let c = fin_coupons(start,end,fin_frequency(numeric(args[5])?)?,basis)?
+    if basis==1 { c.length = (c.next_date-c.previous).to_f64() }
+    if c.previous<=0 { fail .Num }
+    c.after = c.length-c.before
     if rate<0.0 || redemption<=0.0 { fail .Num }
     let coupon = 100.0*rate/c.frequency
     if name=="PRICE" {
         if value<0.0 { fail .Num }
         return fin_bond_price(c,coupon,value,redemption)
     }
-    if value<=0.0 || c.after<=0.0 { fail .Num }
+    if value<=0.0 { fail .Num }
     if c.count==1 {
+        if basis>0 && basis<4 { c.length = (c.next_date-c.previous).to_f64() }
+        c.after = fin_days(start,end,basis)
+        if c.after<=0.0 { fail .Num }
         return ((redemption+coupon)/(value+coupon*c.before/c.length)-1.0)*c.frequency*c.length/c.after
     }
     // A bond with non-negative future cash flows is monotone in yield.
@@ -133,7 +167,7 @@ priv fn fin_duration(mut sh: Sheet,name: str,args: Vec<Grid>) -> f64 fails { Fau
     let price = 0.0
     let discount = 1.0
     // The common discount for the first fractional period cancels.
-    let delay = c.after/c.length
+    let delay = (c.length-c.before)/c.length
     charge(mut sh,c.count.to_u64())?
     for k in 0..c.count.to_u64() {
         let value = discount*(coupon+(if k+1==c.count.to_u64() { 100.0 } else { 0.0 }))

@@ -1,0 +1,121 @@
+namespace sheets
+
+// Deletion requires sole ownership of both the drawing and chart. Refuse
+// ambiguous relationships rather than changing another worksheet's drawing.
+priv fn check_chart_owners(z: zip.Archive,path: str,drawing: str) fails { Invalid } {
+    let charts: u64 = 0
+    let drawings: u64 = 0
+    let bytes: u64 = 0
+    if z.entries().len()>8192 { fail .File }
+    for i in 0..z.entries().len() {
+        let name = z.entries()[i].path
+        if !name.ends_with(".rels") { continue }
+        bytes += z.entries()[i].uncompressed_size
+        if bytes>16777216 { fail .File }
+        let dir = std.path.parent_in(.Posix,std.path.parent_in(.Posix,name) ?? "") ?? ""
+        let links = xml_part(z,name)?
+        for node in elements(links,"Relationship")? {
+            if attr(node.tag,links,"TargetMode")=="External" { continue }
+            let target = attr(node.tag,links,"Target")
+            let dest = if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"$dir/$target") }
+            if dest==path { charts += 1 }
+            if dest==drawing { drawings += 1 }
+        }
+    }
+    if charts!=1 || drawings!=1 { fail .File }
+}
+
+priv fn strip_chart(mut z: zip.Archive,path: str,f: ChartFrame) fails { Invalid } {
+    let drawing = f.drawing
+    if !path.starts_with("xl/charts/") || !drawing.starts_with("xl/drawings/") || f.id.is_empty() { fail .File }
+    let text = xml_part(z,drawing)?
+    let tag = for node in elements(text,"twoCellAnchor")? {
+        let body = text[node.tag.start..node.end]
+        if (anchor_chart_id(body) ?? "")!=f.id { continue }
+        let _ = read_anchor(body,drawing,f.id)?
+        if elements(body,"chart")?.len()!=1 || !elements(body,"pic")?.is_empty() || !elements(body,"sp")?.is_empty() { fail .File }
+        break node.clone()
+    } else { fail .File }
+    let next = replace_element(text,tag,"")
+    for node in elements(next,"chart")? { if attr(node.tag,next,"id")==f.id { fail .File } }
+    let file = drawing_rels_path(drawing)
+    let links = xml_part(z,file)?
+    let link = for e in elements(links,"Relationship")? {
+        if attr(e.tag,links,"Id")!=f.id { continue }
+        if attr(e.tag,links,"Type")!="$DOC_REL/chart" || attr(e.tag,links,"TargetMode")=="External" { fail .File }
+        let target = attr(e.tag,links,"Target")
+        let dir = std.path.parent_in(.Posix,drawing) ?? ""
+        let dest = if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"$dir/$target") }
+        if dest!=path { fail .File }
+        break e.clone()
+    } else { fail .File }
+    let types = xml_part(z,"[Content_Types].xml")?
+    let kind = for e in elements(types,"Override")? {
+        if attr(e.tag,types,"PartName")!="/$path" { continue }
+        if attr(e.tag,types,"ContentType")!="application/vnd.openxmlformats-officedocument.drawingml.chart+xml" { fail .File }
+        break e.clone()
+    } else { fail .File }
+    store_part(mut z,drawing,next)?
+    store_part(mut z,file,replace_element(links,link,""))?
+    store_part(mut z,"[Content_Types].xml",replace_element(types,kind,""))?
+    if !z.remove(path) { fail .File }
+    // Never remove shared resources such as images, color or style parts.
+    let _ = z.remove(drawing_rels_path(path))
+}
+
+priv fn strip_deleted_charts(mut z: zip.Archive,pages: Vec<Page>) fails { Invalid } {
+    for p in pages {
+        for path in p.deleted_charts.keys_view() {
+            let .Ok(f) = try p.deleted_charts.get(path) else { fail .File }
+            strip_chart(mut z,path,f)?
+        }
+    }
+}
+
+priv fn may_delete_chart(b: Book,c: ChartDetails) -> bool {
+    if b.pages[b.tab].locked || c.frame.id.is_empty() || report_chart(c) { return false }
+    if c.embedded { return true }
+    if b.chart_index==0 && b.pages[b.tab].report.is_some() { return false }
+    let .Ok(z) = try zip.Archive.from_bytes_with(b.original_xlsx,xlsx_limits()) else { return false }
+    if (try check_chart_owners(z,c.path,c.frame.drawing)).is_err() { return false }
+    if (try chart_snapshot(b,c)).is_err() { return false }
+    (try strip_chart(mut z,c.path,c.frame)).is_ok()
+}
+
+priv fn chart_removal(mut p: Page,n: u64,c: ChartDetails,undo: bool) {
+    if undo {
+        if n>p.charts.len() { return }
+        p.charts.push(c.clone())
+        let j = p.charts.len()-1
+        while j>n { p.charts[j] = p.charts[j-1].clone()
+            j -= 1 }
+        p.charts[n] = c.clone()
+        if !c.embedded { let _ = p.deleted_charts.remove(c.path) }
+    } else {
+        if n>=p.charts.len() { return }
+        for j in n+1..p.charts.len() { p.charts[j-1] = p.charts[j].clone() }
+        if (try p.charts.pop()).is_err() { return }
+        if !c.embedded { p.deleted_charts.insert(c.path.clone(),c.frame.clone()) }
+    }
+}
+
+priv fn delete_chart(mut b: Book) {
+    let n = b.chart_index
+    let tab = b.tab
+    if n>=b.pages[tab].charts.len() { return }
+    let c = b.pages[tab].charts[n].clone()
+    if !may_delete_chart(b,c) {
+        b.info = "Cannot delete a protected, shared or unsupported chart or the main chart on a report sheet"
+        return
+    }
+    let key = b.pages[tab].selected
+    chart_removal(mut b.pages[tab],n,c,false)
+    record_layout(mut b.pages[tab],key,.ChartRemove { n,chart: move c })
+    b.dirty = true
+    b.chart_index = 0
+    let count = b.pages[tab].charts.len()
+    if count>0 { select_design(mut b,std.num.min(n,count-1)) }
+    else { b.ribbon = "Home"
+        b.ribbon_page = 0 }
+    b.info = "Chart deleted"
+}

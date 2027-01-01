@@ -20,8 +20,8 @@ priv fn intentional_na(raw: str) -> bool {
     false
 }
 
-priv fn has_empty_reference(p: Page,raw: str,mut budget: u64) -> bool fails { Invalid } {
-    for a in formula_ranges(raw,p.name) {
+priv fn has_empty_reference(p: Page,areas: Vec<Rect>,mut budget: u64) -> bool fails { Invalid } {
+    for a in areas {
         if (a.r-a.l+1)*(a.b-a.t+1)>p.data.raw.len()+p.data.spills.len() { return true }
         for y in a.t..=a.b {
             for x in a.l..=a.r {
@@ -43,15 +43,24 @@ priv fn warning_number(p: Page,k: u64) -> Option<f64> {
 }
 
 priv fn warning_flags(p: Page,k: u64,mut budget: u64) -> u64 fails { Invalid } {
+    if p.locked { return 0 }
     let .Some(raw) = p.data.raw.lookup(k) else { return 0 }
     move_charge(mut budget,raw.len()+1)?
-    if !p.formulas.contains(k) { return if warning_number(p,k).is_some() { 2 } else { 0 } }
+    if !p.formulas.contains(k) {
+        if warning_number(p,k).is_some() { return 2 }
+        if warning_date(p,k,0).is_some() { return 8 }
+        return 0
+    }
     if concealed(p,k) { return 0 }
     let result: u64 = 0
     if formula_value(p,k) is .Some(a) {
         if a is .Error(f) && (f!=.Missing || !intentional_na(raw)) { result = 1 }
     } else if p.answers.lookup(k) is .Some(s) && s.starts_with("#") { result = 1 }
-    if has_empty_reference(p,raw,mut budget)? { result += 4 }
+    let areas = formula_ranges(raw,p.name)
+    if has_empty_reference(p,areas,mut budget)? { result += 4 }
+    if !p.data.shapes.contains(k) && warning_omitted(p,areas,mut budget)? { result += 16 }
+    if warning_pattern(p,k,mut budget)?.is_some() { result += 32 }
+    if permission_bits(p,k)%2==1 { result += 64 }
     result
 }
 
@@ -62,7 +71,7 @@ priv fn warning_kind(p: Page,k: u64,mut budget: u64) -> u64 fails { Invalid } {
         move_charge(mut budget,rule.areas.len()+1)?
         for a in rule.areas {
             if contains_cell(a,k) {
-                for bit in [1u64,2,4] {
+                for bit in [1u64,2,4,8,16,32,64] {
                     if flags/bit%2==1 && rule.flags/bit%2==1 { flags -= bit }
                 }
                 break
@@ -70,13 +79,17 @@ priv fn warning_kind(p: Page,k: u64,mut budget: u64) -> u64 fails { Invalid } {
         }
         if flags==0 { return 0 }
     }
-    if flags%2==1 { return 1 }
-    flags
+    for bit in [1u64,8,2,32,16,64,4] { if flags/bit%2==1 { return bit } }
+    0
 }
 
 priv fn warning_label(p: Page,k: u64,kind: u64) -> str {
     if kind==2 { return "Number stored as text" }
     if kind==4 { return "Formula refers to empty cells" }
+    if kind==8 { return "Text date with a two-digit year" }
+    if kind==16 { return "Formula omits adjacent cells" }
+    if kind==32 { return "Formula inconsistent with adjacent cells" }
+    if kind==64 { return "Formula in an unlocked cell" }
     let text = p.answers.get(k) ?? ""
     let detail = match text {
         "#DIV/0!" => "Division by zero",
@@ -114,18 +127,16 @@ priv fn warning_scan(p: Page,op: str) -> Option<(u64,u64)> fails { Invalid } {
     .None
 }
 
-priv fn warning_convert(mut b: Book) -> str {
+priv fn warning_replace(mut b: Book,value: str,format: str,result: str) -> str {
     let tab = b.tab
     let id = b.pages[tab].selected
-    let .Some(n) = warning_number(b.pages[tab],id) else { return "Select a number stored as text" }
     if b.pages[tab].locked || !can_edit(b.pages[tab],id) { return "Protected cell" }
-    let value = display(.Num(n))
     let validation = validate_entry(b,tab,id,value)
     if !validation.is_empty() { return validation }
     let notice = validation_notice(b,tab,id,value)
     if !notice.is_empty() { return notice }
     let look = look_at(b.pages[tab],id)
-    if look.mask=="@" { look.mask = "General"
+    if !format.is_empty() || look.mask=="@" { look.mask = if format.is_empty() { "General" } else { format.clone() }
         look.change_mask = true }
     b.pages[tab].batch += 1
     move_cell(mut b.pages[tab],id,value,look)
@@ -134,7 +145,7 @@ priv fn warning_convert(mut b: Book) -> str {
     recalc(mut b.pages[tab])
     recalc_links(mut b.pages,false)
     b.dirty = true
-    "${label(id)} converted to a number"
+    "${label(id)} $result"
 }
 
 priv fn warning_action(mut b: Book,op: str) -> str {
@@ -150,7 +161,7 @@ priv fn warning_action(mut b: Book,op: str) -> str {
         if kind==0 { return "No warning for this cell" }
         navigate(mut b,label(k))
         return "${label(k)} · ${warning_label(b.pages[tab],k,kind)}"
-    } else if op=="convert" { return warning_convert(mut b) }
+    } else if op=="convert" || op=="year19" || op=="year20" || op=="consistent" || op=="expand" { return warning_fix(mut b,op) }
     if op=="ignore" || op=="reset" {
         if b.pages[tab].locked { return "Protected sheet" }
         if b.pages[tab].ignored.opaque { return "Unsupported ignored error rules" }
@@ -181,12 +192,12 @@ priv fn warning_action(mut b: Book,op: str) -> str {
     "${label(k)} · ${warning_label(b.pages[tab],k,kind)}"
 }
 
-priv fn warning_buttons(mut strip: RibbonStrip,normal: ui.StyleId) {
+priv fn warning_buttons(p: Page,mut strip: RibbonStrip,normal: ui.StyleId) {
     ribbon_button(mut strip,"previousError","Previous",normal,.Run { op: "checking:previous" })
     ribbon_button(mut strip,"nextError","Next",normal,.Run { op: "checking:next" })
     ribbon_button(mut strip,"editFormula","Edit in Formula Bar",normal,.Focus)
     ribbon_button(mut strip,"ignoreError","Ignore Error",normal,.Run { op: "checking:ignore" })
-    ribbon_button(mut strip,"numberError","Convert to Number",normal,.Run { op: "checking:convert" })
+    warning_repairs(p,mut strip,normal)
     ribbon_button(mut strip,"errorTrace","Trace Precedents",normal,.Run { op: "audit:precedents" })
     ribbon_button(mut strip,"errorClear","Remove Arrows",normal,.Run { op: "audit:clear" })
     ribbon_button(mut strip,"circular","Circular References",normal,.Run { op: "checking:cycles" })

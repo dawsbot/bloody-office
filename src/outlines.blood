@@ -1,0 +1,209 @@
+namespace sheets
+
+// Excel stores one depth per detail line. Collapsed markers are on
+// summary lines, even when a summary cell has no value.
+priv struct Outline {
+    levels: Map<u64,u64> = Map.new(),
+    collapsed: std.Set<u64> = std.Set.new(),
+    edits: std.Set<u64> = std.Set.new(),
+    preceding: bool = false,
+    default_width: str = "9.140625",
+}
+
+priv fn outline_read(mut a: Outline,start: u64,end: u64,t: xml.Token,buf: [u8]) {
+    let level = std.num.min(7,std.num.parse_u64(attr(t,buf,"outlineLevel")) ?? 0)
+    let collapsed = attr(t,buf,"collapsed")
+    if level==0 && collapsed.is_empty() { return }
+    for i in start..=end {
+        if level>0 { a.levels.insert(i,level) }
+        if collapsed=="true" || collapsed=="1" { let _ = a.collapsed.insert(i) }
+    }
+}
+
+priv fn outline_xml(a: Outline,i: u64,row: bool,text: str) -> str fails { Invalid } {
+    if !a.edits.contains(i) { return text.clone() }
+    let value = a.levels.get(i) ?? 0
+    let out = layout_attr(text,row,"outlineLevel","$value")?
+    // A column record with no width becomes a hidden zero-width
+    // column in Excel. Retain explicit widths on existing columns.
+    if !row && attr(element(out,"col")?.tag,out,"width").is_empty() {
+        out = layout_attr(out,false,"width",a.default_width)?
+    }
+    layout_attr(out,row,"collapsed",if a.collapsed.contains(i) { "1" } else { "0" })?
+}
+
+priv fn outline_metadata(mut p: Page,text: str) {
+    if (try element(text,"sheetFormatPr")) is .Ok(format) {
+        let width = attr(format.tag,text,"defaultColWidth")
+        if (std.num.parse_f64(width) ?? 0.0)>0.0 { p.cols_outline.default_width = width }
+    }
+    if (try element(text,"outlinePr")) is .Ok(node) {
+        let below = attr(node.tag,text,"summaryBelow")
+        let right = attr(node.tag,text,"summaryRight")
+        p.rows_outline.preceding = below=="0" || below=="false"
+        p.cols_outline.preceding = right=="0" || right=="false"
+    }
+}
+
+priv fn outline_depth(a: Outline) -> u64 {
+    let n: u64 = 0
+    for k in a.levels.keys_view() { n = std.num.max(n,a.levels.get(k) ?? 0) }
+    n
+}
+
+priv fn outline_size(p: Page,text: str) -> str fails { Invalid } {
+    if p.rows_outline.edits.is_empty() && p.cols_outline.edits.is_empty() { return text.clone() }
+    let out = text.clone()
+    if (try element(out,"sheetFormatPr")).is_err() {
+        out = insert_xml(out,"worksheet",["cols","sheetData"],"<sheetFormatPr defaultRowHeight=\"15\"/>")?
+    }
+    if !p.rows_outline.edits.is_empty() {
+        out = set_attr(out,element(out,"sheetFormatPr")?.tag,"outlineLevelRow",outline_depth(p.rows_outline))
+    }
+    if !p.cols_outline.edits.is_empty() {
+        out = set_attr(out,element(out,"sheetFormatPr")?.tag,"outlineLevelCol",outline_depth(p.cols_outline))
+    }
+    out
+}
+
+priv fn outline_assign(mut p: Page,row: bool,a: Outline,hidden: Option<std.Set<u64>>) {
+    if row {
+        p.rows_outline = a.clone()
+        if hidden is .Some(ids) {
+            for k in ids.items_view() { let _ = p.visibility_edits.insert(k) }
+            for k in p.data.manual_hidden.items_view() { let _ = p.visibility_edits.insert(k) }
+            p.data.manual_hidden = ids.clone()
+            p.refresh_cache = true
+        }
+    } else {
+        p.cols_outline = a.clone()
+        if hidden is .Some(ids) {
+            for k in ids.items_view() { let _ = p.column_edits.insert(k) }
+            for k in p.hidden_cols.items_view() { let _ = p.column_edits.insert(k) }
+            p.hidden_cols = ids.clone()
+        }
+    }
+}
+
+priv fn plan_outline(p: Page,ctx: LineShift,mut group: Vec<Edit>) fails { Invalid } {
+    let before = if ctx.row { p.rows_outline.clone() } else { p.cols_outline.clone() }
+    if before.levels.is_empty() && before.collapsed.is_empty() { return }
+    let after = Outline { default_width: before.default_width.clone(),preceding: before.preceding,edits: before.edits.clone() }
+    let keys = before.collapsed.clone()
+    for k in before.levels.keys_view() { let _ = keys.insert(k) }
+    for k in keys.items_view() {
+        if k>=ctx.at { let _ = after.edits.insert(k) }
+        if line_deleted(ctx,k) { continue }
+        let n = if k<ctx.at { k } else if ctx.remove { k-ctx.count } else { k+ctx.count }
+        if n>line_edge(ctx) { fail .File }
+        if n!=k { let _ = after.edits.insert(n) }
+        if before.levels.lookup(k) is .Some(d) { after.levels.insert(n,d) }
+        if before.collapsed.contains(k) { let _ = after.collapsed.insert(n) }
+    }
+    if !ctx.remove && ctx.at>0 {
+        let inherited = std.num.min(before.levels.get(ctx.at-1) ?? 0,before.levels.get(ctx.at) ?? 0)
+        if inherited>0 {
+            for k in ctx.at..ctx.at+ctx.count {
+                after.levels.insert(k,inherited)
+                let _ = after.edits.insert(k)
+            }
+        }
+    }
+    let change = LayoutChange.OutlineChange { row: ctx.row,before: move before,after: move after,old_hidden: .None,new_hidden: .None }
+    group.push(Edit { id: p.selected,before: "",after: "",layout: .Some(move change) })
+}
+
+priv fn outline_action(mut b: Book,op: str,row: bool,level: u64) {
+    let tab = b.tab
+    let p = b.pages[tab]
+    if p.locked { b.info = "Protected sheet"
+        return }
+    let area = selection(p)
+    let start = if row { area.t } else { area.l }
+    let end = if row { area.b } else { area.r }
+    let edge: u64 = if row { 1048575 } else { 16383 }
+    let before = if row { p.rows_outline.clone() } else { p.cols_outline.clone() }
+    let after = before.clone()
+    let old_hidden = if row { p.data.manual_hidden.clone() } else { p.hidden_cols.clone() }
+    let hidden = old_hidden.clone()
+    let changed = false
+    if op=="add" || op=="remove" {
+        if !p.extra_ranges.is_empty() || end-start>=100000 || end-start>=edge { b.info = "Select one smaller range"
+            return }
+        for k in start..=end {
+            let d = after.levels.get(k) ?? 0
+            if op=="add" && d>=7 { b.info = "Outline already has eight levels"
+                return }
+            if op=="remove" && d==0 { continue }
+            if op=="add" { after.levels.insert(k,d+1) }
+            else if d==1 { let _ = after.levels.remove(k)
+                let _ = hidden.remove(k) }
+            else { after.levels.insert(k,d-1) }
+            let _ = after.edits.insert(k)
+            changed = true
+        }
+        if op=="remove" {
+            for k in before.collapsed.items_view() {
+                let next = if after.preceding { k+1 } else if k>0 { k-1 } else { k }
+                if (after.levels.get(next) ?? 0)<=(after.levels.get(k) ?? 0) {
+                    let _ = after.collapsed.remove(k)
+                    let _ = after.edits.insert(k)
+                }
+            }
+        }
+    } else if op=="level" || op=="clear" {
+        for k in before.collapsed.items_view() { let _ = after.edits.insert(k) }
+        after.collapsed.clear()
+        for k in before.levels.keys_view() {
+            changed = true
+            let _ = after.edits.insert(k)
+            if op=="clear" || (before.levels.get(k) ?? 0)<level { let _ = hidden.remove(k) }
+            else {
+                let _ = hidden.insert(k)
+                if after.preceding && k==0 || !after.preceding && k==edge { continue }
+                let summary = if after.preceding { k-1 } else { k+1 }
+                if (before.levels.get(summary) ?? 0)<level {
+                    let _ = after.collapsed.insert(summary)
+                    let _ = after.edits.insert(summary)
+                }
+            }
+        }
+        if op=="clear" { after.levels.clear() }
+    }
+    if !changed { b.info = "No group in this selection"
+        return }
+    if hidden.len()>edge { b.info = "Keep a visible summary line"
+        return }
+    let selected = p.selected
+    let layout = LayoutChange.OutlineChange { row,before: move before,after: after.clone(),old_hidden: .Some(move old_hidden),new_hidden: .Some(hidden.clone()) }
+    record_layout(mut b.pages[tab],selected,move layout)
+    outline_assign(mut b.pages[tab],row,after,.Some(move hidden))
+    if row {
+        if row_hidden(b.pages[tab],selected/16384) && visible_neighbor(b.pages[tab],selected/16384) is .Some(y) {
+            b.pages[tab].selected = y*16384+selected%16384
+            b.pages[tab].anchor = .None
+        }
+        recalc(mut b.pages[tab])
+        recalc_links(mut b.pages,false)
+    } else if b.pages[tab].hidden_cols.contains(selected%16384) {
+        let x = column_neighbor(b.pages[tab],selected%16384,true)
+        if x==selected%16384 { x = column_neighbor(b.pages[tab],x,false) }
+        b.pages[tab].selected = selected/16384*16384+x
+        b.pages[tab].anchor = .None
+    }
+    b.dirty = true
+    b.info = "Outline updated"
+}
+
+priv fn outline_buttons(b: Book,mut commands: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId) {
+    let p = b.pages[b.tab]
+    let row = b.ribbon=="Group Rows"
+    let depth = if row { outline_depth(p.rows_outline) } else { outline_depth(p.cols_outline) }
+    ribbon_button(mut commands,"add","Group",marked,.Outline { row,op: "add",level: 0 })
+    ribbon_button(mut commands,"remove","Ungroup",normal,.Outline { row,op: "remove",level: 0 })
+    if depth==0 { return }
+    for i in 1..=depth+1 {
+        ribbon_button(mut commands,"level$i","Level $i",normal,.Outline { row,op: "level",level: i })
+    }
+    ribbon_button(mut commands,"clear","Clear Outline",normal,.Outline { row,op: "clear",level: 0 })
+}

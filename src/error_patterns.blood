@@ -1,0 +1,171 @@
+namespace sheets
+
+// Recognize a text date ending in a one- or two-digit year. Retain the
+// original century choice until the user explicitly converts the value.
+priv fn warning_date(p: Page,id: u64,century: u64) -> Option<i64> {
+    if p.formulas.contains(id) { return .None }
+    let .Some(raw) = p.data.raw.lookup(id) else { return .None }
+    if raw.len()<5 || raw.len()>64 || !std.text.is_ascii_digit(raw.byte(raw.len()-1)) { return .None }
+    let text = input_label(raw).trim()
+    if text.contains(":") || text.contains("/ ") || text.contains("- ") { return .None }
+    let fields = std.text.split_whitespace(text.replace("/"," ").replace("-"," ").replace(","," "))
+    if fields.len()!=3 || fields[2].len()>2 { return .None }
+    let year = std.num.parse_u64(fields[2]) ?? 100
+    if year>99 { return .None }
+    let month = named_month(fields[0])
+    let day = fields[1].clone()
+    if month==0 {
+        month = named_month(fields[1])
+        if month>0 { day = fields[0].clone() }
+        else {
+            if text.contains(",") { return .None }
+            month = std.num.parse_u64(fields[0]) ?? 0
+        }
+    }
+    if month==0 || month>12 { return .None }
+    let y = year+if century!=0 { century } else if year<30 { 2000 } else { 1900 }
+    let .Ok(serial) = try parse_calendar("$month/$day/$y",p.data.today) else { return .None }
+    .Some(serial)
+}
+
+// Check for an omitted numerical constant immediately before or after
+// a one-dimensional run. Blank cells in the run are permitted. Formulas,
+// even ones evaluating to numbers, do not count as numerical constants.
+priv fn warning_numeric_constant(p: Page,k: u64) -> bool {
+    if p.formulas.contains(k) || p.data.spills.contains(k) { return false }
+    let .Some(raw) = p.data.raw.lookup(k) else { return false }
+    if raw.len()>1024 { return false }
+    if (try std.num.parse_f64(raw)) is .Ok(n) { return n.is_finite() }
+    false
+}
+
+priv fn warning_omitted(p: Page,areas: Vec<Rect>,mut budget: u64) -> bool fails { Invalid } {
+    let omitted = false
+    for a in areas {
+        if (a.l==a.r)==(a.t==a.b) { continue }
+        let vertical = a.l==a.r
+        let step: u64 = if vertical { 16384 } else { 1 }
+        let lo = line_anchor(a)
+        let hi = a.b*16384+a.r
+        let before = if vertical { a.t>0 } else { a.l>0 }
+        let after = if vertical { a.b<1048575 } else { a.r<16383 }
+        before = before && warning_numeric_constant(p,lo-step)
+        after = after && warning_numeric_constant(p,hi+step)
+        if !before && !after { continue }
+        move_charge(mut budget,areas.len())?
+        for other in areas {
+            if before && contains_cell(other,lo-step) || after && contains_cell(other,hi+step) {
+                return false
+            }
+        }
+        let valid = true
+        let k = lo
+        while k<=hi {
+            move_charge(mut budget,1)?
+            if occupied(p,k) && !warning_numeric_constant(p,k) { valid = false
+                break }
+            k += step
+        }
+        if valid { omitted = true }
+    }
+    omitted
+}
+
+priv fn warning_pattern(p: Page,id: u64,mut budget: u64) -> Option<str> fails { Invalid } {
+    for step in [16384u64,1] {
+        if step==1 && (id%16384==0 || id%16384==16383) { continue }
+        if id<step || id+step>=TAB_SIZE || !p.formulas.contains(id-step) || !p.formulas.contains(id+step) { continue }
+        if concealed(p,id-step) || concealed(p,id+step) { continue }
+        let before = p.data.raw.get(id-step) ?? ""
+        let after = p.data.raw.get(id+step) ?? ""
+        move_charge(mut budget,before.len()+after.len())?
+        let shifted = translate_formula(before,id-step,id)
+        if shifted==(p.data.raw.lookup(id) ?? "") { continue }
+        if translate_formula(after,id+step,id)==shifted { return .Some(shifted) }
+    }
+    .None
+}
+
+// Repairs are deliberately narrower than detection. Expand only a single
+// local range passed directly to an aggregate. Functions such as INDEX
+// or MATCH depend on the position of the original first element.
+priv fn warning_expansion(p: Page,id: u64) -> Option<str> {
+    let .Some(raw) = p.data.raw.lookup(id) else { return .None }
+    if !p.formulas.contains(id) || !raw.starts_with("=") || !raw.ends_with(")") || raw.len()>128 { return .None }
+    let .Ok(open) = try raw.find("(") else { return .None }
+    let name = std.text.ascii_upper_str(raw[1..open].trim())
+    let allowed: Vec<str> = ["SUM","PRODUCT","AVERAGE","MIN","MAX","COUNT","COUNTA"]
+    if !allowed.contains(name) { return .None }
+    let refs = raw[open+1..raw.len()-1].trim().split(":")
+    if refs.len()!=2 { return .None }
+    let first = refs[0].trim()
+    let second = refs[1].trim()
+    let .Ok(a) = try address(std.text.ascii_upper_str(first).replace("$","")) else { return .None }
+    let .Ok(z) = try address(std.text.ascii_upper_str(second).replace("$","")) else { return .None }
+    if a==z || a/16384!=z/16384 && a%16384!=z%16384 { return .None }
+    let low = std.num.min(a,z)
+    let high = std.num.max(a,z)
+    let vertical = low%16384==high%16384
+    let step: u64 = if vertical { 16384 } else { 1 }
+    let limit: u64 = if vertical { 0 } else { low/16384*16384 }
+    let end: u64 = if vertical { TAB_SIZE-1 } else { limit+16383 }
+    let count: u64 = 0
+    while low>=limit+step && warning_numeric_constant(p,low-step) {
+        if count>=200000 { return .None }
+        low -= step
+        count += 1
+    }
+    while high+step<=end && warning_numeric_constant(p,high+step) {
+        if count>=200000 { return .None }
+        high += step
+        count += 1
+    }
+    if count==0 { return .None }
+    let start = moved_address(first,if a<z { low } else { high })
+    let finish = moved_address(second,if a<z { high } else { low })
+    .Some("=$name($start:$finish)")
+}
+
+priv fn warning_fix(mut b: Book,op: str) -> str {
+    let p = b.pages[b.tab]
+    let id = p.selected
+    let budget: u64 = 16000000
+    let kind = warning_kind(p,id,mut budget) ?? 0
+    if op=="convert" && kind==2 && warning_number(p,id) is .Some(n) {
+        return warning_replace(mut b,display(.Num(n)),"","converted to a number")
+    }
+    if (op=="year19" || op=="year20") && kind==8 {
+        let year: u64 = if op=="year19" { 1900 } else { 2000 }
+        let .Some(day) = warning_date(p,id,year) else { return "Invalid date in that century" }
+        let serial = day-date_system(p.data).offset
+        if serial<0 { return "Date precedes the workbook calendar" }
+        return warning_replace(mut b,"$serial","m/d/yyyy","converted to a date")
+    }
+    if op=="consistent" && kind==32 {
+        if (try warning_pattern(p,id,mut budget)) is .Ok(.Some(replacement)) {
+            return warning_replace(mut b,replacement,"","matched to the adjacent formulas")
+        }
+    }
+    if op=="expand" && kind==16 && warning_expansion(p,id) is .Some(replacement) {
+        return warning_replace(mut b,replacement,"","updated to include adjacent cells")
+    }
+    "Select a matching warning"
+}
+
+priv fn warning_repairs(p: Page,mut strip: RibbonStrip,normal: ui.StyleId) {
+    let id = p.selected
+    let budget: u64 = 100000
+    let kind = warning_kind(p,id,mut budget) ?? 0
+    if kind==2 {
+        ribbon_button(mut strip,"numberError","Convert to Number",normal,.Run { op: "checking:convert" })
+    } else if kind==8 {
+        ribbon_button(mut strip,"year19","Convert to 19XX",normal,.Run { op: "checking:year19" })
+        ribbon_button(mut strip,"year20","Convert to 20XX",normal,.Run { op: "checking:year20" })
+    } else if kind==32 {
+        ribbon_button(mut strip,"patternError","Copy Adjacent Formula",normal,.Run { op: "checking:consistent" })
+    } else if kind==16 && warning_expansion(p,id).is_some() {
+        ribbon_button(mut strip,"rangeError","Include Adjacent Cells",normal,.Run { op: "checking:expand" })
+    } else if kind==64 && selection(p)==rect(id,id) && p.extra_ranges.is_empty() {
+        ribbon_button(mut strip,"lockError","Lock Cell",normal,.Decorate { op: "lockCell" })
+    }
+}

@@ -1,0 +1,133 @@
+namespace sheets
+
+priv fn check_error_patterns() -> bool {
+    let b = Book { pages: [page("Checks")] }
+    for k in 0..4 { put(mut b.pages[0],k*16384,"2") }
+    put(mut b.pages[0],1,"=A1+1")
+    put(mut b.pages[0],16385,"=A1+2")
+    put(mut b.pages[0],32769,"=A3+1")
+    put(mut b.pages[0],2,"=SUM(A1:A3)")
+    put(mut b.pages[0],3,"'1/2/23")
+    put(mut b.pages[0],4,"=1+1")
+    b.pages[0].permissions.edits.insert(4,1)
+    recalc(mut b.pages[0])
+    let budget: u64 = 16000000
+    let checked = (warning_kind(b.pages[0],16385,mut budget) ?? 0)==32 &&
+        (warning_kind(b.pages[0],2,mut budget) ?? 0)==16 &&
+        (warning_kind(b.pages[0],3,mut budget) ?? 0)==8 &&
+        (warning_kind(b.pages[0],4,mut budget) ?? 0)==64
+    if !checked { return false }
+    navigate(mut b,"B2")
+    let _ = warning_action(mut b,"consistent")
+    navigate(mut b,"C1")
+    let _ = warning_action(mut b,"expand")
+    navigate(mut b,"D1")
+    let _ = warning_action(mut b,"year20")
+    b.pages[0].data.raw.lookup(16385)==.Some("=A2+1") && shown(b.pages[0],2)=="8" &&
+        formatted(b.pages[0],3)=="1/2/2023" && b.pages[0].undo.len()==3
+}
+
+// A dash in the last field denotes an input cell. The remaining rows
+// carry Excel's type 2, 4, 5 and 6 checking flags for that address.
+test "Excel error patterns round trip" {
+    assert check_error_patterns()
+    provide { std.sys.Host } {
+        let b = Book { pages: [page("Cases")] }
+        let rows = std.sys.Fs.read_text("tests/error-patterns.tsv")?.lines()
+        let count: u64 = 0
+        for row in rows {
+            if row.is_empty() { continue }
+            let fields = row.split("\t")
+            if b.pages[b.pages.len()-1].name!=fields[0] { b.pages.push(page(fields[0])) }
+            let tab = b.pages.len()-1
+            let id = address(fields[1])?
+            put(mut b.pages[tab],id,fields[2])
+            if fields[3]=="1" { b.pages[tab].permissions.edits.insert(id,1) }
+            if fields[4]!="-" {
+                put(mut b.pages[0],count*16384,"${fields[0]}\t${fields[1]}\t${fields[4]}")
+                count += 1
+            }
+        }
+        assert count==1307
+        for tab in 0..b.pages.len() { recalc(mut b.pages[tab]) }
+        recalc_links(mut b.pages,false)
+        let bytes = workbook_bytes(b)?
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+        let budget: u64 = 32000000
+        for imported in [false,true] {
+            if imported { b.pages = unpack(bytes)? }
+            let matched: u64 = 0
+            let tab: u64 = 0
+            for row in rows {
+                if row.is_empty() { continue }
+                let fields = row.split("\t")
+                if b.pages[tab].name!=fields[0] { tab += 1 }
+                if fields[4]=="-" { continue }
+                let id = address(fields[1])?
+                let found = warning_flags(b.pages[tab],id,mut budget)?/8*8
+                if "$found"==fields[4] { matched += 1 }
+                else { std.sys.Stdio.eprintln("Mismatch $row got $found imported $imported") }
+            }
+            assert matched==1307
+        }
+    }
+}
+
+test "Error actions restore a copied pattern and include omitted constants without changing anchors" {
+    let b = Book { pages: [page("Sales")] }
+    for y in 0..6 { put(mut b.pages[0],y*16384,"3") }
+    put(mut b.pages[0],1,"=A1+1")
+    put(mut b.pages[0],16385,"=A2+2")
+    put(mut b.pages[0],32769,"=A3+1")
+    put(mut b.pages[0],2,"=SUM($$A$$2:A5)")
+    put(mut b.pages[0],3,"=COUNT(A$$5:$$A2)")
+    put(mut b.pages[0],4,"=INDEX(A2:A5,1)")
+    recalc(mut b.pages[0])
+    navigate(mut b,"B2")
+    let _ = warning_action(mut b,"consistent")
+    assert b.pages[0].data.raw.lookup(16385)==.Some("=A2+1")
+    assert replay(mut b.pages[0],true) && b.pages[0].data.raw.lookup(16385)==.Some("=A2+2")
+    navigate(mut b,"C1")
+    let _ = warning_action(mut b,"expand")
+    assert b.pages[0].data.raw.lookup(2)==.Some("=SUM($$A$$1:A6)") && shown(b.pages[0],2)=="18"
+    navigate(mut b,"D1")
+    let _ = warning_action(mut b,"expand")
+    assert b.pages[0].data.raw.lookup(3)==.Some("=COUNT(A$$6:$$A1)") && shown(b.pages[0],3)=="6"
+    navigate(mut b,"E1")
+    let _ = warning_action(mut b,"expand")
+    assert b.pages[0].data.raw.lookup(4)==.Some("=INDEX(A2:A5,1)") && b.pages[0].undo.len()==2
+}
+
+test "Converting two-digit text dates respects chosen century, workbook epoch and Undo" {
+    for later in [false,true] {
+        let b = Book { pages: [page("Dates")] }
+        b.pages[0].data.date1904 = later
+        put(mut b.pages[0],0,"'1/2/23")
+        let offset: i64 = if later { 1462 } else { 0 }
+        for op in ["year19","year20"] {
+            let year = if op=="year19" { "1923" } else { "2023" }
+            let _ = warning_action(mut b,op)
+            assert value_at(b.pages[0],0)==.Num((parse_calendar("1/2/$year",0.0)?-offset).to_f64())
+            assert formatted(b.pages[0],0)=="1/2/$year"
+            assert replay(mut b.pages[0],true)
+            assert value_at(b.pages[0],0)==.Text("1/2/23") && !b.pages[0].formats.contains(0)
+        }
+    }
+}
+
+test "Ignored pattern flags survive serialization separately and Reset leaves untouched options" {
+    let p = page("Dates")
+    put(mut p,0,"'1/2/23")
+    put(mut p,1,"=1+1")
+    p.permissions.edits.insert(1,1)
+    recalc(mut p)
+    let b = Book { pages: [p] }
+    let _ = warning_action(mut b,"ignore")
+    navigate(mut b,"B1")
+    let _ = warning_action(mut b,"ignore")
+    let pages = unpack(workbook_bytes(b)?)?
+    let budget: u64 = 100000
+    assert warning_flags(pages[0],0,mut budget)?==8 && warning_flags(pages[0],1,mut budget)?==64
+    assert warning_kind(pages[0],0,mut budget)?==0 && warning_kind(pages[0],1,mut budget)?==0
+}

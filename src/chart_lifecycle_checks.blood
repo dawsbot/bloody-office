@@ -1,0 +1,95 @@
+namespace sheets
+
+test "Changing a chart after duplicating, deleting and renaming survives repeated saves and history" {
+    let bytes = workbook_bytes(embedded_example()?)?
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes }
+    select_design(mut b,0)
+    edit_chart(mut b,"chartDuplicate")
+    assert b.pages[0].charts.len()==2
+    select_design(mut b,0)
+    edit_chart(mut b,"chartDelete")
+    assert b.pages[0].charts.len()==1
+    edit_chart(mut b,"chartDuplicate")
+    assert b.pages[0].charts.len()==2
+    assert b.pages[0].charts[1].frame.id!=b.pages[0].charts[0].frame.id
+    b.chart_title = "Second copy"
+    edit_chart(mut b,"chartTitle")
+    assert rename_worksheet(mut b,"東京 & York")
+    for _ in 0..4 { assert replay(mut b.pages[0],true) }
+    assert b.pages[0].charts.len()==1 && b.pages[0].deleted_charts.is_empty()
+    assert b.pages[0].charts[0].series[0].values.contains("東京 & York")
+    for _ in 0..4 { assert replay(mut b.pages[0],false) }
+    let raw = workbook_bytes(b)?
+    assert workbook_bytes(b)?==raw
+    let result = unpack(raw)?
+    assert result[0].charts.len()==2
+    assert result[0].charts[0].title=="Output" && result[0].charts[1].title=="Second copy"
+    for chart in result[0].charts {
+        assert chart.series[0].values.contains("東京 & York")
+        assert !chart.series[0].values.contains("Production")
+    }
+}
+
+test "A chart copy keeps its style relationship when the original is removed" {
+    let z = zip.Archive.from_bytes(workbook_bytes(embedded_example()?)?)?
+    let path = "xl/charts/chart1.xml"
+    let style = "xl/charts/style1.xml"
+    let rel = drawing_rels_path(path)
+    let data = "<cs:chartStyle xmlns:cs='http://schemas.microsoft.com/office/drawing/2012/chartStyle' id='201'/>"
+    let links = "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'><Relationship Id='rId8' Type='http://schemas.microsoft.com/office/2011/relationships/chartStyle' Target='style1.xml'/></Relationships>"
+    store_part(mut z,style,data)?
+    store_part(mut z,rel,links)?
+    let bytes = z.to_bytes()
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes }
+    select_design(mut b,0)
+    edit_chart(mut b,"chartDuplicate")
+    select_design(mut b,0)
+    edit_chart(mut b,"chartDelete")
+    assert b.pages[0].charts.len()==1 && b.pages[0].charts[0].embedded
+    let next = zip.Archive.from_bytes(workbook_bytes(b)?)?
+    assert next.find(path).is_none() && next.find(rel).is_none()
+    assert xml_part(next,style)?==data
+    assert xml_part(next,"xl/charts/_rels/chart2.xml.rels")?==links
+}
+
+test "External chart relationships block unsafe duplication and deletion" {
+    let z = zip.Archive.from_bytes(workbook_bytes(embedded_example()?)?)?
+    let rel = drawing_rels_path("xl/charts/chart1.xml")
+    let links = "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'><Relationship Id='rId2' Type='$DOC_REL/image' TargetMode='External' Target='https://example.invalid/logo.png'/></Relationships>"
+    store_part(mut z,rel,links)?
+    let bytes = z.to_bytes()
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes }
+    select_design(mut b,0)
+    for cmd in ["chartDuplicate","chartDelete"] {
+        edit_chart(mut b,cmd)
+        assert b.pages[0].charts.len()==1 && b.pages[0].undo.is_empty() && !b.dirty
+        assert workbook_bytes(b)?==b.original_xlsx
+    }
+}
+
+test "Backspace and Delete in the chart title field never remove the object or its source" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let bytes = workbook_bytes(embedded_example()?)?
+            let b = Book { pages: unpack(bytes)?,original_xlsx: bytes,ribbon: "Chart Design" }
+            select_design(mut b,0)
+            let scene = ui.Scene.new<Msg>(1640.0,1000.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let assert .Some(field) = scene.rect_of(ui.key("root").child("tools").child("titleBox"))
+            let x = field.x+field.w-6.0
+            let y = field.y+field.h/2.0
+            let events: Vec<ui.Input> = [.Down { x,y },.Up { x,y },.Key { key: .Backspace,mods: ui.Mods {} },.Key { key: .Delete,mods: ui.Mods {} }]
+            for ev in events {
+                scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                    { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                        move cmds })
+                let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            }
+            assert b.pages[0].charts.len()==1 && b.pages[0].undo.is_empty() && !b.dirty
+            assert b.chart_title!="Output" && b.pages[0].charts[0].title=="Output"
+            assert shown(b.pages[0],16385)=="8"
+        }
+    }
+}

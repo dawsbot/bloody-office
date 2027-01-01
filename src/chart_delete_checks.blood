@@ -1,0 +1,109 @@
+namespace sheets
+
+priv fn delete_example() -> Book fails { Invalid } {
+    let bytes = workbook_bytes(duplicate_example()?)?
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes }
+    select_design(mut b,0)
+    edit_chart(mut b,"chartDelete")
+    if b.pages[0].charts.len()!=1 || b.pages[0].charts[0].title!="Copy" { fail .File }
+    b
+}
+
+priv fn check_delete_chart() -> bool {
+    let .Ok(b) = try delete_example() else { return false }
+    let .Ok(bytes) = try workbook_bytes(b) else { return false }
+    let .Ok(pages) = try unpack(bytes) else { return false }
+    if pages[0].charts.len()!=1 || pages[0].charts[0].title!="Copy" || shown(pages[0],16385)!="8" { return false }
+    if !replay(mut b.pages[0],true) || b.pages[0].charts.len()!=2 || !b.pages[0].deleted_charts.is_empty() { return false }
+    if !replay(mut b.pages[0],false) || b.pages[0].charts.len()!=1 { return false }
+    edit_chart(mut b,"chartDelete")
+    let .Ok(result) = try workbook_bytes(b) else { return false }
+    let .Ok(after) = try unpack(result) else { return false }
+    after[0].charts.is_empty() && after[0].data.raw==pages[0].data.raw
+}
+
+test "Excel delete chart round trip" {
+    let bytes = workbook_bytes(delete_example()?)?
+    let edited = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+        edited = std.sys.Env.var("SHEETS_EDITED").is_some()
+    }
+    let pages = unpack(bytes)?
+    assert pages.len()==1 && pages[0].charts.len()==(if edited { 0 } else { 1 })
+    assert shown(pages[0],16385)=="8"
+    if !edited { assert pages[0].charts[0].title=="Copy" && pages[0].charts[0].series[0].linked }
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_EDIT_OUT") is .Some(path) {
+            let b = Book { pages,original_xlsx: bytes }
+            select_design(mut b,0)
+            edit_chart(mut b,"chartDelete")
+            assert b.pages[0].charts.is_empty()
+            std.sys.Fs.write_atomic(path,workbook_bytes(b)?)?
+        }
+    }
+}
+
+test "Delete chart keeps unrelated chart and cells, restores order and XML and handles unsaved copies" {
+    assert check_delete_chart()
+    let b = delete_example()?
+    let z = zip.Archive.from_bytes(workbook_bytes(b)?)?
+    assert z.find("xl/charts/chart1.xml").is_none() && z.find("xl/charts/chart2.xml").is_some()
+    assert replay(mut b.pages[0],true)
+    assert b.pages[0].charts[0].title=="Output" && workbook_bytes(b)?==b.original_xlsx
+    let c = duplicate_example()?
+    c.pages[0].locked = true
+    edit_chart(mut c,"chartDelete")
+    assert c.pages[0].charts.len()==2
+    c.pages[0].locked = false
+    edit_chart(mut c,"chartDelete")
+    assert c.pages[0].charts.len()==1 && c.pages[0].deleted_charts.is_empty()
+    assert replay(mut c.pages[0],true)
+    assert unpack(workbook_bytes(c)?)?[0].charts.len()==2
+}
+
+test "Delete chart refuses shared relationships before changing the workbook" {
+    let b = delete_example()?
+    let z = zip.Archive.from_bytes(workbook_bytes(b)?)?
+    let path = b.pages[0].charts[0].path.clone()
+    let _ = link_chart_part(mut z,"xl/drawings/other.xml","chart",path)?
+    let bytes = z.to_bytes()
+    let book = Book { pages: unpack(bytes)?,original_xlsx: bytes }
+    edit_chart(mut book,"chartDelete")
+    assert !book.dirty && book.pages[0].charts.len()==1 && book.pages[0].undo.is_empty()
+}
+
+test "Click chart and delete via desktop shortcut" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let bytes = workbook_bytes(duplicate_example()?)?
+            let b = Book { pages: unpack(bytes)?,original_xlsx: bytes,tab: 0,ribbon: "Home" }
+            let scene = ui.Scene.new<Msg>(1640.0,1000.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let grid = ui.key("root").child("grid")
+            let chart = grid.child("anchor0").child("object")
+            let assert .Some(box) = scene.rect_of(chart)
+            let assert .Some(cell) = scene.rect_of(grid.child("cells").child("r1").child("c5"))
+            assert (box.x-cell.x).abs()<2.0 && (box.y-cell.y).abs()<2.0
+            let x = box.x+30.0
+            let y = box.y+12.0
+            let events: Vec<ui.Input> = [.Down { x,y },.Up { x,y },.Key { key: .Delete,mods: ui.Mods {} }]
+            for ev in events {
+                scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                    { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                        move cmds })
+                let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            }
+            assert b.pages[0].charts.len()==1 && b.pages[0].charts[0].title=="Copy"
+            assert b.pages[0].undo.len()==1 && shown(b.pages[0],16385)=="8"
+            assert scene.rect_of(grid.child("anchor1").child("object")).is_none()
+            scene.input_with(mut b,.Key { key: .Char('z'),mods: ui.Mods { cmd: true } },{ book,mut view => draw(book,mut view) },
+                { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                    move cmds })
+            assert b.pages[0].charts.len()==2 && b.pages[0].charts[0].title=="Output"
+        }
+    }
+}
