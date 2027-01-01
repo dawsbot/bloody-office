@@ -21,7 +21,7 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 85 | 20 | 35 |
+| Ribbon commands (below) | 85 | 21 | 34 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
 
@@ -37,6 +37,11 @@ were split, so the totals differ. Before the change the counts were:
 | Ribbon commands | 71 | 18 | 48 |
 | Windows shortcuts | 123 | 4 | 21 |
 | Mac shortcuts | 86 | 9 | 9 |
+
+A later change added Sparklines and the F11, Alt+F1, Alt+PageDown,
+Alt+PageUp and Ctrl+8 shortcuts. Before it the counts were 85 / 20 / 35
+ribbon commands, 131 / 3 / 14 Windows shortcuts and 93 / 8 / 5 Mac
+shortcuts.
 
 ## File (Backstage)
 
@@ -108,7 +113,7 @@ were split, so the totals differ. Before the change the counts were:
 | Charts | Recommended Charts | missing | |
 | Charts | Maps, Waterfall, Histogram, Treemap, Sunburst, Funnel | missing | |
 | Charts | PivotChart | partial | Chart view of a PivotTable |
-| Sparklines | Line, Column, Win/Loss | missing | |
+| Sparklines | Line, Column, Win/Loss | partial | New. **Insert → Sparklines** uses the selection as the data range and puts one sparkline per row just right of it (below a single column). **Clear Sparklines** removes those in the selection. Saved and read as x14 sparklineGroups; markers, axis and custom colors are not edited, and row or column inserts do not move them |
 | Filters | Slicer | partial | One linked PivotTable slicer |
 | Filters | Timeline | missing | |
 | Links | Link | yes | |
