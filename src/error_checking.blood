@@ -1,0 +1,208 @@
+namespace sheets
+
+// Visible flags use the same bounded classifier as Next and Previous.
+// An intentional NA() in the failing formula is not an evaluation warning.
+// A cell reading its #N/A result still is.
+priv fn intentional_na(raw: str) -> bool {
+    let i: u64 = 1
+    while i<raw.len() {
+        let c = raw.byte(i)
+        if c==34 || c==39 || c==91 { i = move_quote(raw,i)
+            continue }
+        if !reference_char(c) { i += 1
+            continue }
+        let start = i
+        i = move_word_end(raw,i)
+        if i-start!=2 || std.text.ascii_upper_str(raw[start..i].clone())!="NA" { continue }
+        let open = line_skip_spaces(raw,i)
+        if open<raw.len() && raw.byte(open)==40 { return true }
+    }
+    false
+}
+
+priv fn has_empty_reference(p: Page,raw: str,mut budget: u64) -> bool fails { Invalid } {
+    for a in formula_ranges(raw,p.name) {
+        if (a.r-a.l+1)*(a.b-a.t+1)>p.data.raw.len()+p.data.spills.len() { return true }
+        for y in a.t..=a.b {
+            for x in a.l..=a.r {
+                move_charge(mut budget,1)?
+                if !occupied(p,y*16384+x) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn warning_number(p: Page,k: u64) -> Option<f64> {
+    if p.formulas.contains(k) { return .None }
+    let .Some(raw) = p.data.raw.lookup(k) else { return .None }
+    if raw.len()>1024 || raw.is_empty() { return .None }
+    if !raw.starts_with("'") && (try std.num.parse_f64(raw)) is .Ok(n) && n.is_finite() { return .None }
+    let .Ok(n) = try parse_decimal_text(input_label(raw),".",",",false) else { return .None }
+    .Some(n)
+}
+
+priv fn warning_flags(p: Page,k: u64,mut budget: u64) -> u64 fails { Invalid } {
+    let .Some(raw) = p.data.raw.lookup(k) else { return 0 }
+    move_charge(mut budget,raw.len()+1)?
+    if !p.formulas.contains(k) { return if warning_number(p,k).is_some() { 2 } else { 0 } }
+    if concealed(p,k) { return 0 }
+    let result: u64 = 0
+    if formula_value(p,k) is .Some(a) {
+        if a is .Error(f) && (f!=.Missing || !intentional_na(raw)) { result = 1 }
+    } else if p.answers.lookup(k) is .Some(s) && s.starts_with("#") { result = 1 }
+    if has_empty_reference(p,raw,mut budget)? { result += 4 }
+    result
+}
+
+priv fn warning_kind(p: Page,k: u64,mut budget: u64) -> u64 fails { Invalid } {
+    let flags = warning_flags(p,k,mut budget)?
+    if flags==0 { return 0 }
+    for rule in p.ignored.rules {
+        move_charge(mut budget,rule.areas.len()+1)?
+        for a in rule.areas {
+            if contains_cell(a,k) {
+                for bit in [1u64,2,4] {
+                    if flags/bit%2==1 && rule.flags/bit%2==1 { flags -= bit }
+                }
+                break
+            }
+        }
+        if flags==0 { return 0 }
+    }
+    if flags%2==1 { return 1 }
+    flags
+}
+
+priv fn warning_label(p: Page,k: u64,kind: u64) -> str {
+    if kind==2 { return "Number stored as text" }
+    if kind==4 { return "Formula refers to empty cells" }
+    let text = p.answers.get(k) ?? ""
+    let detail = match text {
+        "#DIV/0!" => "Division by zero",
+        "#N/A" => "Value unavailable",
+        "#VALUE!" => "Wrong value type",
+        "#REF!" => "Invalid cell reference",
+        "#NAME?" => "Unrecognized name",
+        "#NUM!" => "Invalid numeric result",
+        "#SPILL!" => "Array cannot expand",
+        "#CYCLE!" => "Circular reference",
+        "#NULL!" => "Ranges do not intersect",
+        _ => "Formula error",
+    }
+    "$text · $detail"
+}
+
+priv fn warning_scan(p: Page,op: str) -> Option<(u64,u64)> fails { Invalid } {
+    let keys = p.data.raw.keys_view().to_vec()
+    keys.sort()
+    let count = keys.len()
+    if count==0 { return .None }
+    let first = validation_lower_index(keys,p.selected)
+    let budget: u64 = 16000000
+    let skip: u64 = if op=="next" && first<count && keys[first]==p.selected { 1 } else { 0 }
+    for i in 0..count {
+        let index = if op=="previous" { first+count-i-1 } else { first+i+skip }
+        let k = keys[index%count]
+        if op=="cycles" {
+            if p.answers.lookup(k)==.Some("#CYCLE!") && formula_value(p,k).is_none() && !concealed(p,k) { return .Some((k,1)) }
+            continue
+        }
+        let kind = warning_kind(p,k,mut budget)?
+        if kind!=0 { return .Some((k,kind)) }
+    }
+    .None
+}
+
+priv fn warning_convert(mut b: Book) -> str {
+    let tab = b.tab
+    let id = b.pages[tab].selected
+    let .Some(n) = warning_number(b.pages[tab],id) else { return "Select a number stored as text" }
+    if b.pages[tab].locked || !can_edit(b.pages[tab],id) { return "Protected cell" }
+    let value = display(.Num(n))
+    let validation = validate_entry(b,tab,id,value)
+    if !validation.is_empty() { return validation }
+    let notice = validation_notice(b,tab,id,value)
+    if !notice.is_empty() { return notice }
+    let look = look_at(b.pages[tab],id)
+    if look.mask=="@" { look.mask = "General"
+        look.change_mask = true }
+    b.pages[tab].batch += 1
+    move_cell(mut b.pages[tab],id,value,look)
+    forget_ignored(mut b.pages[tab])
+    b.pages[tab].redo.clear()
+    recalc(mut b.pages[tab])
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    "${label(id)} converted to a number"
+}
+
+priv fn warning_action(mut b: Book,op: str) -> str {
+    let tab = b.tab
+    let id = b.pages[tab].selected
+    b.ribbon = "Error Checking"
+    b.ribbon_page = 0
+    if op=="convert" { return warning_convert(mut b) }
+    if op=="ignore" || op=="reset" {
+        if b.pages[tab].locked { return "Protected sheet" }
+        if b.pages[tab].ignored.opaque { return "Unsupported ignored error rules" }
+        let state = b.pages[tab].ignored.clone()
+        if op=="reset" {
+            let .Ok(cleared) = try reset_ignored(state) else { return "Unable to reset ignored errors" }
+            if cleared.rules==state.rules { return "No ignored errors on this sheet" }
+            set_error_rules(mut b.pages[tab],move cleared)
+            b.dirty = true
+            return "Ignored errors reset on this sheet"
+        }
+        let budget: u64 = 16000000
+        let .Ok(flags) = try warning_kind(b.pages[tab],id,mut budget) else { return "Too many cells to check" }
+        if flags==0 { return "Select a cell with a warning" }
+        if state.rules.len()>=8192 { return "Too many ignored errors" }
+        let raw = "<ignoredError ${error_attribute(flags)}='1'/>"
+        state.rules.push(IgnoredRule { raw,flags,areas: [rect(id,id)] })
+        state.changed = true
+        set_error_rules(mut b.pages[tab],move state)
+        b.dirty = true
+        return "Ignored ${warning_label(b.pages[tab],id,flags)} in ${label(id)}"
+    }
+    let .Ok(issue) = try warning_scan(b.pages[tab],op) else { return "Too many cells to check" }
+    let .Some((k,kind)) = issue else {
+        return if op=="cycles" { "No circular references found on this sheet" } else { "No errors found on this sheet" }
+    }
+    navigate(mut b,label(k))
+    "${label(k)} · ${warning_label(b.pages[tab],k,kind)}"
+}
+
+priv fn warning_buttons(mut strip: RibbonStrip,normal: ui.StyleId) {
+    ribbon_button(mut strip,"previousError","Previous",normal,.Run { op: "checking:previous" })
+    ribbon_button(mut strip,"nextError","Next",normal,.Run { op: "checking:next" })
+    ribbon_button(mut strip,"editFormula","Edit in Formula Bar",normal,.Focus)
+    ribbon_button(mut strip,"ignoreError","Ignore Error",normal,.Run { op: "checking:ignore" })
+    ribbon_button(mut strip,"numberError","Convert to Number",normal,.Run { op: "checking:convert" })
+    ribbon_button(mut strip,"errorTrace","Trace Precedents",normal,.Run { op: "audit:precedents" })
+    ribbon_button(mut strip,"errorClear","Remove Arrows",normal,.Run { op: "audit:clear" })
+    ribbon_button(mut strip,"circular","Circular References",normal,.Run { op: "checking:cycles" })
+    ribbon_button(mut strip,"resetErrors","Reset Ignored Errors",normal,.Run { op: "checking:reset" })
+}
+
+priv fn warning_corner(mut v: ui.View<Msg>) {
+    let ink = ui.Color.from_rgb(0x008040,1.0)
+    for row in 0..7 {
+        let d = row.to_f32()
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,d,7.0-d,1.0),fill: ink })
+    }
+}
+
+priv fn warning_cells(p: Page,rows: Vec<u64>,cols: Vec<u64>) -> std.Set<u64> {
+    let visible: std.Set<u64> = std.Set.new()
+    let budget: u64 = 1000000
+    for y in rows {
+        for x in cols {
+            let id = y*16384+x
+            if id==p.selected && p.editing { continue }
+            let .Ok(kind) = try warning_kind(p,id,mut budget) else { return visible }
+            if kind!=0 { let _ = visible.insert(id) }
+        }
+    }
+    visible
+}

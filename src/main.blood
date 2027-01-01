@@ -2,6 +2,7 @@ namespace sheets
 
 priv struct Edit { id: u64, before: str, after: str, batch: u64 = 0, move_id: u64 = 0, participants: u64 = 0, looks: Option<LookChange> = .None, layout: Option<LayoutChange> = .None }
 priv struct Page {
+    watches: Watches = Watches {},
     notes: CellNotes = CellNotes {},
     shared: SharedFormulas = SharedFormulas {},
     setup: PageSetup = PageSetup {},
@@ -15,6 +16,7 @@ priv struct Page {
     scenarios: Scenarios = Scenarios {},
     opaque_what_if: bool = false,
     lists: Vec<Validation> = [],
+    ignored: ErrorRules = ErrorRules {},
     audit: Vec<AuditLevel> = [],
     circles: std.Set<u64> = std.Set.new(),
     lists_changed: bool = false,
@@ -97,6 +99,9 @@ priv struct Page {
     walk: Option<Rect> = .None,
 }
 priv struct Book {
+    evaluation: Option<Evaluation> = .None,
+    watch_open: bool = false,
+    watch_first: u64 = 0,
     pins: QuickPins = QuickPins {},
     tips: KeyTips = KeyTips {},
     note_dialog: Option<NoteDialog> = .None,
@@ -120,6 +125,8 @@ priv struct Book {
     horizontal_bound: bool = false,
     bound_min: str = "",
     bound_max: str = "",
+    chart_drag: Option<ChartDrag> = .None,
+    frame_target: str = "",
     trend_amount: str = "2",
     series_color: str = "",
     chart_index: u64 = 0,
@@ -217,7 +224,10 @@ priv enum Msg {
     Setting { key: str, text: str }, Run { op: str }, ReportView { chart: bool, mode: u64 },
     SizeStart { column: bool, index: u64, point: f32 }, SizeMove { point: f32, commit: bool },
     Header { column: bool, index: u64, add: bool, extend: bool, menu: bool }, HeaderDrag { column: bool, index: u64 },
+    ChartPress { index: u64,cell: u64,resize: bool }, ChartMotion { cell: u64,commit: bool },
     Press { id: u64, menu: bool, add: bool, extend: bool, corner: bool }, Drag { id: u64 }, Release, CancelDrag,
+    Evaluate { op: str },
+    Watch { op: str,tab: u64,id: u64 },
     Wheel { dy: f32, top: u64 }, Cycle, Complete,
     NameBox { op: str,text: str },
     Decorate { op: str }, Threshold { text: str }, RangeName { text: str }, Define { table: bool }, Locate,
@@ -254,6 +264,7 @@ priv fn edit(mut p: Page, text: str) {
     let input = typed_input(p,id,text)
     if before==input { return }
     p.undo.push(Edit { id,before,after: input.clone() })
+    forget_ignored(mut p)
     p.redo.clear()
     put(mut p,id,input)
     recalc_edit(mut p,id)
@@ -361,11 +372,31 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         note_input(mut b,msg,mut cmds)
         return
     }
+    if b.evaluation.is_some() {
+        if msg is .Evaluate { op } { evaluation_action(mut b,op) }
+        if msg is .RequestQuit | .Collapse { b.evaluation = .None }
+        if b.evaluation.is_none() { cmds.focus(ui.key("root").child("grid")) }
+        return
+    }
     if b.format_dialog.is_some() {
         if msg is .FormatOption { op,value } { format_action(mut b,op,value) }
         if msg is .RequestQuit | .Collapse { b.format_dialog = .None }
         if b.format_dialog.is_none() { cmds.focus(ui.key("root").child("grid")) }
         return
+    }
+    if msg is .ChartPress { index,cell,resize } {
+        chart_press(mut b,index,cell,resize)
+        cmds.focus(ui.key("root").child("grid"))
+        return
+    }
+    if msg is .ChartMotion { cell,commit } { chart_motion(mut b,cell,commit)
+        return }
+    if b.chart_drag.is_some() && !(msg is .Tick | .FeedChanged | .GridReady) {
+        b.chart_drag = .None
+        if msg is .CancelDrag | .Collapse {
+            b.info = "Chart placement canceled"
+            return
+        }
     }
     if msg is .FillMode { mode } {
         reapply_fill(mut b,mode)
@@ -471,6 +502,13 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
     }
     if (msg is .Traverse | .Up | .Down) && suggestion_key(mut b,msg,mut cmds) { return }
     if route_entry(mut b,msg,mut cmds) { return }
+    if msg is .Evaluate { op } && op=="open" { evaluate_selection(mut b)
+        return }
+    if msg is .Watch { op,tab: target_tab,id } {
+        watch_action(mut b,op,target_tab,id)
+        cmds.focus(ui.key("root").child("grid"))
+        return
+    }
     if msg is .NameBox { op,text } { box_action(mut b,op,text,mut cmds)
         return }
     if msg is .Note { op } { note_action(mut b,op,mut cmds)
@@ -571,6 +609,7 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             "seriesX" => b.series_x = text.clone(),
             "boundMin" => b.bound_min = text.clone(),
             "boundMax" => b.bound_max = text.clone(),
+            "chartFrame" => b.frame_target = text.clone(),
             "trendAmount" => b.trend_amount = text.clone(),
             "seriesColor" => b.series_color = text.clone(),
             "seriesSizes" => b.series_sizes = text.clone(),
@@ -617,11 +656,12 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         source_open(mut b)
         cmds.focus(ui.key("root").child("tools").child("sourceRange"))
     }
+    if msg is .Ribbon { name } && name=="Chart Position" { frame_open(mut b) }
     if msg is .Ribbon { name } && name=="Trendline Options" { trend_option_open(mut b) }
     if msg is .Ribbon { name } && name=="Format Axis" { open_bounds(mut b,false) }
     if msg is .Ribbon { name } && name=="Format Series" { choose_paint(mut b,b.series_index) }
     if msg is .Ribbon { name } && name=="Select Data" { choose_series(mut b,0) }
-    if (b.ribbon=="Link" || b.ribbon=="Chart Design" || b.ribbon=="Chart Elements" || b.ribbon=="Trendline Options" || b.ribbon=="Format Data Labels" || b.ribbon=="Format Axis" || b.ribbon=="Format Series" || b.ribbon=="Change Chart Type" || b.ribbon=="Chart Data Range" || b.ribbon=="Select Data") && msg is .Tab { .. } | .Add | .Demo | .Open { b.ribbon = "Home" }
+    if (b.ribbon=="Link" || b.ribbon=="Chart Design" || b.ribbon=="Chart Elements" || b.ribbon=="Chart Position" || b.ribbon=="Trendline Options" || b.ribbon=="Format Data Labels" || b.ribbon=="Format Axis" || b.ribbon=="Format Series" || b.ribbon=="Change Chart Type" || b.ribbon=="Chart Data Range" || b.ribbon=="Select Data") && msg is .Tab { .. } | .Add | .Demo | .Open { b.ribbon = "Home" }
     if msg is .Duplicates { op,col } {
         if b.ribbon=="Remove Duplicates" { duplicate_action(mut b,op,col) }
         return
@@ -675,6 +715,13 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         return
     }
     if b.ribbon=="Rename Sheet" && msg is .Tab { .. } | .Add | .Demo | .Open { b.ribbon = "Home" }
+    if msg is .Run { op } && op.starts_with("checking:") {
+        let status = warning_action(mut b,op[9..op.len()])
+        b.info = status
+        b.clip_notice = true
+        cmds.focus(ui.key("root").child("grid"))
+        return
+    }
     if msg is .Run { op } && op.starts_with("audit:") {
         audit_command(mut b,op[6..op.len()])
         cmds.focus(ui.key("root").child("grid"))
@@ -767,7 +814,10 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         return }
     if msg is .AutoDown { fill_adjacent(mut b)
         return }
-    if msg is .Press { id, menu, add, extend, corner } { press_grid(mut b,id,menu,add,extend,corner)
+    if msg is .Press { id, menu, add, extend, corner } {
+        if b.ribbon=="Chart Design" { b.ribbon = "Home"
+            b.ribbon_page = 0 }
+        press_grid(mut b,id,menu,add,extend,corner)
         return }
     if msg is .Drag { id } { drag_to(mut b,id)
         return }
@@ -929,6 +979,8 @@ pub fn main() -> u8 {
                 else if path=="--preview-elements" { b = example_extras() }
                 else if path=="--preview-sort" { b = sort_example() }
                 else if path=="--preview-recent" { b = preview_recent() }
+                else if path=="--preview-evaluate" { b = evaluation_example() }
+                else if path=="--preview-watch" { b = watch_example() }
                 else if path=="--preview-completion" { b = completion_example() }
                 else if path=="--preview-box" {
                     b = name_example()

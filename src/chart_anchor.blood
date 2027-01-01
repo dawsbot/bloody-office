@@ -1,0 +1,108 @@
+namespace sheets
+
+priv struct DrawingLink { path: str,id: str }
+
+priv struct ChartFrame {
+    drawing: str = "",
+    id: str = "",
+    area: Rect = Rect { l: 3,t: 1,r: 10,b: 18 },
+    left: u64 = 0,
+    top: u64 = 0,
+    right: u64 = 0,
+    bottom: u64 = 0,
+    changed: bool = false,
+}
+
+priv fn anchor_number(text: str,key: str) -> u64 fails { Invalid } {
+    let node = element(text,key)?
+    if node.tag.kind is .EmptyTag { fail .File }
+    let value = std.num.parse_u64(text[node.tag.end..node.close].trim()) ?? std.u64.MAX
+    if value>2147483647 { fail .File }
+    value
+}
+
+priv fn anchor_chart_id(body: str) -> str fails { Invalid } {
+    let frame = element(body,"graphicFrame")?
+    let part = body[frame.tag.start..frame.end]
+    let chart = element(part,"chart")?
+    let id = attr(chart.tag,part,"id")
+    if id.is_empty() { fail .File }
+    id
+}
+
+priv fn read_anchor(body: str,drawing: str,id: str) -> ChartFrame fails { Invalid } {
+    if body.contains("grpSp") || body.contains("AlternateContent") { fail .File }
+    for locks in elements(body,"graphicFrameLocks")? {
+        for key in ["noMove","noResize","noSelect"] {
+            let val = attr(locks.tag,body,key)
+            if val=="true" || val=="1" { fail .File }
+        }
+    }
+    let start = element(body,"from")?
+    let end = element(body,"to")?
+    let first = body[start.tag.start..start.end]
+    let last = body[end.tag.start..end.end]
+    let l = anchor_number(first,"col")?
+    let t = anchor_number(first,"row")?
+    let r = anchor_number(last,"col")?
+    let b = anchor_number(last,"row")?
+    if l>=r || t>=b || r>=16384 || b>=1048576 { fail .File }
+    ChartFrame { drawing: drawing.clone(),id: id.clone(),area: Rect { l,t,r: r-1,b: b-1 },
+        left: anchor_number(first,"colOff")?,top: anchor_number(first,"rowOff")?,
+        right: anchor_number(last,"colOff")?,bottom: anchor_number(last,"rowOff")? }
+}
+
+priv fn chart_frames(z: zip.Archive,drawing: str) -> Map<str,ChartFrame> fails { Invalid } {
+    let text = xml_part(z,drawing)?
+    let frames: Map<str,ChartFrame> = Map.new()
+    let seen = std.Set.new<str>()
+    let nodes = elements(text,"twoCellAnchor")?
+    if nodes.len()>4096 { fail .File }
+    for node in nodes {
+        let part = text[node.tag.start..node.end]
+        let .Ok(id) = try anchor_chart_id(part) else { continue }
+        if !seen.insert(id.clone()) {
+            let _ = frames.remove(id)
+            continue
+        }
+        if (try read_anchor(part,drawing,id)) is .Ok(frame) { frames.insert(id.clone(),frame.clone()) }
+    }
+    frames
+}
+
+priv fn set_anchor_number(text: str,key: str,value: u64) -> str fails { Invalid } {
+    let node = element(text,key)?
+    if node.tag.kind is .EmptyTag { fail .File }
+    if anchor_number(text,key)?==value { return text.clone() }
+    splice(text,node.tag.end,node.close,"$value")
+}
+
+priv fn move_anchor(body: str,key: str,x: u64,y: u64,dx: u64,dy: u64) -> str fails { Invalid } {
+    let node = element(body,key)?
+    let point = body[node.tag.start..node.end].clone()
+    point = set_anchor_number(point,"col",x)?
+    point = set_anchor_number(point,"row",y)?
+    point = set_anchor_number(point,"colOff",dx)?
+    point = set_anchor_number(point,"rowOff",dy)?
+    replace_element(body,node,point)
+}
+
+// Target the chart relationship, never a drawing index. Keep neighboring
+// charts, shapes, client data, anchors and all graphics markup byte intact.
+priv fn write_anchor(source: str,f: ChartFrame) -> str fails { Invalid } {
+    if !f.changed { return source.clone() }
+    if f.id.is_empty() || f.area.r>=16383 || f.area.b>=1048575 { fail .File }
+    let target: Option<Element> = .None
+    for node in elements(source,"twoCellAnchor")? {
+        let body = source[node.tag.start..node.end]
+        if (anchor_chart_id(body) ?? "")!=f.id { continue }
+        if target.is_some() { fail .File }
+        target = .Some(node.clone())
+    }
+    let .Some(node) = target else { fail .File }
+    let part = source[node.tag.start..node.end].clone()
+    let _ = read_anchor(part,f.drawing,f.id)?
+    part = move_anchor(part,"from",f.area.l,f.area.t,f.left,f.top)?
+    part = move_anchor(part,"to",f.area.r+1,f.area.b+1,f.right,f.bottom)?
+    replace_element(source,node,part)
+}

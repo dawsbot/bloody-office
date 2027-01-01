@@ -4,6 +4,7 @@ priv const CHART_NS: str = "http://schemas.openxmlformats.org/drawingml/2006/cha
 priv const RICH_NS: str = "http://schemas.openxmlformats.org/drawingml/2006/main"
 
 priv struct ChartDetails {
+    frame: ChartFrame = ChartFrame {},
     can_change_type: bool = false,
     type_changed: bool = false,
     extended_kind: str = "",
@@ -28,24 +29,25 @@ priv struct ChartDetails {
 }
 
 priv fn has_chart_edits(p: Page) -> bool {
-    for c in p.charts { if c.type_changed || extras_changed(c.extras) || c.series_changed || c.bars.changed || c.title_changed || c.legend_changed { return true } }
+    for c in p.charts { if c.frame.changed || c.type_changed || extras_changed(c.extras) || c.series_changed || c.bars.changed || c.title_changed || c.legend_changed { return true } }
     false
 }
 
 // Only follow internal relationships in the package. Ignore dangling or
 // external objects without making the worksheet unreadable.
-priv fn chart_relationships(z: zip.Archive,path: str,kind: str) -> Vec<str> fails { Invalid } {
+priv fn chart_relationships(z: zip.Archive,path: str,kind: str) -> Vec<DrawingLink> fails { Invalid } {
     let dir = std.path.parent_in(.Posix,path) ?? ""
     let name = std.path.file_name_in(.Posix,path) ?? ""
     let links = xml_part(z,"$dir/_rels/$name.rels")?
-    let paths: Vec<str> = []
+    let paths: Vec<DrawingLink> = []
+    let seen = std.Set.new<str>()
     for e in elements(links,"Relationship")? {
         if attr(e.tag,links,"Type")!="$DOC_REL/$kind" || attr(e.tag,links,"TargetMode")=="External" { continue }
         let target = attr(e.tag,links,"Target")
         let part_name = if target.starts_with("/") { target[1..target.len()].clone() }
             else { std.path.normalize_in(.Posix,"$dir/$target") }
         let prefix = if kind=="drawing" { "xl/drawings/" } else { "xl/charts/" }
-        if part_name.starts_with(prefix) && !part_name.contains("..") && part_name.ends_with(".xml") && !paths.contains(part_name) { paths.push(part_name) }
+        if part_name.starts_with(prefix) && !part_name.contains("..") && part_name.ends_with(".xml") && seen.insert(part_name.clone()) { paths.push(DrawingLink { path: part_name,id: attr(e.tag,links,"Id") }) }
         if paths.len()>=128 { break }
     }
     paths
@@ -132,11 +134,17 @@ priv fn read_charts(z: zip.Archive,path: str) -> Vec<ChartDetails> {
     let seen = std.Set.new<str>()
     let drawings = chart_relationships(z,path,"drawing") ?? []
     for drawing in drawings {
-        let parts = chart_relationships(z,drawing,"chart") ?? []
+        let parts = chart_relationships(z,drawing.path,"chart") ?? []
+        if parts.is_empty() { continue }
+        let frames = chart_frames(z,drawing.path) ?? Map.new()
         for file in parts {
-            if !seen.insert(file.clone()) { continue }
-            let .Ok(text) = try xml_part(z,file) else { continue }
-            if (try chart_details(text,file)) is .Ok(detail) { charts.push(detail.clone()) }
+            if !seen.insert(file.path.clone()) { continue }
+            let .Ok(text) = try xml_part(z,file.path) else { continue }
+            if (try chart_details(text,file.path)) is .Ok(detail) {
+                let c = detail.clone()
+                c.frame = frames.get(file.id) ?? ChartFrame {}
+                charts.push(move c)
+            }
             if charts.len()>=128 { return charts }
         }
     }
@@ -202,6 +210,11 @@ priv fn apply_chart_details(source: str,c: ChartDetails) -> str fails { Invalid 
 priv fn store_charts(mut z: zip.Archive,pages: Vec<Page>) fails { Invalid } {
     for p in pages {
         for c in p.charts {
+            if !c.path.is_empty() && c.frame.changed {
+                let drawing = c.frame.drawing
+                let updated = write_anchor(xml_part(z,drawing)?,c.frame)?
+                store_part(mut z,drawing,updated)?
+            }
             if c.path.is_empty() || !c.type_changed && !c.title_changed && !c.legend_changed && !c.bars.changed && !c.series_changed && !extras_changed(c.extras) { continue }
             let original = xml_part(z,c.path)?
             let text = apply_chart_details(original,c)?

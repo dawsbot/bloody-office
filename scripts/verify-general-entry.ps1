@@ -8,7 +8,7 @@ $excel = $null
 $book = $null
 $sheet = $null
 function Test-Entries($sheet) {
-    $expected = @('123','1.00E+03','1,234.00','12.50%','$12.35 ','($123.50)','1/2/2024','2/29/1900','1-Dec-25','1/2','1 7/16','12:34','1:23 PM','25:30:00','3/14/2024 12:34','25%','00123','0.50','2-Jan')
+    $expected = @('123','1.00E+03','1,234.00','12.50%','$12.35 ','($123.50)','1/2/2024','2/29/1900','1-Dec-25',' 1/2','1  7/16','12:34','1:23 PM','25:30:00','3/14/2024 12:34','25%','00123','0.50','2-Jan')
     $sheet.Columns.Item(1).ColumnWidth = 32
     for ($i=0; $i -lt $expected.Count; $i++) {
         $row = $i + 1
@@ -16,7 +16,6 @@ function Test-Entries($sheet) {
         try {
             $kind = if ($row -in 16,17) { 2 } else { 1 }
             $actual = $cell.Text
-            if ($row -in 10,11) { $actual = ($actual.Trim() -replace ' +',' ') }
             if ($cell.HasFormula -or $actual -cne $expected[$i] -or $sheet.Range("B$row").Value2 -ne $kind) {
                 throw "A$row expected '$($expected[$i])' type $kind, got '$($cell.Text)' type $($sheet.Range("B$row").Value2)"
             }

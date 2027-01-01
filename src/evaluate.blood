@@ -1,0 +1,106 @@
+namespace sheets
+
+priv struct EvaluationStep { expression: str,answer: str,depth: u64 }
+priv struct Evaluation {
+    formula: str,
+    address: str,
+    steps: Vec<EvaluationStep>,
+    index: u64 = 0,
+    truncated: bool = false,
+}
+
+priv fn inspected_atom(a: Atom) -> str {
+    match a {
+        .Text(s) => "\"$s\"",
+        .Blank => "(blank)",
+        _ => display(a),
+    }
+}
+
+priv fn inspected_grid(g: Grid) -> str {
+    if !g.callables.is_empty() { return "LAMBDA" }
+    if g.items.is_empty() { return "(empty)" }
+    if g.items.len()==1 { return inspected_atom(g.items[0]) }
+    let s = "{"
+    for i in 0..std.num.min(6,g.items.len()) {
+        if i>0 { s.push(if g.width>0 && i%g.width==0 { " | " } else { ", " }) }
+        s.push(inspected_atom(g.items[i]))
+    }
+    if g.items.len()>6 { s.push(", …") }
+    s.push("}")
+    s
+}
+
+// Trace completed expressions on a private snapshot. A referenced cell
+// contributes its value only. Never expose its protected formula body.
+priv fn inspection_step(mut sh: Sheet,input: str,depth: u64,answer: str) {
+    if sh.inspect_id!=sh.evaluating { return }
+    let s = input.trim()
+    if depth>1 && ((try std.num.parse_f64(s)).is_ok() || s.starts_with("\"") && s.ends_with("\"") && !s.contains("&")) { return }
+    if sh.inspection.len()>=255 && depth>1 { sh.inspection_full = true
+        return }
+    if sh.inspection.len()>=256 { return }
+    sh.inspection.push(EvaluationStep { expression: s,answer: answer.clone(),depth })
+}
+
+priv fn inspect_grid(mut sh: Sheet,input: str,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    match (try eval_grid(mut sh,input,depth,mut env)) {
+        .Ok(g) => {
+            if sh.inspect_id==sh.evaluating && (sh.inspection.len()<255 || depth<=1) {
+                inspection_step(mut sh,input,depth,inspected_grid(g))
+            } else if sh.inspection.len()>=255 { sh.inspection_full = true }
+            g
+        },
+        .Err(e) => {
+            inspection_step(mut sh,input,depth,fault_text(e))
+            fail e
+        },
+    }
+}
+
+priv fn evaluate_selection(mut b: Book) {
+    let tab = b.tab
+    let p = b.pages[tab]
+    let id = p.selected
+    let text = visible_input(p,id)
+    if !text.starts_with("=") || p.data.what_if.contains(id) {
+        b.info = "Select a visible formula to evaluate"
+        return
+    }
+    let sh = validation_sheet(b)
+    sh.fuel = 5000000
+    sh.inspect_id = .Some(tab*TAB_SIZE+id)
+    sh.workbook_path = b.pages[0].data.workbook_path.clone()
+    sh.japanese = b.pages[0].data.japanese
+    sh.language = b.pages[0].data.language.clone()
+    sh.topics = b.pages[0].data.topics.clone()
+    for i in 0..b.pages.len() {
+        let data = b.pages[i].data
+        let values = data.cache.clone()
+        if i==tab { let _ = values.remove(id) }
+        sh.saved_values.push(move values)
+        for k in data.spills.keys_view() {
+            if data.spills.lookup(k) is .Some(a) { sh.previous.insert(i*TAB_SIZE+k,a) }
+        }
+        for r in data.manual_hidden.items_view() { let _ = sh.manual_hidden.insert(i*1048576+r) }
+        for r in data.filtered.items_view() { let _ = sh.filtered.insert(i*1048576+r) }
+    }
+    let result_text = result(mut sh,tab*TAB_SIZE+id)
+    if sh.inspection.is_empty() || result_text!=shown(p,id) {
+        b.info = "Cannot reproduce this result in Evaluate Formula"
+        return
+    }
+    let address = "${p.name}!${label(id)}"
+    b.evaluation = .Some(Evaluation { formula: text,address,steps: move sh.inspection,truncated: sh.inspection_full })
+}
+
+priv fn evaluation_action(mut b: Book,action: str) {
+    if action=="close" { b.evaluation = .None
+        return }
+    if b.evaluation is .Some(d) {
+        let next = if action=="back" { if d.index==0 { 0 } else { d.index-1 } }
+            else if action=="end" { d.steps.len() } else if d.index==d.steps.len() || action=="restart" { 0 }
+            else { d.index+1 }
+        b.evaluation = .Some(Evaluation { index: next,..d.clone() })
+    }
+}

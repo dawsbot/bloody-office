@@ -1,0 +1,87 @@
+namespace sheets
+
+priv fn position_charts(mut b: Book,edit: bool) fails { Invalid } {
+    for i in 1..=6 {
+        b.tab = i
+        select_design(mut b,0)
+        frame_open(mut b)
+        b.frame_target = if edit { "B5:G17" } else { "E3:L14" }
+        let size = b.pages[i].undo.len()
+        edit_chart(mut b,"chartFrameApply")
+        if b.pages[i].undo.len()!=size+1 { fail .File }
+    }
+}
+
+priv fn check_chart_position() -> bool {
+    let b = grouped_charts()
+    if (try position_charts(mut b,false)).is_err() { return false }
+    let .Ok(data) = try workbook_bytes(b) else { return false }
+    let .Ok(pages) = try unpack(data) else { return false }
+    let c = Book { pages,original_xlsx: data }
+    if (try position_charts(mut c,true)).is_err() { return false }
+    if !replay(mut c.pages[1],true) || area_text(c.pages[1].charts[0].frame.area)!="E3:L14" || !replay(mut c.pages[1],false) { return false }
+    let .Ok(out) = try workbook_bytes(c) else { return false }
+    let .Ok(after) = try unpack(out) else { return false }
+    for i in 1..=6 {
+        let f = after[i].charts[0].frame
+        if f.id!="rId1" || area_text(f.area)!="B5:G17" || f.changed { return false }
+    }
+    true
+}
+
+test "Excel chart position round trip" {
+    let b = grouped_charts()
+    position_charts(mut b,false)?
+    let data = workbook_bytes(b)?
+    let edited = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,data)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { data = std.sys.Fs.read(path)? }
+        edited = std.sys.Env.var("SHEETS_EDITED").is_some()
+    }
+    let pages = unpack(data)?
+    assert pages.len()==7
+    for i in 1..=6 {
+        let frame = pages[i].charts[0].frame
+        assert !frame.id.is_empty() && frame.area.l==(if edited { 1 } else { 4 }) && frame.area.t==(if edited { 4 } else { 2 })
+    }
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_EDIT_OUT") is .Some(path) {
+            let book = Book { pages,original_xlsx: data }
+            position_charts(mut book,true)?
+            std.sys.Fs.write_atomic(path,workbook_bytes(book)?)?
+        }
+    }
+}
+
+test "Chart position edits touch only the targeted drawing anchor" {
+    assert check_chart_position()
+    let raw = workbook_bytes(grouped_charts())?
+    let b = Book { pages: unpack(raw)?,original_xlsx: raw.clone(),tab: 1 }
+    for bad in ["XFD2:XFD3","Production!A1:C4","E1","F2:K1048576","[external.xlsx]Sheet1!D3:F8"] {
+        b.frame_target = bad.clone()
+        edit_chart(mut b,"chartFrameApply")
+        assert !b.dirty
+    }
+    b.frame_target = "F6:M20"
+    b.pages[1].locked = true
+    edit_chart(mut b,"chartFrameApply")
+    assert !b.dirty
+    b.pages[1].locked = false
+    edit_chart(mut b,"chartFrameApply")
+    assert b.dirty
+    let old = zip.Archive.from_bytes(raw)?
+    let updated = zip.Archive.from_bytes(workbook_bytes(b)?)?
+    for path in ["xl/worksheets/sheet2.xml","xl/drawings/drawing2.xml","xl/charts/chart1.xml","xl/drawings/_rels/drawing1.xml.rels"] {
+        assert xml_part(old,path)?==xml_part(updated,path)?
+    }
+    let path = "xl/drawings/drawing1.xml"
+    let text = xml_part(old,path)?
+    let anchor = element(text,"twoCellAnchor")?
+    let other = text[anchor.tag.start..anchor.end].clone().replace("rId1","rId55")
+    let combined = splice(text,anchor.tag.start,anchor.tag.start,other)
+    let edited = write_anchor(combined,b.pages[1].charts[0].frame)?
+    assert edited.contains(other) && edited.contains("<xdr:col>5</xdr:col>")
+    let locked = text.replace("<xdr:cNvGraphicFramePr/>","<xdr:cNvGraphicFramePr><a:graphicFrameLocks noMove='1'/></xdr:cNvGraphicFramePr>")
+    assert (try write_anchor(locked,b.pages[1].charts[0].frame)).is_err()
+}

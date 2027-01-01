@@ -1,0 +1,261 @@
+namespace sheets
+
+priv fn error_fixture() -> Book {
+    let p = page("Issues")
+    let formulas = ["=1/0","=NA()","=A1+1","=1+\"foo\"","=IFERROR(A1,0)","=SUM(D1:D3)","=#REF!","=\"#N/A\"","=SQRT(-2)","=NOFUNC()"]
+    let labels = ["'42","'-2.3","'1E3","'000042","' 42 ","'10%","'TRUE","'#N/A","TRUE","'4"]
+    let more = ["#DIV/0!","#REF!","12.50","=\"42\"","'123,456","'$$120","'1/2","'2+3","'1.0E2","'1999-03-01"]
+    for y in 0..10 {
+        put(mut p,y*16384,formulas[y])
+        put(mut p,y*16384+1,labels[y])
+        put(mut p,y*16384+2,more[y])
+    }
+    p.formats.insert(147457,"@")
+    let _ = p.format_edits.insert(147457)
+    recalc(mut p)
+    let q = page("References")
+    put(mut q,16387,"2")
+    put(mut q,49155,"1")
+    put(mut q,81923,"=\"\"")
+    put(mut q,98307,"#N/A")
+    let refs = [
+        "=NA()",
+        "=#N/A",
+        "=A1",
+        "=VLOOKUP(1,D1:D2,1,FALSE)",
+        "=D7",
+        "=MATCH(17,D1:D3,0)",
+        "=IF(TRUE,NA(),D1)",
+        "=IF(TRUE,NA(),0)",
+        "=1/0",
+        "=IFERROR(A9,\"ok\")",
+        "=ISERROR(A9)",
+        "=ISERROR(D1)",
+        "=IF(D2=2,D1,D3)",
+        "=IF(D2=2,D2,D3)",
+        "=ISBLANK(D1)",
+        "=IF(D1=0,\"empty\",D1)",
+        "=D1",
+        "=D1+2",
+        "=D1+D2",
+        "=SUM(D1:D3)",
+        "=SUM(D2:D4)",
+        "=SUM(D1:D2)",
+        "=SUM(D1:D1)",
+        "=SUM(D1:D5)",
+        "=AVERAGE(D1:D4)",
+        "=COUNT(D1:D3)",
+        "=COUNTA(D1:D3)",
+        "=COUNTBLANK(D1:D3)",
+        "=COUNTIF(D1:D4,0)",
+        "=SUMIF(D1:D4,0)",
+        "=D6",
+        "=D6+1",
+        "=SUM(D6:D6)",
+        "=SUM(D2,D1)",
+        "=SUM(D1,D2)",
+        "=D1&\"x\"",
+        "=IF(TRUE,D2,D1)",
+        "=D1/0",
+        "=SUM(D:D)",
+        "=A9+D1"
+    ]
+    for i in 0..refs.len() { put(mut q,i*16384,refs[i]) }
+    recalc(mut q)
+    let ignored = p.clone()
+    ignored.name = "Ignored"
+    let b = Book { pages: [p,q,ignored,page("Cases")],tab: 2 }
+    for ref in ["A1","A4","B1","B3","B4","B5","A6"] {
+        navigate(mut b,ref)
+        let _ = warning_action(mut b,"ignore")
+    }
+    b.tab = 0
+    b.dirty = false
+    b
+}
+
+priv fn check_error_checking() -> bool {
+    let b = error_fixture()
+    let _ = warning_action(mut b,"start")
+    if b.pages[0].selected!=0 || b.ribbon!="Error Checking" { return false }
+    let _ = warning_action(mut b,"next")
+    if b.pages[0].selected!=1 { return false }
+    let _ = warning_action(mut b,"convert")
+    if value_at(b.pages[0],1)!=.Num(42.0) || !replay(mut b.pages[0],true) || value_at(b.pages[0],1)!=.Text("42") { return false }
+    let _ = warning_action(mut b,"previous")
+    let _ = warning_action(mut b,"ignore")
+    let _ = warning_action(mut b,"start")
+    if b.pages[0].selected!=1 { return false }
+    let _ = warning_action(mut b,"reset")
+    let _ = warning_action(mut b,"previous")
+    b.pages[0].selected==0 && b.pages[2].ignored.rules.len()==7
+}
+
+test "Excel Error Checking round trip" {
+    assert check_error_checking()
+    provide { std.sys.Host } {
+        let b = error_fixture()
+        let lines = std.sys.Fs.read_text("tests/error-checking.tsv")?.lines()
+        let count: u64 = 0
+        for line in lines {
+            if line.is_empty() { continue }
+            put(mut b.pages[3],count*16384,line)
+            count += 1
+        }
+        assert count==70
+        let bytes = workbook_bytes(b)?
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        let external = std.sys.Env.var("SHEETS_PROBE_IN")
+        if external is .Some(path) { bytes = std.sys.Fs.read(path)? }
+        let pages = unpack(bytes)?
+        let budget: u64 = 16000000
+        for imported in [false,true] {
+            let matched: u64 = 0
+            for line in lines {
+                if line.is_empty() { continue }
+                let fields = line.split("\t")
+                let tab: u64 = if fields[0]=="Issues" { 0 } else { 1 }
+                let id = address(fields[1])?
+                let found = if imported { warning_flags(pages[tab],id,mut budget)? } else { warning_flags(b.pages[tab],id,mut budget)? }
+                if "$found"==fields[2] { matched += 1 }
+                else { std.sys.Stdio.eprintln("Mismatch $line got $found imported $imported") }
+            }
+            assert matched==70
+        }
+        for ref in ["A4","B1","B3","B4","B5","A6"] {
+            assert warning_kind(pages[2],address(ref)?,mut budget)?==0
+        }
+        assert (warning_kind(pages[2],0,mut budget)?==1)==external.is_some()
+        assert (warning_kind(pages[2],16385,mut budget)?==0)==external.is_some()
+        assert (warning_kind(pages[2],98304,mut budget)?==0)==external.is_some()
+    }
+}
+
+test "Error Checking skips protected formulas and prevents invalid number conversion" {
+    let b = error_fixture()
+    navigate(mut b,"B1")
+    b.pages[0].lists.push(Validation { area: rect(1,1),kind: "whole",first: "1",second: "10" })
+    let _ = warning_action(mut b,"convert")
+    assert value_at(b.pages[0],1)==.Text("42") && !b.dirty
+    b.pages[0].lists.clear()
+    b.pages[0].locked = true
+    b.pages[0].permissions.edits.insert(0,2)
+    let budget: u64 = 100000
+    assert warning_kind(b.pages[0],0,mut budget)?==0
+    let _ = warning_action(mut b,"convert")
+    let _ = warning_action(mut b,"ignore")
+    assert value_at(b.pages[0],1)==.Text("42") && !b.dirty && b.pages[0].ignored.rules.is_empty()
+    b.pages[0].locked = false
+    navigate(mut b,"B10")
+    let _ = warning_action(mut b,"convert")
+    assert value_at(b.pages[0],147457)==.Num(4.0) && b.pages[0].formats.lookup(147457)==.Some("General")
+    assert replay(mut b.pages[0],true)
+    assert value_at(b.pages[0],147457)==.Text("4") && b.pages[0].formats.lookup(147457)==.Some("@")
+}
+
+test "Ignored warnings round-trip with grouped references, unrelated flags and extension elements" {
+    let xml = "<worksheet xmlns:x='test'><sheetData/><ignoredErrors custom='v'><ignoredError sqref='A1:B2 C3' evalError='1' unlockedFormula='1' custom='x'/><ignoredError sqref='D9' numberStoredAsText='1'/><x:tail keep='yes'/></ignoredErrors><drawing/></worksheet>"
+    let state = read_ignored(xml)?
+    assert ignored_xml(xml,state)?==xml
+    assert state.rules.len()==2 && state.rules[0].areas.len()==2
+    let cleared = reset_ignored(state)?
+    let output = ignored_xml(xml,cleared)?
+    assert output.contains("unlockedFormula='1' custom='x'") && output.contains("<x:tail keep='yes'/>")
+    assert output.contains("custom='v'") && output.contains("evalError='0'") && !output.contains("numberStoredAsText")
+    assert read_ignored(output)?.rules[0].flags==0
+}
+
+test "Ignored error ranges follow row and column changes and grouped undo through save and reopen" {
+    let b = error_fixture()
+    b.tab = 2
+    let budget: u64 = 16000000
+    navigate(mut b,"A2")
+    grid_tool(mut b,.InsertRow)
+    assert warning_flags(b.pages[2],65536,mut budget)?==1 && warning_kind(b.pages[2],65536,mut budget)?==0
+    navigate(mut b,"B1")
+    grid_tool(mut b,.InsertCol)
+    let saved = unpack(workbook_bytes(b)?)?
+    assert warning_flags(saved[2],2,mut budget)?==2 && warning_kind(saved[2],2,mut budget)?==0
+    assert replay(mut b.pages[2],true) && replay(mut b.pages[2],true)
+    assert warning_flags(b.pages[2],49152,mut budget)?==1 && warning_kind(b.pages[2],49152,mut budget)?==0
+    assert warning_kind(b.pages[2],1,mut budget)?==0
+}
+
+test "Error Checking paints green indicators and can navigate a circular reference" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = error_fixture()
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Run { op: "checking:start" },mut cmds)
+            assert b.ribbon=="Error Checking" && b.info.contains("Division by zero") && !b.dirty
+            let scene = ui.Scene.new<Msg>(1180.0,760.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let grid = ui.key("root").child("grid")
+            let marks: u64 = 0
+            for item in scene.slab.v.decl.paints {
+                let node = scene.slab.v.decl.id[item.node.to_u64()]
+                if item.mark.fill==ui.Color.from_rgb(0x008040,1.0) {
+                    if node==grid.child("r0").child("c0") { marks += 1 }
+                    assert node!=grid.child("r1").child("c0")
+                }
+            }
+            assert marks==7
+            put(mut b.pages[0],3,"=D1")
+            recalc(mut b.pages[0])
+            on(mut b,.Run { op: "checking:cycles" },mut cmds)
+            assert b.pages[0].selected==3 && b.info.contains("Circular reference")
+        }
+    }
+}
+
+test "Committed edits clear matching ignores, cancelled drafts and Undo restore them" {
+    let b = error_fixture()
+    b.tab = 2
+    let budget: u64 = 16000000
+    navigate(mut b,"A1")
+    begin_entry(mut b)
+    preview_entry(mut b.pages[2],"=3/0")
+    assert finish_entry(mut b,true) && warning_kind(b.pages[2],0,mut budget)?==0
+    begin_entry(mut b)
+    preview_entry(mut b.pages[2],"=3/0")
+    assert finish_entry(mut b,false) && warning_kind(b.pages[2],0,mut budget)?==1
+    assert replay(mut b.pages[2],true) && warning_kind(b.pages[2],0,mut budget)?==0
+    assert replay(mut b.pages[2],false) && warning_kind(b.pages[2],0,mut budget)?==1
+    assert replay(mut b.pages[2],true)
+    navigate(mut b,"A1:B1")
+    assert format_range(mut b.pages[2],.Clear)
+    assert b.pages[2].ignored.rules.len()==5
+    assert replay(mut b.pages[2],true) && b.pages[2].ignored.rules.len()==7
+}
+
+test "Grouped ignores leave holes on insertion, changes and Cut as in Excel" {
+    let b = error_fixture()
+    let xml = "<worksheet><ignoredErrors><ignoredError sqref='A1:A2 A4 A7' evalError='1'/><ignoredError sqref='B1 B3:B5' numberStoredAsText='1'/></ignoredErrors></worksheet>"
+    b.pages[0].ignored = read_ignored(xml)?
+    for id in [0u64,16384,49152,1] {
+        b.pages[0].selected = id
+        edit(mut b.pages[0],if id==1 { "'256" } else { "=3/0" })
+    }
+    navigate(mut b,"A4")
+    grid_tool(mut b,.InsertRow)
+    let budget: u64 = 16000000
+    put(mut b.pages[0],49153,"'555")
+    for k in [32769u64,65537,81921,114688] { assert warning_kind(b.pages[0],k,mut budget)?==0 }
+    assert warning_kind(b.pages[0],49153,mut budget)?==2
+    navigate(mut b,"A8")
+    let plan = copy_plan(b.pages[0])?
+    let text = copy_text(b.pages[0],plan)
+    snapshot_copy(mut b,plan,text,true)
+    navigate(mut b,"E4")
+    paste_text(mut b,text,.Paste)
+    recalc_links(mut b.pages,false)
+    assert warning_kind(b.pages[0],49156,mut budget)?==1
+    assert b.pages[0].ignored.rules.len()==1
+    let out = ignored_xml(xml,b.pages[0].ignored)?
+    assert out.contains("B3 B5:B6")
+    assert replay(mut b.pages[0],true)
+    recalc_links(mut b.pages,false)
+    assert b.pages[0].ignored.rules.len()==2 && warning_kind(b.pages[0],114688,mut budget)?==0
+}

@@ -1,0 +1,174 @@
+namespace sheets
+
+// Keep each imported ignoredError node so resetting one supported category
+// cannot strip unrelated choices such as unlockedFormula or listDataValidation.
+@derive(Eq)
+priv struct IgnoredRule {
+    areas: Vec<Rect>,
+    raw: str,
+    flags: u64,
+}
+
+@derive(Eq)
+priv struct ErrorRules {
+    rules: Vec<IgnoredRule> = [],
+    changed: bool = false,
+    opaque: bool = false,
+}
+
+priv fn error_attribute(bit: u64) -> str {
+    match bit {
+        1 => "evalError",
+        2 => "numberStoredAsText",
+        4 => "emptyCellReference",
+        _ => "",
+    }
+}
+
+priv fn read_ignored(text: str) -> ErrorRules fails { Invalid } {
+    if !text.contains("<ignoredErrors") && !text.contains(":ignoredErrors") { return ErrorRules {} }
+    let group = element(text,"ignoredErrors")?
+    if group.tag.name_start!=group.tag.local_start { fail .File }
+    let state = ErrorRules {}
+    let count: u64 = 0
+    for e in elements(text,"ignoredError")? {
+        if e.tag.start<group.tag.end || e.end>group.close || e.tag.local_start!=e.tag.name_start { fail .File }
+        let areas: Vec<Rect> = []
+        for part in attr(e.tag,text,"sqref").split(" ") {
+            if part.is_empty() { continue }
+            areas.push(simple_area(part.replace("$",""))?)
+            count += 1
+            if count>16384 { fail .File }
+        }
+        if areas.is_empty() { fail .File }
+        let flags: u64 = 0
+        for bit in [1u64,2,4] {
+            if validation_flag(attr(e.tag,text,error_attribute(bit))) { flags += bit }
+        }
+        state.rules.push(IgnoredRule { areas: move areas,flags,raw: text[e.tag.start..e.end].clone() })
+    }
+    state
+}
+
+priv fn ignored_xml(text: str,state: ErrorRules) -> str fails { Invalid } {
+    if !state.changed { return text.clone() }
+    if state.opaque { fail .File }
+    let nodes = ""
+    for rule in state.rules {
+        let refs = ""
+        for a in rule.areas {
+            if !refs.is_empty() { refs.push(" ") }
+            refs.push(if a.l==a.r && a.t==a.b { label(line_anchor(a)) } else { area_text(a) })
+        }
+        let tag = element(rule.raw,"ignoredError")?.tag
+        nodes.push(set_text_attr(rule.raw,tag,"sqref",refs))
+    }
+    if elements(text,"ignoredErrors")?.is_empty() {
+        if nodes.is_empty() { return text.clone() }
+        return insert_xml(text,"worksheet",["smartTags","drawing","legacyDrawing","legacyDrawingHF","picture","oleObjects","controls","webPublishItems","tableParts","extLst"],"<ignoredErrors>$nodes</ignoredErrors>")?
+    }
+    let group = element(text,"ignoredErrors")?
+    if group.tag.kind is .EmptyTag { return append_xml(text,"ignoredErrors",nodes)? }
+    let out = text[0..group.tag.end].clone()
+    let start = group.tag.end
+    let extra = ""
+    for e in elements(text,"ignoredError")? {
+        extra.push(text[start..e.tag.start])
+        start = e.end
+    }
+    extra.push(text[start..group.close])
+    if nodes.is_empty() && extra.trim().is_empty() { return replace_element(text,group,"") }
+    out.push(nodes)
+    out.push(extra)
+    out.push(text[group.close..text.len()])
+    out
+}
+
+priv fn reset_ignored(state: ErrorRules) -> ErrorRules fails { Invalid } {
+    let result = ErrorRules { changed: true }
+    for item in state.rules {
+        if item.flags==0 { result.rules.push(item.clone())
+            continue }
+        let tag = element(item.raw,"ignoredError")?.tag
+        let attrs = tag.attrs(item.raw)
+        let other = !(tag.kind is .EmptyTag)
+        while attrs.next(item.raw) is .Some(a) {
+            if !a.named(item.raw,"sqref") && !a.named(item.raw,"evalError") && !a.named(item.raw,"numberStoredAsText") && !a.named(item.raw,"emptyCellReference") { other = true }
+        }
+        if !other { continue }
+        let raw = item.raw.clone()
+        for bit in [1u64,2,4] {
+            if item.flags/bit%2==1 { raw = set_attr(raw,element(raw,"ignoredError")?.tag,error_attribute(bit),0) }
+        }
+        result.rules.push(IgnoredRule { raw,areas: item.areas.clone(),flags: 0 })
+    }
+    result
+}
+
+priv fn set_error_rules(mut p: Page,move state: ErrorRules) {
+    let prior = p.ignored.clone()
+    let id = p.selected
+    record_layout(mut p,id,.ErrorRulesChange { before: move prior,after: state.clone() })
+    p.ignored = move state
+}
+
+priv fn plan_error_rules(p: Page,ctx: LineShift,mut group: Vec<Edit>) fails { Invalid } {
+    if p.ignored.opaque { fail .File }
+    let state = ErrorRules { changed: true }
+    for rule in p.ignored.rules {
+        let areas: Vec<Rect> = []
+        for a in rule.areas {
+            let .Some(shifted) = line_rect(a,ctx,false) else { continue }
+            if ctx.remove { areas.push(shifted)
+                continue }
+            // Ignored errors do not propagate into newly inserted cells.
+            let last = ctx.at+ctx.count-1
+            let added = if ctx.row { Rect { t: ctx.at,b: last,l: 0,r: 16383 } }
+                else { Rect { t: 0,b: 1048575,l: ctx.at,r: last } }
+            validation_remainder(shifted,added,mut areas)
+        }
+        if !areas.is_empty() { state.rules.push(IgnoredRule { areas: move areas,raw: rule.raw.clone(),flags: rule.flags }) }
+    }
+    if state.rules==p.ignored.rules { return }
+    let layout = LayoutChange.ErrorRulesChange { before: p.ignored.clone(),after: move state }
+    group.push(Edit { id: p.selected,before: "",after: "",layout: .Some(move layout) })
+}
+
+// Apply this only to a committed content transaction, never to a live
+// draft, a structural move, or history replay. A grouped paste and its
+// metadata remain one Undo operation, including across sheets after Cut.
+priv fn forget_ignored(mut p: Page) {
+    if p.ignored.rules.is_empty() || p.undo.is_empty() || p.locked { return }
+    let last = p.undo.len()-1
+    let batch = p.undo[last].batch
+    let ids: Vec<u64> = []
+    let pos = last+1
+    while pos>0 {
+        pos -= 1
+        if pos!=last && (batch==0 || p.undo[pos].batch!=batch) { break }
+        if p.undo[pos].before!=p.undo[pos].after { ids.push(p.undo[pos].id) }
+    }
+    if ids.is_empty() { return }
+    ids.sort()
+    let next = ErrorRules { changed: true }
+    let budget: u64 = 16000000
+    let count: u64 = 0
+    for rule in p.ignored.rules {
+        let .Ok(areas) = try uncovered_cells(rule.areas,ids,mut budget) else { return }
+        count += areas.len()
+        if count>16384 { return }
+        if !areas.is_empty() { next.rules.push(IgnoredRule { areas: move areas,raw: rule.raw.clone(),flags: rule.flags }) }
+    }
+    if next.rules==p.ignored.rules { return }
+    if batch==0 {
+        p.batch += 1
+        batch = p.batch
+        p.undo[last].batch = batch
+    }
+    let id = p.undo[last].id
+    let move_id = p.undo[last].move_id
+    let participants = p.undo[last].participants
+    let layout = LayoutChange.ErrorRulesChange { before: p.ignored.clone(),after: next.clone() }
+    p.undo.push(Edit { id,batch,move_id,participants,before: "",after: "",layout: .Some(move layout) })
+    p.ignored = move next
+}
