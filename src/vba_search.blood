@@ -1,0 +1,190 @@
+namespace sheets
+
+@derive(Copy, Eq)
+priv enum VbaSearchPane { Closed, Find, GoTo }
+
+priv enum VbaSearchAction { Show(VbaSearchPane), Text(str), Next, Previous }
+
+@derive(Copy)
+priv struct VbaMatch { line: u64, column: u64, length: u64 }
+
+priv struct VbaSearch {
+    pane: VbaSearchPane = .Closed,
+    query: str = "",
+    target: str = "",
+    hits: Vec<VbaMatch> = [],
+    selected: u64 = 0,
+    truncated: bool = false,
+    invalid: bool = false,
+}
+
+priv fn vba_select_match(mut state: VbaInspector) {
+    if state.search.selected>=state.search.hits.len() { return }
+    let hit = state.search.hits[state.search.selected]
+    vba_jump(mut state,hit.line,hit.column)
+}
+
+// Build once per query or module, never on redraw. Count non-overlapping
+// occurrences and keep physical Unicode columns independent of UTF-8 bytes.
+priv fn vba_find_matches(mut state: VbaInspector) {
+    state.search.hits.clear()
+    state.search.selected = 0
+    state.search.truncated = false
+    if state.search.query.is_empty() { return }
+    let needle = std.text.lower(state.search.query)
+    let length = std.text.char_count(needle)
+    let anchor = if state.line>0 { state.line } else { state.top+1 }
+    let chosen = false
+    for i in 0..state.lines.len() {
+        let text = std.text.lower(state.lines[i])
+        let at: u64 = 0
+        let column: u64 = 1
+        while at<text.len() {
+            let .Ok(found) = try text.find_from(needle,at) else { break }
+            if state.search.hits.len()>=65536 {
+                state.search.truncated = true
+                break
+            }
+            column += std.text.char_count(text[at..found])
+            if !chosen && (i+1>anchor || i+1==anchor && column>=state.column) {
+                chosen = true
+                state.search.selected = state.search.hits.len()
+            }
+            state.search.hits.push(VbaMatch { line: i+1,column,length })
+            column += length
+            at = found+needle.len()
+        }
+        if state.search.truncated { break }
+    }
+    if state.search.pane==.Find { vba_select_match(mut state) }
+}
+
+priv fn vba_search_action(mut state: VbaInspector,action: VbaSearchAction) {
+    state.search.invalid = false
+    if action is .Show(pane) {
+        state.search.pane = pane
+        if pane==.GoTo { state.search.target = "" }
+        return
+    }
+    if state.search.pane==.Closed { return }
+    if action is .Text(text) {
+        if state.search.pane==.GoTo { state.search.target = text.clone() }
+        else {
+            state.search.query = text.clone()
+            vba_find_matches(mut state)
+        }
+        return
+    }
+    if state.search.pane==.GoTo {
+        let line = std.num.parse_u64(state.search.target.trim()) ?? 0
+        if line==0 || line>state.lines.len() {
+            state.search.invalid = true
+            return
+        }
+        vba_jump(mut state,line,1)
+        state.search.pane = .Closed
+        return
+    }
+    let n = state.search.hits.len()
+    if n==0 { return }
+    let current = state.search.selected
+    let hit = state.search.hits[current]
+    if state.line==hit.line && state.column==hit.column {
+        state.search.selected = if action is .Previous { (current+n-1)%n } else { (current+1)%n }
+    } else {
+        let selected: u64 = if action is .Previous { n-1 } else { 0 }
+        for i in 0..n {
+            let k = if action is .Previous { n-i-1 } else { i }
+            let p = state.search.hits[k]
+            let before = p.line<state.line || p.line==state.line && p.column<state.column
+            if before==(action is .Previous) {
+                selected = k
+                break
+            }
+        }
+        state.search.selected = selected
+    }
+    vba_select_match(mut state)
+}
+
+priv fn vba_search_route(mut b: Book,action: VbaSearchAction,mut cmds: ui.Cmds<Msg>) {
+    if move std.mem.take(mut b.inspector) is .Some(state) {
+        vba_search_action(mut state,action)
+        let pane = state.search.pane
+        if pane!=.Closed && !(action is .Text(_)) {
+            cmds.focus(ui.key("vba").child("search").child(if pane==.Find { "query" } else { "line" }))
+        }
+        b.inspector = .Some(move state)
+    }
+}
+
+priv fn vba_search_label(search: VbaSearch) -> str {
+    if search.query.is_empty() { return "In this module" }
+    if search.hits.is_empty() { return "No matches" }
+    let current = search.selected+1
+    let total = search.hits.len()
+    if search.truncated { "$current of $total+" } else { "$current of $total" }
+}
+
+priv fn vba_search_view(state: VbaInspector,styles: VbaInspectorStyles,mut v: ui.View<Msg>) {
+    let find = state.search.pane==.Find
+    let field = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,
+        border: color(if state.search.invalid { 0xa42a20 } else { 0x107c41 }),border_w: 1.0,
+    })
+    let spec = ui.FieldSpec { style: field, h: .Fixed(29.0) }
+    v.key(.Enter,ui.Mods {},.InspectSearch { action: .Next })
+    if find {
+        v.key(.Enter,ui.Mods { shift: true },.InspectSearch { action: .Previous })
+        v.key(.F(3),ui.Mods {},.InspectSearch { action: .Next })
+        v.key(.F(3),ui.Mods { shift: true },.InspectSearch { action: .Previous })
+    }
+    v.row("search",ui.Box { h: .Fixed(40.0),gap: 8.0,align: .Center,pad: ui.Insets.xy(10.0,4.0),style: styles.plain }) { mut v =>
+        if find {
+            v.field("query","Find in current module",state.search.query,spec) { move text => .InspectSearch { action: .Text(text) } }
+            v.text("matches",vba_search_label(state.search),styles.muted)
+            v.describe_live_polite()
+            v.button_styled("previous","Previous",styles.button,.InspectSearch { action: .Previous })
+            v.button_styled("next","Next",styles.button,.InspectSearch { action: .Next })
+        } else {
+            let n = state.lines.len()
+            v.field("line","Go to line",state.search.target,spec) { move text => .InspectSearch { action: .Text(text) } }
+            let hint = if n==0 { "Empty module" } else { "Enter a line from 1 to $n" }
+            v.text("range",hint,if state.search.invalid { styles.issue } else { styles.muted })
+            v.describe_live_polite()
+            v.button_styled("go","Go To",styles.chosen,.InspectSearch { action: .Next })
+        }
+        v.button_styled("close","Close",styles.button,.InspectSearch { action: .Show(.Closed) })
+    }
+}
+
+// Use the raw source column to locate a match, then expand tabs for display.
+// A repeated match on the same line gets its own visible selection.
+priv fn vba_draw_code(mut v: ui.View<Msg>,state: VbaInspector,i: u64,shown: str,ink: ui.StyleId,styles: VbaInspectorStyles) {
+    if state.search.pane==.Find && state.search.selected<state.search.hits.len() {
+        let hit = state.search.hits[state.search.selected]
+        if hit.line==i+1 && hit.column==state.column && hit.line==state.line {
+            let raw = state.lines[i]
+            let first = text_byte_offset(raw,hit.column-1)
+            let after = text_byte_offset(raw,hit.column-1+hit.length)
+            let from = std.text.char_count(raw[0..first].clone().replace("\t","    "))
+            let to = from+std.text.char_count(raw[first..after].clone().replace("\t","    "))
+            if to>state.left && from<state.left+320 {
+                let start = text_byte_offset(shown,if from>state.left { from-state.left } else { 0 })
+                let end = text_byte_offset(shown,to-state.left)
+                if end>start {
+                    let mark = v.style(ui.Style { bg: color(0x075832),color: color(0xffffff),font: ui.Font { face: ui.FACE_MONO,size_pt: 13.0 } })
+                    v.row("code",ui.Box { h: .Fill,style: styles.active,align: .Center }) { mut v =>
+                        if start>0 { v.text_box("prefix",shown[0..start],.Hug,.Fill,ink) }
+                        v.row("match",ui.Box { w: .Hug,h: .Fill,style: mark,align: .Center }) { mut v =>
+                            v.text("word",shown[start..end],mark)
+                        }
+                        if end<shown.len() { v.text_box("suffix",shown[end..shown.len()],.Fill,.Fill,ink) }
+                    }
+                    return
+                }
+            }
+        }
+    }
+    v.text_box("code",shown,.Fill,.Fill,ink)
+}

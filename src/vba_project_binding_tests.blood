@@ -1,0 +1,130 @@
+namespace sheets
+
+priv fn vba_project_test_module(name: str,source: str,class_module: bool) -> VbaModule {
+    let module = vba_parse(source)
+    module.name = name.clone()
+    module.class_module = class_module
+    module.bindings = .Some(vba_bind(module))
+    module
+}
+
+priv fn vba_project_at(m: VbaModule,links: VbaProjectModule,line: u64,name: str) -> VbaProjectLink {
+    let .Some(b) = m.bindings else { return VbaProjectLink { status: "Missing bindings" } }
+    for i in 0..b.references.len() {
+        if b.references[i].line==line && b.references[i].name==name { return links.links[i].clone() }
+    }
+    VbaProjectLink { status: "Missing reference" }
+}
+
+priv fn check_vba_project_binding() -> bool {
+    let caller = vba_project_test_module("Main","Sub Test()\nDim result As Long\nresult = Rates.Scale(n:=Limit)\nRecord result\nEnd Sub",false)
+    let provider = vba_project_test_module("Rates","Public Const Limit = 3\nPublic Function Scale(n As Long) As Long\nScale = n\nEnd Function\nSub Record(value As Long)\nEnd Sub",false)
+    let project = vba_bind_project([caller.clone(),provider.clone()])
+    let b = project.modules[0]
+    if !caller.lex.diagnostics.is_empty() || !provider.lex.diagnostics.is_empty() || !b.diagnostics.is_empty() { return false }
+    if vba_project_at(caller,b,3,"Rates").status!="Module" || vba_project_at(caller,b,3,"result").status!="Local" { return false }
+    let scale = vba_project_at(caller,b,3,"Scale")
+    if scale.status!="Project" || scale.module!=.Some(1) || scale.definition!=.Some(1) { return false }
+    if vba_project_at(caller,b,3,"n").definition!=.Some(2) { return false }
+    vba_project_at(caller,b,4,"Record").definition==.Some(3) && vba_project_at(caller,b,3,"Limit").definition==.Some(0)
+}
+
+test "VBA project analysis resolves public functions, constants, named arguments and implicit calls" {
+    assert check_vba_project_binding()
+}
+
+test "VBA project analysis excludes private and default-private declarations" {
+    let main = vba_project_test_module("Main","Sub Run()\nHidden\nCall Library.Hidden\nx = secret + Unshared + Library.flag\nLibrary.Visible\nEnd Sub",false)
+    let lib = vba_project_test_module("Library.bas","Option Private Module\nPrivate Sub Hidden()\nEnd Sub\nConst secret = 1\nPrivate Const Unshared = 2\nDim flag As Boolean\nPublic Sub Visible()\nEnd Sub",false)
+    let project = vba_bind_project([main.clone(),lib.clone()])
+    let b = project.modules[0]
+    assert main.lex.diagnostics.is_empty() && lib.lex.diagnostics.is_empty()
+    assert vba_project_at(main,b,2,"Hidden").status=="Unresolved"
+    assert vba_project_at(main,b,3,"Hidden").status=="Unresolved"
+    assert vba_project_at(main,b,4,"secret").status=="Unresolved"
+    assert vba_project_at(main,b,4,"Unshared").status=="Unresolved"
+    assert vba_project_at(main,b,4,"flag").status=="Unresolved"
+    assert vba_project_at(main,b,5,"Visible").module==.Some(1)
+    assert b.diagnostics.is_empty()
+}
+
+test "VBA project ambiguities require qualification and do not override local bindings" {
+    let main = vba_project_test_module("Main","Sub Run()\nPrintResult\na.PrintResult\nB.PrintResult\nEnd Sub\nSub Other()\nDim Limit As Long\nLimit = A.Limit\nEnd Sub",false)
+    let a = vba_project_test_module("A","Public Sub PrintResult()\nEnd Sub\nPublic Const Limit = 42",false)
+    let b = vba_project_test_module("B","Sub printresult()\nEnd Sub\nPublic Const Limit = 5",false)
+    let project = vba_bind_project([main.clone(),a.clone(),b.clone()])
+    let links = project.modules[0]
+    let amb = vba_project_at(main,links,2,"PrintResult")
+    assert amb.status=="Ambiguous" && amb.candidate_count==2 && amb.definition.is_none()
+    assert vba_project_at(main,links,3,"PrintResult").module==.Some(1)
+    assert vba_project_at(main,links,4,"PrintResult").module==.Some(2)
+    assert vba_project_at(main,links,8,"Limit").status=="Local"
+    let assert .Some(bindings) = main.bindings
+    assert links.links[bindings.references.len()-1].module==.Some(1)
+}
+
+test "VBA project analysis respects receiver shadowing and leaves unrelated object members open" {
+    let main = vba_project_test_module("Client","Sub Test()\nDim Lib As Object\nLib.Run\nthing.Run\nWith thing\n .Run\nEnd With\nSet obj = External()\nEnd Sub",false)
+    let lib = vba_project_test_module("Lib","Sub Run()\nEnd Sub",false)
+    let project = vba_bind_project([main.clone(),lib.clone()])
+    let b = project.modules[0]
+    assert vba_project_at(main,b,3,"Lib").status=="Local"
+    assert vba_project_at(main,b,3,"Run").status=="Unresolved"
+    assert vba_project_at(main,b,4,"Run").status=="Unresolved"
+    assert vba_project_at(main,b,6,"Run").status=="Unresolved"
+    assert vba_project_at(main,b,8,"External").status=="Unresolved"
+}
+
+test "VBA class methods require a typed receiver or a predeclared class instance" {
+    let main = vba_project_test_module("Client","Sub Test()\nDim service As New Calculator\nservice.Reset\nCalculator.Reset\nReset\nSheet1.Refresh\nservice.Secret\nEnd Sub",false)
+    let cls = vba_project_test_module("Calculator.cls","Public Sub Reset()\nEnd Sub\nPrivate Sub Secret()\nEnd Sub",true)
+    let sheet = vba_project_test_module("Sheet1","Attribute VB_PredeclaredId = True\nPublic Sub Refresh()\nEnd Sub",true)
+    let project = vba_bind_project([main.clone(),cls.clone(),sheet.clone()])
+    let b = project.modules[0]
+    assert vba_project_at(main,b,2,"Calculator").status=="Module"
+    assert vba_project_at(main,b,3,"Reset").module==.Some(1)
+    assert vba_project_at(main,b,4,"Reset").status=="Unresolved"
+    assert vba_project_at(main,b,5,"Reset").status=="Unresolved"
+    assert vba_project_at(main,b,6,"Refresh").module==.Some(2)
+    assert vba_project_at(main,b,7,"Secret").status=="Unresolved"
+}
+
+test "VBA duplicate module names remain ambiguous without changing local syntax or binding state" {
+    let main = vba_project_test_module("Main","Sub Run()\nSharedTask.DoWork\nEnd Sub",false)
+    let a = vba_project_test_module("SharedTask","Sub DoWork()\nEnd Sub",false)
+    let b = vba_project_test_module("sharedtask.bas","Public Const X = 1",false)
+    let project = vba_bind_project([main.clone(),a.clone(),b.clone()])
+    assert project.modules[1].diagnostics.len()==1 && project.modules[2].diagnostics.len()==1
+    assert vba_project_at(main,project.modules[0],2,"SharedTask").status=="Ambiguous"
+    assert vba_project_at(main,project.modules[0],2,"DoWork").status=="Ambiguous"
+    assert a.lex.diagnostics.is_empty() && b.lex.diagnostics.is_empty()
+}
+
+test "VBA project analysis accepts raw modules without cached bindings and serializes links" {
+    let first = vba_parse("Attribute VB_Name = \"Main\"\nSub Test()\nCall Other.Invoke\nEnd Sub")
+    let second = vba_parse("Attribute VB_Name = \"Other\"\nSub Invoke()\nEnd Sub")
+    let project = vba_bind_project([first.clone(),second.clone()])
+    assert first.bindings.is_none() && second.bindings.is_none()
+    assert project.modules[0].links.len()==2
+    assert project.modules[0].links[0].status=="Module"
+    assert project.modules[0].links[1].status=="Project"
+    assert std.json.encode(project).contains("Project")
+    assert vba_bind_project([]).modules.is_empty()
+}
+
+test "VBA project references cross module boundaries in declarations, arrays and event-free property access" {
+    let client = vba_project_test_module("Client","Sub Test(Optional count As Long = MaxItems)\n Dim x As Domain.Entry\n Dim records(1 To MaxItems) As Entry\n result = Prices(count)\n Domain.Amount = result\n result = Domain.Amount\nEnd Sub",false)
+    let domain = vba_project_test_module("Domain","Public Type Entry\n Cost As Double\nEnd Type\nPublic Const MaxItems = 10\nGlobal Prices(1 To MaxItems) As Long\nPublic Property Get Amount() As Long\nEnd Property\nPublic Property Let Amount(value As Long)\nEnd Property",false)
+    let project = vba_bind_project([client.clone(),domain.clone()])
+    let b = project.modules[0]
+    assert client.lex.diagnostics.is_empty() && domain.lex.diagnostics.is_empty()
+    assert vba_project_at(client,b,1,"MaxItems").module==.Some(1)
+    assert vba_project_at(client,b,2,"Entry").module==.Some(1)
+    assert vba_project_at(client,b,3,"Entry").module==.Some(1)
+    assert vba_project_at(client,b,3,"MaxItems").module==.Some(1)
+    assert vba_project_at(client,b,4,"Prices").module==.Some(1)
+    let writer = vba_project_at(client,b,5,"Amount")
+    let reader = vba_project_at(client,b,6,"Amount")
+    assert writer.module==.Some(1) && reader.module==.Some(1)
+    assert writer.definition!=reader.definition
+}

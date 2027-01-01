@@ -16,7 +16,7 @@ priv fn vba_read_file(path: str) -> Vec<VbaSource> needs { std.sys.Fs } fails { 
     let text = if (try vba_decode(bytes.view_of(),65001)) is .Ok(utf) { utf.clone() }
         else { vba_decode(bytes.view_of(),1252)? }
     if text.len()>4194304 { fail .Limit }
-    let result: Vec<VbaSource> = [VbaSource { name,text }]
+    let result: Vec<VbaSource> = [VbaSource { name,text,class_module: lower.ends_with(".cls") || lower.ends_with(".frm") }]
     result
 }
 
@@ -30,14 +30,40 @@ priv fn vba_import_message(issue: VbaImportError) -> str {
     }
 }
 
-priv fn vba_inspect_sources(sources: Vec<VbaSource>) -> VbaInspection {
-    let result = VbaInspection {}
+priv fn vba_parse_sources(sources: Vec<VbaSource>) -> Vec<VbaModule> fails { VbaImportError } {
+    let modules: Vec<VbaModule> = []
+    let tokens: u64 = 0
     for source in sources {
         let parsed = vba_parse(source.text)
-        let names = vba_bind(parsed)
-        let page = VbaInspectorModule { name: if parsed.name.is_empty() { source.name.clone() } else { parsed.name.clone() },
-            source: source.text.clone(), diagnostics: std.mem.take(mut parsed.lex.diagnostics) }
-        for issue in names.diagnostics { page.diagnostics.push(issue.clone()) }
+        for line in parsed.lex.lines { tokens += line.tokens.len() }
+        if tokens>500000 { fail .Limit }
+        parsed.class_module = source.class_module
+        if parsed.name.is_empty() { parsed.name = source.name.clone() }
+        parsed.bindings = .Some(vba_bind(parsed))
+        modules.push(move parsed)
+    }
+    let project = vba_bind_project(modules)
+    for i in 0..modules.len() {
+        modules[i].project = .Some(project.modules[i].clone())
+    }
+    modules
+}
+
+priv fn vba_inspect_sources(sources: Vec<VbaSource>) -> VbaInspection {
+    let result = VbaInspection {}
+    let .Ok(modules) = try vba_parse_sources(sources) else {
+        return VbaInspection { error: vba_import_message(.Limit) }
+    }
+    for i in 0..modules.len() {
+        let parsed = modules[i]
+        let page = VbaInspectorModule { name: parsed.name.clone(),
+            source: sources[i].text.clone(), diagnostics: parsed.lex.diagnostics.clone() }
+        if parsed.bindings is .Some(names) {
+            for issue in names.diagnostics { page.diagnostics.push(issue.clone()) }
+        }
+        if parsed.project is .Some(links) {
+            for issue in links.diagnostics { page.diagnostics.push(issue.clone()) }
+        }
         for id in parsed.procedures {
             let stmt = parsed.statements[id]
             let line = parsed.lex.lines[stmt.logical].tokens[stmt.first].line
@@ -67,12 +93,14 @@ priv fn vba_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         return 2
     }
     let .Ok(sources) = files else { return 2 }
+    let .Ok(modules) = try vba_parse_sources(sources) else {
+        std.sys.Stdio.eprintln(vba_import_message(.Limit))
+        return 2
+    }
     let status: u8 = 0
     if !(std.sys.Stdio.write_out_or_broken_pipe("[") ?? false) { return 2 }
-    for i in 0..sources.len() {
-        let parsed = vba_parse(sources[i].text)
-        parsed.bindings = .Some(vba_bind(parsed))
-        if parsed.name.is_empty() { parsed.name = sources[i].name.clone() }
+    for i in 0..modules.len() {
+        let parsed = modules[i]
         if !parsed.lex.diagnostics.is_empty() { status = 1 }
         if i>0 { if !(std.sys.Stdio.write_out_or_broken_pipe(",") ?? false) { return 2 } }
         if !(std.sys.Stdio.write_out_or_broken_pipe(std.json.encode(parsed)) ?? false) { return 2 }

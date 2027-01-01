@@ -1,0 +1,239 @@
+namespace sheets
+
+// Parallel to VbaBindings.references. Definition indices belong to the
+// indicated module's bindings. A module qualifier has no definition index.
+// Ambiguity stores a count rather than a potentially quadratic candidate list.
+@derive(std.Json)
+priv struct VbaProjectLink {
+    status: str = "Unresolved",
+    module: Option<u64> = .None,
+    definition: Option<u64> = .None,
+    candidate_count: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct VbaProjectModule {
+    name: str, links: Vec<VbaProjectLink> = [], diagnostics: Vec<VbaDiagnostic> = [],
+}
+
+@derive(std.Json)
+priv struct VbaProjectBindings { modules: Vec<VbaProjectModule> = [] }
+
+priv struct VbaProjectIndex {
+    symbols: Map<str,VbaProjectLink> = Map.new(),
+    predeclared: std.Set<u64> = std.Set.new(),
+}
+
+priv fn vba_project_name(raw: str) -> str {
+    let key = std.text.upper(raw)
+    if key.ends_with(".BAS") || key.ends_with(".CLS") || key.ends_with(".FRM") || key.ends_with(".VBA") {
+        return key[0..key.len()-4].clone()
+    }
+    key
+}
+
+priv fn vba_project_add(mut index: VbaProjectIndex,key: str,module: u64,definition: Option<u64>) {
+    if index.symbols.lookup(key) is .Some(previous) {
+        index.symbols.insert(key.clone(),VbaProjectLink { status: "Ambiguous", candidate_count: previous.candidate_count+1 })
+    } else {
+        let status = if definition.is_some() { "Project" } else { "Module" }
+        index.symbols.insert(key.clone(),VbaProjectLink { status, module: .Some(module), definition, candidate_count: 1 })
+    }
+}
+
+priv fn vba_project_export(mut index: VbaProjectIndex,module: u64,unqualified: bool,space: str,name: str,definition: u64) {
+    vba_project_add(mut index,"$module:$space:$name",module,.Some(definition))
+    if unqualified { vba_project_add(mut index,"*:$space:$name",module,.Some(definition)) }
+}
+
+// A standard module's procedures are public by default. Dim and Const
+// declarations are private by default. Option Private Module affects the
+// boundary between projects and does not hide public names inside this one.
+priv fn vba_project_index(mut index: VbaProjectIndex,m: VbaModule,module: u64,b: VbaBindings) {
+    let key = vba_project_name(m.name)
+    if !key.is_empty() { vba_project_add(mut index,"module:$key",module,.None) }
+    if m.class_module {
+        for s in m.statements {
+            if s.kind=="Attribute" && std.text.upper(s.name)=="VB_PREDECLAREDID" &&
+                vba_key(m.lex.lines[s.logical].tokens,s.first+3,s.end)=="TRUE" {
+                let _ = index.predeclared.insert(module)
+                break
+            }
+        }
+    }
+    let standard = !m.class_module
+    let signatures: Map<u64,u64> = Map.new()
+    for id in 0..b.definitions.len() {
+        let d = b.definitions[id]
+        let name = vba_identifier(d.name)
+        if d.kind=="Parameter" {
+            if signatures.lookup(d.statement) is .Some(proc) {
+                vba_project_add(mut index,"arg:$module:$proc:$name",module,.Some(id))
+            }
+            continue
+        }
+        if d.scope!=0 { continue }
+        let s = m.statements[d.statement]
+        if s.visibility=="PRIVATE" || s.visibility=="FRIEND" { continue }
+        if (d.kind=="Variable" || d.kind=="Constant") && s.visibility!="PUBLIC" && s.visibility!="GLOBAL" { continue }
+        if d.kind=="Sub" || d.kind=="Function" || d.kind.starts_with("Declare ") || d.kind=="Property Get" {
+            signatures.insert(d.statement,id)
+            vba_project_export(mut index,module,standard,"call",name,id)
+            if !d.kind.ends_with("Sub") { vba_project_export(mut index,module,standard,"read",name,id) }
+        } else if d.kind=="Variable" || d.kind=="Constant" {
+            vba_project_export(mut index,module,standard,"read",name,id)
+            if d.kind=="Variable" {
+                if d.token+1<s.end && m.lex.lines[s.logical].tokens[d.token+1].text=="(" {
+                    vba_project_export(mut index,module,standard,"call",name,id)
+                }
+                vba_project_export(mut index,module,standard,"write",name,id)
+                vba_project_export(mut index,module,standard,"set",name,id)
+            }
+        } else if d.kind=="Property Let" || d.kind=="Property Set" {
+            let slot = if d.kind=="Property Let" { "write" } else { "set" }
+            vba_project_export(mut index,module,standard,slot,name,id)
+        } else if d.kind=="Type" || d.kind=="Enum" {
+            vba_project_export(mut index,module,standard,"type",name,id)
+        }
+    }
+}
+
+priv fn vba_project_slot(kind: str) -> str {
+    match kind {
+        "Read" | "Member" => "read",
+        "Call" => "call",
+        "Write" | "Resize" => "write",
+        "Set" => "set",
+        "Type" => "type",
+        _ => "",
+    }
+}
+
+priv fn vba_project_get(index: VbaProjectIndex,key: str) -> VbaProjectLink {
+    index.symbols.lookup(key) ?? VbaProjectLink {}
+}
+
+priv fn vba_project_receiver(index: VbaProjectIndex,modules: Vec<VbaModule>,name: str,instance: bool) -> VbaProjectLink {
+    let key = vba_identifier(name)
+    let link = vba_project_get(index,"module:$key")
+    if link.module is .Some(id) {
+        if instance && !modules[id].class_module { return VbaProjectLink {} }
+        if !instance && modules[id].class_module && !index.predeclared.contains(id) { return VbaProjectLink {} }
+    }
+    link
+}
+
+priv fn vba_project_link(index: VbaProjectIndex,modules: Vec<VbaModule>,module: u64,b: VbaBindings,r: VbaReference,
+                         resolved: Map<u64,VbaProjectLink>) -> VbaProjectLink {
+    if r.definition.is_some() {
+        return VbaProjectLink { status: "Local", module: .Some(module), definition: r.definition, candidate_count: 1 }
+    }
+    let slot = vba_project_slot(r.kind)
+    if slot.is_empty() { return VbaProjectLink {} }
+    let m = modules[module]
+    let stmt = m.statements[r.statement]
+    let t = m.lex.lines[stmt.logical].tokens
+    let i = r.token
+    let name = vba_identifier(r.name)
+    if i>stmt.first && (t[i-1].text=="." || t[i-1].text=="!") {
+        // A With member, dictionary lookup, chained expression or unknown
+        // object must not silently fall back to an unrelated public symbol.
+        if t[i-1].text!="." || i<stmt.first+2 || t[i-2].kind!=.Word { return VbaProjectLink {} }
+        let receiver = VbaProjectLink {}
+        if resolved.lookup(t[i-2].start) is .Some(base) {
+            if base.status=="Local" && base.definition is .Some(def) {
+                receiver = vba_project_receiver(index,modules,b.definitions[def].type_name,true)
+            } else if base.status=="Module" || base.status=="Ambiguous" { receiver = base.clone() }
+        } else if r.kind=="Type" {
+            receiver = vba_project_receiver(index,modules,t[i-2].text,false)
+        }
+        let .Some(target) = receiver.module else { return receiver }
+        return vba_project_get(index,"$target:$slot:$name")
+    }
+    if r.kind=="Member" { return VbaProjectLink {} }
+    if i+1<stmt.end && t[i+1].text=="." {
+        let qualifier = vba_project_receiver(index,modules,r.name,false)
+        if qualifier.candidate_count>0 { return qualifier }
+    }
+    if r.kind=="Type" {
+        let class_ref = vba_project_receiver(index,modules,r.name,true)
+        if class_ref.candidate_count>0 { return class_ref }
+    }
+    vba_project_get(index,"*:$slot:$name")
+}
+
+// Resolve named argument labels using their actual callee, after linking
+// the callee token. Labels on unknown hosts stay unresolved.
+priv fn vba_project_arguments(index: VbaProjectIndex,t: Vec<VbaToken>,tree: VbaExpression,
+                              resolved: Map<u64,VbaProjectLink>,positions: Map<u64,u64>,mut out: VbaProjectModule) {
+    for call in tree.nodes {
+        if call.kind!=.Call || call.children.len()<2 { continue }
+        let callee = tree.nodes[call.children[0]]
+        if !(callee.kind is .Name | .Member) { continue }
+        let .Some(link) = resolved.lookup(t[callee.end-1].start) else { continue }
+        if link.status!="Project" { continue }
+        let .Some(module) = link.module else { continue }
+        let .Some(definition) = link.definition else { continue }
+        for i in 1..call.children.len() {
+            let node = tree.nodes[call.children[i]]
+            if node.kind!=.Named { continue }
+            if positions.lookup(t[node.first].start) is .Some(pos) {
+                let name = vba_identifier(node.text)
+                out.links[pos] = vba_project_get(index,"arg:$module:$definition:$name")
+            }
+        }
+    }
+}
+
+priv fn vba_project_resolve(index: VbaProjectIndex,modules: Vec<VbaModule>,module: u64,b: VbaBindings) -> VbaProjectModule {
+    let m = modules[module]
+    let out = VbaProjectModule { name: m.name.clone() }
+    let key = vba_project_name(m.name)
+    if !key.is_empty() && vba_project_get(index,"module:$key").candidate_count>1 {
+        out.diagnostics.push(VbaDiagnostic { line: 1, column: 1, message: "Duplicate project module ${m.name}" })
+    }
+    let resolved: Map<u64,VbaProjectLink> = Map.new()
+    let positions: Map<u64,u64> = Map.new()
+    for r in b.references {
+        let link = vba_project_link(index,modules,module,b,r,resolved)
+        let stmt = m.statements[r.statement]
+        let pos = m.lex.lines[stmt.logical].tokens[r.token].start
+        if r.kind=="Argument" { positions.insert(pos,out.links.len()) }
+        else { resolved.insert(pos,link.clone()) }
+        out.links.push(move link)
+    }
+    if !positions.is_empty() {
+        for stmt in m.statements {
+            let t = m.lex.lines[stmt.logical].tokens
+            for tree in stmt.expressions { vba_project_arguments(index,t,tree,resolved,positions,mut out) }
+            for v in stmt.variables {
+                for bound in v.bounds {
+                    if bound.lower is .Some(lo) { vba_project_arguments(index,t,lo,resolved,positions,mut out) }
+                    vba_project_arguments(index,t,bound.upper,resolved,positions,mut out)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn vba_bind_project(modules: Vec<VbaModule>) -> VbaProjectBindings {
+    let index = VbaProjectIndex {}
+    let fallback: Vec<VbaBindings> = []
+    for i in 0..modules.len() {
+        if modules[i].bindings is .Some(b) {
+            vba_project_index(mut index,modules[i],i,b)
+            fallback.push(VbaBindings {})
+        } else {
+            let b = vba_bind(modules[i])
+            vba_project_index(mut index,modules[i],i,b)
+            fallback.push(move b)
+        }
+    }
+    let result = VbaProjectBindings {}
+    for i in 0..modules.len() {
+        if modules[i].bindings is .Some(b) { result.modules.push(vba_project_resolve(index,modules,i,b)) }
+        else { result.modules.push(vba_project_resolve(index,modules,i,fallback[i])) }
+    }
+    result
+}
