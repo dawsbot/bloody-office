@@ -8,6 +8,7 @@ if (!$fixtures) {
     }
 }
 $excel = $null
+$euroTools = $null
 $book = $null
 $sheet = $null
 $cell = $null
@@ -16,6 +17,12 @@ try {
     $excel = New-Object -ComObject Excel.Application
     $excel.Visible = $false
     $excel.DisplayAlerts = $false
+    if ($fixtures.Contains('euroconvert')) {
+        # EUROCONVERT comes from the Euro Currency Tools add-in. Opening the
+        # add-in file loads it into this instance only and leaves its
+        # installed state unchanged for other Excel sessions.
+        $euroTools = $excel.Workbooks.Open((Join-Path $excel.LibraryPath 'EUROTOOL.XLAM'))
+    }
     $book = $excel.Workbooks.Add(-4167)
     $sheet = $book.Worksheets.Item(1)
     $cells = $sheet.Cells
@@ -111,8 +118,9 @@ try {
     if ($bad) { throw "$bad Excel compatibility checks failed" }
 } finally {
     if ($book) { $book.Close($false) }
+    if ($euroTools) { $euroTools.Close($false) }
     if ($excel) { $excel.Quit() }
-    foreach ($obj in @($cell,$cells,$sheet,$book,$excel)) {
+    foreach ($obj in @($cell,$cells,$sheet,$book,$euroTools,$excel)) {
         if ($obj) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($obj) }
     }
     [GC]::Collect()

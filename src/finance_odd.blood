@@ -54,6 +54,34 @@ priv fn fin_accrued(mut sh: Sheet,args: Vec<Grid>) -> f64 fails { Fault } {
     par*rate/frequency.to_f64()*periods
 }
 
+// ODDLPRICE and ODDLYIELD step the quasi-coupon dates forward from the last
+// coupon one period at a time, so a clamped day carries into later periods
+// (31 March, 30 September, 30 March). Normal lengths are actual days except
+// under 30/360: basis 0 uses 360/frequency and basis 4 the European 30/360
+// days of the quasi-coupon period. This matches 144 desktop Excel probes.
+priv fn fin_odd_last_periods(mut sh: Sheet,start: i64,end: i64,last: i64,frequency: i64,basis: u64) -> f64 fails { Fault } {
+    let stride = 12/frequency
+    let left = last
+    let total = 0.0
+    while left<end {
+        charge(mut sh,1)?
+        let right = fin_serial(std.time.add_months(fin_civil(left),stride))
+        let from = if left<start { start } else { left }
+        let to = if right>end { end } else { right }
+        if from<to {
+            if from==left && to==right { total += 1.0 }
+            else {
+                let normal = if basis==0 { 360.0/frequency.to_f64() }
+                    else if basis==4 { fin_360(left,right,true,true).to_f64() }
+                    else { (right-left).to_f64() }
+                total += fin_days(from,to,basis)/normal
+            }
+        }
+        left = right
+    }
+    total
+}
+
 priv fn fin_odd_last(mut sh: Sheet,name: str,args: Vec<Grid>) -> f64 fails { Fault } {
     if args.len()<7 || args.len()>8 { fail .Syntax }
     let settlement = fin_date(numeric(args[0])?)?
@@ -66,9 +94,9 @@ priv fn fin_odd_last(mut sh: Sheet,name: str,args: Vec<Grid>) -> f64 fails { Fau
     let basis = fin_basis(args,7)?
     if last>=settlement || settlement>=maturity || rate<0.0 || value<0.0 || redemption<=0.0 { fail .Num }
     let coupon = 100.0*rate/frequency.to_f64()
-    let accrued = coupon*fin_intervals(mut sh,last,settlement,last,frequency,basis)?
-    let payment = redemption+coupon*fin_intervals(mut sh,last,maturity,last,frequency,basis)?
-    let time = fin_intervals(mut sh,settlement,maturity,last,frequency,basis)?/frequency.to_f64()
+    let accrued = coupon*fin_odd_last_periods(mut sh,last,settlement,last,frequency,basis)?
+    let payment = redemption+coupon*fin_odd_last_periods(mut sh,last,maturity,last,frequency,basis)?
+    let time = fin_odd_last_periods(mut sh,settlement,maturity,last,frequency,basis)?/frequency.to_f64()
     if name=="ODDLPRICE" { return payment/(1.0+value*time)-accrued }
     if value==0.0 || time==0.0 { fail .Num }
     (payment/(value+accrued)-1.0)/time
@@ -143,23 +171,30 @@ priv fn fin_amort(mut sh: Sheet,name: str,args: Vec<Grid>) -> f64 fails { Fault 
         if period==0.0 { return prorated }
         return std.f64.max(0.0,std.f64.min(annual,available-prorated-annual*(period-1.0)))
     }
+    // Desktop Excel 16.0.20729 rounds only the prorated first period and the
+    // returned amount; later balances keep their fractions. Lives up to 4
+    // years use 1.5, up to 6 years 2 and longer lives 2.5, and 2 years or
+    // less is #NUM!. The two periods before the rounded-up life each take
+    // half of the remaining balance, and later periods are zero.
     let life = 1.0/rate
-    if life<3.0 || (life>4.0 && life<5.0) { fail .Num }
+    if life<=2.0 { fail .Num }
     let factor = if life<=4.0 { 1.5 } else if life<=6.0 { 2.0 } else { 2.5 }
     let adjusted = factor*rate
-    let expense = std.f64.round(cost*adjusted*length)
-    let balance = cost-expense
-    if period>1000000.0 { fail .Limit }
+    let first = std.f64.round(length*adjusted*cost)
+    if period==0.0 { return first }
+    let last = std.f64.ceil(life)
+    if period>=last { return 0.0 }
     charge(mut sh,period.to_u64())?
+    let balance = cost-first
+    let expense: f64 = 0.0
     for i in 1..=period.to_u64() {
         if balance<=salvage { return 0.0 }
-        let remaining = std.f64.ceil(life)-i.to_f64()
-        expense = if remaining<=0.0 { balance }
-            else if remaining==1.0 { std.f64.round(balance*0.5) }
-            else { std.f64.round(balance*adjusted) }
+        let step = i.to_f64()
+        if step<last-2.0 { expense = balance*adjusted }
+        else if step==last-2.0 { expense = balance*0.5 }
         balance -= expense
     }
-    expense
+    std.f64.round(expense)
 }
 
 priv fn check_finance_odd() -> bool {
