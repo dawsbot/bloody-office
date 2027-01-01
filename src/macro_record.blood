@@ -6,6 +6,7 @@ namespace sheets
 // sheet changes become Select statements, as Excel's recorder writes them.
 // The recorder keeps its own idea of the selection: what a replay of the
 // lines so far would select, so each statement acts where the user did.
+// Like Excel, every selection change is its own Select line.
 @derive(std.Default)
 priv struct MacroRecorder {
     dialog: bool = false,
@@ -19,18 +20,22 @@ priv struct MacroRecorder {
     tab: u64 = 0,
     area: Rect = Rect { l: 0, t: 0, r: 0, b: 0 },
     cell: u64 = 0,
-    // The active cell before the last line, when that line is a Select, so
-    // a following Select replaces it.
-    select_base: Option<u64> = .None,
     // The standard module this session records into.
     module: str = "",
 }
 
-priv struct MacroRecordMark { on: bool = false, tab: u64 = 0, undo: u64 = 0, runs: u64 = 0, drag: bool = false }
+// `op` is a ribbon border command and `tool` a row or column insert or
+// delete, which the undo entries alone do not name; `area` and `active`
+// are the selection before the message.
+priv struct MacroRecordMark { on: bool = false, tab: u64 = 0, undo: u64 = 0, runs: u64 = 0, drag: bool = false, op: str = "", tool: Option<Tool> = .None,
+    area: Rect = Rect { l: 0, t: 0, r: 0, b: 0 }, active: u64 = 0 }
 
 priv fn macro_record_mark(b: Book,msg: Msg) -> MacroRecordMark {
     if !b.macros.recorder.active || b.tab>=b.pages.len() { return MacroRecordMark {} }
-    MacroRecordMark { on: true, tab: b.tab, undo: b.pages[b.tab].undo.len(), runs: b.macros.runs, drag: msg is .Drag | .SizeMove | .ChartMotion }
+    let op = if msg is .Decorate { op } && op.starts_with("border") { op.clone() } else { "" }
+    let tool: Option<Tool> = if msg is .Action { tool } && (tool is .InsertRow | .RemoveRow | .InsertCol | .RemoveCol) { .Some(tool) } else { .None }
+    MacroRecordMark { on: true, tab: b.tab, undo: b.pages[b.tab].undo.len(), runs: b.macros.runs, drag: msg is .Drag | .SizeMove | .ChartMotion, op, tool,
+        area: selection(b.pages[b.tab]), active: b.pages[b.tab].selected }
 }
 
 priv fn macro_record_quote(s: str) -> str { "\"${s.replace("\"","\"\"")}\"" }
@@ -44,6 +49,8 @@ priv fn macro_record_address(r: Rect) -> str {
 // The target of a statement at `r`: Range("B2") or, with relative
 // references, ActiveCell.Offset(1, 0).Range("A1") from the active cell.
 priv fn macro_record_target(rec: MacroRecorder,base: u64,r: Rect) -> str {
+    if !rec.relative && r.l==0 && r.r==16383 { return "Rows(\"${r.t+1}:${r.b+1}\")" }
+    if !rec.relative && r.t==0 && r.b==1048575 { return "Columns(\"${column(r.l)}:${column(r.r)}\")" }
     if !rec.relative { return "Range(${macro_record_quote(macro_record_address(r))})" }
     let dr = r.t.to_i64()-(base/16384).to_i64()
     let dc = r.l.to_i64()-(base%16384).to_i64()
@@ -54,22 +61,15 @@ priv fn macro_record_target(rec: MacroRecorder,base: u64,r: Rect) -> str {
 
 priv fn macro_record_line(mut rec: MacroRecorder,line: str) {
     rec.lines.push("    $line")
-    rec.select_base = .None
 }
 
 // Select `r` with `active` as the active cell, unless the replay already has it.
 priv fn macro_record_select(mut rec: MacroRecorder,r: Rect,active: u64) {
     let single = r.l==r.r && r.t==r.b
     if rec.area==r && (rec.cell==active || !single) { return }
-    let base = rec.cell
-    if rec.select_base is .Some(before) {
-        let _ = try rec.lines.pop()
-        base = before
-    }
-    rec.lines.push("    ${macro_record_target(rec,base,r)}.Select")
+    rec.lines.push("    ${macro_record_target(rec,rec.cell,r)}.Select")
     rec.area = r
     rec.cell = r.t*16384+r.l
-    rec.select_base = .Some(base)
 }
 
 priv fn macro_record_follow(mut rec: MacroRecorder,p: Page) {
@@ -103,22 +103,103 @@ priv fn macro_record_values(mut rec: MacroRecorder,p: Page,cells: Vec<u64>,value
     }
 }
 
-priv fn macro_record_looks(mut rec: MacroRecorder,p: Page,changes: Vec<LookChange>) {
+priv fn macro_record_truth(on: bool) -> str { if on { "True" } else { "False" } }
+
+priv fn macro_record_edge(mut lines: Vec<str>,edge: str,style: str) { lines.push("Selection.Borders($edge).LineStyle = $style") }
+
+// The Borders lines Excel records for a ribbon border command.
+priv fn macro_record_borders(op: str,on: bool) -> Vec<str> {
+    let edges = ["xlEdgeLeft","xlEdgeTop","xlEdgeBottom","xlEdgeRight"]
+    let inside = ["xlInsideVertical","xlInsideHorizontal"]
+    let lines: Vec<str> = []
+    match op {
+        "borderNone" => {
+            for e in ["xlDiagonalDown","xlDiagonalUp"] { macro_record_edge(mut lines,e,"xlNone") }
+            for e in edges { macro_record_edge(mut lines,e,"xlNone") }
+            for e in inside { macro_record_edge(mut lines,e,"xlNone") }
+        },
+        "border" => return macro_record_borders(if on { "borderAll" } else { "borderNone" },on),
+        "borderAll" => {
+            for e in edges { macro_record_edge(mut lines,e,"xlContinuous") }
+            for e in inside { macro_record_edge(mut lines,e,"xlContinuous") }
+        },
+        "borderOutside" => { for e in edges { macro_record_edge(mut lines,e,"xlContinuous") } },
+        "borderThick" => {
+            for e in edges {
+                macro_record_edge(mut lines,e,"xlContinuous")
+                lines.push("Selection.Borders($e).Weight = xlThick")
+            }
+        },
+        "borderInside" => { for e in inside { macro_record_edge(mut lines,e,"xlContinuous") } },
+        "borderLeft" => macro_record_edge(mut lines,"xlEdgeLeft","xlContinuous"),
+        "borderTop" => macro_record_edge(mut lines,"xlEdgeTop","xlContinuous"),
+        "borderBottom" => macro_record_edge(mut lines,"xlEdgeBottom","xlContinuous"),
+        "borderRight" => macro_record_edge(mut lines,"xlEdgeRight","xlContinuous"),
+        "borderMedium" => {
+            macro_record_edge(mut lines,"xlEdgeBottom","xlContinuous")
+            lines.push("Selection.Borders(xlEdgeBottom).Weight = xlMedium")
+        },
+        "borderDouble" => macro_record_edge(mut lines,"xlEdgeBottom","xlDouble"),
+        _ => {},
+    }
+    lines
+}
+
+// Format changes as Selection statements, one per property that changed.
+priv fn macro_record_looks(mut rec: MacroRecorder,p: Page,changes: Vec<LookChange>,op: str) {
     let bold: Option<bool> = .None
     let fill: Option<str> = .None
     let mask: Option<str> = .None
+    let font: Map<str,str> = Map.new()
+    let align: Option<str> = .None
+    let borders: Vec<str> = []
     for c in changes {
+        let a = c.after.face
+        let f = c.before.face
         if c.before.bold!=c.after.bold { bold = .Some(c.after.bold) }
-        if c.before.fill!=c.after.fill || c.before.face.paper!=c.after.face.paper {
-            fill = .Some(if c.after.fill { "Selection.Interior.Color = ${vba_xl_bgr(c.after.face.paper ?? 0xffedcb)}" } else { "Selection.Interior.Pattern = xlNone" })
+        if f.italic!=a.italic { font.insert("Italic",macro_record_truth(a.italic)) }
+        if f.underline!=a.underline { font.insert("Underline",if a.underline { "xlUnderlineStyleSingle" } else { "xlUnderlineStyleNone" }) }
+        if f.strike!=a.strike { font.insert("Strikethrough",macro_record_truth(a.strike)) }
+        if f.family!=a.family { font.insert("Name",macro_record_quote(if a.family==0 { "Calibri" } else { family_name(a.family) })) }
+        if f.half_points!=a.half_points { font.insert("Size","${a.half_points/2}${if a.half_points%2==1 { ".5" } else { "" }}") }
+        if f.ink!=a.ink { font.insert(if a.ink.is_none() { "ColorIndex" } else { "Color" },if a.ink is .Some(rgb) { "${vba_xl_bgr(rgb)}" } else { "xlAutomatic" }) }
+        if c.before.fill!=c.after.fill || f.paper!=a.paper {
+            fill = .Some(if c.after.fill { "Selection.Interior.Color = ${vba_xl_bgr(a.paper ?? 0xffedcb)}" } else { "Selection.Interior.Pattern = xlNone" })
         }
         if c.before.mask!=c.after.mask { mask = .Some(if c.after.mask.is_empty() { "General" } else { c.after.mask.clone() }) }
+        if c.before.alignment!=c.after.alignment && c.after.alignment<=3 {
+            align = .Some(["xlGeneral","xlLeft","xlCenter","xlRight"][c.after.alignment].clone())
+        }
+        if !op.is_empty() && borders.is_empty() && (c.before.edges!=c.after.edges || c.before.border!=c.after.border) {
+            borders = macro_record_borders(op,c.after.border)
+        }
     }
-    if bold.is_none() && fill.is_none() && mask.is_none() { return }
+    if bold.is_none() && fill.is_none() && mask.is_none() && font.is_empty() && align.is_none() && borders.is_empty() { return }
     macro_record_select(mut rec,selection(p),p.selected)
-    if bold is .Some(on) { macro_record_line(mut rec,"Selection.Font.Bold = ${if on { "True" } else { "False" }}") }
+    if bold is .Some(on) { macro_record_line(mut rec,"Selection.Font.Bold = ${macro_record_truth(on)}") }
+    for key in ["Name","Size","Italic","Underline","Strikethrough","Color","ColorIndex"] {
+        if font.lookup(key) is .Some(value) { macro_record_line(mut rec,"Selection.Font.$key = $value") }
+    }
     if fill is .Some(line) { macro_record_line(mut rec,line) }
     if mask is .Some(m) { macro_record_line(mut rec,"Selection.NumberFormat = ${macro_record_quote(m)}") }
+    if align is .Some(a) { macro_record_line(mut rec,"Selection.HorizontalAlignment = $a") }
+    for line in borders { macro_record_line(mut rec,line) }
+}
+
+// Insert or delete rows or columns where the selection is: Excel shifts a
+// whole-line selection and takes EntireRow or EntireColumn of cells.
+priv fn macro_record_lines(mut rec: MacroRecorder,r: Rect,active: u64,tool: Tool) {
+    macro_record_select(mut rec,r,active)
+    let rows = tool is .InsertRow | .RemoveRow
+    let insert = tool is .InsertRow | .InsertCol
+    let whole = if rows { r.l==0 && r.r==16383 } else { r.t==0 && r.b==1048575 }
+    let verb = if insert { "Insert" } else { "Delete" }
+    if whole {
+        let shift = if rows { if insert { "xlDown" } else { "xlUp" } } else { if insert { "xlToRight" } else { "xlToLeft" } }
+        macro_record_line(mut rec,"Selection.$verb Shift:=$shift")
+    } else {
+        macro_record_line(mut rec,"Selection.${if rows { "EntireRow" } else { "EntireColumn" }}.$verb")
+    }
 }
 
 // After a message: turn what changed into VBA.
@@ -133,7 +214,9 @@ priv fn macro_record_check(mut b: Book,mark: MacroRecordMark) {
         macro_record_follow(mut rec,p)
         return
     }
-    if p.undo.len()>mark.undo {
+    if p.undo.len()>mark.undo && mark.tool is .Some(tool) {
+        macro_record_lines(mut rec,mark.area,mark.active,tool)
+    } else if p.undo.len()>mark.undo {
         let cells: Vec<u64> = []
         let values: Vec<str> = []
         let looks: Vec<LookChange> = []
@@ -146,7 +229,7 @@ priv fn macro_record_check(mut b: Book,mark: MacroRecordMark) {
             }
         }
         if !cells.is_empty() { macro_record_values(mut rec,p,cells,values) }
-        if !looks.is_empty() { macro_record_looks(mut rec,p,looks) }
+        if !looks.is_empty() { macro_record_looks(mut rec,p,looks,mark.op) }
     }
     if mark.drag || p.editing || b.pick_origin.is_some() { return }
     macro_record_select(mut rec,selection(p),p.selected)
@@ -186,7 +269,6 @@ priv fn macro_record_start(mut b: Book) {
     b.macros.recorder.dialog = false
     b.macros.recorder.active = true
     b.macros.recorder.lines = []
-    b.macros.recorder.select_base = .None
     b.macros.recorder.tab = b.tab
     macro_record_follow(mut b.macros.recorder,b.pages[b.tab])
     b.info = "Recording $name"
