@@ -1,0 +1,241 @@
+namespace sheets
+
+// VBA financial functions. Signatures follow the VBA library, not Excel's
+// worksheet functions: NPV, IRR and MIRR take a Double array, Rate and IRR
+// iterate at most 20 times (else error 5), and DDB accepts a factor.
+// https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/financial-functions
+
+priv fn vba_fin_arg(args: Vec<VbaValue>,k: u64,fallback: f64) -> f64 fails { VbaError } {
+    if !vba_given(args,k) { return fallback }
+    if args[k].tag==.Null { fail vba_fail(94) }
+    vba_to_tag(args[k],.Double)?.f
+}
+
+priv fn vba_fin_result(x: f64) -> VbaValue fails { VbaError } {
+    if !x.is_finite() { fail vba_fail(5) }
+    vba_double(x)
+}
+
+// Future value of a present value and level payments.
+priv fn vba_fv_of(rate: f64,nper: f64,pmt: f64,pv: f64,due: bool) -> f64 {
+    if rate==0.0 { return -(pv+pmt*nper) }
+    let g = std.f64.pow(1.0+rate,nper)
+    let t = if due { 1.0+rate } else { 1.0 }
+    -(pv*g+pmt*t*(g-1.0)/rate)
+}
+
+priv fn vba_pmt_of(rate: f64,nper: f64,pv: f64,fv: f64,due: bool) -> f64 {
+    if rate==0.0 { return -(pv+fv)/nper }
+    let g = std.f64.pow(1.0+rate,nper)
+    let t = if due { 1.0+rate } else { 1.0 }
+    -(fv+pv*g)*rate/(t*(g-1.0))
+}
+
+priv fn vba_ipmt_of(rate: f64,per: f64,nper: f64,pv: f64,fv: f64,due: bool) -> f64 {
+    let pmt = vba_pmt_of(rate,nper,pv,fv,due)
+    if due {
+        if per==1.0 { return 0.0 }
+        return (vba_fv_of(rate,per-2.0,pmt,pv,true)-pmt)*rate
+    }
+    vba_fv_of(rate,per-1.0,pmt,pv,false)*rate
+}
+
+// Cash flow values from a one-dimensional numeric array argument.
+priv fn vba_cash_flows(rt: VbaRuntime,v: VbaValue) -> Vec<f64> fails { VbaError } {
+    if v.tag!=.Array { fail vba_fail(13) }
+    let a = rt.arrays[v.i.to_u64()]
+    if a.decl!="DOUBLE" && a.decl!="SINGLE" { fail vba_fail(13) }
+    let out: Vec<f64> = []
+    for item in a.items { out.push(vba_num(item)?) }
+    out
+}
+
+priv fn vba_npv_of(rate: f64,flows: Vec<f64>) -> f64 {
+    let total = 0.0
+    let factor = 1.0
+    for x in flows {
+        factor = factor*(1.0+rate)
+        total += x/factor
+    }
+    total
+}
+
+// Newton iteration from a guess, as Rate and IRR do: 20 steps at most.
+priv fn vba_irr_of(flows: Vec<f64>,guess: f64) -> f64 fails { VbaError } {
+    let pos = false
+    let neg = false
+    for x in flows { if x>0.0 { pos = true }
+        if x<0.0 { neg = true } }
+    if !pos || !neg { fail vba_fail(5) }
+    let r = guess
+    for _ in 0..40 {
+        if r<= -1.0 { fail vba_fail(5) }
+        let f = 0.0
+        let d = 0.0
+        let factor = 1.0
+        for k in 0..flows.len() {
+            let x = flows[k]
+            f += x/factor
+            d -= k.to_f64()*x/(factor*(1.0+r))
+            factor = factor*(1.0+r)
+        }
+        if d==0.0 || !f.is_finite() { fail vba_fail(5) }
+        let next = r-f/d
+        if (next-r).abs()<=1e-15*std.f64.max(1.0,next.abs()) || f==0.0 { return next }
+        r = next
+    }
+    fail vba_fail(5)
+}
+
+priv fn vba_rate_of(nper: f64,pmt: f64,pv: f64,fv: f64,due: bool,guess: f64) -> f64 fails { VbaError } {
+    if nper<=0.0 { fail vba_fail(5) }
+    let r = guess
+    for _ in 0..40 {
+        let f = 0.0
+        let d = 0.0
+        if r.abs()<1e-12 {
+            f = pv+pmt*nper+fv
+            d = pv*nper+pmt*nper*(nper-1.0)/2.0+(if due { pmt*nper } else { 0.0 })
+        } else {
+            let g = std.f64.pow(1.0+r,nper)
+            let dg = nper*std.f64.pow(1.0+r,nper-1.0)
+            let t = if due { 1.0+r } else { 1.0 }
+            let a = (g-1.0)/r
+            let da = (dg*r-(g-1.0))/(r*r)
+            f = pv*g+pmt*t*a+fv
+            d = pv*dg+pmt*(t*da+(if due { a } else { 0.0 }))
+        }
+        if d==0.0 || !f.is_finite() { fail vba_fail(5) }
+        let next = r-f/d
+        if !next.is_finite() { fail vba_fail(5) }
+        if (next-r).abs()<=1e-15*std.f64.max(1.0,next.abs()) || f==0.0 { return next }
+        r = next
+    }
+    fail vba_fail(5)
+}
+
+priv fn vba_ddb_of(cost: f64,salvage: f64,life: f64,period: f64,factor: f64) -> f64 fails { VbaError } {
+    if factor<=0.0 || salvage<0.0 || cost<0.0 || life<=0.0 || period<=0.0 || period>life { fail vba_fail(5) }
+    let rate = factor/life
+    if rate>=1.0 {
+        return if period<=1.0 { std.f64.max(cost-salvage,0.0) } else { 0.0 }
+    }
+    // The first period may go below zero when salvage exceeds cost;
+    // later periods stop at the salvage value.
+    let before = cost*std.f64.pow(1.0-rate,period-1.0)
+    let dep = std.f64.min(before*rate,before-salvage)
+    if period<=1.0 { dep } else { std.f64.max(dep,0.0) }
+}
+
+priv fn vba_builtin_finance(rt: VbaRuntime,name: str,args: Vec<VbaValue>) -> Option<VbaValue> fails { VbaError } {
+    let r = match name {
+        "PMT" | "FV" | "PV" | "NPER" => {
+            vba_want(args,3,5)?
+            let a = vba_fin_arg(args,0,0.0)?
+            let b = vba_fin_arg(args,1,0.0)?
+            let c = vba_fin_arg(args,2,0.0)?
+            let d = vba_fin_arg(args,3,0.0)?
+            let due = vba_fin_arg(args,4,0.0)?!=0.0
+            match name {
+                "PMT" => { if b==0.0 { fail vba_fail(5) }
+                    vba_fin_result(vba_pmt_of(a,b,c,d,due))? },
+                "FV" => vba_fin_result(vba_fv_of(a,b,c,d,due))?,
+                "PV" => {
+                    if a==0.0 { return .Some(vba_fin_result(-(d+b*c))?) }
+                    let g = std.f64.pow(1.0+a,b)
+                    let t = if due { 1.0+a } else { 1.0 }
+                    vba_fin_result(-(d+c*t*(g-1.0)/a)/g)?
+                },
+                _ => {
+                    // NPer(rate, pmt, pv, fv, type).
+                    if a==0.0 { if b==0.0 { fail vba_fail(5) }
+                        return .Some(vba_fin_result(-(c+d)/b)?) }
+                    let t = if due { 1.0+a } else { 1.0 }
+                    let num = b*t-d*a
+                    let den = b*t+c*a
+                    if den==0.0 || num/den<=0.0 || a<= -1.0 { fail vba_fail(5) }
+                    vba_fin_result(std.f64.ln(num/den)/std.f64.ln(1.0+a))?
+                },
+            }
+        },
+        "IPMT" | "PPMT" => {
+            vba_want(args,4,6)?
+            let rate = vba_fin_arg(args,0,0.0)?
+            let per = vba_fin_arg(args,1,0.0)?
+            let nper = vba_fin_arg(args,2,0.0)?
+            let pv = vba_fin_arg(args,3,0.0)?
+            let fv = vba_fin_arg(args,4,0.0)?
+            let due = vba_fin_arg(args,5,0.0)?!=0.0
+            if per<1.0 || per>=nper+1.0 { fail vba_fail(5) }
+            let ip = vba_ipmt_of(rate,per,nper,pv,fv,due)
+            if name=="IPMT" { vba_fin_result(ip)? } else { vba_fin_result(vba_pmt_of(rate,nper,pv,fv,due)-ip)? }
+        },
+        "RATE" => {
+            vba_want(args,3,6)?
+            let nper = vba_fin_arg(args,0,0.0)?
+            let pmt = vba_fin_arg(args,1,0.0)?
+            let pv = vba_fin_arg(args,2,0.0)?
+            let fv = vba_fin_arg(args,3,0.0)?
+            let due = vba_fin_arg(args,4,0.0)?!=0.0
+            let guess = vba_fin_arg(args,5,0.1)?
+            vba_fin_result(vba_rate_of(nper,pmt,pv,fv,due,guess)?)?
+        },
+        "NPV" => {
+            vba_want(args,2,2)?
+            let rate = vba_fin_arg(args,0,0.0)?
+            let flows = vba_cash_flows(rt,args[1])?
+            if rate== -1.0 || flows.is_empty() { fail vba_fail(5) }
+            vba_fin_result(vba_npv_of(rate,flows))?
+        },
+        "IRR" => {
+            vba_want(args,1,2)?
+            let flows = vba_cash_flows(rt,args[0])?
+            let guess = vba_fin_arg(args,1,0.1)?
+            vba_fin_result(vba_irr_of(flows,guess)?)?
+        },
+        "MIRR" => {
+            vba_want(args,3,3)?
+            let flows = vba_cash_flows(rt,args[0])?
+            let finance = vba_fin_arg(args,1,0.0)?
+            let reinvest = vba_fin_arg(args,2,0.0)?
+            if finance== -1.0 || reinvest== -1.0 || flows.len()<2 { fail vba_fail(5) }
+            let pos: Vec<f64> = []
+            let neg: Vec<f64> = []
+            for x in flows { pos.push(if x>0.0 { x } else { 0.0 })
+                neg.push(if x<0.0 { x } else { 0.0 }) }
+            let n = flows.len().to_f64()
+            let p = vba_npv_of(reinvest,pos)
+            let q = vba_npv_of(finance,neg)
+            if q==0.0 { fail vba_fail(11) }
+            let ratio = -p*std.f64.pow(1.0+reinvest,n)/(q*(1.0+finance))
+            if ratio<0.0 { fail vba_fail(5) }
+            vba_fin_result(std.f64.pow(ratio,1.0/(n-1.0))-1.0)?
+        },
+        "DDB" => {
+            vba_want(args,4,5)?
+            let cost = vba_fin_arg(args,0,0.0)?
+            let salvage = vba_fin_arg(args,1,0.0)?
+            let life = vba_fin_arg(args,2,0.0)?
+            let period = vba_fin_arg(args,3,0.0)?
+            let factor = vba_fin_arg(args,4,2.0)?
+            vba_fin_result(vba_ddb_of(cost,salvage,life,period,factor)?)?
+        },
+        "SLN" => {
+            vba_want(args,3,3)?
+            let life = vba_fin_arg(args,2,0.0)?
+            if life==0.0 { fail vba_fail(5) }
+            vba_fin_result((vba_fin_arg(args,0,0.0)?-vba_fin_arg(args,1,0.0)?)/life)?
+        },
+        "SYD" => {
+            vba_want(args,4,4)?
+            let cost = vba_fin_arg(args,0,0.0)?
+            let salvage = vba_fin_arg(args,1,0.0)?
+            let life = vba_fin_arg(args,2,0.0)?
+            let period = vba_fin_arg(args,3,0.0)?
+            if life<=0.0 || period<=0.0 || period>life { fail vba_fail(5) }
+            vba_fin_result((cost-salvage)*(life-period+1.0)*2.0/(life*(life+1.0)))?
+        },
+        _ => return .None,
+    }
+    .Some(r)
+}
