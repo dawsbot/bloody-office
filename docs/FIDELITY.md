@@ -68,7 +68,36 @@ Excel reapplies its PivotTable style after refresh on load.
 | [x] | Unedited charts, chartex parts and drawings pass through unchanged | Existing (byte-for-byte save test) |
 | [x] | Edits splice the original chart XML so unknown elements and extensions survive | Verified (`--charts`, `--elements`, ...) |
 | [x] | Whole-workbook test: a title and legend edit keeps `mc:AlternateContent`, c16r3 extensions, user shapes, chart styles and chartex parts | Tested in Sheets |
-| [ ] | Preview of stock, surface, histogram, waterfall, treemap, sunburst, funnel and box charts | Not started |
+| [x] | Excel 2016 chart types (chartex): waterfall with set-as-total points and connector lines, histogram and Pareto (bin width, bin count, overflow and underflow, automatic bins, interval side), box and whisker (inclusive and exclusive quartiles, mean markers and mean line, outliers, inner points), treemap (squarified, overlapping or banner parent labels), sunburst and funnel are drawn from the chartex part and the live cells | Unverified (`--chartex`) |
+| [x] | Insert → Charts → Place on This Sheet creates those seven types; saving writes a chartex part, a chartEx drawing relationship and an `mc:AlternateContent` anchor with a fallback shape | Unverified (`--chartex`) |
+| [x] | Chartex title, legend position, data labels and waterfall "Last Point Total" edits splice the original part; size and position edits rewrite only the anchor; unknown XML survives | Tested in Sheets |
+| [ ] | Chartex: delete and duplicate of imported charts, axis titles, number formats, series colors and styles, map charts, editing bins or quartile method | Not started |
+| [x] | Stock charts (High-Low-Close, Open-High-Low-Close with up-down bars, and both volume variants with prices on a second axis) and surface charts (3-D surface, wireframe, contour, wireframe contour) are drawn from the live cells; imported ones keep their XML and offer title and legend edits | Unverified (`--stock-surface`) |
+| [x] | Insert → Charts → Place on This Sheet creates the eight stock and surface types as stockChart, barChart + stockChart, surface3DChart and surfaceChart parts | Unverified (`--stock-surface`) |
+| [ ] | Stock and surface: changing the data range, series formatting, band colors and major unit, rotation, data labels; volume charts whose stock group comes before the bar group are not drawn | Not started |
+| [ ] | Combo charts with a secondary axis (Sheets' own Combo uses one value axis) | Not started |
+
+The stock and surface previews are approximations: surface bands use
+rounded axis steps and the Office palette rather than the chart style's
+band colors, contours are drawn from a bilinear grid in up to six
+subdivisions per cell rather than Excel's contour lines, blank surface
+cells count as zero, the 3-D view uses a fixed oblique projection rather
+than the chart's rotation and perspective, and surfaces show at most 30
+categories and 15 series.
+
+Chartex previews use documented rules that have not been compared with
+Excel yet: automatic bins use Scott's rule (3.5 × sample standard
+deviation / n^(1/3)) starting at the minimum; quartiles follow
+QUARTILE.INC and QUARTILE.EXC; whiskers stop at 1.5 × IQR; the treemap is
+the squarified layout of Bruls et al. with the largest item first, which is
+close to Excel's but not checked rectangle by rectangle; sunburst segments
+run clockwise from twelve o'clock, largest first; blank parent cells in a
+hierarchy repeat the label above. Bin labels show three decimals. New
+chartex parts have no chart style or color parts, and the funnel anchor
+requires `cx2` while the others require `cx1`; whether Excel opens them
+without repair is what `./scripts/verify-workbook.sh --chartex` checks
+(it also compares bin edges and quartiles). The lab was unavailable, so it
+has not run.
 
 ### Conditional formatting
 

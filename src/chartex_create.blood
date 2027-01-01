@@ -1,0 +1,294 @@
+namespace sheets
+
+// Insert → Charts for the Excel 2016 types. Saving writes a chartex part,
+// a chartEx relationship from the drawing and an mc:AlternateContent
+// anchor the way Excel lays them out. Whether Excel opens these parts
+// without repair is not verified yet (scripts/verify-chartex.ps1).
+
+priv fn ex_mode_kind(mode: u64) -> str {
+    match mode {
+        10 => "waterfall",
+        11 => "histogram",
+        12 => "pareto",
+        13 => "boxWhisker",
+        14 => "treemap",
+        15 => "sunburst",
+        16 => "funnel",
+        _ => "",
+    }
+}
+
+priv fn ex_column(name: str,area: Rect,col: u64) -> str {
+    definition_target(name,Rect { l: col,r: col,t: area.t+1,b: area.b })
+}
+
+priv fn ex_is_number_column(p: Page,area: Rect,col: u64) -> bool {
+    for row in area.t+1..=area.b {
+        if !(value_at(p,row*16384+col) is .Num(_)) { return false }
+    }
+    true
+}
+
+priv fn ex_text_column(p: Page,area: Rect,col: u64) -> bool {
+    for row in area.t+1..=area.b {
+        if value_at(p,row*16384+col) is .Num(_) { return false }
+    }
+    true
+}
+
+priv fn build_chartex(b: Book,mode: u64) -> ChartDetails fails { Invalid } {
+    let p = b.pages[b.tab]
+    let kind = ex_mode_kind(mode)
+    let area = selection(p)
+    let n = p.charts.len()
+    let cols = area.r-area.l+1
+    let rows = area.b-area.t
+    if kind.is_empty() || p.locked || p.report.is_some() || n>=128 || !p.extra_ranges.is_empty() || rows==0 || rows>10000 || cols>8 || rows*cols>100000 { fail .File }
+    let ex = ChartEx { kind: kind.clone() }
+    let cats = Rect { l: area.l,r: area.l,t: area.t+1,b: area.b }
+    let value_cols: Vec<u64> = []
+    let has_cats = false
+    if kind=="waterfall" || kind=="funnel" {
+        if cols!=2 || !ex_is_number_column(p,area,area.r) { fail .File }
+        has_cats = true
+        value_cols.push(area.r)
+    } else if kind=="histogram" || kind=="pareto" {
+        if cols>2 || !ex_is_number_column(p,area,area.r) { fail .File }
+        has_cats = cols==2
+        if kind=="histogram" && cols==2 && !ex_text_column(p,area,area.l) { fail .File }
+        ex.binned = kind=="histogram" || cols==1
+        value_cols.push(area.r)
+    } else if kind=="boxWhisker" {
+        has_cats = cols>1 && ex_text_column(p,area,area.l)
+        for col in (if has_cats { area.l+1 } else { area.l })..=area.r {
+            if !ex_is_number_column(p,area,col) { fail .File }
+            value_cols.push(col)
+        }
+        if value_cols.is_empty() || value_cols.len()>6 { fail .File }
+    } else {
+        if cols<2 || !ex_is_number_column(p,area,area.r) { fail .File }
+        has_cats = true
+        cats.r = area.r-1
+        value_cols.push(area.r)
+    }
+    for i in 0..value_cols.len() {
+        let col = value_cols[i]
+        let head = area.t*16384+col
+        let name = shown(p,head).trim()
+        if name.is_empty() { fail .File }
+        ex.data.push(ExData { id: i,categories: if has_cats { definition_target(p.name,cats) } else { "" },values: ex_column(p.name,area,col) })
+        ex.series.push(ExSeries { layout: if kind=="histogram" || kind=="pareto" { "clusteredColumn" } else { kind.clone() },name: name.clone(),name_ref: definition_target(p.name,rect(head,head)),data: i })
+    }
+    if kind=="pareto" { ex.series.push(ExSeries { layout: "paretoLine",data: 0 }) }
+    let left = std.num.min(if cols<=5 { area.r+1 } else { area.l+2 },16375)
+    let top = std.num.min(area.t+1+(n%6)*2,1048560)
+    let frame = ChartFrame { id: "embedded$n",area: Rect { l: left,t: top,r: left+6,b: top+12 } }
+    let labels = kind=="waterfall" || kind=="treemap" || kind=="sunburst" || kind=="funnel"
+    let legend = if kind=="histogram" || kind=="funnel" { "" } else { "t" }
+    let c = ChartDetails { embedded: true,frame,legend,legend_changed: !legend.is_empty(),
+        extras: ChartExtras { can_label: true,labels,details: DataLabels { mixed: true } },ex: .Some(move ex) }
+    let _ = chartex_xml(c,b.pages)?
+    if !p.worksheet_path.is_empty() {
+        let .Ok(z) = try zip.Archive.from_bytes_with(b.original_xlsx,xlsx_limits()) else { fail .File }
+        append_chartex(mut z,p.worksheet_path,c,b.pages)?
+    }
+    c
+}
+
+priv fn add_chartex(mut b: Book,mode: u64) {
+    if b.pages[b.tab].locked { b.info = "Protected sheet"
+        return }
+    let .Ok(chart) = try build_chartex(b,mode) else {
+        b.info = match ex_mode_kind(mode) {
+            "waterfall" | "funnel" => "Select labels and one column of numbers with headers",
+            "histogram" => "Select one column of numbers with a header",
+            "pareto" => "Select one column of numbers, or labels and numbers, with headers",
+            "boxWhisker" => "Select up to six columns of numbers with headers, optionally after a label column",
+            _ => "Select category columns and one column of numbers with headers",
+        }
+        return
+    }
+    place_chart(mut b,move chart)
+}
+
+priv fn ex_dim_xml(kind: str,formula: str,levels: Vec<Vec<str>>) -> str {
+    let out = "<cx:$kind type='${if kind=="strDim" { "cat" } else { "val" }}'><cx:f>${escaped_attr(formula)}</cx:f>"
+    // Innermost level first.
+    let i = levels.len()
+    while i>0 {
+        i -= 1
+        let level = levels[i]
+        out.push(if kind=="numDim" { "<cx:lvl ptCount='${level.len()}' formatCode='General'>" } else { "<cx:lvl ptCount='${level.len()}'>" })
+        for j in 0..level.len() {
+            if !level[j].is_empty() { out.push("<cx:pt idx='$j'>${escaped_attr(level[j])}</cx:pt>") }
+        }
+        out.push("</cx:lvl>")
+    }
+    out.push("</cx:$kind>")
+    out
+}
+
+priv fn ex_layout_xml(ex: ChartEx) -> str {
+    let totals = ""
+    for i in ex.subtotals { totals.push("<cx:idx val='$i'/>") }
+    match ex.kind {
+        "waterfall" => if totals.is_empty() { "" } else { "<cx:layoutPr><cx:subtotals>$totals</cx:subtotals></cx:layoutPr>" },
+        "histogram" | "pareto" => if ex.binned { "<cx:layoutPr><cx:binning intervalClosed='${if ex.closed_right { "r" } else { "l" }}'/></cx:layoutPr>" } else { "<cx:layoutPr><cx:aggregation/></cx:layoutPr>" },
+        "boxWhisker" => "<cx:layoutPr><cx:visibility meanLine='${if ex.mean_line { "1" } else { "0" }}' meanMarker='${if ex.mean_marker { "1" } else { "0" }}' nonoutliers='${if ex.inner_points { "1" } else { "0" }}' outliers='${if ex.outliers { "1" } else { "0" }}'/><cx:statistics quartileMethod='${if ex.exclusive { "exclusive" } else { "inclusive" }}'/></cx:layoutPr>",
+        "treemap" => "<cx:layoutPr><cx:parentLabelLayout val='${ex.parent_layout}'/></cx:layoutPr>",
+        _ => "",
+    }
+}
+
+priv fn ex_axes_xml(ex: ChartEx) -> str {
+    let value = "<cx:axis id='1'><cx:valScaling/><cx:majorGridlines/><cx:tickLabels/></cx:axis>"
+    match ex.kind {
+        "waterfall" => "<cx:axis id='0'><cx:catScaling gapWidth='0.5'/><cx:tickLabels/></cx:axis>$value",
+        "histogram" => "<cx:axis id='0'><cx:catScaling gapWidth='0'/><cx:tickLabels/></cx:axis>$value",
+        "pareto" => "<cx:axis id='0'><cx:catScaling gapWidth='${if ex.binned { "0" } else { "0.5" }}'/><cx:tickLabels/></cx:axis>$value<cx:axis id='2'><cx:valScaling max='1' min='0'/><cx:units unit='percentage'/><cx:tickLabels/></cx:axis>",
+        "boxWhisker" => "<cx:axis id='0'><cx:catScaling gapWidth='1'/><cx:tickLabels/></cx:axis>$value",
+        "funnel" => "<cx:axis id='0'><cx:catScaling gapWidth='0.06'/><cx:tickLabels/></cx:axis>",
+        _ => "",
+    }
+}
+
+priv fn chartex_xml(c: ChartDetails,pages: Vec<Page>) -> str fails { Invalid } {
+    let .Some(ex) = c.ex else { fail .File }
+    if ex.series.is_empty() || ex.data.is_empty() { fail .File }
+    let tab: u64 = 0
+    let data = std.bytes.Bytes.new()
+    let tree = ex.kind=="treemap" || ex.kind=="sunburst"
+    for d in ex.data {
+        data.push_str("<cx:data id='${d.id}'>")
+        if !d.categories.is_empty() {
+            let paths = ex_live_paths(pages,tab,d.categories)?
+            let depth: u64 = 0
+            for path in paths { depth = std.num.max(depth,path.len()) }
+            let levels: Vec<Vec<str>> = []
+            for k in 0..depth {
+                let level: Vec<str> = []
+                for path in paths { level.push(if k<path.len() { path[k].clone() } else { "" }) }
+                levels.push(move level)
+            }
+            data.push_str(ex_dim_xml("strDim",d.categories,levels))
+        }
+        let numbers: Vec<str> = []
+        for v in ex_live_values(pages,tab,d.values)? { numbers.push(if v is .Some(x) { display(.Num(x)) } else { "" }) }
+        let dim = ex_dim_xml("numDim",d.values,[numbers])
+        if tree { dim = dim.replace("<cx:numDim type='val'>","<cx:numDim type='size'>") }
+        data.push_str(dim)
+        data.push_str("</cx:data>")
+        if data.len()>16000000 { fail .File }
+    }
+    let series = std.bytes.Bytes.new()
+    for i in 0..ex.series.len() {
+        let s = ex.series[i]
+        let digits = "$i"
+        while digits.len()<12 { digits = "0$digits" }
+        let guid = "{00000000-0000-4000-8000-$digits}"
+        if s.layout=="paretoLine" {
+            series.push_str("<cx:series layoutId='paretoLine' ownerIdx='0' uniqueId='$guid'><cx:axisId val='2'/></cx:series>")
+            continue
+        }
+        series.push_str("<cx:series layoutId='${s.layout}' uniqueId='$guid'>")
+        if !s.name_ref.is_empty() {
+            series.push_str("<cx:tx><cx:txData><cx:f>${escaped_attr(s.name_ref)}</cx:f><cx:v>${escaped_attr(s.name)}</cx:v></cx:txData></cx:tx>")
+        }
+        if c.extras.labels { series.push_str(ex_label_xml(ex.kind).replace(" xmlns:cx='$CHARTEX_NS'","")) }
+        series.push_str("<cx:dataId val='${s.data}'/>")
+        series.push_str(ex_layout_xml(ex))
+        if ex.kind=="pareto" { series.push_str("<cx:axisId val='1'/>") }
+        series.push_str("</cx:series>")
+    }
+    let .Ok(data_text) = try data.to_str() else { fail .File }
+    let .Ok(series_text) = try series.to_str() else { fail .File }
+    let title = if c.title.is_empty() { "" } else { ex_title_xml(c.title).replace(" xmlns:cx='$CHARTEX_NS'","") }
+    let legend = if c.legend.is_empty() { "" } else { "<cx:legend pos='${c.legend}' align='ctr' overlay='0'/>" }
+    "<?xml version='1.0' encoding='UTF-8' standalone='yes'?>\n<cx:chartSpace xmlns:a='$RICH_NS' xmlns:r='$DOC_REL' xmlns:cx='$CHARTEX_NS'><cx:chartData>$data_text</cx:chartData><cx:chart>$title<cx:plotArea><cx:plotAreaRegion>$series_text</cx:plotAreaRegion>${ex_axes_xml(ex)}</cx:plotArea>$legend</cx:chart></cx:chartSpace>"
+}
+
+// Funnel charts need the later chartex namespace (cx2); the others cx1.
+priv fn chartex_anchor_xml(shape: u64,rid: str,kind: str) -> str {
+    let ns = "http://schemas.openxmlformats.org/drawingml/2006"
+    let (prefix,uri) = if kind=="funnel" { ("cx2","http://schemas.microsoft.com/office/drawing/2015/10/21/chartex") } else { ("cx1","http://schemas.microsoft.com/office/drawing/2015/9/8/chartex") }
+    let frame = "<xdr:graphicFrame macro=''><xdr:nvGraphicFramePr><xdr:cNvPr id='$shape' name='Chart $shape'/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x='0' y='0'/><a:ext cx='0' cy='0'/></xdr:xfrm><a:graphic><a:graphicData uri='$CHARTEX_NS'><cx:chart xmlns:cx='$CHARTEX_NS' r:id='$rid'/></a:graphicData></a:graphic></xdr:graphicFrame>"
+    let fallback = "<xdr:sp macro='' textlink=''><xdr:nvSpPr><xdr:cNvPr id='$shape' name='Chart $shape'/><xdr:cNvSpPr><a:spLocks noTextEdit='1'/></xdr:cNvSpPr></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x='0' y='0'/><a:ext cx='4572000' cy='2743200'/></a:xfrm><a:prstGeom prst='rect'><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody><a:bodyPr vertOverflow='clip' horzOverflow='clip'/><a:lstStyle/><a:p><a:r><a:rPr lang='en-US' sz='1100'/><a:t>This chart isn't available in your version of Excel.</a:t></a:r></a:p></xdr:txBody></xdr:sp>"
+    "<xdr:twoCellAnchor xmlns:xdr='$ns/spreadsheetDrawing' xmlns:a='$ns/main' xmlns:r='$DOC_REL' xmlns:mc='http://schemas.openxmlformats.org/markup-compatibility/2006'><xdr:from><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>11</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>19</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><mc:AlternateContent><mc:Choice xmlns:$prefix='$uri' Requires='$prefix'>$frame</mc:Choice><mc:Fallback>$fallback</mc:Fallback></mc:AlternateContent><xdr:clientData/></xdr:twoCellAnchor>"
+}
+
+priv fn new_chartex_part(mut z: zip.Archive,content: str) -> str fails { Invalid } {
+    let types = xml_part(z,"[Content_Types].xml")?
+    let i: u64 = 1
+    let path = "xl/charts/chartEx$i.xml"
+    while z.find(path).is_some() || z.find(drawing_rels_path(path)).is_some() || types.contains("/$path") {
+        i += 1
+        if i>65535 { fail .File }
+        path = "xl/charts/chartEx$i.xml"
+    }
+    let node = "<Override xmlns='http://schemas.openxmlformats.org/package/2006/content-types' PartName='/$path' ContentType='$CHARTEX_TYPE'/>"
+    store_part(mut z,path,content)?
+    store_part(mut z,"[Content_Types].xml",add_chart_child(types,"Types",node)?)?
+    path
+}
+
+priv fn append_chartex(mut z: zip.Archive,sheet: str,c: ChartDetails,pages: Vec<Page>) fails { Invalid } {
+    let .Some(ex) = c.ex else { fail .File }
+    let drawing = worksheet_drawing(mut z,sheet)?
+    let text = xml_part(z,drawing)?
+    let ids = std.Set.new<u64>()
+    let names = std.Set.new<str>()
+    for node in elements(text,"cNvPr")? {
+        let _ = ids.insert(std.num.parse_u64(attr(node.tag,text,"id")) ?? 0)
+        let _ = names.insert(std.text.upper(attr(node.tag,text,"name")))
+    }
+    let next: u64 = 2
+    while ids.contains(next) || names.contains("CHART $next") { next += 1 }
+    let path = new_chartex_part(mut z,chartex_xml(c,pages)?)?
+    let rid = link_part(mut z,drawing,CHARTEX_REL,path)?
+    let frame = ChartFrame { id: rid.clone(),changed: true,..c.frame.clone() }
+    let anchor = write_chartex_anchor(chartex_anchor_xml(next,rid,ex.kind),frame)?
+    store_part(mut z,drawing,add_chart_child(text,"wsDr",anchor)?)?
+}
+
+priv fn rename_chartex_refs(mut c: ChartDetails,change: SheetRename) {
+    let .Some(ex) = c.ex else { return }
+    let next = ex.clone()
+    for i in 0..next.data.len() {
+        next.data[i].categories = rename_qualifiers(next.data[i].categories,change)
+        next.data[i].values = rename_qualifiers(next.data[i].values,change)
+    }
+    for i in 0..next.series.len() { next.series[i].name_ref = rename_qualifiers(next.series[i].name_ref,change) }
+    c.ex = .Some(move next)
+}
+
+priv fn ex_point_count(b: Book,c: ChartDetails) -> u64 {
+    let .Some(ex) = c.ex else { return 0 }
+    let view = ex_resolve(b.pages,b.tab,ex)
+    if view.values.is_empty() { 0 } else { view.values[0].len() }
+}
+
+// Waterfall "Set as Total" for the last point, the usual closing balance.
+priv fn ex_toggle_total(b: Book,mut c: ChartDetails) -> bool {
+    let .Some(ex) = c.ex else { return false }
+    if ex.kind!="waterfall" { return false }
+    let n = ex_point_count(b,c)
+    if n==0 { return false }
+    let next = ex.clone()
+    let last = n-1
+    if next.subtotals.contains(last) {
+        let kept: Vec<u64> = []
+        for i in next.subtotals { if i!=last { kept.push(i) } }
+        next.subtotals = kept
+    } else { next.subtotals.push(last) }
+    next.totals_changed = true
+    c.ex = .Some(move next)
+    true
+}
+
+priv fn ex_commands(c: ChartDetails,mut buttons: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId) {
+    let .Some(ex) = c.ex else { return }
+    if ex.kind=="waterfall" {
+        let on = !ex.subtotals.is_empty()
+        ribbon_button(mut buttons,"chartTotal","Last Point Total",if on { marked } else { normal },.ViewOption { name: "chartTotal" })
+    }
+}

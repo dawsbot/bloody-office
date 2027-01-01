@@ -1,0 +1,432 @@
+namespace sheets
+
+// Excel 2016 chart types live in chartex parts (xl/charts/chartEx*.xml),
+// linked from the drawing with their own relationship type and wrapped in
+// mc:AlternateContent in the drawing. Read what the preview needs; edits
+// splice the original part so unknown XML survives.
+
+priv const CHARTEX_NS: str = "http://schemas.microsoft.com/office/drawing/2014/chartex"
+priv const CHARTEX_REL: str = "http://schemas.microsoft.com/office/2014/relationships/chartEx"
+priv const CHARTEX_TYPE: str = "application/vnd.ms-office.chartex+xml"
+
+priv struct ExData {
+    id: u64 = 0,
+    categories: str = "",
+    values: str = "",
+    // Cached category levels, outermost level first.
+    levels: Vec<Vec<str>> = [],
+    cached: Vec<str> = [],
+}
+
+priv struct ExSeries {
+    layout: str = "",
+    name: str = "",
+    name_ref: str = "",
+    data: u64 = 0,
+    hidden: bool = false,
+}
+
+priv struct ChartEx {
+    // waterfall, histogram, pareto, boxWhisker, treemap, sunburst, funnel, regionMap
+    kind: str = "",
+    series: Vec<ExSeries> = [],
+    data: Vec<ExData> = [],
+    subtotals: Vec<u64> = [],
+    binned: bool = false,
+    bin_width: f64 = 0.0,
+    bin_count: u64 = 0,
+    underflow: Option<f64> = .None,
+    overflow: Option<f64> = .None,
+    closed_right: bool = true,
+    exclusive: bool = true,
+    mean_marker: bool = true,
+    mean_line: bool = false,
+    outliers: bool = true,
+    inner_points: bool = false,
+    connectors: bool = true,
+    parent_layout: str = "overlapping",
+    totals_changed: bool = false,
+}
+
+priv fn ex_kind_name(kind: str) -> str {
+    match kind {
+        "waterfall" => "Waterfall",
+        "histogram" => "Histogram",
+        "pareto" => "Pareto",
+        "boxWhisker" => "Box and Whisker",
+        "treemap" => "Treemap",
+        "sunburst" => "Sunburst",
+        "funnel" => "Funnel",
+        "regionMap" => "Map",
+        _ => "Chart",
+    }
+}
+
+priv fn ex_flag(t: xml.Token,text: str,name: str,fallback: bool) -> bool {
+    let v = attr(t,text,name)
+    if v.is_empty() { return fallback }
+    v=="1" || v=="true"
+}
+
+priv fn ex_first_text(part: str,name: str) -> str fails { Invalid } {
+    for e in elements(part,name)? {
+        if e.tag.kind is .StartTag { return xml.decode(part[e.tag.end..e.close]) }
+    }
+    ""
+}
+
+priv fn ex_read_dim(part: str,mut levels: Vec<Vec<str>>) -> str fails { Invalid } {
+    let formula = ex_first_text(part,"f")?
+    let found: Vec<Vec<str>> = []
+    for lvl in elements(part,"lvl")? {
+        let body = part[lvl.tag.start..lvl.end]
+        let count = std.num.min(std.num.parse_u64(attr(lvl.tag,part,"ptCount")) ?? 0,10000)
+        let items: Vec<str> = []
+        for i in 0..count { items.push("") }
+        for pt in elements(body,"pt")? {
+            if !(pt.tag.kind is .StartTag) { continue }
+            let i = std.num.parse_u64(attr(pt.tag,body,"idx")) ?? std.u64.MAX
+            if i<count { items[i] = xml.decode(body[pt.tag.end..pt.close]) }
+        }
+        found.push(move items)
+    }
+    // Excel lists the innermost level first; keep the outermost first.
+    let i = found.len()
+    while i>0 {
+        i -= 1
+        levels.push(found[i].clone())
+    }
+    formula
+}
+
+priv fn ex_read_data(text: str) -> Vec<ExData> fails { Invalid } {
+    let out: Vec<ExData> = []
+    let root = element(text,"chartData")?
+    let part = text[root.tag.start..root.end]
+    for d in elements(part,"data")? {
+        let body = part[d.tag.start..d.end]
+        let item = ExData { id: std.num.parse_u64(attr(d.tag,part,"id")) ?? 0 }
+        for key in ["strDim","numDim"] {
+            for dim in elements(body,key)? {
+                let slice = body[dim.tag.start..dim.end]
+                let kind = attr(dim.tag,body,"type")
+                let levels: Vec<Vec<str>> = []
+                let f = ex_read_dim(slice,mut levels)?
+                if kind=="cat" {
+                    item.categories = f
+                    item.levels = move levels
+                } else if kind=="val" || kind=="size" {
+                    item.values = f
+                    if !levels.is_empty() { item.cached = levels[levels.len()-1].clone() }
+                }
+            }
+        }
+        out.push(move item)
+        if out.len()>64 { fail .File }
+    }
+    out
+}
+
+priv fn ex_number(t: xml.Token,text: str,name: str) -> Option<f64> {
+    let v = attr(t,text,name)
+    if v.is_empty() || v=="auto" { return .None }
+    (try std.num.parse_f64(v)).ok()
+}
+
+priv fn ex_read_layout(body: str,mut ex: ChartEx) fails { Invalid } {
+    for s in elements(body,"subtotals")? {
+        let part = body[s.tag.start..s.end]
+        for i in elements(part,"idx")? {
+            let n = std.num.parse_u64(attr(i.tag,part,"val")) ?? std.u64.MAX
+            if n<100000 { ex.subtotals.push(n) }
+        }
+    }
+    for b in elements(body,"binning")? {
+        ex.binned = true
+        ex.closed_right = attr(b.tag,body,"intervalClosed")!="l"
+        ex.underflow = ex_number(b.tag,body,"underflow")
+        ex.overflow = ex_number(b.tag,body,"overflow")
+        let part = body[b.tag.start..b.end]
+        for w in elements(part,"binSize")? { ex.bin_width = std.num.parse_f64(attr(w.tag,part,"val")) ?? 0.0 }
+        for c in elements(part,"binCount")? { ex.bin_count = std.num.min(std.num.parse_u64(attr(c.tag,part,"val")) ?? 0,1000) }
+    }
+    for s in elements(body,"statistics")? { ex.exclusive = attr(s.tag,body,"quartileMethod")!="inclusive" }
+    for v in elements(body,"visibility")? {
+        ex.mean_marker = ex_flag(v.tag,body,"meanMarker",ex.mean_marker)
+        ex.mean_line = ex_flag(v.tag,body,"meanLine",ex.mean_line)
+        ex.outliers = ex_flag(v.tag,body,"outliers",ex.outliers)
+        ex.inner_points = ex_flag(v.tag,body,"nonoutliers",ex.inner_points)
+        ex.connectors = ex_flag(v.tag,body,"connectorLines",ex.connectors)
+    }
+    for p in elements(body,"parentLabelLayout")? { ex.parent_layout = attr(p.tag,body,"val") }
+}
+
+// The chart title is the title before plotArea; axis titles sit inside it.
+priv fn ex_title_node(text: str) -> Option<Element> fails { Invalid } {
+    let plot = element(text,"plotArea")?
+    for t in elements(text,"title")? { if t.end<=plot.tag.start { return .Some(t.clone()) } }
+    .None
+}
+
+priv fn ex_series_nodes(text: str) -> Vec<Element> fails { Invalid } {
+    let area = element(text,"plotAreaRegion")?
+    let list: Vec<Element> = []
+    for s in elements(text,"series")? {
+        if s.tag.start>=area.tag.start && s.end<=area.end { list.push(s.clone()) }
+    }
+    list
+}
+
+priv fn chartex_details(text: str,path: str) -> ChartDetails fails { Invalid } {
+    let _ = element(text,"chartSpace")?
+    let ex = ChartEx { data: ex_read_data(text)? }
+    let labels = false
+    let nodes = ex_series_nodes(text)?
+    if nodes.is_empty() || nodes.len()>64 { fail .File }
+    for n in nodes {
+        let body = text[n.tag.start..n.end]
+        let s = ExSeries { layout: attr(n.tag,text,"layoutId"),hidden: ex_flag(n.tag,text,"hidden",false) }
+        for d in elements(body,"dataId")? { s.data = std.num.parse_u64(attr(d.tag,body,"val")) ?? 0 }
+        let txs = elements(body,"tx")?
+        if !txs.is_empty() {
+            let tx = body[txs[0].tag.start..txs[0].end]
+            s.name_ref = ex_first_text(tx,"f")?
+            s.name = ex_first_text(tx,"v")?
+        }
+        if ex.series.is_empty() {
+            ex_read_layout(body,mut ex)?
+            labels = !elements(body,"dataLabels")?.is_empty()
+        }
+        ex.series.push(move s)
+    }
+    let first = ex.series[0].layout
+    ex.kind = if first=="clusteredColumn" { "histogram" } else { first.clone() }
+    for s in ex.series { if s.layout=="paretoLine" { ex.kind = "pareto" } }
+    let info = ChartDetails { path: path.clone(),extras: ChartExtras { can_label: ex.kind!="regionMap",labels,details: DataLabels { mixed: true } } }
+    if ex_title_node(text)? is .Some(title) {
+        let node = text[title.tag.start..title.end]
+        let data = elements(node,"txData")?
+        if !data.is_empty() {
+            let part = node[data[0].tag.start..data[0].end]
+            info.title_link = !elements(part,"f")?.is_empty()
+            info.title = ex_first_text(part,"v")?
+        } else {
+            for span in elements(node,"t")? {
+                if span.tag.kind is .StartTag { info.title.push(xml.decode(node[span.tag.end..span.close])) }
+            }
+        }
+    }
+    for legend in elements(text,"legend")? {
+        let pos = attr(legend.tag,text,"pos")
+        info.legend = if pos.is_empty() { "r" } else { pos }
+    }
+    info.ex = .Some(move ex)
+    info
+}
+
+// Frames of chartex graphic frames. The anchor wraps the frame in
+// mc:AlternateContent with a fallback shape for older readers.
+priv fn chartex_frame(text: str,drawing: str,id: str) -> ChartFrame fails { Invalid } {
+    let found: Option<ChartFrame> = .None
+    for node in elements(text,"twoCellAnchor")? {
+        let body = text[node.tag.start..node.end]
+        if (anchor_chart_id(body) ?? "")!=id { continue }
+        if found.is_some() || body.contains("grpSp") { fail .File }
+        found = .Some(anchor_frame(body,drawing,id)?)
+    }
+    let .Some(f) = found else { fail .File }
+    f
+}
+
+priv fn read_chartex(z: zip.Archive,drawing: str,mut charts: Vec<ChartDetails>) fails { Invalid } {
+    let dir = std.path.parent_in(.Posix,drawing) ?? ""
+    let name = std.path.file_name_in(.Posix,drawing) ?? ""
+    let links = xml_part(z,"$dir/_rels/$name.rels")?
+    if !links.contains("chartEx") { return }
+    let text = xml_part(z,drawing)?
+    for e in elements(links,"Relationship")? {
+        if attr(e.tag,links,"Type")!=CHARTEX_REL || attr(e.tag,links,"TargetMode")=="External" { continue }
+        let target = attr(e.tag,links,"Target")
+        let path = if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"$dir/$target") }
+        if !path.starts_with("xl/charts/") || path.contains("..") { continue }
+        let .Ok(part) = try xml_part(z,path) else { continue }
+        let .Ok(c) = try chartex_details(part,path) else { continue }
+        let id = attr(e.tag,links,"Id")
+        let frame = chartex_frame(text,drawing,id) ?? ChartFrame {}
+        charts.push(ChartDetails { frame,..c })
+        if charts.len()>=128 { return }
+    }
+}
+
+priv fn ex_title_xml(title: str) -> str {
+    "<cx:title xmlns:cx='$CHARTEX_NS' pos='t' align='ctr' overlay='0'><cx:tx><cx:txData><cx:v>${escaped_attr(title)}</cx:v></cx:txData></cx:tx></cx:title>"
+}
+
+priv fn ex_set_title(text: str,title: str) -> str fails { Invalid } {
+    let old = ex_title_node(text)?
+    if old is .Some(t) {
+        if title.is_empty() { return replace_element(text,t,"") }
+        let part = text[t.tag.start..t.end].clone()
+        if t.tag.kind is .StartTag {
+            let data = elements(part,"txData")?
+            if !data.is_empty() {
+                if !elements(part[data[0].tag.start..data[0].end],"f")?.is_empty() { fail .File }
+                let vs = elements(part,"v")?
+                if vs.len()==1 && vs[0].tag.kind is .StartTag { return replace_element(text,t,splice(part,vs[0].tag.end,vs[0].close,escaped_attr(title))) }
+            }
+            let spans = elements(part,"t")?
+            if data.is_empty() && spans.len()==1 && spans[0].tag.kind is .StartTag {
+                return replace_element(text,t,splice(part,spans[0].tag.end,spans[0].close,escaped_attr(title)))
+            }
+            let txs = elements(part,"tx")?
+            if txs.len()==1 {
+                let tx = "<cx:tx xmlns:cx='$CHARTEX_NS'><cx:txData><cx:v>${escaped_attr(title)}</cx:v></cx:txData></cx:tx>"
+                return replace_element(text,t,replace_element(part,txs[0],tx))
+            }
+        }
+        return replace_element(text,t,ex_title_xml(title))
+    }
+    if title.is_empty() { return text.clone() }
+    let plot = element(text,"plotArea")?
+    splice(text,plot.tag.start,plot.tag.start,ex_title_xml(title))
+}
+
+priv fn ex_set_legend(text: str,position: str) -> str fails { Invalid } {
+    if !position.is_empty() && position!="b" && position!="t" && position!="l" && position!="r" { fail .File }
+    let list = elements(text,"legend")?
+    if list.len()>1 { fail .File }
+    if list.len()==1 {
+        let old = list[0]
+        if position.is_empty() { return replace_element(text,old,"") }
+        return set_text_attr(text,old.tag,"pos",position)
+    }
+    if position.is_empty() { return text.clone() }
+    let plot = element(text,"plotArea")?
+    splice(text,plot.end,plot.end,"<cx:legend xmlns:cx='$CHARTEX_NS' pos='$position' align='ctr' overlay='0'/>")
+}
+
+priv fn ex_label_xml(kind: str) -> str {
+    let (pos,category,value) = match kind {
+        "treemap" => ("inEnd","1","0"),
+        "sunburst" => ("ctr","1","0"),
+        "funnel" => ("inEnd","0","1"),
+        "boxWhisker" => ("r","0","1"),
+        _ => ("outEnd","0","1"),
+    }
+    "<cx:dataLabels xmlns:cx='$CHARTEX_NS' pos='$pos'><cx:visibility seriesName='0' categoryName='$category' value='$value'/></cx:dataLabels>"
+}
+
+// Data labels follow dataPt and precede dataId in a series.
+priv fn ex_set_labels(text: str,on: bool,kind: str) -> str fails { Invalid } {
+    let nodes = ex_series_nodes(text)?
+    if nodes.is_empty() { fail .File }
+    let i = nodes.len()
+    let out = text.clone()
+    // Work from the last series so earlier offsets stay valid.
+    while i>0 {
+        i -= 1
+        let n = nodes[i]
+        let body = out[n.tag.start..n.end].clone()
+        if attr(n.tag,out,"layoutId")=="paretoLine" { continue }
+        let found = elements(body,"dataLabels")?
+        let next = body.clone()
+        if !on {
+            if found.len()==1 { next = replace_element(body,found[0],"") }
+        } else if found.is_empty() {
+            if n.tag.kind is .EmptyTag { fail .File }
+            let at = n.close-n.tag.start
+            for key in ["dataId","layoutPr","axisId","extLst"] {
+                let hit = elements(body,key)?
+                if !hit.is_empty() {
+                    at = hit[0].tag.start
+                    break
+                }
+            }
+            next = splice(body,at,at,ex_label_xml(kind))
+        }
+        out = splice(out,n.tag.start,n.end,next)
+    }
+    out
+}
+
+// Set or clear the "set as total" flag of a waterfall point.
+priv fn ex_set_totals(text: str,totals: Vec<u64>) -> str fails { Invalid } {
+    let nodes = ex_series_nodes(text)?
+    if nodes.is_empty() { fail .File }
+    let n = nodes[0]
+    if n.tag.kind is .EmptyTag { fail .File }
+    let body = text[n.tag.start..n.end].clone()
+    let list = ""
+    for i in totals { list.push("<cx:idx val='$i'/>") }
+    let node = if totals.is_empty() { "" } else { "<cx:subtotals xmlns:cx='$CHARTEX_NS'>$list</cx:subtotals>" }
+    let layouts = elements(body,"layoutPr")?
+    if layouts.len()>1 { fail .File }
+    if layouts.is_empty() {
+        if totals.is_empty() { return text.clone() }
+        let at = n.close-n.tag.start
+        for key in ["axisId","extLst"] {
+            let hit = elements(body,key)?
+            if !hit.is_empty() {
+                at = hit[0].tag.start
+                break
+            }
+        }
+        return splice(text,n.tag.start,n.end,splice(body,at,at,"<cx:layoutPr xmlns:cx='$CHARTEX_NS'>$node</cx:layoutPr>"))
+    }
+    let lp = layouts[0]
+    let part = body[lp.tag.start..lp.end].clone()
+    let old = elements(part,"subtotals")?
+    if old.len()==1 { part = replace_element(part,old[0],node) }
+    else if lp.tag.kind is .EmptyTag {
+        let name = part[lp.tag.name_start-lp.tag.start..lp.tag.name_end-lp.tag.start]
+        part = "${part[0..part.len()-2]}>$node</$name>"
+    } else {
+        // subtotals is the last child before extLst.
+        let ext = elements(part,"extLst")?
+        let at = if ext.is_empty() { lp.close-lp.tag.start } else { ext[0].tag.start }
+        part = splice(part,at,at,node)
+    }
+    splice(text,n.tag.start,n.end,replace_element(body,lp,part))
+}
+
+priv fn apply_chartex_details(source: str,c: ChartDetails) -> str fails { Invalid } {
+    let .Some(ex) = c.ex else { fail .File }
+    let text = source.clone()
+    if c.title_changed { text = ex_set_title(text,c.title)? }
+    if c.legend_changed { text = ex_set_legend(text,c.legend)? }
+    if c.extras.labels_changed { text = ex_set_labels(text,c.extras.labels,ex.kind)? }
+    if ex.totals_changed { text = ex_set_totals(text,ex.subtotals)? }
+    text
+}
+
+priv fn chartex_edited(c: ChartDetails) -> bool {
+    let .Some(ex) = c.ex else { return false }
+    c.title_changed || c.legend_changed || c.extras.labels_changed || ex.totals_changed
+}
+
+// Rewrite the drawing anchor of a moved frame, keeping the alternate
+// content and the fallback shape byte for byte.
+priv fn write_chartex_anchor(source: str,f: ChartFrame) -> str fails { Invalid } {
+    if f.id.is_empty() || f.area.r>=16383 || f.area.b>=1048575 { fail .File }
+    let target: Option<Element> = .None
+    for node in elements(source,"twoCellAnchor")? {
+        let body = source[node.tag.start..node.end]
+        if (anchor_chart_id(body) ?? "")!=f.id { continue }
+        if target.is_some() { fail .File }
+        target = .Some(node.clone())
+    }
+    let .Some(node) = target else { fail .File }
+    let part = source[node.tag.start..node.end].clone()
+    part = move_anchor(part,"from",f.area.l,f.area.t,f.left,f.top)?
+    part = move_anchor(part,"to",f.area.r+1,f.area.b+1,f.right,f.bottom)?
+    replace_element(source,node,part)
+}
+
+priv fn store_chartex(mut z: zip.Archive,c: ChartDetails) fails { Invalid } {
+    if c.frame.changed && !c.frame.drawing.is_empty() {
+        let drawing = c.frame.drawing
+        store_part(mut z,drawing,write_chartex_anchor(xml_part(z,drawing)?,c.frame)?)?
+    }
+    if !chartex_edited(c) { return }
+    store_part(mut z,c.path,apply_chartex_details(xml_part(z,c.path)?,c)?)?
+}

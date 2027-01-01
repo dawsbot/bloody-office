@@ -1,0 +1,523 @@
+namespace sheets
+
+// Geometry of a chartex preview. The scene is plain data (rectangles,
+// lines, ring segments and positioned text) so tests can check it and the
+// view can split it across canvases within the per-canvas budgets.
+
+priv struct ExView {
+    // Category path of each row, outermost level first.
+    paths: Vec<Vec<str>> = [],
+    labels: Vec<str> = [],
+    values: Vec<Vec<Option<f64>>> = [],
+    names: Vec<str> = [],
+}
+
+@derive(Copy)
+priv struct ExMark {
+    // 0 filled rectangle (x,y)-(x2,y2), 1 line, 2 ring segment around (x,y)
+    // from radius x2 to y2 and angle a0 to a1, 3 triangle (x,y) (x2,y2) (a0,a1).
+    kind: u64 = 0,
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    x2: f32 = 0.0,
+    y2: f32 = 0.0,
+    width: f32 = 1.0,
+    rgb: u32 = 0,
+    a0: f32 = 0.0,
+    a1: f32 = 0.0,
+}
+
+priv struct ExText { x: f32 = 0.0,y: f32 = 0.0,w: f32 = 60.0,text: str = "",align: u64 = 1,strong: bool = false,light: bool = false }
+
+priv struct ExKey { name: str = "",rgb: u32 = 0 }
+
+priv struct ExScene {
+    marks: Vec<ExMark> = [],
+    texts: Vec<ExText> = [],
+    keys: Vec<ExKey> = [],
+    note: str = "",
+}
+
+priv fn ex_palette(i: u64) -> u32 {
+    let colors: Vec<u32> = [0x4472c4,0xed7d31,0xa5a5a5,0xffc000,0x5b9bd5,0x70ad47,0x264478,0x9e480e,0x636363,0x997300]
+    colors[i%colors.len()]
+}
+
+priv fn ex_rect(mut s: ExScene,x: f32,y: f32,x2: f32,y2: f32,rgb: u32) {
+    s.marks.push(ExMark { kind: 0,x: std.num.min(x,x2),y: std.num.min(y,y2),x2: std.num.max(x,x2),y2: std.num.max(y,y2),rgb })
+}
+
+priv fn ex_line(mut s: ExScene,x: f32,y: f32,x2: f32,y2: f32,width: f32,rgb: u32) {
+    s.marks.push(ExMark { kind: 1,x,y,x2,y2,width,rgb })
+}
+
+priv fn ex_text(mut s: ExScene,x: f32,y: f32,w: f32,text: str,align: u64) {
+    if text.is_empty() || s.texts.len()>=96 { return }
+    s.texts.push(ExText { x,y,w,text: text.clone(),align })
+}
+
+priv fn ex_cell_text(p: Page,id: u64) -> str { shown(p,id) }
+
+// Category paths of a multi-column range. Blank parent cells repeat the
+// label above, the way outline-style hierarchy tables are usually laid out.
+priv fn ex_live_paths(pages: Vec<Page>,tab: u64,formula: str) -> Vec<Vec<str>> fails { Invalid } {
+    let (at,area) = chart_rectangle(pages,tab,formula)?
+    let p = pages[at]
+    let out: Vec<Vec<str>> = []
+    if area.t==area.b && area.l!=area.r {
+        for x in area.l..=area.r { out.push([ex_cell_text(p,area.t*16384+x)]) }
+        return out
+    }
+    if area.b-area.t>=10000 || area.r-area.l>=8 { fail .File }
+    let last: Vec<str> = []
+    for x in area.l..=area.r { last.push("") }
+    for y in area.t..=area.b {
+        let path: Vec<str> = []
+        let deepest: u64 = 0
+        let any = false
+        for x in area.l..=area.r {
+            let text = ex_cell_text(p,y*16384+x)
+            if !text.is_empty() {
+                deepest = x-area.l
+                any = true
+            }
+            path.push(move text)
+        }
+        if !any {
+            out.push(move path)
+            continue
+        }
+        for i in 0..path.len() {
+            if i<deepest && path[i].is_empty() { path[i] = last[i].clone() }
+            last[i] = if i<=deepest { path[i].clone() } else { "" }
+        }
+        out.push(move path)
+    }
+    out
+}
+
+priv fn ex_live_values(pages: Vec<Page>,tab: u64,formula: str) -> Vec<Option<f64>> fails { Invalid } {
+    let v = chart_vector(pages,tab,formula)?
+    let out: Vec<Option<f64>> = []
+    for i in 0..v.count {
+        out.push(if value_at(pages[v.tab],chart_vector_id(v,i)) is .Num(x) { .Some(x) } else { .None })
+    }
+    out
+}
+
+priv fn ex_cached_values(d: ExData) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = []
+    for t in d.cached { out.push((try std.num.parse_f64(t.trim())).ok()) }
+    out
+}
+
+priv fn ex_cached_paths(d: ExData) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let rows: u64 = 0
+    for l in d.levels { rows = std.num.max(rows,l.len()) }
+    for i in 0..rows {
+        let path: Vec<str> = []
+        for l in d.levels { path.push(if i<l.len() { l[i].clone() } else { "" }) }
+        out.push(move path)
+    }
+    out
+}
+
+// Prefer the live cells; fall back to the values Excel cached in the part.
+priv fn ex_resolve(pages: Vec<Page>,tab: u64,ex: ChartEx) -> ExView {
+    let view = ExView {}
+    let first = true
+    for s in ex.series {
+        if s.layout=="paretoLine" || s.hidden { continue }
+        let found: Option<ExData> = .None
+        for d in ex.data { if d.id==s.data { found = .Some(d.clone()) } }
+        let .Some(d) = found else { continue }
+        let values = if d.values.is_empty() { ex_cached_values(d) } else { ex_live_values(pages,tab,d.values) ?? ex_cached_values(d) }
+        if first {
+            view.paths = if d.categories.is_empty() { ex_cached_paths(d) } else { ex_live_paths(pages,tab,d.categories) ?? ex_cached_paths(d) }
+            first = false
+        }
+        view.values.push(move values)
+        view.names.push(if s.name.is_empty() { "Series ${view.names.len()+1}" } else { s.name.clone() })
+    }
+    for p in view.paths {
+        let label = ""
+        for t in p { if !t.is_empty() { label = t.clone() } }
+        view.labels.push(move label)
+    }
+    view
+}
+
+priv fn ex_numbers(values: Vec<Option<f64>>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for v in values { if v is .Some(x) { out.push(x) } }
+    out
+}
+
+priv fn ex_short(x: f64) -> str {
+    let a = x.abs()
+    if a>=1e9 { return "${ex_number_text(x/1e9)}B" }
+    if a>=1e6 { return "${ex_number_text(x/1e6)}M" }
+    if a>=1e4 { return "${ex_number_text(x/1e3)}K" }
+    ex_number_text(std.f64.round(x*100.0)/100.0)
+}
+
+priv struct ExPlot { x0: f32 = 0.0,x1: f32 = 0.0,y0: f32 = 0.0,y1: f32 = 0.0,lo: f64 = 0.0,hi: f64 = 1.0 }
+
+priv fn ex_y(p: ExPlot,v: f64) -> f32 {
+    p.y1-(p.y1-p.y0)*((v-p.lo)/(p.hi-p.lo)).to_f32()
+}
+
+// Horizontal gridlines with value labels on the left.
+priv fn ex_value_axis(mut s: ExScene,low: f64,high: f64,w: f32,h: f32,right: f32) -> ExPlot {
+    let (lo,hi,step) = ex_axis(low,high)
+    let p = ExPlot { x0: 44.0,x1: w-6.0-right,y0: 8.0,y1: h-20.0,lo,hi }
+    let v = lo
+    let guard: u64 = 0
+    while v<=hi+step*0.001 && guard<12 {
+        let y = ex_y(p,v)
+        ex_line(mut s,p.x0,y,p.x1,y,1.0,if v.abs()<step*0.001 { 0xbfbfbf } else { 0xe3e3e3 })
+        s.texts.push(ExText { x: 0.0,y: y-8.0,w: 40.0,text: ex_short(v),align: 2,light: true })
+        v += step
+        guard += 1
+    }
+    p
+}
+
+// Category labels under the columns, thinned when they would overlap.
+priv fn ex_category_labels(mut s: ExScene,p: ExPlot,labels: Vec<str>) {
+    let n = labels.len()
+    if n==0 { return }
+    let slot = (p.x1-p.x0)/n.to_f32()
+    let every = std.num.max(1,(56.0/std.num.max(slot,1.0)).to_u64()+1)
+    for i in 0..n {
+        if i%every!=0 { continue }
+        let x = p.x0+slot*(i.to_f32()+0.5)
+        let w = slot*every.to_f32()
+        ex_text(mut s,x-w/2.0,p.y1+2.0,w,labels[i],1)
+    }
+}
+
+priv fn ex_waterfall_scene(ex: ChartEx,view: ExView,labels: bool,w: f32,h: f32) -> ExScene {
+    let s = ExScene { keys: [ExKey { name: "Increase",rgb: ex_palette(0) },ExKey { name: "Decrease",rgb: ex_palette(1) },ExKey { name: "Total",rgb: ex_palette(2) }] }
+    if view.values.is_empty() { return s }
+    let values: Vec<f64> = []
+    for v in view.values[0] { values.push(v ?? 0.0) }
+    let steps = ex_waterfall(values,ex.subtotals)
+    let low: f64 = 0.0
+    let high: f64 = 0.0
+    for (a,b) in steps {
+        low = std.f64.min(low,std.f64.min(a,b))
+        high = std.f64.max(high,std.f64.max(a,b))
+    }
+    let p = ex_value_axis(mut s,low,high,w,h,0.0)
+    let n = steps.len()
+    let slot = (p.x1-p.x0)/std.num.max(n,1).to_f32()
+    let bar = slot/1.5
+    for i in 0..n {
+        let (a,b) = steps[i]
+        let x = p.x0+slot*(i.to_f32()+0.5)
+        let total = ex.subtotals.contains(i)
+        let rgb = if total { ex_palette(2) } else if b>=a { ex_palette(0) } else { ex_palette(1) }
+        ex_rect(mut s,x-bar/2.0,ex_y(p,a),x+bar/2.0,ex_y(p,b),rgb)
+        if ex.connectors && i+1<n {
+            let y = ex_y(p,b)
+            ex_line(mut s,x+bar/2.0,y,x+slot-bar/2.0,y,1.0,0x7f7f7f)
+        }
+        if labels {
+            let up = b>=a
+            ex_text(mut s,x-slot/2.0,if up { ex_y(p,b)-16.0 } else { ex_y(p,b)+1.0 },slot,ex_short(values[i]),1)
+        }
+    }
+    ex_category_labels(mut s,p,view.labels)
+    s
+}
+
+// Sum the values of rows that share a category, in first-seen order.
+priv fn ex_aggregate(view: ExView) -> (Vec<str>,Vec<f64>) {
+    let names: Vec<str> = []
+    let sums: Vec<f64> = []
+    let seen: Map<str,u64> = Map.new()
+    if view.values.is_empty() { return (names,sums) }
+    let values = view.values[0]
+    for i in 0..values.len() {
+        let .Some(x) = values[i] else { continue }
+        let name = if i<view.labels.len() { view.labels[i].clone() } else { "" }
+        let k = seen.get(name) ?? names.len()
+        if k==names.len() {
+            seen.insert(name.clone(),k)
+            names.push(name)
+            sums.push(0.0)
+        }
+        sums[k] += x
+    }
+    (names,sums)
+}
+
+priv fn ex_histogram_data(ex: ChartEx,view: ExView) -> (Vec<str>,Vec<f64>) {
+    if !ex.binned {
+        return ex_aggregate(view)
+    }
+    if view.values.is_empty() { return ([],[]) }
+    let b = ex_bins(ex_numbers(view.values[0]),ex.bin_width,ex.bin_count,ex.underflow,ex.overflow,ex.closed_right)
+    (ex_bin_labels(b),ex_bin_counts(b))
+}
+
+priv fn ex_column_scene(ex: ChartEx,view: ExView,labels: bool,w: f32,h: f32) -> ExScene {
+    let pareto = ex.kind=="pareto"
+    let (names,counts) = ex_histogram_data(ex,view)
+    let s = ExScene {}
+    if pareto {
+        // Pareto charts sort the columns from the largest down.
+        let order = ex_desc_order(counts)
+        let n2: Vec<str> = []
+        let c2: Vec<f64> = []
+        for i in order {
+            n2.push(names[i].clone())
+            c2.push(counts[i])
+        }
+        names = n2
+        counts = c2
+        s.keys = [ExKey { name: if view.names.is_empty() { "Count" } else { view.names[0].clone() },rgb: ex_palette(0) },ExKey { name: "Cumulative %",rgb: ex_palette(1) }]
+    }
+    let high: f64 = 0.0
+    for c in counts { high = std.f64.max(high,c) }
+    let p = ex_value_axis(mut s,0.0,high,w,h,if pareto { 34.0 } else { 0.0 })
+    let n = counts.len()
+    let slot = (p.x1-p.x0)/std.num.max(n,1).to_f32()
+    let bar = if ex.binned && !pareto { std.num.max(1.0,slot-1.0) } else { slot*0.8 }
+    let cumulative = ex_cumulative(counts)
+    let last = ui.canvas.Pt { x: 0.0,y: 0.0 }
+    for i in 0..n {
+        let x = p.x0+slot*(i.to_f32()+0.5)
+        ex_rect(mut s,x-bar/2.0,ex_y(p,0.0),x+bar/2.0,ex_y(p,counts[i]),ex_palette(0))
+        if labels { ex_text(mut s,x-slot/2.0,ex_y(p,counts[i])-16.0,slot,ex_short(counts[i]),1) }
+        if pareto {
+            let y = p.y1-(p.y1-p.y0)*cumulative[i].to_f32()
+            if i>0 { ex_line(mut s,last.x,last.y,x,y,2.0,ex_palette(1)) }
+            ex_line(mut s,x-2.5,y,x+2.5,y,5.0,ex_palette(1))
+            last = ui.canvas.Pt { x,y }
+        }
+    }
+    if pareto {
+        for k in 0..=4 {
+            let f = k.to_f32()/4.0
+            s.texts.push(ExText { x: p.x1+2.0,y: p.y1-(p.y1-p.y0)*f-8.0,w: 34.0,text: "${k*25}%",align: 0,light: true })
+        }
+    }
+    ex_category_labels(mut s,p,names)
+    s
+}
+
+priv fn ex_box_scene(ex: ChartEx,view: ExView,labels: bool,w: f32,h: f32) -> ExScene {
+    let s = ExScene {}
+    let groups: Vec<str> = []
+    let seen = std.Set.new<str>()
+    for l in view.labels { if seen.insert(l.clone()) { groups.push(l.clone()) } }
+    if groups.is_empty() { groups.push("") }
+    let boxes: Vec<ExBox> = []
+    let low: f64 = 0.0
+    let high: f64 = 0.0
+    let any = false
+    for g in groups {
+        for values in view.values {
+            let picked: Vec<f64> = []
+            for i in 0..values.len() {
+                let label = if i<view.labels.len() { view.labels[i].clone() } else { "" }
+                if label!=g && !(view.labels.is_empty() && g.is_empty()) { continue }
+                if values[i] is .Some(x) { picked.push(x) }
+            }
+            let b = ex_box(picked,ex.exclusive)
+            for x in picked {
+                if !any || x<low { low = x }
+                if !any || x>high { high = x }
+                any = true
+            }
+            boxes.push(move b)
+        }
+    }
+    for i in 0..view.names.len() { s.keys.push(ExKey { name: view.names[i].clone(),rgb: ex_palette(i) }) }
+    let p = ex_value_axis(mut s,low,high,w,h,0.0)
+    let series = std.num.max(1,view.values.len())
+    let slot = (p.x1-p.x0)/groups.len().to_f32()
+    let sub = slot*0.75/series.to_f32()
+    let means: Vec<Vec<ui.canvas.Pt>> = []
+    for j in 0..series { means.push([]) }
+    for g in 0..groups.len() {
+        for j in 0..series {
+            let k = g*series+j
+            if k>=boxes.len() || boxes[k].count==0 { continue }
+            let b = boxes[k]
+            let rgb = ex_palette(j)
+            let x = p.x0+slot*g.to_f32()+slot*0.125+sub*(j.to_f32()+0.5)
+            let half = sub*0.4
+            ex_line(mut s,x,ex_y(p,b.low),x,ex_y(p,b.q1),1.0,0x404040)
+            ex_line(mut s,x,ex_y(p,b.q3),x,ex_y(p,b.high),1.0,0x404040)
+            ex_line(mut s,x-half/2.0,ex_y(p,b.low),x+half/2.0,ex_y(p,b.low),1.0,0x404040)
+            ex_line(mut s,x-half/2.0,ex_y(p,b.high),x+half/2.0,ex_y(p,b.high),1.0,0x404040)
+            ex_rect(mut s,x-half,ex_y(p,b.q3),x+half,ex_y(p,b.q1),rgb)
+            ex_line(mut s,x-half,ex_y(p,b.median),x+half,ex_y(p,b.median),1.5,0xffffff)
+            if ex.mean_marker {
+                let y = ex_y(p,b.mean)
+                ex_line(mut s,x-3.0,y-3.0,x+3.0,y+3.0,1.5,0xffffff)
+                ex_line(mut s,x-3.0,y+3.0,x+3.0,y-3.0,1.5,0xffffff)
+            }
+            means[j].push(ui.canvas.Pt { x,y: ex_y(p,b.mean) })
+            if ex.outliers {
+                for o in b.outliers {
+                    if s.marks.len()>=900 { break }
+                    let y = ex_y(p,o)
+                    ex_line(mut s,x-2.0,y,x+2.0,y,4.0,rgb)
+                }
+            }
+            if ex.inner_points {
+                for o in b.inner {
+                    if s.marks.len()>=900 { break }
+                    let y = ex_y(p,o)
+                    ex_line(mut s,x-1.5,y,x+1.5,y,3.0,0x404040)
+                }
+            }
+            if labels {
+                ex_text(mut s,x+half+1.0,ex_y(p,b.median)-8.0,40.0,ex_short(b.median),0)
+            }
+        }
+    }
+    if ex.mean_line {
+        for j in 0..series {
+            for i in 1..means[j].len() {
+                ex_line(mut s,means[j][i-1].x,means[j][i-1].y,means[j][i].x,means[j][i].y,1.0,ex_palette(j))
+            }
+        }
+    }
+    let shown_groups = groups.clone()
+    if shown_groups.len()==1 && shown_groups[0].is_empty() { shown_groups = [] }
+    ex_category_labels(mut s,p,shown_groups)
+    s
+}
+
+priv fn ex_tree_values(view: ExView) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if view.values.is_empty() { return out }
+    for v in view.values[0] { out.push(v ?? 0.0) }
+    out
+}
+
+// Colors follow the outermost category, in the order the tree lists them.
+priv fn ex_top_colors(nodes: Vec<ExNode>) -> Map<u64,u32> {
+    let colors: Map<u64,u32> = Map.new()
+    if nodes.is_empty() { return colors }
+    let sizes: Vec<f64> = []
+    for k in nodes[0].children { sizes.push(nodes[k].value) }
+    let order = ex_desc_order(sizes)
+    for i in 0..order.len() { colors.insert(nodes[0].children[order[i]],ex_palette(i)) }
+    colors
+}
+
+priv fn ex_treemap_scene(ex: ChartEx,view: ExView,labels: bool,w: f32,h: f32) -> ExScene {
+    let s = ExScene {}
+    let nodes = ex_tree(view.paths,ex_tree_values(view))
+    let banner = if ex.parent_layout=="banner" && ex_tree_depth(nodes)>1 { 16.0 } else { 0.0 }
+    let rects = ex_tree_rects(nodes,ExRect { x: 2.0,y: 2.0,w: (w-4.0).to_f64(),h: (h-4.0).to_f64() },banner)
+    let colors = ex_top_colors(nodes)
+    for k in nodes[0].children { s.keys.push(ExKey { name: nodes[k].label.clone(),rgb: colors.get(k) ?? ex_palette(0) }) }
+    for i in 1..nodes.len() {
+        let r = rects[i]
+        if r.w<=0.0 || r.h<=0.0 { continue }
+        let rgb = colors.get(nodes[i].top) ?? ex_palette(0)
+        let x = r.x.to_f32()
+        let y = r.y.to_f32()
+        let x2 = (r.x+r.w).to_f32()
+        let y2 = (r.y+r.h).to_f32()
+        if nodes[i].children.is_empty() {
+            ex_rect(mut s,x+0.5,y+0.5,x2-0.5,y2-0.5,rgb)
+            if labels && r.w>24.0 && r.h>14.0 {
+                s.texts.push(ExText { x: x+3.0,y: y+(if nodes[i].depth>1 && banner==0.0 { 14.0 } else { 1.0 }),w: (r.w-6.0).to_f32(),text: nodes[i].label.clone(),align: 0 })
+            }
+        } else if banner>0.0 {
+            ex_rect(mut s,x+0.5,y+0.5,x2-0.5,y+banner.to_f32(),rgb)
+        }
+        if !nodes[i].children.is_empty() && ex.parent_layout!="none" && r.w>24.0 && r.h>14.0 {
+            s.texts.push(ExText { x: x+3.0,y: y+1.0,w: (r.w-6.0).to_f32(),text: nodes[i].label.clone(),align: 0,strong: true })
+        }
+    }
+    // White gaps between the outermost groups.
+    for k in nodes[0].children {
+        let r = rects[k]
+        let x = r.x.to_f32()
+        let y = r.y.to_f32()
+        let x2 = (r.x+r.w).to_f32()
+        let y2 = (r.y+r.h).to_f32()
+        for (a,b,c,d) in [(x,y,x2,y),(x,y2,x2,y2),(x,y,x,y2),(x2,y,x2,y2)] { ex_line(mut s,a,b,c,d,2.0,0xffffff) }
+    }
+    s
+}
+
+priv fn ex_sunburst_scene(view: ExView,labels: bool,w: f32,h: f32) -> ExScene {
+    let s = ExScene {}
+    let nodes = ex_tree(view.paths,ex_tree_values(view))
+    let arcs = ex_sunburst(nodes)
+    let depth = std.num.max(1,ex_tree_depth(nodes))
+    let colors = ex_top_colors(nodes)
+    for k in nodes[0].children { s.keys.push(ExKey { name: nodes[k].label.clone(),rgb: colors.get(k) ?? ex_palette(0) }) }
+    let cx = w/2.0
+    let cy = h/2.0
+    let radius = std.num.max(8.0,std.num.min(w,h)/2.0-4.0)
+    let hole = radius*0.12
+    let ring = (radius-hole)/depth.to_f32()
+    for i in 1..nodes.len() {
+        let (a,sweep) = arcs[i]
+        if sweep<=0.0 { continue }
+        let inner = hole+ring*(nodes[i].depth-1).to_f32()
+        let outer = inner+ring
+        let rgb = colors.get(nodes[i].top) ?? ex_palette(0)
+        s.marks.push(ExMark { kind: 2,x: cx,y: cy,x2: inner,y2: outer,rgb,a0: a.to_f32(),a1: (a+sweep).to_f32() })
+        // Separators between segments.
+        let ca = std.f32.cos(a.to_f32())
+        let sa = std.f32.sin(a.to_f32())
+        ex_line(mut s,cx+inner*ca,cy+inner*sa,cx+outer*ca,cy+outer*sa,1.5,0xffffff)
+        if labels && sweep.to_f32()*(inner+ring/2.0)>30.0 && ring>14.0 {
+            let mid = (a+sweep/2.0).to_f32()
+            let r = inner+ring/2.0
+            let tw = std.num.min(ring*1.6,70.0)
+            s.texts.push(ExText { x: cx+r*std.f32.cos(mid)-tw/2.0,y: cy+r*std.f32.sin(mid)-8.0,w: tw,text: nodes[i].label.clone(),align: 1 })
+        }
+    }
+    s
+}
+
+priv fn ex_funnel_scene(view: ExView,labels: bool,w: f32,h: f32) -> ExScene {
+    let s = ExScene {}
+    if view.values.is_empty() { return s }
+    let values: Vec<f64> = []
+    for v in view.values[0] { values.push(std.f64.max(0.0,v ?? 0.0)) }
+    let n = values.len()
+    if n==0 { return s }
+    let peak: f64 = 0.0
+    for x in values { peak = std.f64.max(peak,x) }
+    if peak<=0.0 { peak = 1.0 }
+    let left: f32 = 84.0
+    let span = std.num.max(10.0,w-left-6.0)
+    let slot = (h-4.0)/n.to_f32()
+    let center = left+span/2.0
+    for i in 0..n {
+        let half = span/2.0*(values[i]/peak).to_f32()
+        let y = 2.0+slot*i.to_f32()
+        ex_rect(mut s,center-half,y+slot*0.03,center+half,y+slot*0.97,ex_palette(0))
+        let label = if i<view.labels.len() { view.labels[i].clone() } else { "" }
+        if slot>=12.0 { s.texts.push(ExText { x: 0.0,y: y+slot/2.0-8.0,w: left-4.0,text: label,align: 2 }) }
+        if labels && slot>=12.0 { s.texts.push(ExText { x: center-40.0,y: y+slot/2.0-8.0,w: 80.0,text: ex_short(values[i]),align: 1,light: false,strong: true }) }
+    }
+    s
+}
+
+priv fn ex_scene(ex: ChartEx,view: ExView,labels: bool,w: f32,h: f32) -> ExScene {
+    match ex.kind {
+        "waterfall" => ex_waterfall_scene(ex,view,labels,w,h),
+        "histogram" | "pareto" => ex_column_scene(ex,view,labels,w,h),
+        "boxWhisker" => ex_box_scene(ex,view,labels,w,h),
+        "treemap" => ex_treemap_scene(ex,view,labels,w,h),
+        "sunburst" => ex_sunburst_scene(view,labels,w,h),
+        "funnel" => ex_funnel_scene(view,labels,w,h),
+        _ => ExScene { note: "${ex_kind_name(ex.kind)} charts are kept but not drawn" },
+    }
+}

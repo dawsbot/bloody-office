@@ -1,0 +1,449 @@
+namespace sheets
+
+// Layout math for the Excel 2016 chart types (chartex parts). These are
+// pure functions so that bins, quartiles and rectangles can be checked
+// against known values. Where Excel's exact rule has not been measured in
+// Excel (see scripts/verify-chartex.ps1) the comment says so.
+
+priv struct ExBins {
+    // Regular bin edges: edges[i]..edges[i+1] is bin i.
+    edges: Vec<f64> = [],
+    counts: Vec<u64> = [],
+    // Values at or below the underflow cut, and above the overflow cut.
+    under: Option<u64> = .None,
+    over: Option<u64> = .None,
+    under_at: f64 = 0.0,
+    over_at: f64 = 0.0,
+    closed_right: bool = true,
+}
+
+priv struct ExBox {
+    q1: f64 = 0.0,
+    median: f64 = 0.0,
+    q3: f64 = 0.0,
+    low: f64 = 0.0,
+    high: f64 = 0.0,
+    mean: f64 = 0.0,
+    outliers: Vec<f64> = [],
+    inner: Vec<f64> = [],
+    count: u64 = 0,
+}
+
+@derive(Copy)
+priv struct ExRect { x: f64 = 0.0,y: f64 = 0.0,w: f64 = 0.0,h: f64 = 0.0 }
+
+priv fn ex_sorted(values: Vec<f64>) -> Vec<f64> {
+    let v = values.clone()
+    v.sort_by { a,b => if a<b { .Less } else if a>b { .Greater } else { .Equal } }
+    v
+}
+
+priv fn ex_sample_sd(values: Vec<f64>) -> f64 {
+    let n = values.len()
+    if n<2 { return 0.0 }
+    let mean: f64 = 0.0
+    for x in values { mean += x }
+    mean = mean/n.to_f64()
+    let sum: f64 = 0.0
+    for x in values { sum += (x-mean)*(x-mean) }
+    std.f64.sqrt(sum/(n-1).to_f64())
+}
+
+// Excel documents its automatic bin width as Scott's normal reference
+// rule, 3.5 * sigma / n^(1/3). Which sigma (sample or population) Excel
+// uses is not measured yet; the sample standard deviation is used here.
+priv fn ex_auto_width(values: Vec<f64>) -> f64 {
+    let n = values.len()
+    if n<2 { return 0.0 }
+    3.5*ex_sample_sd(values)/std.f64.pow(n.to_f64(),1.0/3.0)
+}
+
+// `width` > 0 fixes the bin width, `count` > 0 fixes the number of bins,
+// otherwise the automatic width is used. Underflow and overflow cuts add
+// "<= cut" and "> cut" bins and bound the regular bins.
+priv fn ex_bins(values: Vec<f64>,width: f64,count: u64,under: Option<f64>,over: Option<f64>,closed_right: bool) -> ExBins {
+    let out = ExBins { closed_right }
+    if values.is_empty() { return out }
+    let v = ex_sorted(values)
+    let lo = v[0]
+    let hi = v[v.len()-1]
+    if under is .Some(u) {
+        lo = u
+        out.under_at = u
+    }
+    if over is .Some(o) {
+        hi = o
+        out.over_at = o
+    }
+    if hi<lo { hi = lo }
+    let step = if width>0.0 { width } else if count>0 { (hi-lo)/count.to_f64() } else { ex_auto_width(v) }
+    let bins: u64 = 1
+    if step>0.0 && hi>lo {
+        let raw = (hi-lo)/step
+        bins = std.num.max(1,std.f64.ceil(raw-1e-9).to_u64())
+        if count>0 && width<=0.0 { bins = count }
+        bins = std.num.min(bins,1000)
+    }
+    if step<=0.0 || hi<=lo { step = 1.0 }
+    for i in 0..=bins {
+        let edge = lo+step*i.to_f64()
+        if i==bins && over.is_some() { edge = hi }
+        out.edges.push(edge)
+        if i<bins { out.counts.push(0) }
+    }
+    let first = out.edges[0]
+    let last = out.edges[bins]
+    let below: u64 = 0
+    let above: u64 = 0
+    for x in v {
+        if under.is_some() && (if closed_right { x<=first } else { x<first }) {
+            below += 1
+            continue
+        }
+        if over.is_some() && (if closed_right { x>last } else { x>=last }) {
+            above += 1
+            continue
+        }
+        let i: u64 = 0
+        if closed_right {
+            // The first bin is closed on both sides: [a,b], then (b,c] ...
+            while i+1<bins && x>out.edges[i+1] { i += 1 }
+        } else {
+            // [a,b), [b,c) ... and the last bin is [y,z].
+            while i+1<bins && x>=out.edges[i+1] { i += 1 }
+        }
+        out.counts[i] += 1
+    }
+    if under.is_some() { out.under = .Some(below) }
+    if over.is_some() { out.over = .Some(above) }
+    out
+}
+
+priv fn ex_number_text(x: f64) -> str {
+    let r = std.f64.round(x*1000.0)/1000.0
+    display(.Num(r))
+}
+
+// Excel labels bins "[1, 5.9]", "(5.9, 10.8]"; the exact number format
+// Excel picks for edges is not measured, three decimals are shown here.
+priv fn ex_bin_labels(b: ExBins) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.under is .Some(_) { out.push("≤${ex_number_text(b.under_at)}") }
+    let n = b.counts.len()
+    for i in 0..n {
+        let a = ex_number_text(b.edges[i])
+        let z = ex_number_text(b.edges[i+1])
+        let open = if b.closed_right && (i>0 || b.under.is_some()) { "(" } else { "[" }
+        let close = if !b.closed_right && (i+1<n || b.over.is_some()) { ")" } else { "]" }
+        out.push("$open$a, $z$close")
+    }
+    if b.over is .Some(_) { out.push(">${ex_number_text(b.over_at)}") }
+    out
+}
+
+priv fn ex_bin_counts(b: ExBins) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if b.under is .Some(n) { out.push(n.to_f64()) }
+    for n in b.counts { out.push(n.to_f64()) }
+    if b.over is .Some(n) { out.push(n.to_f64()) }
+    out
+}
+
+// QUARTILE.INC (inclusive median) and QUARTILE.EXC (exclusive median),
+// the two quartile methods Excel's Box and Whisker chart offers. Positions
+// outside the data for small samples are clamped to the ends.
+priv fn ex_quartile(sorted: Vec<f64>,q: f64,exclusive: bool) -> f64 {
+    let n = sorted.len()
+    if n==0 { return 0.0 }
+    if n==1 { return sorted[0] }
+    let pos = if exclusive { q*(n+1).to_f64()-1.0 } else { q*(n-1).to_f64() }
+    if pos<=0.0 { return sorted[0] }
+    if pos>=(n-1).to_f64() { return sorted[n-1] }
+    let i = std.f64.floor(pos).to_u64()
+    let f = pos-i.to_f64()
+    sorted[i]+f*(sorted[i+1]-sorted[i])
+}
+
+// Whiskers reach the furthest points within 1.5 IQR of the box; points
+// beyond are outliers.
+priv fn ex_box(values: Vec<f64>,exclusive: bool) -> ExBox {
+    let out = ExBox { count: values.len() }
+    if values.is_empty() { return out }
+    let v = ex_sorted(values)
+    out.q1 = ex_quartile(v,0.25,exclusive)
+    out.median = ex_quartile(v,0.5,exclusive)
+    out.q3 = ex_quartile(v,0.75,exclusive)
+    let fence = 1.5*(out.q3-out.q1)
+    let low_fence = out.q1-fence
+    let high_fence = out.q3+fence
+    let sum: f64 = 0.0
+    out.low = out.q1
+    out.high = out.q3
+    let first = true
+    for x in v {
+        sum += x
+        if x<low_fence-1e-12 || x>high_fence+1e-12 {
+            out.outliers.push(x)
+            continue
+        }
+        if first || x<out.low { out.low = x }
+        if first || x>out.high { out.high = x }
+        first = false
+        out.inner.push(x)
+    }
+    out.low = std.f64.min(out.low,out.q1)
+    out.high = std.f64.max(out.high,out.q3)
+    out.mean = sum/v.len().to_f64()
+    out
+}
+
+// Each column floats from the running total. A point set as total starts
+// at zero, and the running total continues from its value.
+priv fn ex_waterfall(values: Vec<f64>,totals: Vec<u64>) -> Vec<(f64,f64)> {
+    let out: Vec<(f64,f64)> = []
+    let run: f64 = 0.0
+    for i in 0..values.len() {
+        let x = values[i]
+        if totals.contains(i) {
+            out.push((0.0,x))
+            run = x
+        } else {
+            out.push((run,run+x))
+            run += x
+        }
+    }
+    out
+}
+
+priv fn ex_desc_order(values: Vec<f64>) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    for i in 0..values.len() { idx.push(i) }
+    idx.sort_by { a,b => if values[a]>values[b] { .Less } else if values[a]<values[b] { .Greater } else if a<b { .Less } else if a>b { .Greater } else { .Equal } }
+    idx
+}
+
+// Cumulative share of the total for values already in display order.
+priv fn ex_cumulative(values: Vec<f64>) -> Vec<f64> {
+    let total: f64 = 0.0
+    for x in values { total += std.f64.max(0.0,x) }
+    let out: Vec<f64> = []
+    let run: f64 = 0.0
+    for x in values {
+        run += std.f64.max(0.0,x)
+        out.push(if total>0.0 { run/total } else { 0.0 })
+    }
+    out
+}
+
+priv fn ex_worst(row: Vec<f64>,side: f64) -> f64 {
+    if row.is_empty() || side<=0.0 { return std.f64.MAX }
+    let sum: f64 = 0.0
+    let big = row[0]
+    let small = row[0]
+    for a in row {
+        sum += a
+        big = std.f64.max(big,a)
+        small = std.f64.min(small,a)
+    }
+    if sum<=0.0 || small<=0.0 { return std.f64.MAX }
+    let s2 = side*side
+    std.f64.max(s2*big/(sum*sum),sum*sum/(s2*small))
+}
+
+// Lay one row along the shorter side of `area`; return the remainder.
+priv fn ex_lay_row(row: Vec<f64>,ids: Vec<u64>,area: ExRect,mut out: Vec<ExRect>) -> ExRect {
+    let sum: f64 = 0.0
+    for a in row { sum += a }
+    if sum<=0.0 { return area }
+    if area.w>=area.h {
+        let width = sum/area.h
+        let y = area.y
+        for k in 0..row.len() {
+            let h = row[k]/width
+            out[ids[k]] = ExRect { x: area.x,y,w: width,h }
+            y += h
+        }
+        return ExRect { x: area.x+width,y: area.y,w: std.f64.max(0.0,area.w-width),h: area.h }
+    }
+    let height = sum/area.w
+    let x = area.x
+    for k in 0..row.len() {
+        let w = row[k]/height
+        out[ids[k]] = ExRect { x,y: area.y,w,h: height }
+        x += w
+    }
+    ExRect { x: area.x,y: area.y+height,w: area.w,h: std.f64.max(0.0,area.h-height) }
+}
+
+// Squarified treemap (Bruls, Huizing and van Wijk). Values are laid out
+// largest first; the result is indexed like `values`. Excel's own layout
+// is similar but has not been compared rectangle by rectangle.
+priv fn ex_squarify(values: Vec<f64>,area: ExRect) -> Vec<ExRect> {
+    let out: Vec<ExRect> = []
+    for i in 0..values.len() { out.push(ExRect { x: area.x,y: area.y }) }
+    let total: f64 = 0.0
+    for x in values { total += std.f64.max(0.0,x) }
+    if total<=0.0 || area.w<=0.0 || area.h<=0.0 { return out }
+    let scale = area.w*area.h/total
+    let order = ex_desc_order(values)
+    let rest = area
+    let row: Vec<f64> = []
+    let ids: Vec<u64> = []
+    for i in order {
+        let a = std.f64.max(0.0,values[i])*scale
+        if a<=0.0 { continue }
+        let side = std.f64.min(rest.w,rest.h)
+        let next = row.clone()
+        next.push(a)
+        if row.is_empty() || ex_worst(next,side)<=ex_worst(row,side) {
+            row.push(a)
+            ids.push(i)
+            continue
+        }
+        rest = ex_lay_row(row,ids,rest,mut out)
+        row = [a]
+        ids = [i]
+    }
+    if !row.is_empty() { let _ = ex_lay_row(row,ids,rest,mut out) }
+    out
+}
+
+// A category tree for treemap and sunburst charts. Node 0 is the root.
+priv struct ExNode {
+    label: str = "",
+    depth: u64 = 0,
+    parent: u64 = 0,
+    value: f64 = 0.0,
+    children: Vec<u64> = [],
+    top: u64 = 0,
+}
+
+// `paths[i]` lists the category of row i from the outermost level in.
+// Empty labels end the path early, so a row can belong to a parent.
+priv fn ex_tree(paths: Vec<Vec<str>>,values: Vec<f64>) -> Vec<ExNode> {
+    let nodes: Vec<ExNode> = [ExNode {}]
+    let index: Map<str,u64> = Map.new()
+    for i in 0..paths.len() {
+        let x = if i<values.len() { values[i] } else { 0.0 }
+        if x<=0.0 { continue }
+        let at: u64 = 0
+        let key = ""
+        let short = false
+        for level in 0..paths[i].len() {
+            let name = paths[i][level]
+            if name.is_empty() {
+                short = true
+                break
+            }
+            key.push("\u{1}$name")
+            let next = index.get(key) ?? nodes.len()
+            if next==nodes.len() {
+                let top = if at==0 { next } else { nodes[at].top }
+                nodes.push(ExNode { label: name.clone(),depth: level+1,parent: at,top })
+                nodes[at].children.push(next)
+                index.insert(key.clone(),next)
+            }
+            at = next
+        }
+        // A row that stops at a parent level gets a leaf of its own so its
+        // value is not hidden under the parent's other children.
+        if short && at!=0 {
+            key.push("\u{1}\u{2}")
+            let next = index.get(key) ?? nodes.len()
+            if next==nodes.len() {
+                nodes.push(ExNode { label: nodes[at].label.clone(),depth: nodes[at].depth+1,parent: at,top: nodes[at].top })
+                nodes[at].children.push(next)
+                index.insert(key.clone(),next)
+            }
+            at = next
+        }
+        // Add the value to the node and all of its ancestors.
+        let up = at
+        loop {
+            nodes[up].value += x
+            if up==0 { break }
+            up = nodes[up].parent
+        }
+    }
+    nodes
+}
+
+// Nested squarified rectangles; children fill their parent, leaving a
+// banner for the parent label when `banner` > 0.
+priv fn ex_tree_rects(nodes: Vec<ExNode>,area: ExRect,banner: f64) -> Vec<ExRect> {
+    let out: Vec<ExRect> = []
+    for i in 0..nodes.len() { out.push(ExRect {}) }
+    if nodes.is_empty() { return out }
+    out[0] = area
+    let queue: Vec<u64> = [0]
+    let at: u64 = 0
+    while at<queue.len() {
+        let n = queue[at]
+        at += 1
+        let kids = nodes[n].children
+        if kids.is_empty() { continue }
+        let room = out[n]
+        if n!=0 && banner>0.0 && room.h>banner*2.0 { room = ExRect { x: room.x,y: room.y+banner,w: room.w,h: room.h-banner } }
+        let sizes: Vec<f64> = []
+        for k in kids { sizes.push(nodes[k].value) }
+        let rects = ex_squarify(sizes,room)
+        for j in 0..kids.len() {
+            out[kids[j]] = rects[j]
+            queue.push(kids[j])
+        }
+    }
+    out
+}
+
+// Sunburst: each node spans an angle proportional to its value, starting
+// at twelve o'clock and running clockwise, largest first within a parent.
+// Returns (start, sweep) in radians for every node.
+priv fn ex_sunburst(nodes: Vec<ExNode>) -> Vec<(f64,f64)> {
+    let out: Vec<(f64,f64)> = []
+    for i in 0..nodes.len() { out.push((0.0,0.0)) }
+    if nodes.is_empty() || nodes[0].value<=0.0 { return out }
+    out[0] = (-1.5707963267948966,6.283185307179586)
+    let queue: Vec<u64> = [0]
+    let at: u64 = 0
+    while at<queue.len() {
+        let n = queue[at]
+        at += 1
+        let (start,sweep) = out[n]
+        let kids = nodes[n].children
+        if kids.is_empty() || nodes[n].value<=0.0 { continue }
+        let sizes: Vec<f64> = []
+        for k in kids { sizes.push(nodes[k].value) }
+        let a = start
+        for j in ex_desc_order(sizes) {
+            let part = sweep*nodes[kids[j]].value/nodes[n].value
+            out[kids[j]] = (a,part)
+            a += part
+            queue.push(kids[j])
+        }
+    }
+    out
+}
+
+priv fn ex_tree_depth(nodes: Vec<ExNode>) -> u64 {
+    let d: u64 = 0
+    for n in nodes { d = std.num.max(d,n.depth) }
+    d
+}
+
+// Round axis limits outward to 1, 2 or 5 times a power of ten.
+priv fn ex_nice_step(span: f64,ticks: u64) -> f64 {
+    if span<=0.0 || ticks==0 { return 1.0 }
+    let raw = span/ticks.to_f64()
+    let power = std.f64.pow(10.0,std.f64.floor(std.f64.ln(raw)/std.f64.ln(10.0)+1e-12))
+    let f = raw/power
+    let nice = if f<=1.0 { 1.0 } else if f<=2.0 { 2.0 } else if f<=5.0 { 5.0 } else { 10.0 }
+    nice*power
+}
+
+priv fn ex_axis(low: f64,high: f64) -> (f64,f64,f64) {
+    let a = std.f64.min(low,0.0)
+    let b = std.f64.max(high,0.0)
+    if b<=a { b = a+1.0 }
+    let step = ex_nice_step(b-a,5)
+    (std.f64.floor(a/step+1e-9)*step,std.f64.ceil(b/step-1e-9)*step,step)
+}
