@@ -1,0 +1,507 @@
+namespace sheets
+
+// Resumable macro runs. A session keeps the running procedures as an
+// explicit stack of activations instead of native recursion, so it can run
+// a bounded number of statements, stop before a statement (breakpoint,
+// step) or at a MsgBox or InputBox waiting for the user, and continue later
+// with the same runtime.
+//
+// Sub calls made by a statement (`Foo 1`, `Call Foo(1)`) and function calls
+// that are a whole assignment right side (`x = F(1)`, `Set o = F()`) push a
+// frame. Other calls inside expressions (`x = F(1) + 1`, property
+// procedures, Class_Initialize, default members) still run natively to
+// completion within their statement: they do not stop at breakpoints, Step
+// Into passes over them and their dialogs use the headless default answer.
+
+@derive(Copy, Eq)
+priv enum VbaPause { Breakpoint, Step, MsgBox, InputBox }
+
+// Done: the macro returned, ended or stopped with an error; the outcome
+// says which. Failed: the macro could not start (no such procedure).
+@derive(Copy, Eq)
+priv enum VbaStatus { Running, Paused(VbaPause), Done, Failed }
+
+// How far the next resume runs before stopping. Over and Out carry the
+// frame count when the step began.
+@derive(Copy, Eq)
+priv enum VbaStepMode { Run, Into, Over(u64), Out(u64), Cursor { module: u64, line: u64 } }
+
+priv struct VbaActivation {
+    call: VbaCall,
+    pc: u64 = 0,
+    // The caller's statement assigns this call's result (x = F(...)).
+    assign: bool = false,
+    // The caller's temporaries when the call began, released on return.
+    mark: u64 = 0,
+}
+
+priv struct VbaSession {
+    frames: Vec<VbaActivation> = [],
+    status: VbaStatus = .Running,
+    outcome: VbaOutcome = VbaOutcome {},
+    // Breakpoints as "MODULE:line" (vba_breakpoint_key).
+    breakpoints: std.Set<str> = std.Set.new(),
+    mode: VbaStepMode = .Run,
+    // Skip the pause check once, for the statement the session stopped before.
+    resumed: bool = false,
+    // Wait for the user at MsgBox and InputBox without scripted replies.
+    interactive: bool = false,
+    // The dialog a Paused(MsgBox|InputBox) session waits on.
+    dialog: Option<VbaDialog> = .None,
+    // Where the last breakpoint stopped, so one line stops once.
+    broke: str = "",
+}
+
+// vba_session_statement's result when it entered a procedure.
+priv const VBA_ENTER: u64 = 18446744073709551614
+
+// A call frame as the debugger lists it, innermost first.
+priv struct VbaStackEntry { module: str, procedure: str, line: u64 }
+
+priv struct VbaLocal { name: str, value: str, type_name: str }
+
+priv fn vba_breakpoint_key(module: str,line: u64) -> str { "${vba_key_of(module)}:$line" }
+
+priv fn vba_statement_last_line(m: VbaModule,s: VbaStatement) -> u64 {
+    if s.logical<m.lex.lines.len() && s.end>0 && s.end-1<m.lex.lines[s.logical].tokens.len() {
+        return m.lex.lines[s.logical].tokens[s.end-1].line
+    }
+    vba_statement_line(m,s)
+}
+
+// Declarations and branch arms that only jump are not places to stop.
+priv fn vba_pausable(kind: str) -> bool {
+    match kind {
+        "Dim" | "Const" | "Label" | "Option" | "Attribute" | "Directive" | "Declare Function" | "Declare Sub" |
+        "Type" | "Enum" | "Member" | "End Type" | "End Enum" | "Designer" | "IMPLEMENTS" | "Event" | "VERSION" |
+        "BEGIN" | "BEGINPROPERTY" | "ENDPROPERTY" | "Else" | "ElseIf" | "Case" | "Case Else" => false,
+        _ => true,
+    }
+}
+
+// Start a session for a macro by name, with positional argument values.
+priv fn vba_session_start(prog: VbaProgram,mut rt: VbaRuntime,name: str,values: Vec<VbaValue>) -> VbaSession {
+    let .Some(p) = vba_macro_proc(prog,name) else {
+        return VbaSession { status: .Failed, outcome: VbaOutcome { ok: false, error_number: 35, error_description: "Cannot run the macro '$name'. The macro may not be available in this workbook." } }
+    }
+    let args: Vec<VbaArg> = []
+    for v in values { args.push(VbaArg { value: v.clone() }) }
+    vba_session_start_proc(prog,mut rt,p,args)
+}
+
+// Start a session for one procedure. Arguments with a place are ByRef, so
+// an event's Cancel can be read back from the runtime afterwards.
+priv fn vba_session_start_proc(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,args: Vec<VbaArg>) -> VbaSession {
+    let s = VbaSession {}
+    rt.halted = false
+    match try vba_enter(prog,mut rt,p,0,args) {
+        .Ok(call) => {
+            let pc = call.start
+            s.frames.push(VbaActivation { call, pc, mark: rt.temps.len() })
+        },
+        .Err(e) => vba_session_finish(prog,mut rt,mut s,.Err(e)),
+    }
+    s
+}
+
+// Run until the macro finishes, pauses or `budget` statements have run.
+priv fn vba_session_resume(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession,budget: u64) -> VbaStatus {
+    if s.status is .Done | .Failed { return s.status }
+    // A waiting dialog has to be answered first (vba_session_answer).
+    if s.dialog.is_some() { return s.status }
+    s.status = .Running
+    let left = budget
+    loop {
+        if s.frames.is_empty() { return s.status }
+        let top = s.frames.len()-1
+        let pc = s.frames[top].pc
+        if pc>=s.frames[top].call.end {
+            vba_session_return(prog,mut rt,mut s,.Ok(()))
+            continue
+        }
+        let module = s.frames[top].call.frame.module
+        if !prog.plans[module].active[pc] {
+            s.frames[top].pc = pc+1
+            continue
+        }
+        if left==0 { return s.status }
+        if s.resumed { s.resumed = false }
+        else if (s.mode!=.Run || !s.breakpoints.is_empty()) && vba_session_pause_at(prog,mut s,pc) is .Some(reason) {
+            s.status = .Paused(reason)
+            s.resumed = true
+            return s.status
+        }
+        left -= 1
+        let m = prog.modules[module]
+        let stmt = m.statements[pc]
+        rt.steps += 1
+        if rt.cancel {
+            rt.cancel = false
+            let e = VbaError { number: 18, description: vba_error_text(18), fatal: true, line: vba_statement_line(m,stmt), module: m.name.clone(), procedure: s.frames[top].call.frame.name.clone() }
+            vba_session_return(prog,mut rt,mut s,.Err(e))
+            continue
+        }
+        if rt.steps>rt.step_limit {
+            vba_session_return(prog,mut rt,mut s,.Err(VbaError { number: 18, description: "Macro stopped after the statement limit", fatal: true }))
+            continue
+        }
+        s.frames[top].call.frame.line = pc
+        let mark = rt.temps.len()
+        let recorded = (rt.dialogs.len(),rt.shown.len())
+        rt.ask = s.interactive
+        rt.ask_depth = rt.depth
+        rt.ask_calls = rt.calls
+        let entering: Option<(VbaCall,bool)> = .None
+        let step = try vba_session_statement(prog,mut rt,mut s.frames[top].call.frame,stmt,pc,mut entering)
+        rt.ask = false
+        if step.is_err() && rt.asking.is_some() {
+            // A dialog waits for the user. The statement runs again with the answer.
+            vba_release_temps_from(mut rt,mark)
+            // Dialogs already answered in this statement are shown again when it reruns.
+            let (dialogs,shown) = recorded
+            rt.dialogs.truncate(dialogs)
+            rt.shown.truncate(shown)
+            rt.answered = 0
+            s.dialog = std.mem.take(mut rt.asking)
+            let kind = if s.dialog is .Some(d) && d.kind=="InputBox" { VbaPause.InputBox } else { VbaPause.MsgBox }
+            s.status = .Paused(kind)
+            s.resumed = true
+            return s.status
+        }
+        if !rt.answers.is_empty() { rt.answers.clear() }
+        rt.answered = 0
+        match step {
+            .Ok(next) => {
+                if next==VBA_ENTER {
+                    if move entering is .Some((call,assign)) {
+                        let start = call.start
+                        s.frames.push(VbaActivation { call, pc: start, assign, mark })
+                    }
+                    continue
+                }
+                vba_release_temps_from(mut rt,mark)
+                if rt.terminable>0 { vba_statement_done(prog,mut rt) }
+                s.frames[top].pc = next
+            },
+            .Err(e) => {
+                vba_release_temps_from(mut rt,mark)
+                if rt.terminable>0 { vba_statement_done(prog,mut rt) }
+                vba_session_trap(prog,mut rt,mut s,e,pc)
+            },
+        }
+    }
+}
+
+// Run a statement, entering a procedure it calls as a new frame when the
+// call is the whole statement or the whole right side of an assignment.
+priv fn vba_session_statement(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,stmt: VbaStatement,pc: u64,mut entering: Option<(VbaCall,bool)>) -> u64 fails { VbaError } {
+    if stmt.kind=="Call" && stmt.expressions.len()==1 {
+        let e = stmt.expressions[0]
+        if vba_direct_call(prog,rt,f,e,false) is .Some(p) {
+            let args = if e.nodes[e.root].kind==.Call { vba_eval_args(prog,mut rt,mut f,e,e.root)? } else { [] }
+            entering = .Some((vba_enter(prog,mut rt,p,f.me,args)?,false))
+            return VBA_ENTER
+        }
+    }
+    if (stmt.kind=="Assignment" || stmt.kind=="LET" || stmt.kind=="SET") && stmt.expressions.len()==2 {
+        let e = stmt.expressions[1]
+        if vba_direct_call(prog,rt,f,e,true) is .Some(p) {
+            let args = if e.nodes[e.root].kind==.Call { vba_eval_args(prog,mut rt,mut f,e,e.root)? } else { [] }
+            entering = .Some((vba_enter(prog,mut rt,p,f.me,args)?,true))
+            return VBA_ENTER
+        }
+    }
+    vba_step(prog,mut rt,mut f,stmt,pc)?
+}
+
+// The user procedure an expression calls at its root, resolved the way
+// vba_eval_call and vba_eval_name (value) or vba_call_statement would.
+priv fn vba_direct_call(prog: VbaProgram,rt: VbaRuntime,f: VbaFrame,e: VbaExpression,value: bool) -> Option<VbaProc> {
+    let n = e.nodes[e.root]
+    if n.kind==.Call {
+        let callee = e.nodes[n.children[0]]
+        if callee.kind!=.Name { return .None }
+        let key = vba_key_of(callee.text)
+        if vba_scope_find(rt,f,key) is .Some(p) {
+            // A function may call itself by the name of its result variable.
+            if !(value && f.result==.Some(p) && n.children.len()>1) { return .None }
+        }
+        return vba_find_callable(prog,f,key,false)
+    }
+    if n.kind==.Name {
+        let key = vba_key_of(n.text)
+        if vba_scope_find(rt,f,key).is_some() { return .None }
+        if value && (rt.constants.contains(key) || key=="ME" || key=="ERR") { return .None }
+        return vba_find_callable(prog,f,key,false)
+    }
+    .None
+}
+
+// A statement of the top frame failed: trap it there or unwind.
+priv fn vba_session_trap(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession,move e: VbaError,pc: u64) {
+    let top = s.frames.len()-1
+    let module = s.frames[top].call.frame.module
+    let m = prog.modules[module]
+    let stmt = m.statements[pc]
+    if e.line==0 {
+        e.line = vba_statement_line(m,stmt)
+        e.module = m.name.clone()
+        e.procedure = s.frames[top].call.frame.name.clone()
+    }
+    if e.source.is_empty() { e.source = "VBAProject" }
+    let erl = vba_erl(m,s.frames[top].call.frame.proc,pc)
+    match try vba_trap(mut rt,mut s.frames[top].call.frame,e,pc,vba_statement_line(m,stmt),erl) {
+        .Ok(next) => { s.frames[top].pc = next },
+        .Err(err) => vba_session_return(prog,mut rt,mut s,.Err(err)),
+    }
+}
+
+// Leave the innermost frame and continue its caller with the result.
+priv fn vba_session_return(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession,move outcome: Result<(),VbaError>) {
+    let .Ok(a) = try s.frames.pop() else { return }
+    let assign = a.assign
+    let mark = a.mark
+    let result = try vba_leave(prog,mut rt,move a.call,outcome)
+    if s.frames.is_empty() {
+        vba_session_finish(prog,mut rt,mut s,result)
+        return
+    }
+    let top = s.frames.len()-1
+    let pc = s.frames[top].pc
+    let stmt = prog.modules[s.frames[top].call.frame.module].statements[pc]
+    let done: Result<(),VbaError> = match move result {
+        .Ok(v) => {
+            if assign {
+                let lhs = stmt.expressions[0]
+                try vba_assign(prog,mut rt,mut s.frames[top].call.frame,lhs,lhs.root,v,stmt.kind=="SET")
+            } else { .Ok(()) }
+        },
+        .Err(e) => .Err(e),
+    }
+    vba_release_temps_from(mut rt,mark)
+    if rt.terminable>0 { vba_statement_done(prog,mut rt) }
+    match done {
+        .Ok(_) => { s.frames[top].pc = pc+1 },
+        .Err(e) => vba_session_trap(prog,mut rt,mut s,e,pc),
+    }
+}
+
+priv fn vba_session_finish(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession,move r: Result<VbaValue,VbaError>) {
+    // Objects the macro dropped on its way out terminate before it returns.
+    if rt.terminable>0 {
+        if r is .Ok(v) { if v.tag==.Object { rt.pins.push(v.clone()) } }
+        vba_statement_done(prog,mut rt)
+        if r is .Ok(v) { if v.tag==.Object { vba_unpin(mut rt,v.clone()) } }
+    }
+    // An array result stays alive for the caller to inspect.
+    if r is .Ok(v) { if v.tag==.Array { let kept = v.clone()
+        r = try vba_adopt(mut rt,kept) } }
+    vba_release_temps(mut rt)
+    s.outcome = vba_outcome(mut rt,r)
+    s.status = .Done
+    s.dialog = .None
+}
+
+priv fn vba_session_pause_at(prog: VbaProgram,mut s: VbaSession,pc: u64) -> Option<VbaPause> {
+    let f = s.frames[s.frames.len()-1].call.frame
+    let m = prog.modules[f.module]
+    let st = m.statements[pc]
+    if !vba_pausable(st.kind) { return .None }
+    let first = vba_statement_line(m,st)
+    let last = vba_statement_last_line(m,st)
+    if !s.breakpoints.is_empty() {
+        let hit = ""
+        for line in first..last+1 {
+            let key = vba_breakpoint_key(m.name,line)
+            if s.breakpoints.contains(key) { hit = key }
+        }
+        // Statements sharing a line stop at the first of them only.
+        if !hit.is_empty() && hit!=s.broke {
+            s.broke = hit
+            return .Some(.Breakpoint)
+        }
+        if hit.is_empty() { s.broke = "" }
+    }
+    match s.mode {
+        .Run => .None,
+        .Into => .Some(.Step),
+        .Over(depth) => if s.frames.len()<=depth { .Some(.Step) } else { .None },
+        .Out(depth) => if s.frames.len()<depth { .Some(.Step) } else { .None },
+        .Cursor { module, line } => if f.module==module && first<=line && line<=last { .Some(.Step) } else { .None },
+    }
+}
+
+// Debugger commands. Each sets how far the next resume runs.
+priv fn vba_session_continue(mut s: VbaSession) { s.mode = .Run }
+priv fn vba_session_step_into(mut s: VbaSession) { s.mode = .Into }
+priv fn vba_session_step_over(mut s: VbaSession) { s.mode = .Over(s.frames.len()) }
+priv fn vba_session_step_out(mut s: VbaSession) { s.mode = .Out(s.frames.len()) }
+priv fn vba_session_run_to(mut s: VbaSession,module: u64,line: u64) { s.mode = .Cursor { module, line } }
+
+priv fn vba_session_toggle_breakpoint(mut s: VbaSession,module: str,line: u64) -> bool {
+    let key = vba_breakpoint_key(module,line)
+    if s.breakpoints.contains(key) {
+        let _ = s.breakpoints.remove(key)
+        return false
+    }
+    let _ = s.breakpoints.insert(key)
+    true
+}
+
+// Answer the dialog a paused session waits on: the button value for a
+// MsgBox, the text for an InputBox ("" when cancelled).
+priv fn vba_session_answer(mut rt: VbaRuntime,mut s: VbaSession,reply: str) {
+    if s.dialog.is_none() { return }
+    s.dialog = .None
+    rt.answers.push(reply.clone())
+}
+
+// Stop a session where it is, as the Reset button or End does: frames are
+// released without running any more statements.
+priv fn vba_session_stop(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession) {
+    if s.status is .Done | .Failed { return }
+    rt.halted = true
+    rt.answers.clear()
+    rt.answered = 0
+    s.dialog = .None
+    while s.frames.len()>1 {
+        let .Ok(a) = try s.frames.pop() else { break }
+        let _ = try vba_leave(prog,mut rt,move a.call,.Err(VbaError { number: 0, description: "End", fatal: true }))
+    }
+    vba_session_return(prog,mut rt,mut s,.Err(VbaError { number: 0, description: "End", fatal: true }))
+}
+
+// The procedure and line each frame is at, innermost first.
+priv fn vba_session_stack(prog: VbaProgram,s: VbaSession) -> Vec<VbaStackEntry> {
+    let out: Vec<VbaStackEntry> = []
+    let k = s.frames.len()
+    while k>0 {
+        k -= 1
+        let f = s.frames[k].call.frame
+        let m = prog.modules[f.module]
+        let pc = std.num.min(s.frames[k].pc,m.statements.len()-1)
+        out.push(VbaStackEntry { module: m.name.clone(), procedure: f.name.clone(), line: vba_statement_line(m,m.statements[pc]) })
+    }
+    out
+}
+
+// Module index and source line where the session stopped.
+priv fn vba_session_position(prog: VbaProgram,s: VbaSession) -> Option<(u64,u64)> {
+    if s.frames.is_empty() { return .None }
+    let a = s.frames[s.frames.len()-1]
+    let m = prog.modules[a.call.frame.module]
+    if a.pc>=m.statements.len() { return .None }
+    .Some((a.call.frame.module,vba_statement_line(m,m.statements[a.pc])))
+}
+
+// Variables of the current frame in declaration order: parameters, the
+// function result and locals, with their values as the Locals window shows them.
+priv fn vba_session_locals(prog: VbaProgram,rt: VbaRuntime,s: VbaSession) -> Vec<VbaLocal> {
+    let out: Vec<VbaLocal> = []
+    if s.frames.is_empty() { return out }
+    let f = s.frames[s.frames.len()-1].call.frame
+    let m = prog.modules[f.module]
+    let names: Vec<str> = []
+    let header = m.statements[f.proc]
+    for p in header.parameters { names.push(p.name.clone()) }
+    if f.result.is_some() { names.push(header.name.clone()) }
+    if prog.plans[f.module].locals.lookup(f.proc) is .Some(list) {
+        for id in list { for v in m.statements[id].variables { names.push(v.name.clone()) } }
+    }
+    let seen: std.Set<str> = std.Set.new()
+    for name in names {
+        let key = vba_key_of(name)
+        if seen.contains(key) { continue }
+        let _ = seen.insert(key.clone())
+        let .Some(place) = f.locals.lookup(key) else { continue }
+        let v = vba_read(rt,place)
+        out.push(VbaLocal { name: name.clone(), value: vba_watch_text(prog,rt,v), type_name: vba_watch_type(prog,rt,place,v) })
+    }
+    // Variables created by assignment without a declaration.
+    f.locals.for_each { key, place =>
+        if !seen.contains(key) {
+            let v = vba_read(rt,place)
+            out.push(VbaLocal { name: key.clone(), value: vba_watch_text(prog,rt,v), type_name: vba_watch_type(prog,rt,place,v) })
+        }
+    }
+    out
+}
+
+// A value as the Locals and Watches windows show it.
+priv fn vba_watch_text(prog: VbaProgram,rt: VbaRuntime,v: VbaValue) -> str {
+    match v.tag {
+        .Empty => "Empty",
+        .Null => "Null",
+        .Missing => "Missing",
+        .String => "\"${v.s}\"",
+        .Array => {
+            if v.i<0 || v.i.to_u64()>=rt.arrays.len() { return "()" }
+            let a = rt.arrays[v.i.to_u64()]
+            let dims: Vec<str> = []
+            for d in 0..a.lower.len() { dims.push("${a.lower[d]} to ${a.upper[d]}") }
+            "(${std.text.join(dims,", ")})"
+        },
+        .Object => if v.i==0 { "Nothing" } else { vba_type_of(prog,rt,v) },
+        _ => (try vba_text(v)).ok() ?? "?",
+    }
+}
+
+priv fn vba_watch_type(prog: VbaProgram,rt: VbaRuntime,place: VbaPlace,v: VbaValue) -> str {
+    let decl = vba_slot_decl(rt,place)
+    let shown = vba_type_of(prog,rt,v)
+    if decl.is_empty() || decl=="VARIANT" {
+        if v.tag==.Array { return "Variant()" }
+        return "Variant/$shown"
+    }
+    shown
+}
+
+// Evaluate a watch expression in the current frame. Errors come back as
+// text; the expression may call procedures, which run to completion.
+priv fn vba_session_watch(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession,text: str) -> str {
+    let e = vba_parse_expression_text(text)
+    let .Some(expr) = e else { return "<Expression not valid>" }
+    if s.frames.is_empty() { return "<Out of context>" }
+    let top = s.frames.len()-1
+    let mark = rt.temps.len()
+    let steps = rt.steps
+    let r = try vba_eval(prog,mut rt,mut s.frames[top].call.frame,expr,expr.root)
+    rt.steps = steps
+    let shown = match r {
+        .Ok(v) => vba_watch_text(prog,rt,v),
+        .Err(err) => "<${err.description}>",
+    }
+    vba_release_temps_from(mut rt,mark)
+    shown
+}
+
+// Parse one expression by wrapping it in an assignment.
+priv fn vba_parse_expression_text(text: str) -> Option<VbaExpression> {
+    let line = text.trim()
+    if line.is_empty() || line.contains("\n") || line.contains("\r") { return .None }
+    let m = vba_parse("Sub SheetsWatch()\nSheetsWatch__ = $line\nEnd Sub\n")
+    if !m.lex.diagnostics.is_empty() || m.statements.len()!=3 { return .None }
+    let st = m.statements[1]
+    if st.kind!="Assignment" || st.expressions.len()!=2 { return .None }
+    .Some(st.expressions[1].clone())
+}
+
+// The next answer the user gave to this statement's dialogs.
+priv fn vba_dialog_answer(mut rt: VbaRuntime) -> Option<str> {
+    if !vba_dialog_may_ask(rt) || rt.answered>=rt.answers.len() { return .None }
+    let given = rt.answers[rt.answered].clone()
+    rt.answered += 1
+    .Some(given)
+}
+
+priv fn vba_dialog_may_ask(rt: VbaRuntime) -> bool {
+    rt.ask && rt.depth==rt.ask_depth && rt.calls==rt.ask_calls
+}
+
+// Stop the statement to wait for the user when the session allows it;
+// otherwise return and let the caller use the headless default.
+priv fn vba_dialog_ask(mut rt: VbaRuntime,move d: VbaDialog) fails { VbaError } {
+    if !vba_dialog_may_ask(rt) { return }
+    rt.asking = .Some(d)
+    fail VbaError { number: 0, description: "Waiting for the user", fatal: true }
+}

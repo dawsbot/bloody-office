@@ -1,0 +1,155 @@
+namespace sheets
+
+priv fn vba_session_program(code: str) -> VbaProgram {
+    vba_program([VbaSource { name: "Module1.bas", text: code.clone() }])
+}
+
+// The source line the session stopped before.
+priv fn vba_session_line(prog: VbaProgram,s: VbaSession) -> u64 {
+    if vba_session_position(prog,s) is .Some((_,line)) { line } else { 0 }
+}
+
+test "A session runs in budgeted slices and keeps its runtime between them" {
+    let prog = vba_session_program("Dim total As Long\nFunction T()\nDim i As Long\nFor i = 1 To 100\ntotal = total + i\nNext\nT = total\nEnd Function")
+    let rt = vba_start(prog)?
+    let s = vba_session_start(prog,mut rt,"T",[])
+    let slices: u64 = 0
+    while vba_session_resume(prog,mut rt,mut s,25) is .Running { slices += 1 }
+    assert s.status==.Done && s.outcome.ok && slices>=8
+    assert vba_describe(prog,rt,s.outcome.value)=="Long:5050"
+    // Module state survives for the next run on the same runtime.
+    let again = vba_call_macro(prog,mut rt,"T",[])
+    assert vba_describe(prog,rt,again.value)=="Long:10100"
+    let missing = vba_session_start(prog,mut rt,"Nope",[])
+    assert missing.status==.Failed && missing.outcome.error_number==35
+}
+
+test "Sub calls and whole-statement function calls run as session frames" {
+    let code = "Function Twice(n)\nTwice = n * 2\nEnd Function\nSub Inner(ByRef x)\nx = Twice(x)\nEnd Sub\nFunction T()\nDim v\nv = 5\nInner v\nCall Inner(v)\nT = v + Twice(1)\nEnd Function"
+    let prog = vba_session_program(code)
+    let rt = vba_start(prog)?
+    let s = vba_session_start(prog,mut rt,"T",[])
+    let _ = vba_session_toggle_breakpoint(mut s,"Module1",2)
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Paused(.Breakpoint)
+    let stack = vba_session_stack(prog,s)
+    assert stack.len()==3 && stack[0].procedure=="Twice" && stack[1].procedure=="Inner" && stack[1].line==5 && stack[2].procedure=="T" && stack[2].line==10
+    assert rt.depth==3
+    vba_session_continue(mut s)
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Paused(.Breakpoint)
+    assert vba_session_stack(prog,s)[2].line==11
+    // The call inside a larger expression on line 12 runs natively and does not stop.
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Done
+    assert s.outcome.ok && vba_describe(prog,rt,s.outcome.value)=="Integer:22" && rt.depth==0
+    // Recursion through frames still honors the depth limit.
+    let deep = vba_session_program("Sub R()\nR\nEnd Sub")
+    let rt2 = vba_start(deep)?
+    let out = vba_call_macro(deep,mut rt2,"R",[])
+    assert !out.ok && out.error_number==28
+}
+
+test "Errors unwind session frames to the caller's handler" {
+    let code = "Sub Fail()\nErr.Raise 5\nEnd Sub\nFunction Bad()\nBad = 1 / 0\nEnd Function\nFunction T()\nDim s As String, r\nOn Error GoTo H\nFail\ns = s & \"after\"\nr = Bad()\nT = s\nExit Function\nH:\ns = s & Err.Number & \";\"\nResume Next\nEnd Function"
+    let prog = vba_session_program(code)
+    let rt = vba_start(prog)?
+    let out = vba_call_macro(prog,mut rt,"T",[])
+    assert out.ok && vba_describe(prog,rt,out.value)=="String:5;after11;"
+    let bare = vba_session_program("Sub Fail()\nErr.Raise 9\nEnd Sub\nSub Main()\nFail\nEnd Sub")
+    let rt2 = vba_start(bare)?
+    let e = vba_call_macro(bare,mut rt2,"Main",[])
+    assert !e.ok && e.error_number==9 && e.error_procedure=="Fail" && e.error_line==2
+}
+
+test "Step Into, Step Over, Step Out and Run to Cursor stop on the expected lines" {
+    let code = "Sub Inner()\nDebug.Print \"in\"\nDebug.Print \"in2\"\nEnd Sub\nSub Main()\nDim i As Long\ni = 1\nInner\ni = 2\nInner\ni = 3\nEnd Sub"
+    let prog = vba_session_program(code)
+    let rt = vba_start(prog)?
+    let s = vba_session_start(prog,mut rt,"Main",[])
+    vba_session_step_into(mut s)
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Paused(.Step)
+    assert vba_session_line(prog,s)==7
+    let _ = vba_session_resume(prog,mut rt,mut s,std.u64.MAX)
+    assert vba_session_line(prog,s)==8
+    let _ = vba_session_resume(prog,mut rt,mut s,std.u64.MAX)
+    assert vba_session_line(prog,s)==2 && vba_session_stack(prog,s).len()==2
+    vba_session_step_out(mut s)
+    let _ = vba_session_resume(prog,mut rt,mut s,std.u64.MAX)
+    assert vba_session_line(prog,s)==9 && vba_session_stack(prog,s).len()==1
+    assert vba_immediate(rt)=="in\nin2"
+    vba_session_step_over(mut s)
+    let _ = vba_session_resume(prog,mut rt,mut s,std.u64.MAX)
+    assert vba_session_line(prog,s)==10
+    let _ = vba_session_resume(prog,mut rt,mut s,std.u64.MAX)
+    assert vba_session_line(prog,s)==11 && vba_immediate(rt)=="in\nin2\nin\nin2"
+    vba_session_continue(mut s)
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Done && s.outcome.ok
+    let rt2 = vba_start(prog)?
+    let c = vba_session_start(prog,mut rt2,"Main",[])
+    vba_session_run_to(mut c,0,3)
+    assert vba_session_resume(prog,mut rt2,mut c,std.u64.MAX)==.Paused(.Step)
+    assert vba_session_line(prog,c)==3 && vba_immediate(rt2)=="in"
+}
+
+test "Locals and watches read the current frame" {
+    let code = "Sub Show(ByVal n As Long, Optional label As String = \"x\")\nDim items(1 To 3) As Integer, note\nnote = label & n\nDebug.Print note\nEnd Sub\nSub Main()\nShow 4\nEnd Sub"
+    let prog = vba_session_program(code)
+    let rt = vba_start(prog)?
+    let s = vba_session_start(prog,mut rt,"Main",[])
+    let _ = vba_session_toggle_breakpoint(mut s,"module1",4)
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Paused(.Breakpoint)
+    let locals = vba_session_locals(prog,rt,s)
+    assert locals.len()==4
+    assert locals[0].name=="n" && locals[0].value=="4" && locals[0].type_name=="Long"
+    assert locals[1].name=="label" && locals[1].value=="\"x\"" && locals[1].type_name=="String"
+    assert locals[2].name=="items" && locals[2].value=="(1 to 3)"
+    assert locals[3].name=="note" && locals[3].value=="\"x4\"" && locals[3].type_name=="Variant/String"
+    assert vba_session_watch(prog,mut rt,mut s,"n * 10 & note")=="\"40x4\""
+    assert vba_session_watch(prog,mut rt,mut s,"UBound(items)")=="3"
+    assert vba_session_watch(prog,mut rt,mut s,"1 +").starts_with("<")
+    assert vba_session_watch(prog,mut rt,mut s,"1 / 0")=="<Division by zero>"
+    vba_session_continue(mut s)
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Done && vba_immediate(rt)=="x4"
+}
+
+test "Interactive MsgBox and InputBox pause the session until answered" {
+    let code = "Function Quiet()\nQuiet = MsgBox(\"inner\")\nEnd Function\nFunction T()\nDim r, name\nr = MsgBox(\"Go?\", vbYesNo, \"Ask\")\nname = InputBox(\"Name\", \"Who\", \"anon\")\nT = r & \"|\" & name & \"|\" & (MsgBox(\"a\", vbYesNoCancel) + MsgBox(\"b\", vbOKCancel)) & \"|\" & Quiet() + 0\nEnd Function"
+    let prog = vba_session_program(code)
+    let rt = vba_start(prog)?
+    let s = vba_session_start(prog,mut rt,"T",[])
+    s.interactive = true
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Paused(.MsgBox)
+    let assert .Some(d) = s.dialog
+    assert d.prompt=="Go?" && d.title=="Ask" && d.buttons==4
+    // Resuming without an answer keeps waiting.
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Paused(.MsgBox)
+    vba_session_answer(mut rt,mut s,"7")
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Paused(.InputBox)
+    let assert .Some(i) = s.dialog
+    assert i.default_text=="anon"
+    vba_session_answer(mut rt,mut s,"Ada")
+    // Two dialogs in one statement: the statement reruns with both answers.
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Paused(.MsgBox)
+    vba_session_answer(mut rt,mut s,"6")
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Paused(.MsgBox)
+    let assert .Some(b) = s.dialog
+    assert b.prompt=="b"
+    vba_session_answer(mut rt,mut s,"2")
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Done
+    assert s.outcome.ok && vba_describe(prog,rt,s.outcome.value)=="String:7|Ada|8|1"
+    // The dialog inside a function called mid-expression used the default.
+    assert s.outcome.dialogs==["Go?","Name","a","b","inner"]
+    assert s.outcome.shown[0].asked && s.outcome.shown[0].reply=="7" && !s.outcome.shown[4].asked
+}
+
+test "Stopping a paused session ends it without running more statements" {
+    let prog = vba_session_program("Sub Inner()\nDebug.Print \"inner\"\nEnd Sub\nSub Main()\nInner\nDebug.Print \"after\"\nEnd Sub")
+    let rt = vba_start(prog)?
+    let s = vba_session_start(prog,mut rt,"Main",[])
+    let _ = vba_session_toggle_breakpoint(mut s,"Module1",2)
+    assert vba_session_resume(prog,mut rt,mut s,std.u64.MAX)==.Paused(.Breakpoint)
+    vba_session_stop(prog,mut rt,mut s)
+    assert s.status==.Done && s.outcome.ok && s.outcome.ended && vba_immediate(rt)=="" && rt.depth==0 && s.frames.is_empty()
+    let running = vba_session_start(prog,mut rt,"Main",[])
+    rt.cancel = true
+    assert vba_session_resume(prog,mut rt,mut running,std.u64.MAX)==.Done
+    assert !running.outcome.ok && running.outcome.error_number==18
+}
