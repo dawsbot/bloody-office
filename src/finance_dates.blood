@@ -188,6 +188,51 @@ priv fn fin_irregular(name: str,args: Vec<Grid>) -> f64 fails { Fault } {
     fail .Num
 }
 
+// Declining balance for one whole period, as Excel's VDB computes it.
+// The no-switch path clamps negative amounts to zero; the switching path
+// keeps them so a salvage above cost depreciates by the negative excess.
+priv fn fin_vdb_ddb(cost: f64,salvage: f64,life: f64,period: f64,factor: f64,clamp: bool) -> f64 {
+    let rate = factor/life
+    let old = cost*std.f64.pow(1.0-rate,period-1.0)
+    if rate>=1.0 {
+        rate = 1.0
+        old = if period==1.0 { cost } else { 0.0 }
+    }
+    let new = cost*std.f64.pow(1.0-rate,period)
+    let amount = if new<salvage { old-salvage } else { old-new }
+    if clamp && amount<0.0 { 0.0 } else { amount }
+}
+
+// Depreciation over the first `period` periods, switching to straight line
+// over `remaining` periods once that exceeds the declining balance. A
+// fractional last period takes its share of that period's amount.
+priv fn fin_vdb_span(cost: f64,salvage: f64,life: f64,remaining: f64,period: f64,factor: f64) -> f64 {
+    let whole = std.f64.ceil(period)
+    let total = 0.0
+    let rest = cost-salvage
+    let straight = false
+    let line = 0.0
+    let i = 1.0
+    while i<=whole {
+        let term = line
+        if !straight {
+            let declining = fin_vdb_ddb(cost,salvage,life,i,factor,false)
+            line = rest/(remaining-(i-1.0))
+            if line>declining {
+                term = line
+                straight = true
+            } else {
+                term = declining
+                rest -= declining
+            }
+        }
+        if i==whole { term *= period+1.0-whole }
+        total += term
+        i += 1.0
+    }
+    total
+}
+
 priv fn fin_vdb(mut sh: Sheet,args: Vec<Grid>) -> f64 fails { Fault } {
     if args.len()<5 || args.len()>7 { fail .Syntax }
     let book = numeric(args[0])?
@@ -199,19 +244,32 @@ priv fn fin_vdb(mut sh: Sheet,args: Vec<Grid>) -> f64 fails { Fault } {
     let fixed = fin_arg(args,6,0.0)?!=0.0
     if book<0.0 || salvage<0.0 || life<=0.0 || start<0.0 || end<start || end>life || factor<0.0 { fail .Num }
     if end>1000000.0 { fail .Limit }
-    let amount = 0.0
     charge(mut sh,std.f64.ceil(end).to_u64())?
-    for period in 0..std.f64.ceil(end).to_u64() {
-        let t = period.to_f64()
-        let remaining = book-salvage
-        if remaining<=0.0 { break }
-        let expense = std.f64.min(remaining,book*factor/life)
-        if !fixed { expense = std.f64.max(expense,remaining/(life-t)) }
-        let portion = std.f64.min(t+1.0,end)-std.f64.max(t,start)
-        if portion>0.0 { amount += expense*portion }
-        book -= expense
+    if fixed {
+        let first = std.f64.floor(start)
+        let last = std.f64.ceil(end)
+        let amount = 0.0
+        let i = first+1.0
+        while i<=last {
+            let term = fin_vdb_ddb(book,salvage,life,i,factor,true)
+            if i==first+1.0 { term *= std.f64.min(end,first+1.0)-start }
+            else if i==last { term *= end+1.0-last }
+            amount += term
+            i += 1.0
+        }
+        return amount
     }
-    amount
+    // Excel moves a fractional start in the second half of the life back to
+    // the midpoint and extends the switching life by one period.
+    let span = life
+    if start!=std.f64.floor(start) && factor>1.0 && start>=life/2.0 {
+        let shift = start-life/2.0
+        start = life/2.0
+        end -= shift
+        span += 1.0
+    }
+    let used = fin_vdb_span(book,salvage,life,span,start,factor)
+    fin_vdb_span(book-used,salvage,life,life-start,end-start,factor)
 }
 
 priv fn check_finance_dates() -> bool {
