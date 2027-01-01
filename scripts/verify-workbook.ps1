@@ -49,12 +49,12 @@ try {
             throw 'Nested array or unrelated edits lost'
         }
         Write-Output 'Verified eight spills including an unsupported nested formula and formatted result'
-        $totals = @(110,25,8,1,40,8)
+        $totals = @(110,25,8,1,40,8,110,11)
         for ($j=0; $j -lt $totals.Count; $j++) {
             $probe = $data.Cells.Item(1,39+$j)
             if (!$probe.HasFormula -or $probe.Value2 -ne $totals[$j]) { throw "3D reference $($probe.Formula2) got $($probe.Text)" }
         }
-        Write-Output 'Verified six 3D aggregates across four worksheets'
+        Write-Output 'Verified six 3D aggregates and whole-column totals across four worksheets'
         $pivot = $book.Worksheets.Item(2).PivotTables(1)
         $chart = $book.Worksheets.Item(3).ChartObjects(1).Chart
         $metrics = $book.Worksheets.Item(4)

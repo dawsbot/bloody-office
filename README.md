@@ -112,7 +112,7 @@ In implementation order. Each box covers the full item.
 - [x] Verify an exported workbook in desktop Excel before and after saving and reopening, including 14 modern formula results and scoped LET variables.
 - [x] Add reference picking, a color-coded formula preview, completion suggestions, common argument hints and F4.
 - [x] Add pointer selection, fill handle, vertical trackpad scrolling, multi-range formatting and context actions.
-- [x] Compare over 5,000 formula results with Excel and publish a function inventory.
+- [x] Compare over 6,000 formula results with Excel and publish a function inventory.
 - [x] Add calculated columns, totals, table styles and value filters.
 - [x] Add color scales, data bars, arrow icons and formula rules.
 - [x] Add multiple value fields, category grouping, aggregation choices and native category slicers.
@@ -137,7 +137,8 @@ In implementation order. Each box covers the full item.
 - Sheets refreshes cached results for supported scalar formulas on edited sheets. Other formulas may need recalculation in Excel.
 - Reference another tab with `=SUM('Q1 Sales'!B2:B10)`. Changes to source cells update linked tabs and their saved formula results.
 - Use imported workbook and worksheet names for static ranges, such as `=SUM(OrdersTotal)`. Excel tables support column and current-row references like `=SUM(Orders[Amount])` and `=[@Units]*[@Price]`. Dynamic named formulas remain unsupported.
-- **3D references** such as `=SUM(Jan:Mar!B2:B10)` include both endpoints and every worksheet between them. Use a cell or rectangle directly inside SUM, AVERAGE, COUNT, COUNTA, MIN or MAX. Quote names with spaces together, as in `=MAX('Jan Sales:Mar Sales'!B2)`.
+- **3D references** such as `=SUM(Jan:Mar!B2:B10)` include both endpoints and every worksheet between them. Use a cell, rectangle, whole row or whole column directly inside SUM, AVERAGE, COUNT, COUNTA, MIN or MAX. Quote names with spaces together, as in `=MAX('Jan Sales:Mar Sales'!B2)`.
+- **Large totals** such as `=SUM(A:Z)` and `=COUNT(Jan:Mar!A:Z)` skip unused cells in sparse ranges. The six aggregate functions above still track the whole range for edits. Dense ranges and array expressions remain subject to calculation limits.
 - Copying formulas within Sheets adjusts relative references and honors `$A1`, `A$1` and `$A$1`. Whole rows and columns work within calculation limits.
 - Arrays spill into empty cells. Try `=SEQUENCE(3,2)` in A1 and `=SUM(A1#)` in D1. Select a result to highlight the array and see its source formula. Use the Go to button beside the formula to select its source cell. A blocked spill returns `#SPILL!`.
 - Single-cell edits recalculate dependent formulas on independent sheets. Workbooks with cross-sheet links, imported ranges or tables recalculate across tabs. Bulk edits, spilling sheets and large dependency chains can also trigger a full recalculation.
