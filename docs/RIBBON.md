@@ -113,7 +113,7 @@ shortcuts.
 | Charts | Recommended Charts | missing | |
 | Charts | Maps, Waterfall, Histogram, Treemap, Sunburst, Funnel | missing | |
 | Charts | PivotChart | partial | Chart view of a PivotTable |
-| Sparklines | Line, Column, Win/Loss | partial | New. **Insert → Sparklines** uses the selection as the data range and puts one sparkline per row just right of it (below a single column). **Clear Sparklines** removes those in the selection. Saved and read as x14 sparklineGroups; markers, axis and custom colors are not edited, and row or column inserts do not move them |
+| Sparklines | Line, Column, Win/Loss | partial | **Insert → Sparklines** uses the selection as the data range and puts one sparkline per row just right of it (below a single column). **Clear Sparklines** removes those in the selection. Both undo in one step. Saved and read as x14 sparklineGroups. Sparklines and their data ranges move with row and column inserts and deletes, Insert and Delete Cells, and cut and paste (also to another sheet); one whose cell or whole data range is deleted is removed. Data on another sheet is drawn. High, low, first, last, negative and marker points, the axis and plain rgb colors from the file are drawn and kept; the Sparkline tab to edit them, theme colors, axis scaling, line weight and empty-cell options are missing |
 | Filters | Slicer | partial | One linked PivotTable slicer |
 | Filters | Timeline | missing | |
 | Links | Link | yes | |

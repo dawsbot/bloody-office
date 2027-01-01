@@ -8,8 +8,31 @@ priv const SPARK_URI: str = "{05C60535-1F16-4fd2-B633-F4F36F0B64E0}"
 priv const SPARK_X14: str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
 priv const SPARK_XM: str = "http://schemas.microsoft.com/office/excel/2006/main"
 
-// kind: 0 line, 1 column, 2 win/loss (Excel's "stacked").
-priv struct Sparkline { kind: u64 = 0, cell: u64, sheet: str = "", source: Rect }
+// The group options Excel shows under Sparkline → Show and Style. Only
+// the flags and plain rgb colors are kept; theme colors read as defaults.
+@derive(Copy,Eq)
+priv struct SparkLook {
+    markers: bool = false,
+    high: bool = false,
+    low: bool = false,
+    first: bool = false,
+    last: bool = false,
+    negative: bool = false,
+    axis: bool = false,
+    series: u32 = 0x376092,
+    negative_ink: u32 = 0xd00000,
+    axis_ink: u32 = 0x000000,
+    marker_ink: u32 = 0xd00000,
+    first_ink: u32 = 0xd00000,
+    last_ink: u32 = 0xd00000,
+    high_ink: u32 = 0xd00000,
+    low_ink: u32 = 0xd00000,
+}
+
+// kind: 0 line, 1 column, 2 win/loss (Excel's "stacked"). `sheet` names the
+// data's sheet when it is not the sheet the sparkline sits on.
+@derive(Eq)
+priv struct Sparkline { kind: u64 = 0, cell: u64, sheet: str = "", source: Rect, look: SparkLook = SparkLook {} }
 
 priv fn spark_kind_name(kind: u64) -> str {
     match kind { 1 => "Column", 2 => "Win/Loss", _ => "Line" }
@@ -37,12 +60,13 @@ priv fn add_sparklines(mut p: Page,kind: u64) -> str {
     let down = r.l==r.r && r.b>r.t
     if down && r.b>=1048575 || !down && r.r>=16383 { return "No room for sparklines next to the selection" }
     let made: u64 = 0
+    let look = SparkLook { negative: kind==2 }
     if down {
-        place_sparkline(mut p,Sparkline { kind,cell: (r.b+1)*16384+r.l,source: r })
+        place_sparkline(mut p,Sparkline { kind,cell: (r.b+1)*16384+r.l,source: r,look })
         made = 1
     } else {
         for y in r.t..=r.b {
-            place_sparkline(mut p,Sparkline { kind,cell: y*16384+r.r+1,source: Rect { l: r.l,t: y,r: r.r,b: y } })
+            place_sparkline(mut p,Sparkline { kind,cell: y*16384+r.r+1,source: Rect { l: r.l,t: y,r: r.r,b: y },look })
             made += 1
         }
     }
@@ -70,21 +94,36 @@ priv fn clear_sparklines(mut p: Page) -> str {
     "Cleared $removed sparkline${if removed==1 { "" } else { "s" }}"
 }
 
+// Insert and Clear are one undo step each.
 priv fn sparkline_command(mut b: Book,op: str) -> bool {
     if !op.starts_with("spark:") { return false }
     let i = b.tab
     let kind = op[6..op.len()]
+    let before = b.pages[i].sparklines.clone()
+    let edited = b.pages[i].sparklines_changed
     b.info = if kind=="clear" { clear_sparklines(mut b.pages[i]) }
         else { add_sparklines(mut b.pages[i],if kind=="column" { 1 } else if kind=="winloss" { 2 } else { 0 }) }
-    if b.pages[i].sparklines_changed { b.dirty = true }
+    if b.pages[i].sparklines!=before {
+        let after = b.pages[i].sparklines.clone()
+        let active = b.pages[i].selected
+        record_layout(mut b.pages[i],active,.SparkChange { before: move before,after: move after,edited })
+        b.dirty = true
+    }
     true
 }
 
-priv fn spark_values(p: Page,s: Sparkline) -> Vec<Option<f64>> {
+// The page holding a sparkline's data: its own sheet, or the named one.
+priv fn spark_data_page(b: Book,p: Page,s: Sparkline) -> Option<u64> {
+    let name = std.text.upper(if s.sheet.is_empty() { p.name } else { s.sheet })
+    for i in 0..b.pages.len() { if std.text.upper(b.pages[i].name)==name { return .Some(i) } }
+    .None
+}
+
+priv fn spark_values(data: Page,s: Sparkline) -> Vec<Option<f64>> {
     let out: Vec<Option<f64>> = []
     for y in s.source.t..=s.source.b {
         for x in s.source.l..=s.source.r {
-            out.push(if value_at(p,y*16384+x) is .Num(n) { .Some(n) } else { .None })
+            out.push(if value_at(data,y*16384+x) is .Num(n) { .Some(n) } else { .None })
         }
     }
     out
@@ -103,16 +142,42 @@ priv fn spark_range(values: Vec<Option<f64>>) -> (f64,f64) {
     (low,high)
 }
 
-priv fn paint_sparkline(mut v: ui.View<Msg>,p: Page,s: Sparkline,width: f32,height: f32) {
-    if !s.sheet.is_empty() && s.sheet!=p.name { return }
-    let values = spark_values(p,s)
+// The highlight ink Show → High Point, Low Point, First, Last, Negative and
+// Markers give point `i`, if any. First and last win over high and low.
+priv fn spark_point_ink(look: SparkLook,values: Vec<Option<f64>>,i: u64,low: f64,high: f64) -> Option<u32> {
+    let .Some(x) = values[i] else { return .None }
+    let first = true
+    let last = true
+    for j in 0..values.len() {
+        if values[j].is_some() && j<i { first = false }
+        if values[j].is_some() && j>i { last = false }
+    }
+    if look.first && first { return .Some(look.first_ink) }
+    if look.last && last { return .Some(look.last_ink) }
+    if look.high && x==high { return .Some(look.high_ink) }
+    if look.low && x==low { return .Some(look.low_ink) }
+    if look.negative && x<0.0 { return .Some(look.negative_ink) }
+    if look.markers { return .Some(look.marker_ink) }
+    .None
+}
+
+priv fn paint_sparkline(mut v: ui.View<Msg>,b: Book,p: Page,s: Sparkline,width: f32,height: f32) {
+    let .Some(tab) = spark_data_page(b,p,s) else { return }
+    let values = spark_values(b.pages[tab],s)
     if values.is_empty() { return }
     let n = values.len()
     let (low,high) = spark_range(values)
     let inner_h = std.num.max(2.0,height-6.0)
+    let look = s.look
     if s.kind==0 {
         let w = std.num.max(4.0,width-16.0)
-        v.canvas_static("spark",ui.Size { w,h: height }) { mut ctx => spark_line(mut ctx,values,low,high,w,height) }
+        v.canvas_static("spark",ui.Size { w,h: height }) { mut ctx => spark_line(mut ctx,values,look,low,high,w,height) }
+        for i in 0..n {
+            let .Some(ink) = spark_point_ink(look,values,i,low,high) else { continue }
+            let .Some(x) = values[i] else { continue }
+            let (px,py) = spark_point(n,i,x,low,high,w,height)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: px-2.0,y: py-2.0,w: 4.0,h: 4.0 },fill: ui.Color.from_rgb(ink,1.0) })
+        }
         return
     }
     let slot = (width-4.0)/n.to_f32()
@@ -123,11 +188,15 @@ priv fn paint_sparkline(mut v: ui.View<Msg>,p: Page,s: Sparkline,width: f32,heig
     let ceiling = std.num.max(high,0.0)
     let span = if ceiling>floor { ceiling-floor } else { 1.0 }
     let zero = 3.0+inner_h*(ceiling/span).to_f32()
+    if look.axis && (s.kind==2 || low<0.0) {
+        let y = if s.kind==2 { 3.0+inner_h/2.0 } else { zero }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 2.0,y: y-0.5,w: width-4.0,h: 1.0 },fill: ui.Color.from_rgb(look.axis_ink,1.0) })
+    }
     for i in 0..n {
         let .Some(x) = values[i] else { continue }
         if s.kind==2 && x==0.0 { continue }
         let left = 2.0+slot*i.to_f32()+(slot-bar)/2.0
-        let rgb: u32 = if x<0.0 { 0xd00000 } else { 0x376092 }
+        let rgb: u32 = spark_point_ink(look,values,i,low,high) ?? look.series
         let (top,h): (f32,f32) = if s.kind==2 {
             if x>0.0 { (3.0,inner_h/2.0-1.0) } else { (3.0+inner_h/2.0+1.0,inner_h/2.0-1.0) }
         } else {
@@ -138,16 +207,24 @@ priv fn paint_sparkline(mut v: ui.View<Msg>,p: Page,s: Sparkline,width: f32,heig
     }
 }
 
-priv fn spark_line(mut ctx: ui.canvas.Ctx,values: Vec<Option<f64>>,low: f64,high: f64,w: f32,h: f32) {
-    let n = values.len()
+priv fn spark_point(n: u64,i: u64,x: f64,low: f64,high: f64,w: f32,h: f32) -> (f32,f32) {
     let span = if high>low { high-low } else { 1.0 }
-    let stroke = ui.canvas.StrokeStyle { width: 1.5,ink: ui.Color.from_rgb(0x376092,1.0) }
+    let px = if n==1 { w/2.0 } else { w*i.to_f32()/(n-1).to_f32() }
+    (px,h-3.0-(h-6.0)*((x-low)/span).to_f32())
+}
+
+priv fn spark_line(mut ctx: ui.canvas.Ctx,values: Vec<Option<f64>>,look: SparkLook,low: f64,high: f64,w: f32,h: f32) {
+    let n = values.len()
+    if look.axis && low<0.0 && high>0.0 {
+        let (_,y) = spark_point(n,0,0.0,low,high,w,h)
+        ctx.line(ui.canvas.Pt { x: 0.0,y },ui.canvas.Pt { x: w,y },ui.canvas.StrokeStyle { width: 1.0,ink: ui.Color.from_rgb(look.axis_ink,1.0) })
+    }
+    let stroke = ui.canvas.StrokeStyle { width: 1.5,ink: ui.Color.from_rgb(look.series,1.0) }
     let prev: Option<ui.canvas.Pt> = .None
     for i in 0..n {
         let .Some(x) = values[i] else { prev = .None
             continue }
-        let px = if n==1 { w/2.0 } else { w*i.to_f32()/(n-1).to_f32() }
-        let py = h-3.0-(h-6.0)*((x-low)/span).to_f32()
+        let (px,py) = spark_point(n,i,x,low,high,w,h)
         let here = ui.canvas.Pt { x: px,y: py }
         if prev is .Some(back) { ctx.line(back,here,stroke) }
         prev = .Some(here)
@@ -161,6 +238,7 @@ priv fn read_sparklines(mut p: Page,frame: str) {
         let kind_text = attr(g.tag,frame,"type")
         let kind: u64 = if kind_text=="column" { 1 } else if kind_text=="stacked" { 2 } else { 0 }
         let body = frame[g.tag.start..g.end].clone()
+        let look = spark_look(g.tag,frame,body)
         let .Ok(lines) = try elements(body,"sparkline") else { continue }
         for line in lines {
             let node = body[line.tag.start..line.end].clone()
@@ -169,8 +247,31 @@ priv fn read_sparklines(mut p: Page,frame: str) {
             if f.tag.kind is .EmptyTag || q.tag.kind is .EmptyTag { continue }
             let .Ok(cell) = try address(node[q.tag.end..q.close].trim().replace("$","")) else { continue }
             let .Some((sheet,source)) = spark_source(xml.decode(node[f.tag.end..f.close])) else { continue }
-            p.sparklines.push(Sparkline { kind,cell,sheet: if sheet==p.name { "" } else { sheet },source })
+            p.sparklines.push(Sparkline { kind,cell,sheet: if sheet==p.name { "" } else { sheet },source,look })
         }
+    }
+}
+
+priv fn spark_flag(tag: xml.Token,frame: str,name: str) -> bool {
+    let v = attr(tag,frame,name)
+    v=="1" || v=="true"
+}
+
+priv fn spark_ink(body: str,name: str,fallback: u32) -> u32 {
+    let .Ok(e) = try element(body,name) else { return fallback }
+    xml_rule_rgb(attr(e.tag,body,"rgb")) ?? fallback
+}
+
+priv fn spark_look(tag: xml.Token,frame: str,body: str) -> SparkLook {
+    let d = SparkLook {}
+    SparkLook {
+        markers: spark_flag(tag,frame,"markers"),high: spark_flag(tag,frame,"high"),low: spark_flag(tag,frame,"low"),
+        first: spark_flag(tag,frame,"first"),last: spark_flag(tag,frame,"last"),negative: spark_flag(tag,frame,"negative"),
+        axis: spark_flag(tag,frame,"displayXAxis"),
+        series: spark_ink(body,"colorSeries",d.series),negative_ink: spark_ink(body,"colorNegative",d.negative_ink),
+        axis_ink: spark_ink(body,"colorAxis",d.axis_ink),marker_ink: spark_ink(body,"colorMarkers",d.marker_ink),
+        first_ink: spark_ink(body,"colorFirst",d.first_ink),last_ink: spark_ink(body,"colorLast",d.last_ink),
+        high_ink: spark_ink(body,"colorHigh",d.high_ink),low_ink: spark_ink(body,"colorLow",d.low_ink),
     }
 }
 
@@ -202,22 +303,42 @@ priv fn spark_sheet_ref(name: str) -> str {
     if plain { name.clone() } else { sheet_title(name) }
 }
 
+priv fn spark_look_xml(look: SparkLook) -> (str,str) {
+    let flags = ""
+    for (on,name) in [(look.markers,"markers"),(look.high,"high"),(look.low,"low"),(look.first,"first"),(look.last,"last"),(look.negative,"negative"),(look.axis,"displayXAxis")] {
+        if on { flags.push(" $name=\"1\"") }
+    }
+    let inks = ""
+    for (name,rgb) in [("Series",look.series),("Negative",look.negative_ink),("Axis",look.axis_ink),("Markers",look.marker_ink),("First",look.first_ink),("Last",look.last_ink),("High",look.high_ink),("Low",look.low_ink)] {
+        inks.push("<x14:color$name rgb=\"FF${rule_hex(rgb)}\"/>")
+    }
+    (flags,inks)
+}
+
+// One group per type and look, in the order they first appear.
 priv fn sparkline_groups_xml(p: Page) -> str {
     if p.sparklines.is_empty() { return "" }
     let out = "<ext uri=\"$SPARK_URI\" xmlns:x14=\"$SPARK_X14\"><x14:sparklineGroups xmlns:xm=\"$SPARK_XM\">"
-    for kind in [0u64,1,2] {
+    let done: Vec<bool> = []
+    for _ in p.sparklines { done.push(false) }
+    for n in 0..p.sparklines.len() {
+        if done[n] { continue }
+        let kind = p.sparklines[n].kind
+        let look = p.sparklines[n].look
         let lines = ""
-        for s in p.sparklines {
-            if s.kind!=kind { continue }
+        for m in n..p.sparklines.len() {
+            let s = p.sparklines[m]
+            if done[m] || s.kind!=kind || s.look!=look { continue }
+            done[m] = true
             let sheet = spark_sheet_ref(if s.sheet.is_empty() { p.name } else { s.sheet })
             let f = "$sheet!${area_text(s.source)}"
             let escaped = std.bytes.Bytes.new()
             xml.escape_text(mut escaped,f)
             lines.push("<x14:sparkline><xm:f>${escaped.to_str() ?? ""}</xm:f><xm:sqref>${label(s.cell)}</xm:sqref></x14:sparkline>")
         }
-        if lines.is_empty() { continue }
-        let kind_attr = match kind { 1 => " type=\"column\"", 2 => " type=\"stacked\" negative=\"1\"", _ => "" }
-        out.push("<x14:sparklineGroup$kind_attr displayEmptyCellsAs=\"gap\"><x14:colorSeries rgb=\"FF376092\"/><x14:colorNegative rgb=\"FFD00000\"/><x14:colorAxis rgb=\"FF000000\"/><x14:colorMarkers rgb=\"FFD00000\"/><x14:colorFirst rgb=\"FFD00000\"/><x14:colorLast rgb=\"FFD00000\"/><x14:colorHigh rgb=\"FFD00000\"/><x14:colorLow rgb=\"FFD00000\"/><x14:sparklines>$lines</x14:sparklines></x14:sparklineGroup>")
+        let kind_attr = match kind { 1 => " type=\"column\"", 2 => " type=\"stacked\"", _ => "" }
+        let (flags,inks) = spark_look_xml(look)
+        out.push("<x14:sparklineGroup$kind_attr displayEmptyCellsAs=\"gap\"$flags>$inks<x14:sparklines>$lines</x14:sparklines></x14:sparklineGroup>")
     }
     out.push("</x14:sparklineGroups></ext>")
     out
@@ -317,5 +438,105 @@ priv fn check_sparkline_ribbon() -> bool needs { std.sys.Fs, ui.desktop.Host, ui
 test "Insert Sparklines draws, saves and clears through the ribbon" {
     provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
         provide { ui.desktop.Host.Live } { assert check_sparkline_ribbon() }
+    }
+}
+
+// A sparkline cell under a row or column edit, banded for Insert or Delete
+// Cells. `.None` when its row or column is deleted or pushed off the sheet.
+priv fn spark_cell_shift(k: u64,ctx: LineShift) -> Option<u64> {
+    let pos = if ctx.row { k/16384 } else { k%16384 }
+    let across = if ctx.row { k%16384 } else { k/16384 }
+    if !line_in_band(ctx,across,across) || pos<ctx.at { return .Some(k) }
+    if line_deleted(ctx,pos) { return .None }
+    let next = if ctx.remove { pos-ctx.count } else { pos+ctx.count }
+    if next>line_edge(ctx) { return .None }
+    .Some(if ctx.row { next*16384+across } else { across*16384+next })
+}
+
+// A data range follows the same rule as a reference in a formula: it
+// grows, shrinks or moves, and one wholly deleted drops the sparkline.
+priv fn spark_area_shift(area: Rect,ctx: LineShift) -> Option<Rect> {
+    let (lo,hi) = if ctx.row { (area.l,area.r) } else { (area.t,area.b) }
+    if !line_in_band(ctx,lo,hi) { return .Some(area) }
+    line_rect(area,ctx,false)
+}
+
+priv fn shifted_sparklines(p: Page,ctx: LineShift,local: bool) -> Vec<Sparkline> {
+    let after: Vec<Sparkline> = []
+    for s in p.sparklines {
+        let next = s.clone()
+        if local {
+            let .Some(k) = spark_cell_shift(s.cell,ctx) else { continue }
+            next.cell = k
+        }
+        let data = if s.sheet.is_empty() { p.name } else { s.sheet }
+        if std.text.upper(data)==ctx.name {
+            let .Some(area) = spark_area_shift(s.source,ctx) else { continue }
+            next.source = area
+        }
+        after.push(move next)
+    }
+    after
+}
+
+priv fn plan_line_sparklines(p: Page,ctx: LineShift,local: bool,mut group: Vec<Edit>) {
+    if p.sparklines.is_empty() { return }
+    let after = shifted_sparklines(p,ctx,local)
+    if after==p.sparklines { return }
+    let layout = LayoutChange.SparkChange { before: p.sparklines.clone(),after: move after,edited: p.sparklines_changed }
+    group.push(Edit { id: p.selected,before: "",after: "",layout: boxed_layout(move layout) })
+}
+
+// Cut and paste: a sparkline in the cut block goes with it, and a data
+// range wholly inside the block follows it, even to another sheet. A
+// pasted cell replaces any sparkline that stayed there.
+priv fn plan_move_sparklines(b: Book,ctx: MoveRefs,mut groups: Vec<Vec<Edit>>,mut budget: u64) fails { Invalid } {
+    let any = false
+    for p in b.pages { if !p.sparklines.is_empty() { any = true } }
+    if !any { return }
+    if ctx.shift is .Some(line) {
+        let full = line.clone()
+        for i in 0..b.pages.len() { plan_line_sparklines(b.pages[i],full,i==ctx.origin,mut groups[i]) }
+        return
+    }
+    let from = ctx.from
+    let afters: Vec<Vec<Sparkline>> = []
+    for _ in b.pages { afters.push([]) }
+    let covered: std.Set<u64> = std.Set.new()
+    for k in ctx.cells.keys_view() { let _ = covered.insert(ctx.cells.get(k) ?? 0) }
+    let moved: Vec<(u64,Sparkline)> = []
+    for i in 0..b.pages.len() {
+        let p = b.pages[i]
+        for s in p.sparklines {
+            let next = s.clone()
+            let owner = i
+            let data = if s.sheet.is_empty() { p.name } else { s.sheet }
+            let data_tab = if std.text.upper(data)==from { ctx.origin } else { std.u64.MAX }
+            if data_tab==ctx.origin {
+                if moved_rectangle(ctx,s.source,mut budget)? is .Some(area) {
+                    next.source = area
+                    data_tab = ctx.target
+                }
+            }
+            let travels = i==ctx.origin && ctx.cells.contains(s.cell)
+            if travels {
+                owner = ctx.target
+                next.cell = ctx.cells.get(s.cell) ?? s.cell
+            } else if i==ctx.target && covered.contains(s.cell) { continue }
+            let data_name = if data_tab==ctx.target { b.pages[ctx.target].name.clone() } else { data.clone() }
+            next.sheet = if std.text.upper(data_name)==std.text.upper(b.pages[owner].name) { "" } else { data_name }
+            if travels { moved.push((owner,move next)) } else { afters[owner].push(move next) }
+        }
+    }
+    for (owner,s) in moved {
+        let kept: Vec<Sparkline> = []
+        for old in afters[owner] { if old.cell!=s.cell { kept.push(old.clone()) } }
+        kept.push(s.clone())
+        afters[owner] = move kept
+    }
+    for i in 0..b.pages.len() {
+        if afters[i]==b.pages[i].sparklines { continue }
+        let layout = LayoutChange.SparkChange { before: b.pages[i].sparklines.clone(),after: afters[i].clone(),edited: b.pages[i].sparklines_changed }
+        groups[i].push(Edit { id: b.pages[i].selected,before: "",after: "",layout: boxed_layout(move layout) })
     }
 }
