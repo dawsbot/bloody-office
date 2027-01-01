@@ -292,7 +292,7 @@ In implementation order. Each box covers the full item.
 - [x] [Debug VBA macros](docs/VBA.md#debug-macros) with breakpoints, stepping, locals, watches and the call stack, and answer MsgBox and InputBox while a macro runs.
 - [x] Run [workbook and worksheet events](docs/VBA.md#events) (Workbook_Open, Worksheet_Change, Worksheet_SelectionChange, Workbook_BeforeSave) after content is enabled.
 - [ ] Support the Excel object model in macros.
-- [ ] Support Power Query.
+- [ ] Support Power Query. Sheets keeps query parts intact, shows queries in **Data → Queries & Connections**, and refreshes a subset of M in a sandbox. See [Get & Transform](docs/EXTERNAL_DATA.md#get--transform-power-query) for what works. Not yet verified against desktop Excel.
 
 ### Working so far
 

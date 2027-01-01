@@ -1,0 +1,93 @@
+namespace sheets
+
+// After a refresh changes a query table's columns, Excel expects every
+// tableColumn to name a queryTableField and the query table to list the
+// same fields. Keep existing field elements and add the new ones.
+priv fn sync_query_tables(mut z: zip.Archive, pages: Vec<Page>) fails { Invalid } {
+    if pages.is_empty() { return }
+    for def in pages[0].data.tables {
+        if !def.edited || def.path.is_empty() || z.find(def.path).is_none() { continue }
+        let table = xml_part(z,def.path)?
+        if !table.contains("queryTable") { continue }
+        let folder = std.path.parent_in(.Posix,def.path) ?? ""
+        let file = std.path.file_name_in(.Posix,def.path) ?? ""
+        let links = "$folder/_rels/$file.rels"
+        if z.find(links).is_none() { continue }
+        let rels = xml_part(z,links)?
+        let target = ""
+        for e in elements(rels,"Relationship")? {
+            if !attr(e.tag,rels,"Type").ends_with("/queryTable") { continue }
+            let t = attr(e.tag,rels,"Target")
+            target = if t.starts_with("/") { t[1..t.len()].clone() } else { std.path.normalize_in(.Posix,"$folder/$t") }
+        }
+        if target.is_empty() || z.find(target).is_none() { continue }
+        let query = xml_part(z,target)?
+        let fields: Map<u64,str> = Map.new()
+        for e in elements(query,"queryTableField")? {
+            let id = std.num.parse_u64(attr(e.tag,query,"id")) ?? 0
+            fields.insert(id,query[e.tag.start..e.end].clone())
+        }
+        let used: std.Set<u64> = std.Set.new()
+        for id in fields.keys_view() { let _ = used.insert(id) }
+        let columns = elements(table,"tableColumn")?
+        for e in columns { let _ = used.insert(let_number(attr(e.tag,table,"queryTableFieldId"))) }
+        let next: u64 = 1
+        for id in used.items_view() { next = std.num.max(next,id+1) }
+        // Rewrite back to front so earlier offsets stay valid.
+        let out = table.clone()
+        let listed: Vec<str> = []
+        let i = columns.len()
+        let rows: Vec<str> = []
+        while i>0 {
+            i -= 1
+            let e = columns[i]
+            let id = let_number(attr(e.tag,table,"id"))
+            let field = let_number(attr(e.tag,table,"queryTableFieldId"))
+            let name = attr(e.tag,table,"name")
+            if field==0 {
+                field = if used.contains(id) { next } else { id }
+                let _ = used.insert(field)
+                next = std.num.max(next,field+1)
+                out = splice(out,e.tag.name_end,e.tag.name_end," uniqueName=\"$field\" queryTableFieldId=\"$field\"")
+            }
+            let node = fields.get(field) ?? "<queryTableField id=\"$field\" name=\"${escaped_attr(xml.decode(name))}\" tableColumnId=\"$id\"/>"
+            rows.push(node)
+        }
+        let j = rows.len()
+        while j>0 {
+            j -= 1
+            listed.push(rows[j].clone())
+        }
+        store_part(mut z,def.path,out)?
+        let block = "<queryTableFields count=\"${listed.len()}\">${std.text.join(listed,"")}</queryTableFields>"
+        let found = elements(query,"queryTableFields")?
+        let updated = if found.is_empty() {
+            let refresh = element(query,"queryTableRefresh")?
+            if refresh.tag.kind is .EmptyTag { splice(query,refresh.close,refresh.end,">$block</queryTableRefresh>") }
+            else { splice(query,refresh.tag.end,refresh.tag.end,block) }
+        } else { splice(query,found[0].tag.start,found[0].end,block) }
+        let refresh = element(updated,"queryTableRefresh")?
+        updated = set_attr(updated,refresh.tag,"nextId",next)
+        store_part(mut z,target,updated)?
+    }
+}
+
+priv fn let_number(text: str) -> u64 { std.num.parse_u64(text) ?? 0 }
+
+test "refresh with new columns adds matching query table fields" {
+    provide { std.sys.Host } {
+        let data = query_fixture_bytes()
+        let b = Book { pages: unpack(data)?, original_xlsx: data.clone() }
+        b.queries = read_queries(data,b.pages)
+        let f = b.queries.items[0].formula.clone()
+        b.queries.section = b.queries.section.replace(f,"Table.AddColumn($f, \"Average\", each [Revenue] / [Orders])")
+        assert refresh_queries(mut b,[0])=="Refreshed 1 query"
+        assert shown(b.pages[1],3)=="Average" && shown(b.pages[1],16387)=="19.166666666666668"
+        let z = zip.Archive.from_bytes(workbook_bytes(b)?)?
+        let table = xml_part(z,"xl/tables/table2.xml")?
+        assert table.contains("uniqueName=\"4\" queryTableFieldId=\"4\"") && table.contains("ref=\"A1:D4\"")
+        let query = xml_part(z,"xl/queryTables/queryTable1.xml")?
+        assert query.contains("<queryTableFields count=\"4\">") && query.contains("<queryTableField id=\"4\" name=\"Average\" tableColumnId=\"4\"/>")
+        assert query.contains("nextId=\"5\"") && query.contains("<queryTableField id=\"1\" name=\"Region\" tableColumnId=\"1\"/>")
+    }
+}
