@@ -1,0 +1,353 @@
+namespace sheets
+
+// Manual page breaks, Scale to Fit and Page Break Preview. A break is kept
+// as the 0-based index of the first row or column of the new page, which
+// is also the brk id Excel writes.
+
+// Worksheet-level break lists, skipping copies inside customSheetViews.
+priv fn sheet_breaks(text: str,name: str) -> Vec<Element> fails { Invalid } {
+    let custom = elements(text,"customSheetViews")?
+    let result: Vec<Element> = []
+    for e in elements(text,name)? {
+        let nested = false
+        for c in custom { if e.tag.start>c.tag.start && e.tag.start<c.end { nested = true } }
+        if !nested { result.push(e.clone()) }
+    }
+    result
+}
+
+priv fn parse_breaks(text: str,name: str,limit: u64) -> Vec<u64> fails { Invalid } {
+    let found: Vec<u64> = []
+    for e in sheet_breaks(text,name)? {
+        let part = text[e.tag.start..e.end].clone()
+        for b in elements(part,"brk")? {
+            let man = attr(b.tag,part,"man")
+            if man!="1" && man!="true" { continue }
+            let id = std.num.parse_u64(attr(b.tag,part,"id")) ?? 0
+            if id>0 && id<=limit && !found.contains(id) { found.push(id) }
+        }
+    }
+    found.sort()
+    found
+}
+
+priv fn fit_flag(text: str) -> bool fails { Invalid } {
+    let props = elements(text,"pageSetUpPr")?
+    if props.is_empty() { return false }
+    let value = attr(props[0].tag,text,"fitToPage")
+    value=="1" || value=="true"
+}
+
+priv fn read_page_breaks(mut p: Page,frame: str) {
+    p.setup.row_breaks = parse_breaks(frame,"rowBreaks",1048575) ?? []
+    p.setup.col_breaks = parse_breaks(frame,"colBreaks",16383) ?? []
+    if !(fit_flag(frame) ?? false) {
+        p.setup.settings.fit_width = 0
+        p.setup.settings.fit_height = 0
+    }
+}
+
+priv fn breaks_xml(name: str,breaks: Vec<u64>,max: u64) -> str {
+    if breaks.is_empty() { return "" }
+    let n = breaks.len()
+    let out = "<$name count=\"$n\" manualBreakCount=\"$n\">"
+    for id in breaks { out.push("<brk id=\"$id\" max=\"$max\" man=\"1\"/>") }
+    out.push("</$name>")
+    out
+}
+
+priv fn patch_page_breaks(source: str,setup: PageSetup) -> str fails { Invalid } {
+    let text = source.clone()
+    for name in ["colBreaks","rowBreaks"] {
+        let old = sheet_breaks(text,name)?
+        for i in 0..old.len() { text = replace_element(text,old[old.len()-1-i],"") }
+    }
+    let tail: Vec<str> = ["customProperties","cellWatches","ignoredErrors","smartTags","drawing","legacyDrawing","legacyDrawingHF","picture","oleObjects","controls","webPublishItems","tableParts","extLst"]
+    let cols = breaks_xml("colBreaks",setup.col_breaks,1048575)
+    if !cols.is_empty() { text = insert_xml(text,"worksheet",tail,cols)? }
+    let rows = breaks_xml("rowBreaks",setup.row_breaks,16383)
+    tail.push("colBreaks")
+    if !rows.is_empty() { text = insert_xml(text,"worksheet",tail,rows)? }
+    text
+}
+
+// Excel reads fitToWidth and fitToHeight only with sheetPr/pageSetUpPr fitToPage.
+priv fn patch_fit_flag(source: str,o: PrintOptions) -> str fails { Invalid } {
+    let fit = o.fit_width>0 || o.fit_height>0
+    let props = elements(source,"pageSetUpPr")?
+    if props.len()>1 { fail .File }
+    if props.len()==1 {
+        let e = props[0]
+        let tag = source[e.tag.start..e.tag.end].clone()
+        let closed = if e.tag.kind is .EmptyTag { tag.clone() } else { splice(tag,tag.len()-1,tag.len(),"/>") }
+        let patched = print_attribute(closed,"fitToPage",if fit { "1" } else { "" })?
+        let start = if e.tag.kind is .EmptyTag { patched.clone() } else { splice(patched,patched.len()-2,patched.len(),">") }
+        return splice(source,e.tag.start,e.tag.end,start)
+    }
+    if !fit { return source.clone() }
+    let node = "<pageSetUpPr fitToPage=\"1\"/>"
+    if elements(source,"sheetPr")?.is_empty() {
+        return insert_xml(source,"worksheet",["dimension","sheetViews","sheetFormatPr","cols","sheetData"],"<sheetPr>$node</sheetPr>")?
+    }
+    append_xml(source,"sheetPr",node)?
+}
+
+priv fn break_bounds(p: Page) -> PrintBounds {
+    PrintBounds { areas: p.setup.areas.clone(),rows: p.setup.rows,cols: p.setup.columns,
+        area_dirty: p.setup.changes.contains("area"),titles_dirty: p.setup.changes.contains("repeat"),
+        row_breaks: p.setup.row_breaks.clone(),col_breaks: p.setup.col_breaks.clone(),breaks_dirty: p.setup.changes.contains("breaks") }
+}
+
+priv fn shifted_breaks(breaks: Vec<u64>,ctx: LineShift) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in breaks {
+        if line_deleted(ctx,i) { continue }
+        let next = if i<ctx.at { i } else if ctx.remove { i-ctx.count } else { i+ctx.count }
+        if next>0 && next<=line_edge(ctx) && !out.contains(next) { out.push(next) }
+    }
+    out
+}
+
+// Insert adds a break above and left of the active cell, as Excel does:
+// only a row break in column A or a full-row selection, only a column
+// break in row 1 or a full-column selection. Remove clears the same edges.
+priv fn edit_breaks(mut p: Page,op: str) -> bool {
+    let before = break_bounds(p)
+    let after = before.clone()
+    if op=="reset" {
+        after.row_breaks.clear()
+        after.col_breaks.clear()
+    } else {
+        let area = selection(p)
+        let row = p.selected/16384
+        let col = p.selected%16384
+        let rows = area.l==0 && area.r==16383
+        let cols = area.t==0 && area.b==1048575
+        let add = op=="insert"
+        if row>0 && !cols { after.row_breaks = toggled(after.row_breaks,row,add) }
+        if col>0 && !rows { after.col_breaks = toggled(after.col_breaks,col,add) }
+    }
+    if after.row_breaks==before.row_breaks && after.col_breaks==before.col_breaks { return false }
+    after.breaks_dirty = true
+    restore_print_bounds(mut p,after)
+    record_layout(mut p,p.selected,.LinePrint { before,after: break_bounds(p) })
+    true
+}
+
+priv fn toggled(breaks: Vec<u64>,index: u64,add: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in breaks { if i!=index { out.push(i) } }
+    if add { out.push(index) }
+    out.sort()
+    out
+}
+
+priv fn fit_label(pages: u64) -> str {
+    if pages==0 { "Automatic" } else if pages==1 { "1 page" } else { "$pages pages" }
+}
+
+priv fn scale_options(mut o: PrintOptions,op: str) {
+    if op=="width" || op=="height" {
+        let next = if op=="width" { o.fit_width } else { o.fit_height }
+        next = if next>=3 { 0 } else { next+1 }
+        if op=="width" { o.fit_width = next } else { o.fit_height = next }
+        if o.fit_width>0 || o.fit_height>0 { o.scale = 100 }
+        return
+    }
+    // A fixed percentage turns fitting off, since Excel uses one or the other.
+    o.fit_width = 0
+    o.fit_height = 0
+    if op=="smaller" { o.scale = std.num.max(o.scale,20)-10 }
+    else if op=="larger" { o.scale = std.num.min(o.scale+10,400) }
+    else { o.scale = 100 }
+}
+
+priv fn break_command(mut b: Book,op: str) -> bool {
+    if op=="break:preview" {
+        b.break_preview = !b.break_preview
+        b.info = if b.break_preview { "Page Break Preview" } else { "Normal view" }
+        return true
+    }
+    if op.starts_with("break:") {
+        let action = op[6..op.len()].clone()
+        if edit_breaks(mut b.pages[b.tab],action) {
+            b.dirty = true
+            b.info = if action=="insert" { "Page break inserted" } else if action=="remove" { "Page break removed" } else { "Page breaks reset" }
+        } else if action=="remove" { b.info = "No page break at the active cell" }
+        return true
+    }
+    if op.starts_with("fit:") {
+        let tab = b.tab
+        let o = b.pages[tab].setup.settings
+        scale_options(mut o,op[4..op.len()])
+        b.pages[tab].setup.settings = o
+        let _ = b.pages[tab].setup.changes.insert("scale")
+        b.dirty = true
+        return true
+    }
+    false
+}
+
+priv fn break_buttons(b: Book,mut strip: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId) {
+    ribbon_button(mut strip,"insertBreak","Insert Page Break",normal,.Run { op: "break:insert" })
+    ribbon_button(mut strip,"removeBreak","Remove Page Break",normal,.Run { op: "break:remove" })
+    ribbon_button(mut strip,"resetBreaks","Reset All Page Breaks",normal,.Run { op: "break:reset" })
+    ribbon_button(mut strip,"breakPreview","Page Break Preview",if b.break_preview { marked } else { normal },.Run { op: "break:preview" })
+}
+
+priv fn fit_buttons(b: Book,mut strip: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId) {
+    let o = b.pages[b.tab].setup.settings
+    ribbon_button(mut strip,"fitWidth","Width: ${fit_label(o.fit_width)}",if o.fit_width>0 { marked } else { normal },.Run { op: "fit:width" })
+    ribbon_button(mut strip,"fitHeight","Height: ${fit_label(o.fit_height)}",if o.fit_height>0 { marked } else { normal },.Run { op: "fit:height" })
+    ribbon_button(mut strip,"scaleDown","Scale −10%",normal,.Run { op: "fit:smaller" })
+    ribbon_button(mut strip,"scaleReset","Scale: ${o.scale}%",if o.scale!=100 { marked } else { normal },.Run { op: "fit:reset" })
+    ribbon_button(mut strip,"scaleUp","Scale +10%",normal,.Run { op: "fit:larger" })
+}
+
+// Page size in screen pixels at 96 dpi, after margins and scale.
+priv fn page_room(o: PrintOptions,wide: bool) -> (f32,f32) {
+    let paper: Vec<(f64,f64)> = [(8.5,11.0),(8.5,11.0),(8.27,11.69),(8.5,14.0),(8.5,11.0)]
+    let (w,h) = paper[std.num.min(o.paper,4)]
+    if o.orientation==2 || o.orientation==0 && wide {
+        let t = w
+        w = h
+        h = t
+    }
+    let sides: Vec<f64> = [1.4,0.5,2.0]
+    let ends: Vec<f64> = [1.5,1.0,2.0]
+    let side = if o.margins==3 { o.left+o.right } else { sides[o.margins] }
+    let end = if o.margins==3 { o.top+o.bottom } else { ends[o.margins] }
+    let zoom = o.scale.to_f64()/100.0
+    (((w-side)*96.0/zoom).to_f32(),((h-end)*96.0/zoom).to_f32())
+}
+
+priv struct BreakLines {
+    on: bool = false,
+    area: Rect = rect(0,0),
+    rows: std.Set<u64> = std.Set.new(),
+    cols: std.Set<u64> = std.Set.new(),
+    auto_rows: std.Set<u64> = std.Set.new(),
+    auto_cols: std.Set<u64> = std.Set.new(),
+}
+
+// Automatic breaks restart after each manual break, as on the printed page.
+priv fn auto_breaks(p: Page,col: bool,low: u64,high: u64,room: f32,manual: std.Set<u64>) -> std.Set<u64> {
+    let out = std.Set.new()
+    let used: f32 = 0.0
+    for i in low..std.num.min(high+1,low+20000) {
+        if manual.contains(i) { used = 0.0 }
+        let size = axis_size(p,col,i)
+        if used>0.0 && used+size>room {
+            let _ = out.insert(i)
+            used = 0.0
+        }
+        used += size
+    }
+    out
+}
+
+priv fn break_lines(b: Book) -> BreakLines {
+    if !b.break_preview { return BreakLines {} }
+    let p = b.pages[b.tab]
+    let used = print_used(p)
+    let area = if p.setup.areas.is_empty() { used } else { print_selection(p.setup.areas[0],used) }
+    let out = BreakLines { on: true,area }
+    for i in p.setup.row_breaks { let _ = out.rows.insert(i) }
+    for i in p.setup.col_breaks { let _ = out.cols.insert(i) }
+    let o = p.setup.settings
+    let (w,h) = page_room(o,area.r-area.l>=6)
+    if o.fit_width==0 { out.auto_cols = auto_breaks(p,true,area.l,area.r,w,out.cols) }
+    if o.fit_height==0 { out.auto_rows = auto_breaks(p,false,area.t,area.b,h,out.rows) }
+    out
+}
+
+priv fn paint_breaks(mut v: ui.View<Msg>,lines: BreakLines,row: u64,col: u64,width: f32,height: f32) {
+    let inside = row>=lines.area.t && row<=lines.area.b && col>=lines.area.l && col<=lines.area.r
+    if !inside { return }
+    let blue = ui.Color.from_rgb(0x1f5fbf,1.0)
+    let light = ui.Color.from_rgb(0x1f5fbf,0.55)
+    if lines.rows.contains(row) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0,y: 0.0,w: width,h: 3.0 },fill: blue }) }
+    else if lines.auto_rows.contains(row) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0,y: 0.0,w: width,h: 2.0 },fill: light }) }
+    if lines.cols.contains(col) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0,y: 0.0,w: 3.0,h: height },fill: blue }) }
+    else if lines.auto_cols.contains(col) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0,y: 0.0,w: 2.0,h: height },fill: light }) }
+}
+
+priv fn outside_print(lines: BreakLines,row: u64,col: u64) -> bool {
+    lines.on && (row<lines.area.t || row>lines.area.b || col<lines.area.l || col>lines.area.r)
+}
+
+test "Insert, remove and reset page breaks follow the active cell and undo" {
+    let p = sample()
+    p.selected = 5*16384+2
+    assert edit_breaks(mut p,"insert")
+    assert p.setup.row_breaks==[5] && p.setup.col_breaks==[2] && p.setup.changes.contains("breaks")
+    p.selected = 9*16384
+    assert edit_breaks(mut p,"insert") && p.setup.row_breaks==[5,9] && p.setup.col_breaks==[2]
+    p.selected = 5*16384+2
+    assert edit_breaks(mut p,"remove") && p.setup.row_breaks==[9] && p.setup.col_breaks.is_empty()
+    assert !edit_breaks(mut p,"remove")
+    assert replay(mut p,true)
+    assert p.setup.row_breaks==[5,9] && p.setup.col_breaks==[2]
+    assert edit_breaks(mut p,"reset") && p.setup.row_breaks.is_empty()
+    let ctx = LineShift { name: "",row: true,at: 3,count: 2,remove: false }
+    assert shifted_breaks([2,3,9],ctx)==[2,5,11]
+    let cut = LineShift { name: "",row: true,at: 3,count: 2,remove: true }
+    assert shifted_breaks([2,3,9],cut)==[2,7]
+}
+
+test "Page breaks and Scale to Fit round-trip through new and imported workbooks" {
+    let b = Book { pages: [sample(),page("Second")] }
+    b.pages[0].selected = 4*16384
+    assert break_command(mut b,"break:insert")
+    b.pages[0].selected = 3
+    assert break_command(mut b,"break:insert")
+    assert break_command(mut b,"fit:width") && break_command(mut b,"fit:height") && break_command(mut b,"fit:height")
+    let bytes = workbook_bytes(b)?
+    let sheet = xml_part(zip.Archive.from_bytes_with(bytes,xlsx_limits())?,"xl/worksheets/sheet1.xml")?
+    assert sheet.contains("<rowBreaks count=\"1\" manualBreakCount=\"1\"><brk id=\"4\" max=\"16383\" man=\"1\"/></rowBreaks><colBreaks")
+    assert sheet.contains("<pageSetUpPr fitToPage=\"1\"/>") && sheet.contains("fitToHeight=\"2\"")
+    let pages = unpack(bytes)?
+    assert pages[0].setup.row_breaks==[4] && pages[0].setup.col_breaks==[3]
+    assert pages[0].setup.settings.fit_width==1 && pages[0].setup.settings.fit_height==2
+    assert pages[1].setup.row_breaks.is_empty() && pages[1].setup.settings.fit_width==0
+    let edited = Book { pages: pages,original_xlsx: bytes.clone() }
+    assert workbook_bytes(edited)?==bytes
+    edited.pages[0].selected = 4*16384
+    assert break_command(mut edited,"break:remove") && break_command(mut edited,"fit:smaller")
+    let next = workbook_bytes(edited)?
+    let again = unpack(next)?
+    assert again[0].setup.row_breaks.is_empty() && again[0].setup.col_breaks==[3]
+    assert again[0].setup.settings.scale==90 && again[0].setup.settings.fit_width==0
+    let text = xml_part(zip.Archive.from_bytes_with(next,xlsx_limits())?,"xl/worksheets/sheet1.xml")?
+    assert !text.contains("rowBreaks") && !text.contains("fitToPage")
+}
+
+test "Breaks inside custom views are preserved and ignored" {
+    let custom = "<customSheetViews><customSheetView guid='x'><rowBreaks count='1'><brk id='7' man='1'/></rowBreaks></customSheetView></customSheetViews>"
+    let text = "<worksheet><sheetPr codeName='S'/><sheetData/>$custom<pageSetup scale='75'/><rowBreaks count='1'><brk id='12' max='16383' man='1'/><brk id='30'/></rowBreaks><drawing r:id='rId1'/></worksheet>"
+    assert parse_breaks(text,"rowBreaks",1048575)?==[12]
+    let setup = PageSetup { row_breaks: [12,20],col_breaks: [4] }
+    let out = patch_page_breaks(text,setup)?
+    assert out.contains(custom) && out.contains("<brk id=\"20\"") && !out.contains("id='30'")
+    assert out.contains("</rowBreaks><colBreaks") && out.contains("</colBreaks><drawing")
+    assert read_print_settings(out)?.scale==75
+    let fitted = patch_fit_flag(out,PrintOptions { fit_width: 1 })?
+    assert fitted.contains("<sheetPr codeName='S'><pageSetUpPr fitToPage=\"1\"/></sheetPr>")
+    assert !patch_fit_flag(fitted,PrintOptions {})?.contains("fitToPage")
+}
+
+test "Page Break Preview marks manual and automatic breaks and the print HTML breaks pages" {
+    let b = Book { pages: [page("Long")] }
+    for i in 0..80 { put(mut b.pages[0],i*16384,"row ${i+1}") }
+    b.pages[0].selected = 10*16384
+    assert break_command(mut b,"break:insert") && break_command(mut b,"break:preview")
+    let lines = break_lines(b)
+    assert lines.rows.contains(10) && !lines.auto_rows.is_empty() && lines.area.b==79
+    assert outside_print(lines,80,0) && !outside_print(lines,5,0)
+    let html = printable(b.pages[0],rect(0,79*16384)).to_str() ?? ""
+    assert html.contains("break-before:page'><td>row 11</td>")
+    let wide = PrintOptions { scale: 50 }
+    let (_,tall) = page_room(wide,false)
+    let (_,normal) = page_room(PrintOptions {},false)
+    assert tall>normal*1.9
+}

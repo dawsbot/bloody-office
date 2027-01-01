@@ -21,7 +21,7 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 80 | 17 | 42 |
+| Ribbon commands (below) | 82 | 18 | 40 |
 | Windows shortcuts | 131 | 3 | 14 |
 | Mac shortcuts | 93 | 8 | 5 |
 
@@ -122,10 +122,10 @@ two-letter key tips. Before the change the counts were:
 | Themes | Themes, Colors, Fonts, Effects | missing | |
 | Page Setup | Margins, Orientation, Size | yes | In the Print pane |
 | Page Setup | Print Area | yes | |
-| Page Setup | Breaks | missing | |
+| Page Setup | Breaks | yes | Insert, Remove and Reset All; saved as rowBreaks and colBreaks, and shifted by row and column inserts |
 | Page Setup | Background | missing | |
 | Page Setup | Print Titles | yes | |
-| Scale to Fit | Width, Height, Scale | missing | |
+| Scale to Fit | Width, Height, Scale | yes | Saved as pageSetup scale, fitToWidth and fitToHeight with fitToPage |
 | Sheet Options | Gridlines and Headings (view and print) | partial | Print gridlines and view gridlines; no headings toggle |
 | Arrange | Bring Forward, Send Backward, Align, Group, Rotate | missing | |
 
@@ -192,7 +192,8 @@ two-letter key tips. Before the change the counts were:
 |---|---|---|---|
 | Sheet View | Keep, Exit, New, Options | missing | |
 | Workbook Views | Normal | yes | |
-| Workbook Views | Page Break Preview, Page Layout, Custom Views | missing | |
+| Workbook Views | Page Break Preview | partial | Shows manual and estimated automatic breaks and grays cells outside the print area; not saved with the sheet view |
+| Workbook Views | Page Layout, Custom Views | missing | |
 | Show | Gridlines | yes | |
 | Show | Formula Bar, Headings, Ruler | partial | Formula bar expands and collapses; it cannot be hidden |
 | Zoom | Zoom In, Zoom Out, 100% | yes | |
