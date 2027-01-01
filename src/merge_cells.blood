@@ -1,0 +1,108 @@
+namespace sheets
+
+priv struct MergeChange {
+    selection: Rect,
+    anchor: Option<u64>,
+    ranges: Vec<Rect>,
+    remove: bool,
+    center: Option<LookChange> = .None,
+}
+
+priv fn apply_merge(mut p: Page, change: MergeChange, undo: bool) {
+    let r = change.selection
+    let first = r.t*16384+r.l
+    if change.remove!=undo {
+        let keep: Vec<Rect> = []
+        for m in p.merges { if !intersects(m,r) { keep.push(m) } }
+        p.merges = move keep
+    } else {
+        for m in change.ranges { p.merges.push(m) }
+    }
+    if change.center is .Some(looks) {
+        assign_look(mut p,first,if undo { looks.before } else { looks.after })
+    }
+    if undo { p.anchor = change.anchor }
+    else { p.selected = first
+        p.anchor = .None }
+    p.merge_changed = true
+}
+
+priv fn merge_selection(mut b: Book, op: str) -> bool {
+    let tab = b.tab
+    let p = b.pages[tab]
+    let r = selection(p)
+    let selected = p.selected
+    if p.locked { return false }
+    let across = op=="mergeAcross"
+    let remove = op=="unmerge" || op=="merge" && merge_at(p,selected).is_some()
+    let ranges: Vec<Rect> = []
+    let center: Option<LookChange> = .None
+    if remove {
+        for m in p.merges { if intersects(m,r) { ranges.push(m) } }
+        if ranges.is_empty() { b.info = "No merged cells in selection"
+            return false }
+    } else {
+        if r.l==r.r && (r.t==r.b || across) { b.info = if across { "Select at least two columns" } else { "Select multiple cells" }
+            return false }
+        if across && r.b-r.t>=10000 { b.info = "Select up to 10,000 rows for Merge Across"
+            return false }
+        for def in b.pages[0].data.tables {
+            if intersects(def.area,table_bounds(tab,r)) { b.info = "Cannot merge inside a table"
+                return false }
+        }
+        for m in p.merges {
+            if intersects(m,r) { b.info = "Unmerge overlapping cells first"
+                return false }
+        }
+        for k in p.data.raw.keys_view() {
+            if contains_cell(r,k) && (k%16384!=r.l || !across && k/16384!=r.t) {
+                b.info = if across { "Keep data only in the first column" } else { "Keep data only in the upper left cell" }
+                return false
+            }
+        }
+        for k in p.data.spills.keys_view() {
+            if contains_cell(r,k) { b.info = "Cannot merge spilled results"
+                return false }
+        }
+        if across {
+            for y in r.t..=r.b { ranges.push(Rect { t: y, b: y, ..r }) }
+        } else { ranges.push(r) }
+        if op=="mergeCenter" {
+            let before = look_at(p,r.t*16384+r.l)
+            let after = CellLook { alignment: 2, change_alignment: true, ..before.clone() }
+            center = .Some(LookChange { before, after })
+        }
+    }
+    let change = MergeChange { selection: r, anchor: p.anchor, ranges, remove, center }
+    apply_merge(mut b.pages[tab],change,false)
+    record_layout(mut b.pages[tab],selected,.Merge { change })
+    true
+}
+
+priv fn check_merging() -> bool {
+    let b = Book { pages: [page("Merge")] }
+    put(mut b.pages[0],0,"January")
+    put(mut b.pages[0],16384,"February")
+    b.pages[0].anchor = .Some(0)
+    b.pages[0].selected = 16386
+    if decorate(mut b,"mergeCenter") || !b.pages[0].undo.is_empty() { return false }
+    if !decorate(mut b,"mergeAcross") || b.pages[0].merges.len()!=2 { return false }
+    if !replay(mut b.pages[0],true) || !b.pages[0].merges.is_empty() || b.pages[0].selected!=16386 { return false }
+    if !replay(mut b.pages[0],false) { return false }
+    b.pages[0].anchor = .Some(16386)
+    if !decorate(mut b,"unmerge") || !b.pages[0].merges.is_empty() { return false }
+    if !replay(mut b.pages[0],true) || b.pages[0].merges.len()!=2 { return false }
+    if !replay(mut b.pages[0],false) { return false }
+    b.pages[0].anchor = .Some(2)
+    if !decorate(mut b,"mergeCenter") || b.pages[0].alignments.lookup(0)!=.Some(2) { return false }
+    if !replay(mut b.pages[0],true) || !b.pages[0].merges.is_empty() || b.pages[0].alignments.contains(0) { return false }
+    if !replay(mut b.pages[0],false) { return false }
+    let .Ok(data) = try workbook_bytes(b) else { return false }
+    let .Ok(saved) = try unpack(data) else { return false }
+    saved[0].merges.len()==1 && saved[0].alignments.lookup(0)==.Some(2) &&
+        shown(saved[0],0)=="January" && shown(saved[0],16384)=="February"
+}
+
+test "merge across preserves each row, and centering and unmerging undo in one step" {
+    assert check_merging()
+}

@@ -113,6 +113,11 @@ try {
         $header = $data.Range("A1")
         if (!$header.Font.Bold -or $header.HorizontalAlignment -ne -4108 -or $header.Borders.Item(7).LineStyle -ne 1) { throw 'Header formatting' }
         if ($data.Range("B2").NumberFormat -ne '0.00') { throw 'Number format' }
+        if ($data.Range("D4").HorizontalAlignment -ne -4108 -or
+            $data.Range("AX25").MergeArea.Address() -ne '$AX$25:$AZ$25' -or
+            $data.Range("AX26").MergeArea.Address() -ne '$AX$26:$AZ$26' -or
+            $data.Range("AX25").Value2 -ne 'January' -or $data.Range("AX26").Value2 -ne 'February') { throw 'Merge Across or Merge and Center' }
+        Write-Output 'Verified Merge Across and Merge and Center'
         if ($data.Range("D4").MergeArea.Address() -ne '$D$4:$E$4' -or $data.Range("D4").Value2 -ne 'Summary') { throw 'Merge' }
         $window = $excel.ActiveWindow
         if (!$window.FreezePanes -or $window.SplitRow -ne 1 -or $window.SplitColumn -ne 1) { throw 'Freeze panes' }
