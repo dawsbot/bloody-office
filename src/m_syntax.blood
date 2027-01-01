@@ -1,0 +1,619 @@
+namespace sheets
+
+// Power Query M lexer and parser. Expression trees live in one arena per
+// section document so closures and let bindings refer to nodes by index.
+priv struct MError { message: str }
+
+@derive(Copy, Eq)
+priv enum MTok { Ident, Quoted, Number, Text, Punct, Keyword }
+priv struct MToken { kind: MTok, text: str, at: u64, end: u64 }
+
+@derive(Copy, Eq)
+priv enum MKind { Null, Logical, Number, Text, Name, Let, If, Func, Call, Field, Item, Project, List, Range, Record, Binary, Unary, Try, Raise, TypeOf }
+priv struct MNode { kind: MKind, text: str = "", num: f64 = 0.0, flag: bool = false, kids: Vec<u64> = [], names: Vec<str> = [] }
+
+// One `shared` member of a section document, with its source text.
+priv struct MMember { name: str, node: u64, formula: str }
+priv struct MProgram { nodes: Vec<MNode> = [], members: Vec<MMember> = [] }
+
+priv fn m_fail(message: str) -> MError { MError { message: message.clone() } }
+
+priv fn m_keyword(word: str) -> bool {
+    let words: Vec<str> = ["and","as","each","else","error","false","if","in","is","let","meta","not","null","or","otherwise","section","shared","then","true","try","type"]
+    words.contains(word)
+}
+
+priv fn m_ident_start(c: u8) -> bool { c>=128 || c==95 || (c>=65 && c<=90) || (c>=97 && c<=122) }
+priv fn m_ident_part(c: u8) -> bool { m_ident_start(c) || (c>=48 && c<=57) }
+priv fn m_digit(c: u8) -> bool { c>=48 && c<=57 }
+
+// Character escapes inside text literals: #(cr), #(lf), #(tab), #(#),
+// four- or eight-digit hex code points and comma-separated lists of them.
+priv fn m_escape(body: str) -> str fails { MError } {
+    let out = ""
+    for part in body.split(",") {
+        let code = part.trim()
+        if code=="cr" { out.push("\r") } else if code=="lf" { out.push("\n") } else if code=="tab" { out.push("\t") }
+        else if code=="#" { out.push("#") }
+        else if code.len()==4 || code.len()==8 {
+            let n: u32 = 0
+            for i in 0..code.len() {
+                let c = code.byte(i)
+                let d: u32 = if m_digit(c) { (c-48).to_u32() } else if c>=65 && c<=70 { (c-55).to_u32() } else if c>=97 && c<=102 { (c-87).to_u32() } else { fail m_fail("Invalid character escape") }
+                n = n*16+d
+            }
+            if n>=1114112 || (n>=55296 && n<=57343) { fail m_fail("Invalid character escape") }
+            out.push_scalar(n)
+        } else { fail m_fail("Invalid character escape") }
+    }
+    out
+}
+
+priv fn m_tokens(src: str) -> Vec<MToken> fails { MError } {
+    let out: Vec<MToken> = []
+    let i: u64 = 0
+    let n = src.len()
+    while i<n {
+        let c = src.byte(i)
+        if c==32 || c==9 || c==10 || c==13 || c==12 { i += 1
+            continue }
+        if c==0xEF && i+2<n && src.byte(i+1)==0xBB && src.byte(i+2)==0xBF { i += 3
+            continue }
+        if c==47 && i+1<n && src.byte(i+1)==47 {
+            while i<n && src.byte(i)!=10 { i += 1 }
+            continue
+        }
+        if c==47 && i+1<n && src.byte(i+1)==42 {
+            let end = src.find_from("*/",i+2) ?? n
+            if end>=n { fail m_fail("Unterminated comment") }
+            i = end+2
+            continue
+        }
+        let start = i
+        if c==34 || (c==35 && i+1<n && src.byte(i+1)==34) {
+            let quoted = c==35
+            i += if quoted { 2 } else { 1 }
+            let text = ""
+            let closed = false
+            while i<n {
+                let d = src.byte(i)
+                if d==34 {
+                    if i+1<n && src.byte(i+1)==34 { text.push("\"")
+                        i += 2
+                        continue }
+                    i += 1
+                    closed = true
+                    break
+                }
+                if d==35 && i+1<n && src.byte(i+1)==40 {
+                    let close = src.find_from(")",i+2) ?? n
+                    if close>=n { fail m_fail("Unterminated character escape") }
+                    text.push(m_escape(src[i+2..close].clone())?)
+                    i = close+1
+                    continue
+                }
+                let next = i+1
+                while next<n && !src.is_char_boundary(next) { next += 1 }
+                text.push(src[i..next])
+                i = next
+            }
+            if !closed { fail m_fail("Unterminated text literal") }
+            out.push(MToken { kind: if quoted { .Quoted } else { .Text }, text, at: start, end: i })
+            continue
+        }
+        if m_digit(c) || (c==46 && i+1<n && m_digit(src.byte(i+1))) {
+            if c==48 && i+1<n && (src.byte(i+1)==120 || src.byte(i+1)==88) {
+                i += 2
+                let value: f64 = 0.0
+                while i<n {
+                    let d = src.byte(i)
+                    let v: f64 = if m_digit(d) { (d-48).to_f64() } else if d>=65 && d<=70 { (d-55).to_f64() } else if d>=97 && d<=102 { (d-87).to_f64() } else { break }
+                    value = value*16.0+v
+                    i += 1
+                }
+                out.push(MToken { kind: .Number, text: std.text.show(value), at: start, end: i })
+                continue
+            }
+            while i<n && m_digit(src.byte(i)) { i += 1 }
+            if i+1<n && src.byte(i)==46 && m_digit(src.byte(i+1)) {
+                i += 1
+                while i<n && m_digit(src.byte(i)) { i += 1 }
+            }
+            if i<n && (src.byte(i)==101 || src.byte(i)==69) {
+                let j = i+1
+                if j<n && (src.byte(j)==43 || src.byte(j)==45) { j += 1 }
+                if j<n && m_digit(src.byte(j)) {
+                    i = j
+                    while i<n && m_digit(src.byte(i)) { i += 1 }
+                }
+            }
+            out.push(MToken { kind: .Number, text: src[start..i].clone(), at: start, end: i })
+            continue
+        }
+        if m_ident_start(c) || (c==35 && i+1<n && m_ident_start(src.byte(i+1))) {
+            i += 1
+            loop {
+                while i<n && m_ident_part(src.byte(i)) { i += 1 }
+                if i+1<n && src.byte(i)==46 && m_ident_start(src.byte(i+1)) { i += 1
+                    continue }
+                break
+            }
+            while i<n && !src.is_char_boundary(i) { i += 1 }
+            let word = src[start..i].clone()
+            out.push(MToken { kind: if m_keyword(word) { .Keyword } else { .Ident }, text: word, at: start, end: i })
+            continue
+        }
+        let three = if i+3<=n { src[i..i+3].clone() } else { "" }
+        let two = if i+2<=n { src[i..i+2].clone() } else { "" }
+        let pairs: Vec<str> = ["=>","<=",">=","<>","..","??"]
+        let p = if three=="..." { three } else if pairs.contains(two) { two } else {
+            if !"=<>+-*/&()[]{},;?@!".contains(src[i..i+1]) { fail m_fail("Unexpected character at ${i+1}") }
+            src[i..i+1].clone()
+        }
+        i += p.len()
+        out.push(MToken { kind: .Punct, text: p, at: start, end: i })
+    }
+    out
+}
+
+priv struct MParser { tokens: Vec<MToken>, at: u64 = 0, nodes: Vec<MNode> = [] }
+
+priv fn MParser.peek(p: MParser, k: u64) -> str {
+    if p.at+k<p.tokens.len() { return p.tokens[p.at+k].text.clone() }
+    ""
+}
+
+priv fn MParser.is(p: MParser, text: str) -> bool {
+    p.at<p.tokens.len() && p.tokens[p.at].text==text && p.tokens[p.at].kind!=.Text && p.tokens[p.at].kind!=.Quoted
+}
+
+priv fn MParser.expect(mut p: MParser, text: str) fails { MError } {
+    if !p.is(text) {
+        let found = if p.at<p.tokens.len() { "'${p.tokens[p.at].text}'" } else { "the end" }
+        fail m_fail("Expected '$text' but found $found")
+    }
+    p.at += 1
+}
+
+priv fn MParser.add(mut p: MParser, move node: MNode) -> u64 {
+    p.nodes.push(move node)
+    p.nodes.len()-1
+}
+
+// A name: identifier, quoted identifier or keyword used as a field name.
+priv fn MParser.name(mut p: MParser) -> str fails { MError } {
+    if p.at>=p.tokens.len() { fail m_fail("Expected a name") }
+    let t = p.tokens[p.at]
+    if t.kind is .Ident | .Quoted | .Keyword { p.at += 1
+        return t.text.clone() }
+    fail m_fail("Expected a name but found '${t.text}'")
+}
+
+priv fn MParser.expression(mut p: MParser) -> u64 fails { MError } {
+    if p.is("let") {
+        p.at += 1
+        let names: Vec<str> = []
+        let kids: Vec<u64> = []
+        loop {
+            names.push(p.name()?)
+            p.expect("=")?
+            kids.push(p.expression()?)
+            if p.is(",") { p.at += 1
+                continue }
+            break
+        }
+        p.expect("in")?
+        kids.push(p.expression()?)
+        return p.add(MNode { kind: .Let, names, kids })
+    }
+    if p.is("if") {
+        p.at += 1
+        let c = p.expression()?
+        p.expect("then")?
+        let t = p.expression()?
+        p.expect("else")?
+        let e = p.expression()?
+        return p.add(MNode { kind: .If, kids: [c,t,e] })
+    }
+    if p.is("each") {
+        p.at += 1
+        let body = p.expression()?
+        return p.add(MNode { kind: .Func, names: ["_"], num: 1.0, kids: [body] })
+    }
+    if p.is("try") {
+        p.at += 1
+        let body = p.expression()?
+        if p.is("otherwise") {
+            p.at += 1
+            let other = p.expression()?
+            return p.add(MNode { kind: .Try, flag: true, kids: [body,other] })
+        }
+        return p.add(MNode { kind: .Try, kids: [body] })
+    }
+    if p.is("error") {
+        p.at += 1
+        let e = p.expression()?
+        return p.add(MNode { kind: .Raise, kids: [e] })
+    }
+    if p.is("(") && p.function_ahead() { return p.function()? }
+    p.coalesce()?
+}
+
+// Look past the matching parenthesis for `=>`, skipping a return type.
+priv fn MParser.function_ahead(p: MParser) -> bool {
+    let depth: u64 = 0
+    let i = p.at
+    while i<p.tokens.len() {
+        let t = p.tokens[i].text
+        let punct = p.tokens[i].kind==.Punct
+        if punct && t=="(" { depth += 1 }
+        if punct && t==")" {
+            depth -= 1
+            if depth==0 { break }
+        }
+        i += 1
+    }
+    i += 1
+    if i<p.tokens.len() && p.tokens[i].text=="as" {
+        i += 1
+        if i<p.tokens.len() && p.tokens[i].text=="nullable" { i += 1 }
+        i += 1
+    }
+    i<p.tokens.len() && p.tokens[i].text=="=>" && p.tokens[i].kind==.Punct
+}
+
+priv fn MParser.skip_type(mut p: MParser) fails { MError } {
+    if p.is("nullable") { p.at += 1 }
+    let _ = p.name()?
+}
+
+priv fn MParser.function(mut p: MParser) -> u64 fails { MError } {
+    p.expect("(")?
+    let names: Vec<str> = []
+    let required: u64 = 0
+    let optional = false
+    while !p.is(")") {
+        if p.is("optional") { p.at += 1
+            optional = true }
+        names.push(p.name()?)
+        if !optional { required += 1 }
+        if p.is("as") { p.at += 1
+            p.skip_type()? }
+        if p.is(",") { p.at += 1 } else { break }
+    }
+    p.expect(")")?
+    if p.is("as") { p.at += 1
+        p.skip_type()? }
+    p.expect("=>")?
+    let body = p.expression()?
+    p.add(MNode { kind: .Func, names, num: required.to_f64(), kids: [body] })
+}
+
+priv fn MParser.binary(mut p: MParser, op: str, a: u64, b: u64) -> u64 {
+    p.add(MNode { kind: .Binary, text: op.clone(), kids: [a,b] })
+}
+
+priv fn MParser.coalesce(mut p: MParser) -> u64 fails { MError } {
+    let a = p.logical_or()?
+    while p.is("??") {
+        p.at += 1
+        let b = p.logical_or()?
+        a = p.binary("??",a,b)
+    }
+    a
+}
+
+priv fn MParser.logical_or(mut p: MParser) -> u64 fails { MError } {
+    let a = p.logical_and()?
+    while p.is("or") {
+        p.at += 1
+        let b = p.logical_and()?
+        a = p.binary("or",a,b)
+    }
+    a
+}
+
+priv fn MParser.logical_and(mut p: MParser) -> u64 fails { MError } {
+    let a = p.type_test()?
+    while p.is("and") {
+        p.at += 1
+        let b = p.type_test()?
+        a = p.binary("and",a,b)
+    }
+    a
+}
+
+priv fn MParser.type_test(mut p: MParser) -> u64 fails { MError } {
+    let a = p.equality()?
+    while p.is("is") || p.is("as") {
+        let op = p.peek(0)
+        p.at += 1
+        let nullable = p.is("nullable")
+        if nullable { p.at += 1 }
+        let name = p.name()?
+        let t = p.add(MNode { kind: .TypeOf, text: name, flag: nullable })
+        a = p.binary(op,a,t)
+    }
+    a
+}
+
+priv fn MParser.equality(mut p: MParser) -> u64 fails { MError } {
+    let a = p.relational()?
+    while p.is("=") || p.is("<>") {
+        let op = p.peek(0)
+        p.at += 1
+        let b = p.relational()?
+        a = p.binary(op,a,b)
+    }
+    a
+}
+
+priv fn MParser.relational(mut p: MParser) -> u64 fails { MError } {
+    let a = p.additive()?
+    while p.is("<") || p.is(">") || p.is("<=") || p.is(">=") {
+        let op = p.peek(0)
+        p.at += 1
+        let b = p.additive()?
+        a = p.binary(op,a,b)
+    }
+    a
+}
+
+priv fn MParser.additive(mut p: MParser) -> u64 fails { MError } {
+    let a = p.multiplicative()?
+    while p.is("+") || p.is("-") || p.is("&") {
+        let op = p.peek(0)
+        p.at += 1
+        let b = p.multiplicative()?
+        a = p.binary(op,a,b)
+    }
+    a
+}
+
+priv fn MParser.multiplicative(mut p: MParser) -> u64 fails { MError } {
+    let a = p.metadata()?
+    while p.is("*") || p.is("/") {
+        let op = p.peek(0)
+        p.at += 1
+        let b = p.metadata()?
+        a = p.binary(op,a,b)
+    }
+    a
+}
+
+// Metadata records do not change a value, so `x meta [..]` evaluates to x.
+priv fn MParser.metadata(mut p: MParser) -> u64 fails { MError } {
+    let a = p.unary()?
+    while p.is("meta") {
+        p.at += 1
+        let _ = p.unary()?
+    }
+    a
+}
+
+priv fn MParser.unary(mut p: MParser) -> u64 fails { MError } {
+    if p.is("+") || p.is("-") || p.is("not") {
+        let op = p.peek(0)
+        p.at += 1
+        let a = p.unary()?
+        return p.add(MNode { kind: .Unary, text: op, kids: [a] })
+    }
+    if p.is("type") {
+        p.at += 1
+        return p.type_value()?
+    }
+    p.postfix()?
+}
+
+// Type values carry the primitive name. Table and record row types are
+// skipped; only the outer kind matters to the supported library.
+priv fn MParser.type_value(mut p: MParser) -> u64 fails { MError } {
+    let nullable = p.is("nullable")
+    if nullable { p.at += 1 }
+    if p.is("{") || p.is("[") {
+        let kind = if p.is("{") { "list" } else { "record" }
+        p.skip_group()?
+        return p.add(MNode { kind: .TypeOf, text: kind, flag: nullable })
+    }
+    if p.is("function") || p.peek(0)=="function" {
+        p.at += 1
+        if p.is("(") { p.skip_group()? }
+        if p.is("as") { p.at += 1
+            p.skip_type()? }
+        return p.add(MNode { kind: .TypeOf, text: "function", flag: nullable })
+    }
+    let name = p.name()?
+    if (name=="table" || name=="list" || name=="record") && (p.is("[") || p.is("{")) { p.skip_group()? }
+    p.add(MNode { kind: .TypeOf, text: name, flag: nullable })
+}
+
+priv fn MParser.skip_group(mut p: MParser) fails { MError } {
+    let depth: u64 = 0
+    while p.at<p.tokens.len() {
+        let t = p.tokens[p.at]
+        p.at += 1
+        if t.kind!=.Punct { continue }
+        if t.text=="[" || t.text=="{" || t.text=="(" { depth += 1 }
+        if t.text=="]" || t.text=="}" || t.text==")" {
+            depth -= 1
+            if depth==0 { return }
+        }
+    }
+    fail m_fail("Unbalanced type expression")
+}
+
+priv fn MParser.postfix(mut p: MParser) -> u64 fails { MError } {
+    let a = p.primary()?
+    loop {
+        if p.is("(") {
+            p.at += 1
+            let kids: Vec<u64> = [a]
+            while !p.is(")") {
+                kids.push(p.expression()?)
+                if p.is(",") { p.at += 1 } else { break }
+            }
+            p.expect(")")?
+            a = p.add(MNode { kind: .Call, kids })
+            continue
+        }
+        if p.is("{") {
+            p.at += 1
+            let index = p.expression()?
+            p.expect("}")?
+            let optional = p.is("?")
+            if optional { p.at += 1 }
+            a = p.add(MNode { kind: .Item, flag: optional, kids: [a,index] })
+            continue
+        }
+        if p.is("[") {
+            a = p.field_access(a)?
+            continue
+        }
+        break
+    }
+    a
+}
+
+priv fn MParser.field_access(mut p: MParser, target: u64) -> u64 fails { MError } {
+    p.expect("[")?
+    if p.is("[") {
+        let names: Vec<str> = []
+        while p.is("[") {
+            p.at += 1
+            names.push(p.name()?)
+            p.expect("]")?
+            if p.is(",") { p.at += 1 }
+        }
+        p.expect("]")?
+        let optional = p.is("?")
+        if optional { p.at += 1 }
+        return p.add(MNode { kind: .Project, names, flag: optional, kids: [target] })
+    }
+    let name = p.name()?
+    p.expect("]")?
+    let optional = p.is("?")
+    if optional { p.at += 1 }
+    p.add(MNode { kind: .Field, text: name, flag: optional, kids: [target] })
+}
+
+priv fn MParser.primary(mut p: MParser) -> u64 fails { MError } {
+    if p.at>=p.tokens.len() { fail m_fail("Unexpected end of expression") }
+    let t = p.tokens[p.at]
+    if t.kind==.Number {
+        p.at += 1
+        let .Ok(v) = try std.num.parse_f64(t.text) else { fail m_fail("Invalid number ${t.text}") }
+        return p.add(MNode { kind: .Number, num: v })
+    }
+    if t.kind==.Text { p.at += 1
+        return p.add(MNode { kind: .Text, text: t.text.clone() }) }
+    if t.kind==.Quoted || t.kind==.Ident { p.at += 1
+        return p.add(MNode { kind: .Name, text: t.text.clone() }) }
+    if t.kind==.Keyword {
+        if t.text=="null" { p.at += 1
+            return p.add(MNode { kind: .Null }) }
+        if t.text=="true" || t.text=="false" { p.at += 1
+            return p.add(MNode { kind: .Logical, flag: t.text=="true" }) }
+        fail m_fail("Unexpected '${t.text}'")
+    }
+    if t.text=="@" {
+        p.at += 1
+        let name = p.name()?
+        return p.add(MNode { kind: .Name, text: name })
+    }
+    if t.text=="(" {
+        p.at += 1
+        let a = p.expression()?
+        p.expect(")")?
+        return a
+    }
+    if t.text=="{" {
+        p.at += 1
+        let kids: Vec<u64> = []
+        while !p.is("}") {
+            let a = p.expression()?
+            if p.is("..") {
+                p.at += 1
+                let b = p.expression()?
+                a = p.add(MNode { kind: .Range, kids: [a,b] })
+            }
+            kids.push(a)
+            if p.is(",") { p.at += 1 } else { break }
+        }
+        p.expect("}")?
+        return p.add(MNode { kind: .List, kids })
+    }
+    if t.text=="[" {
+        // `[Name]` and `[[A],[B]]` without a target read the implicit `_`.
+        let next = p.peek(1)
+        let literal = next=="]" || (p.at+2<p.tokens.len() && p.tokens[p.at+2].text=="=" && p.tokens[p.at+2].kind==.Punct)
+        if !literal {
+            let under = p.add(MNode { kind: .Name, text: "_" })
+            return p.field_access(under)?
+        }
+        p.at += 1
+        let names: Vec<str> = []
+        let kids: Vec<u64> = []
+        while !p.is("]") {
+            names.push(p.name()?)
+            p.expect("=")?
+            kids.push(p.expression()?)
+            if p.is(",") { p.at += 1 } else { break }
+        }
+        p.expect("]")?
+        return p.add(MNode { kind: .Record, names, kids })
+    }
+    fail m_fail("Unexpected '${t.text}'")
+}
+
+priv fn m_parse_expression(src: str) -> MProgram fails { MError } {
+    let p = MParser { tokens: m_tokens(src)? }
+    let root = p.expression()?
+    if p.at!=p.tokens.len() { fail m_fail("Unexpected '${p.tokens[p.at].text}' after the expression") }
+    MProgram { nodes: move p.nodes, members: [MMember { name: "", node: root, formula: src.clone() }] }
+}
+
+// Parse a section document such as Formulas/Section1.m.
+priv fn m_parse_section(src: str) -> MProgram fails { MError } {
+    let p = MParser { tokens: m_tokens(src)? }
+    let members: Vec<MMember> = []
+    if p.is("section") {
+        p.at += 1
+        let _ = p.name()?
+        p.expect(";")?
+    }
+    while p.at<p.tokens.len() {
+        if p.is("[") { p.skip_group()? }
+        if p.is("shared") { p.at += 1 }
+        let name = p.name()?
+        p.expect("=")?
+        let first = p.at
+        let node = p.expression()?
+        let last = p.at
+        p.expect(";")?
+        let formula = if last>first { src[p.tokens[first].at..p.tokens[last-1].end].clone() } else { "" }
+        members.push(MMember { name, node, formula })
+    }
+    MProgram { nodes: move p.nodes, members }
+}
+
+test "M lexer reads quoted names, escapes, comments and dotted identifiers" {
+    let t = m_tokens("let #\"A b\" = \"x\"\"y#(cr,lf)#(0041)\" /* c */ // d\nin Table.AddColumn(1.5e2, 0x1F)")?
+    assert t.len()==11
+    assert t[1].kind==.Quoted && t[1].text=="A b"
+    assert t[3].text=="x\"y\r\nA"
+    assert t[5].text=="Table.AddColumn" && t[5].kind==.Ident
+    assert t[7].text=="1.5e2" && std.num.parse_f64(t[9].text)?==31.0
+}
+
+test "M parser reads a section with let, each, records, lists and functions" {
+    let src = "section Section1;\r\n\r\nshared A = let x = {1..3}, f = (a, optional b as number) as number => a + (b ?? 1) in List.Transform(x, each _ * 2);\r\nshared #\"B c\" = [a = 1, b = \"t\"][b];"
+    let prog = m_parse_section(src)?
+    assert prog.members.len()==2
+    assert prog.members[0].name=="A" && prog.members[1].name=="B c"
+    assert prog.members[1].formula=="[a = 1, b = \"t\"][b]"
+    assert prog.nodes[prog.members[0].node].kind==.Let
+    let f = prog.nodes[prog.nodes[prog.members[0].node].kids[1]]
+    assert f.kind==.Func && f.names==["a","b"] && f.num==1.0
+    assert (try m_parse_expression("let a = 1 in")).is_err()
+    assert (try m_parse_expression("[a = 1")).is_err()
+}

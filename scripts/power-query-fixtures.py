@@ -166,7 +166,7 @@ def mashup(queries):
     section = 'section Section1;\r\n'
     for name, m, _ in queries:
         ident = name if name.isidentifier() else f'#"{name}"'
-        section += f'\r\nshared {ident} = {m};'
+        section += f'\r\nshared {ident} = {m.replace(chr(10), chr(13) + chr(10))};'
     package = opc([
         ('[Content_Types].xml', '<?xml version="1.0" encoding="utf-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="text/xml" /><Default Extension="m" ContentType="application/x-ms-m" /></Types>'),
         ('Config/Package.xml', '<?xml version="1.0" encoding="utf-8"?><Package xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Version>1.0.0.0</Version><MinVersion>1.0.0.0</MinVersion><Culture>en-US</Culture></Package>'),
