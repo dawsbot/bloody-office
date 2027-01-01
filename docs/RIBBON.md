@@ -21,7 +21,7 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 82 | 18 | 40 |
+| Ribbon commands (below) | 84 | 18 | 38 |
 | Windows shortcuts | 131 | 3 | 14 |
 | Mac shortcuts | 93 | 8 | 5 |
 
@@ -159,7 +159,7 @@ two-letter key tips. Before the change the counts were:
 | Data Types | Stocks, Geography | partial | Saved entity values and fields |
 | Sort & Filter | Sort A to Z, Sort Z to A, Sort | yes | |
 | Sort & Filter | Filter, Clear, Reapply | yes | |
-| Sort & Filter | Advanced Filter | missing | |
+| Sort & Filter | Advanced Filter | yes | In place or copied to another location, with unique records; criteria follow DSUM rules |
 | Data Tools | Text to Columns | yes | |
 | Data Tools | Flash Fill | yes | |
 | Data Tools | Remove Duplicates | yes | |
@@ -169,7 +169,7 @@ two-letter key tips. Before the change the counts were:
 | Forecast | What-If Analysis (Scenario Manager, Goal Seek, Data Table) | yes | |
 | Forecast | Forecast Sheet | missing | FORECAST.ETS functions work |
 | Outline | Group, Ungroup | yes | |
-| Outline | Subtotal | missing | SUBTOTAL function works |
+| Outline | Subtotal | yes | Inserts SUBTOTAL rows and a grand total, builds the outline; Replace and Remove All |
 | Analyze | Solver | partial | Linear, integer and bounded nonlinear models |
 
 ## Review
