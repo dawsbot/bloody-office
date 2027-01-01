@@ -1,0 +1,1002 @@
+namespace sheets
+
+// The supported part of the Power Query standard library. Functions that
+// reach outside the workbook check MEnv permissions before they run.
+priv fn m_library_names() -> Vec<str> {
+    ["#table","Excel.CurrentWorkbook","File.Contents","Csv.Document","Text.FromBinary","Web.Contents",
+        "Table.PromoteHeaders","Table.TransformColumnTypes","Table.SelectRows","Table.SelectColumns","Table.RemoveColumns",
+        "Table.RenameColumns","Table.AddColumn","Table.Sort","Table.Group","Table.NestedJoin","Table.ExpandTableColumn",
+        "Table.RowCount","Table.ColumnNames","Table.FirstN","Table.Skip","Table.RemoveFirstN","Table.Distinct","Table.FromRecords",
+        "Table.FromRows","Table.ToRecords","Table.Column","Table.TransformColumns","Table.Combine","Table.ReorderColumns",
+        "Table.ReplaceValue","Table.AddIndexColumn","Table.FillDown","Table.FromList",
+        "List.Sum","List.Count","List.Average","List.Min","List.Max","List.Distinct","List.Select","List.Transform",
+        "List.First","List.Last","List.Contains","List.Sort","List.Combine","List.RemoveNulls",
+        "Record.Field","Record.FieldNames",
+        "Text.Upper","Text.Lower","Text.Proper","Text.Trim","Text.TrimStart","Text.TrimEnd","Text.Length","Text.Start",
+        "Text.End","Text.Middle","Text.Range","Text.Contains","Text.StartsWith","Text.EndsWith","Text.Replace","Text.From",
+        "Text.Combine","Text.Split","Text.PadStart","Text.PadEnd","Text.BeforeDelimiter","Text.AfterDelimiter",
+        "Number.From","Number.Round","Number.RoundUp","Number.RoundDown","Number.Abs","Number.Mod","Number.IntegerDivide",
+        "Number.Power","Number.Sqrt","Number.ToText","Int64.From","Logical.From","Value.Is","Replacer.ReplaceText","Replacer.ReplaceValue"]
+}
+
+// Sources that need network or database access. Each one asks for the
+// user's authorization first, and none can connect from this build.
+priv fn m_network_sources() -> Vec<str> {
+    ["OData.Feed","Sql.Database","Sql.Databases","Odbc.DataSource","Odbc.Query","OleDb.DataSource","Oracle.Database",
+        "MySQL.Database","PostgreSQL.Database","SharePoint.Files","SharePoint.Contents","SharePoint.Tables","Web.Page",
+        "Web.BrowserContents","Salesforce.Data","AnalysisServices.Database","Json.Document"]
+}
+
+priv fn m_library_has(name: str) -> bool {
+    m_library_names().contains(name) || m_network_sources().contains(name) || name=="Folder.Files" || name=="Excel.Workbook"
+}
+
+priv fn m_library_value(name: str) -> Option<MValue> {
+    let numbers: Vec<(str,f64)> = [("Order.Ascending",0.0),("Order.Descending",1.0),("JoinKind.Inner",0.0),("JoinKind.LeftOuter",1.0),
+        ("JoinKind.RightOuter",2.0),("JoinKind.FullOuter",3.0),("JoinKind.LeftAnti",4.0),("JoinKind.RightAnti",5.0),
+        ("MissingField.Error",0.0),("MissingField.Ignore",1.0),("MissingField.UseNull",2.0),("QuoteStyle.None",0.0),("QuoteStyle.Csv",1.0),
+        ("RoundingMode.Up",0.0),("RoundingMode.Down",1.0),("RoundingMode.AwayFromZero",2.0),("RoundingMode.TowardZero",3.0),("RoundingMode.ToEven",4.0),
+        ("TextEncoding.Utf8",65001.0),("TextEncoding.Windows",1252.0),("GroupKind.Global",1.0),("GroupKind.Local",0.0),("ExtraValues.List",0.0),
+        ("ExtraValues.Error",1.0),("ExtraValues.Ignore",2.0),("Comparer.Ordinal",0.0),("Comparer.OrdinalIgnoreCase",1.0)]
+    for (n,v) in numbers { if n==name { return .Some(.Number(v)) } }
+    if name.ends_with(".Type") {
+        let base = name[0..name.len()-5].clone()
+        let known: Vec<str> = ["Int64","Int32","Int16","Int8","Byte","Single","Double","Decimal","Currency","Percentage","Number","Text","Logical","Date","DateTime","DateTimeZone","Time","Duration","Any","Table","List","Record","Function","Binary","Type","Null"]
+        if known.contains(base) { return .Some(.Type(name.clone())) }
+    }
+    if name=="Culture.Current" { return .Some(.Text("en-US")) }
+    .None
+}
+
+priv fn m_arg(args: Vec<MValue>, i: u64) -> MValue {
+    if i<args.len() { return args[i].clone() }
+    .Null
+}
+
+priv fn m_table_arg(args: Vec<MValue>, i: u64) -> MTable fails { MFault } {
+    let v = m_arg(args,i)
+    if v is .Table(t) { return t.clone() }
+    if v is .Error(e) { fail m_err(e) }
+    fail m_err("We cannot convert the value ${m_show(v)} to type Table.")
+}
+
+priv fn m_list_arg(args: Vec<MValue>, i: u64) -> Vec<MValue> fails { MFault } {
+    let v = m_arg(args,i)
+    if v is .List(items) { return items.clone() }
+    if v is .Error(e) { fail m_err(e) }
+    fail m_err("We cannot convert the value ${m_show(v)} to type List.")
+}
+
+priv fn m_func_arg(args: Vec<MValue>, i: u64) -> MFunction fails { MFault } {
+    let v = m_arg(args,i)
+    if v is .Function(f) { return f.clone() }
+    fail m_err("We cannot convert the value ${m_show(v)} to type Function.")
+}
+
+priv fn m_text_arg(args: Vec<MValue>, i: u64) -> str fails { MFault } { m_text(m_arg(args,i))? }
+priv fn m_num_arg(args: Vec<MValue>, i: u64) -> f64 fails { MFault } { m_number(m_arg(args,i))? }
+priv fn m_opt_num(args: Vec<MValue>, i: u64, fallback: f64) -> f64 fails { MFault } {
+    let v = m_arg(args,i)
+    if v is .Null { return fallback }
+    m_number(v)?
+}
+
+// A column list given as one text value or a list of text values.
+priv fn m_names(v: MValue) -> Vec<str> fails { MFault } {
+    if v is .Text(t) { return [t.clone()] }
+    let .List(items) = v else { fail m_err("We cannot convert the value ${m_show(v)} to type List.") }
+    let out: Vec<str> = []
+    for x in items { out.push(m_text(x)?) }
+    out
+}
+
+priv fn m_pairs(v: MValue) -> Vec<Vec<MValue>> fails { MFault } {
+    let .List(items) = v else { fail m_err("We cannot convert the value ${m_show(v)} to type List.") }
+    if !items.is_empty() && !(items[0] is .List(_)) { return [items.clone()] }
+    let out: Vec<Vec<MValue>> = []
+    for x in items {
+        let .List(pair) = x else { fail m_err("Expected a list of lists.") }
+        out.push(pair.clone())
+    }
+    out
+}
+
+priv fn m_key(values: Vec<MValue>) -> str {
+    let s = ""
+    for v in values {
+        s.push(m_kind(v))
+        s.push(":")
+        s.push(match v { .Text(t) => t.clone(), .Number(n) => std.text.show(n), .Logical(b) => if b { "1" } else { "0" }, .Null => "", _ => m_show(v) })
+        s.push("\u{1f}")
+    }
+    s
+}
+
+priv fn m_select_columns(t: MTable, names: Vec<str>, missing: u64) -> MTable fails { MFault } {
+    let out = MTable {}
+    let picks: Vec<u64> = []
+    for n in names {
+        let found = m_find(t.columns,n)
+        if found.is_none() && missing==0 { fail m_err("The column '$n' of the table wasn't found.") }
+        if found.is_none() && missing==1 { continue }
+        if m_find(out.columns,n).is_some() { continue }
+        out.columns.push(n.clone())
+        picks.push(found ?? M_NONE)
+    }
+    for row in t.rows {
+        let r: Vec<MValue> = []
+        for p in picks { r.push(if p==M_NONE { .Null } else { row[p].clone() }) }
+        out.rows.push(move r)
+    }
+    out
+}
+
+priv fn m_chars(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in s.chars() { out.push(std.text.from_scalar(c)) }
+    out
+}
+
+priv fn m_join(chars: Vec<str>, a: u64, b: u64) -> str {
+    let s = ""
+    for i in a..std.num.min(b,chars.len()) { s.push(chars[i]) }
+    s
+}
+
+priv fn m_pow10(digits: i64) -> f64 {
+    let x: f64 = 1.0
+    let n = if digits<0 { -digits } else { digits }
+    for _ in 0..n.to_u64() { x *= 10.0 }
+    if digits<0 { 1.0/x } else { x }
+}
+
+priv fn m_round(x: f64, digits: i64, mode: u64) -> f64 {
+    let scale = m_pow10(digits)
+    let y = x*scale
+    let r = match mode {
+        0 => y.ceil(), 1 => y.floor(), 3 => y.trunc(),
+        2 => if y<0.0 { -((-y)+0.5).floor() } else { (y+0.5).floor() },
+        _ => y.round_ties_even(),
+    }
+    r/scale
+}
+
+priv fn m_number_from(v: MValue) -> MValue fails { MFault } {
+    match v {
+        .Null => .Null,
+        .Number(_) => v.clone(),
+        .Logical(b) => .Number(if b { 1.0 } else { 0.0 }),
+        .Text(t) => {
+            let s = t.trim().replace(",","")
+            let percent = s.ends_with("%")
+            if percent { s = s[0..s.len()-1].trim() }
+            let .Ok(n) = try std.num.parse_f64(s) else { fail m_err("We couldn't convert to Number.") }
+            .Number(if percent { n/100.0 } else { n })
+        },
+        .Error(e) => fail m_err(e),
+        _ => fail m_err("We cannot convert a value of type ${m_kind(v)} to type Number."),
+    }
+}
+
+priv fn m_text_from(v: MValue) -> MValue fails { MFault } {
+    if v is .Null { return .Null }
+    if v is .Error(e) { fail m_err(e) }
+    let .Some(t) = m_to_text(v) else { fail m_err("We cannot convert a value of type ${m_kind(v)} to type Text.") }
+    .Text(t)
+}
+
+// Convert one cell for Table.TransformColumnTypes. Failures become cell
+// errors rather than failing the query, as in Power Query.
+priv fn m_convert(v: MValue, t: str) -> MValue {
+    let name = std.text.ascii_lower_str(t)
+    if v is .Null || v is .Error(_) || name=="any" || name=="any.type" { return v.clone() }
+    let r = try { match name {
+        "text" | "text.type" => m_text_from(v)?,
+        "logical" | "logical.type" => match v {
+            .Logical(_) => v.clone(),
+            .Number(n) => MValue.Logical(n!=0.0),
+            .Text(s) => {
+                let l = std.text.ascii_lower_str(s.trim())
+                if l=="true" { MValue.Logical(true) } else if l=="false" { MValue.Logical(false) } else { fail m_err("We couldn't convert to Logical.") }
+            },
+            _ => fail m_err("We couldn't convert to Logical."),
+        },
+        "number" | "number.type" | "double.type" | "decimal.type" | "single.type" | "percentage.type" => m_number_from(v)?,
+        "int64.type" | "int32.type" | "int16.type" | "int8.type" | "byte.type" => {
+            let .Number(n) = m_number_from(v)? else { return .Null }
+            MValue.Number(m_round(n,0,4))
+        },
+        "currency.type" => {
+            let .Number(n) = m_number_from(v)? else { return .Null }
+            MValue.Number(m_round(n,4,4))
+        },
+        _ => fail m_err("Sheets cannot convert values to type $t yet."),
+    } }
+    if r is .Ok(x) { return x.clone() }
+    let .Err(e) = r else { return .Null }
+    .Error(e.message.clone())
+}
+
+priv fn m_missing(args: Vec<MValue>, i: u64) -> u64 fails { MFault } { m_opt_num(args,i,0.0)?.to_u64() }
+
+priv fn m_unique(names: Vec<str>, name: str) -> str {
+    if m_find(names,name).is_none() { return name.clone() }
+    let n: u64 = 1
+    while m_find(names,"${name}_$n").is_some() { n += 1 }
+    "${name}_$n"
+}
+
+priv fn m_csv(data: [u8], delimiter: str, columns: u64) -> MTable fails { MFault } {
+    if delimiter.len()!=1 { fail m_err("Sheets supports one-character CSV delimiters.") }
+    let opts = csv.Options { delimiter: delimiter.byte(0) }
+    let start: u64 = if data.len()>=3 && data[0]==239 && data[1]==187 && data[2]==191 { 3 } else { 0 }
+    let body = data[start..data.len()]
+    let cursor = csv.Cursor.new(0,1)
+    let record = csv.OwnedRecord.new()
+    let rows: Vec<Vec<MValue>> = []
+    let width = columns
+    loop {
+        let .Ok(next) = try cursor.next_record(body,opts,mut record) else { fail m_err("The CSV data could not be read.") }
+        if next.is_none() { break }
+        if rows.len()>=1048576 { fail m_err("The CSV file has more rows than Sheets can load.") }
+        let row: Vec<MValue> = []
+        for x in 0..record.len() {
+            let .Ok(s) = try std.text.from_utf8_slice(record.field(x)) else { fail m_err("The CSV data is not valid UTF-8.") }
+            row.push(.Text(s))
+        }
+        if columns==0 { width = std.num.max(width,row.len()) }
+        rows.push(move row)
+    }
+    let t = MTable {}
+    for i in 0..width { t.columns.push("Column${i+1}") }
+    for row in move rows {
+        let r = row
+        if r.len()<width { r.reserve(width-r.len()) }
+        while r.len()<width { r.push(.Null) }
+        r.truncate(width)
+        t.rows.push(move r)
+    }
+    t
+}
+
+priv fn m_origin(url: str) -> str {
+    let rest = url[8..url.len()].clone()
+    let end = rest.find("/") ?? rest.len()
+    "https://${rest[0..end]}"
+}
+
+priv fn menv_request(env: MEnv, key: str, message: str) -> MFault {
+    let _ = env.fuel
+    MFault { message: message.clone(), request: key.clone() }
+}
+
+priv fn menv_sort_rows(mut env: MEnv, t: MTable, criteria: MValue) -> MTable fails { MFault } {
+    let cols: Vec<u64> = []
+    let desc: Vec<bool> = []
+    let funcs: Vec<MFunction> = []
+    let items: Vec<MValue> = match criteria { .List(xs) => xs.clone(), _ => [criteria.clone()] }
+    for c in items {
+        match c {
+            .Text(name) => { cols.push(m_column(t,name)?)
+                desc.push(false) },
+            .Function(f) => { cols.push(M_NONE)
+                funcs.push(f.clone())
+                desc.push(false) },
+            .List(pair) => {
+                if pair.is_empty() { fail m_err("Invalid sort criteria.") }
+                let order = if pair.len()>1 { m_number(pair[1])? } else { 0.0 }
+                if pair[0] is .Function(f) { cols.push(M_NONE)
+                    funcs.push(f.clone()) }
+                else { cols.push(m_column(t,m_text(pair[0])?)?) }
+                desc.push(order==1.0)
+            },
+            _ => fail m_err("Invalid sort criteria."),
+        }
+    }
+    let keys: Vec<Vec<MValue>> = []
+    for i in 0..t.rows.len() {
+        let k: Vec<MValue> = []
+        let f: u64 = 0
+        for c in cols {
+            if c==M_NONE {
+                k.push(menv_call(mut env,funcs[f],[m_row(t,i)])?)
+                f += 1
+            } else { k.push(t.rows[i][c].clone()) }
+        }
+        keys.push(move k)
+    }
+    let order: Vec<u64> = []
+    for i in 0..t.rows.len() { order.push(i) }
+    order.sort_by { (a: u64, b: u64) -> Ordering => m_sort_compare(keys,desc,a,b) }
+    let out = MTable { columns: t.columns.clone() }
+    for i in order { out.rows.push(t.rows[i].clone()) }
+    out
+}
+
+priv fn m_sort_compare(keys: Vec<Vec<MValue>>, desc: Vec<bool>, a: u64, b: u64) -> Ordering {
+    for k in 0..desc.len() {
+        let o = m_order(keys[a][k],keys[b][k])
+        if o is .Equal { continue }
+        if desc[k] { return if o is .Less { .Greater } else { .Less } }
+        return o
+    }
+    a.cmp(b)
+}
+
+priv fn menv_library(mut env: MEnv, name: str, args: Vec<MValue>) -> MValue fails { MFault } {
+    menv_charge(mut env,1)?
+    if m_network_sources().contains(name) || name=="Folder.Files" || name=="Excel.Workbook" {
+        let target = if args.is_empty() { "" } else { m_to_text(args[0]) ?? "" }
+        if name=="Folder.Files" || name=="Excel.Workbook" {
+            fail m_err("Sheets cannot read $name sources yet.")
+        }
+        let key = "$name:$target"
+        if !env.sources.contains(key) { fail menv_request(env,key,"Sheets blocks $name($target) until you allow this source.") }
+        fail m_err("Sheets cannot connect to $name sources yet.")
+    }
+    match name {
+        "#table" => {
+            let t = MTable {}
+            let spec = m_arg(args,0)
+            match spec {
+                .Number(n) => { for i in 0..n.to_u64() { t.columns.push("Column${i+1}") } },
+                .List(_) => { t.columns = m_names(spec)? },
+                _ => fail m_err("Sheets supports #table with a list of column names."),
+            }
+            for row in m_list_arg(args,1)? {
+                let .List(values) = row else { fail m_err("Each #table row must be a list.") }
+                if values.len()!=t.columns.len() { fail m_err("The row has ${values.len()} values but the table has ${t.columns.len()} columns.") }
+                t.rows.push(values.clone())
+            }
+            .Table(t)
+        },
+        "Excel.CurrentWorkbook" => {
+            let t = MTable { columns: ["Content","Name"] }
+            for (title,content) in env.workbook { t.rows.push([.Table(content.clone()),.Text(title.clone())]) }
+            .Table(t)
+        },
+        "File.Contents" => {
+            let path = m_text_arg(args,0)?
+            if !env.files.contains(path) { fail menv_request(env,"file:$path","Sheets needs your permission to read $path.") }
+            let .Some(bytes) = env.assets.lookup("file:$path") else { fail m_err("The file $path could not be read.") }
+            .Binary(bytes)
+        },
+        "Web.Contents" => {
+            let url = m_text_arg(args,0)?
+            if !url.starts_with("https://") || url.len()>2048 { fail m_err("Sheets only reads HTTPS web sources.") }
+            let origin = m_origin(url)
+            if !env.sources.contains("web:$origin") { fail menv_request(env,"web:$origin","Sheets blocks web access to $origin until you allow it.") }
+            let .Some(bytes) = env.assets.lookup(url) else { fail m_err("No saved response for $url. Add it to the web cache with scripts/web-cache.py.") }
+            .Binary(bytes)
+        },
+        "Text.FromBinary" => {
+            let v = m_arg(args,0)
+            let .Binary(bytes) = v else { fail m_err("Expected a binary value.") }
+            let .Ok(text) = try std.text.from_utf8_slice(bytes) else { fail m_err("The data is not valid UTF-8.") }
+            .Text(text)
+        },
+        "Csv.Document" => {
+            let source = m_arg(args,0)
+            let options = m_arg(args,1)
+            let delimiter = ","
+            let columns: u64 = 0
+            let encoding: f64 = 65001.0
+            if options is .Record(r) {
+                if m_field(r,"Delimiter",true)? is .Text(d) { delimiter = d.clone() }
+                if m_field(r,"Columns",true)? is .Number(n) { columns = n.to_u64() }
+                if m_field(r,"Columns",true)? is .List(names) { columns = names.len() }
+                if m_field(r,"Encoding",true)? is .Number(n) { encoding = n }
+            } else if options is .Number(n) { columns = n.to_u64() }
+            if m_arg(args,2) is .Text(d) { delimiter = d.clone() }
+            if m_arg(args,4) is .Number(n) { encoding = n }
+            let data: Vec<u8> = match source {
+                .Binary(b) => if encoding==1252.0 { std.bytes.of_str(std.text.from_windows_1252(b)) } else { b.clone() },
+                .Text(s) => std.bytes.of_str(s),
+                _ => fail m_err("Csv.Document needs a binary or text source."),
+            }
+            let t = m_csv(data,delimiter,columns)?
+            if options is .Record(r) && m_field(r,"Columns",true)? is .List(names) { t.columns = m_names(.List(names))? }
+            .Table(t)
+        },
+        "Table.PromoteHeaders" => {
+            let t = m_table_arg(args,0)?
+            if t.rows.is_empty() { return .Table(t) }
+            let out = MTable {}
+            for i in 0..t.columns.len() {
+                let header = m_to_text(t.rows[0][i]) ?? t.columns[i].clone()
+                out.columns.push(m_unique(out.columns,if header.is_empty() { t.columns[i].clone() } else { header }))
+            }
+            for i in 1..t.rows.len() { out.rows.push(t.rows[i].clone()) }
+            .Table(out)
+        },
+        "Table.TransformColumnTypes" => {
+            let t = m_table_arg(args,0)?
+            for pair in m_pairs(m_arg(args,1))? {
+                if pair.len()<2 { fail m_err("Each column type needs a name and a type.") }
+                let col = m_column(t,m_text(pair[0])?)?
+                let .Type(kind) = pair[1] else { fail m_err("Expected a type.") }
+                for row in mut t.rows { row[col] = m_convert(row[col],kind) }
+            }
+            .Table(t)
+        },
+        "Table.SelectRows" => {
+            let t = m_table_arg(args,0)?
+            let f = m_func_arg(args,1)?
+            let out = MTable { columns: t.columns.clone() }
+            for i in 0..t.rows.len() {
+                let keep = menv_call(mut env,f,[m_row(t,i)])?
+                if keep is .Logical(true) { out.rows.push(t.rows[i].clone()) }
+                else if !(keep is .Logical(false) || keep is .Null) { fail m_err("We cannot convert the value ${m_show(keep)} to type Logical.") }
+            }
+            .Table(out)
+        },
+        "Table.SelectColumns" => .Table(m_select_columns(m_table_arg(args,0)?,m_names(m_arg(args,1))?,m_missing(args,2)?)?),
+        "Table.RemoveColumns" => {
+            let t = m_table_arg(args,0)?
+            let drop = m_names(m_arg(args,1))?
+            let missing = m_missing(args,2)?
+            for d in drop { if m_find(t.columns,d).is_none() && missing==0 { fail m_err("The column '$d' of the table wasn't found.") } }
+            let keep: Vec<str> = []
+            for c in t.columns { if !drop.contains(c) { keep.push(c.clone()) } }
+            .Table(m_select_columns(t,keep,0)?)
+        },
+        "Table.ReorderColumns" => {
+            let t = m_table_arg(args,0)?
+            let order = m_names(m_arg(args,1))?
+            let names: Vec<str> = []
+            let j: u64 = 0
+            for c in t.columns {
+                if order.contains(c) {
+                    while j<order.len() && m_find(t.columns,order[j]).is_none() { j += 1 }
+                    names.push(order[j].clone())
+                    j += 1
+                } else { names.push(c.clone()) }
+            }
+            .Table(m_select_columns(t,names,0)?)
+        },
+        "Table.RenameColumns" => {
+            let t = m_table_arg(args,0)?
+            let missing = m_missing(args,2)?
+            for pair in m_pairs(m_arg(args,1))? {
+                if pair.len()!=2 { fail m_err("Each rename needs an old and a new name.") }
+                let old = m_text(pair[0])?
+                let new = m_text(pair[1])?
+                let .Some(i) = m_find(t.columns,old) else {
+                    if missing==0 { fail m_err("The column '$old' of the table wasn't found.") }
+                    continue
+                }
+                if old!=new && m_find(t.columns,new).is_some() { fail m_err("The field '$new' already exists in the record.") }
+                t.columns[i] = new
+            }
+            .Table(t)
+        },
+        "Table.AddColumn" => {
+            let t = m_table_arg(args,0)?
+            let col = m_text_arg(args,1)?
+            let f = m_func_arg(args,2)?
+            if m_find(t.columns,col).is_some() { fail m_err("The field '$col' already exists in the record.") }
+            let values: Vec<MValue> = []
+            for i in 0..t.rows.len() { values.push(menv_cell(mut env,f,[m_row(t,i)])?) }
+            if m_arg(args,3) is .Type(kind) {
+                let fixed: Vec<MValue> = []
+                for v in values { fixed.push(if kind=="any" || m_is_type(v,kind,true) || v is .Error(_) { v.clone() } else { m_convert(v,kind) }) }
+                values = fixed
+            }
+            t.columns.push(col)
+            let i: u64 = 0
+            for row in mut t.rows {
+                row.push(values[i].clone())
+                i += 1
+            }
+            .Table(t)
+        },
+        "Table.AddIndexColumn" => {
+            let t = m_table_arg(args,0)?
+            let col = m_text_arg(args,1)?
+            let start = m_opt_num(args,2,0.0)?
+            let step = m_opt_num(args,3,1.0)?
+            if m_find(t.columns,col).is_some() { fail m_err("The field '$col' already exists in the record.") }
+            t.columns.push(col)
+            let x = start
+            for row in mut t.rows {
+                row.push(.Number(x))
+                x += step
+            }
+            .Table(t)
+        },
+        "Table.TransformColumns" => {
+            let t = m_table_arg(args,0)?
+            for pair in m_pairs(m_arg(args,1))? {
+                if pair.len()<2 { fail m_err("Each transform needs a column and a function.") }
+                let col = m_column(t,m_text(pair[0])?)?
+                let .Function(f) = pair[1] else { fail m_err("Expected a function.") }
+                for row in mut t.rows {
+                    let v = row[col].clone()
+                    row[col] = if v is .Error(_) { v } else { menv_cell(mut env,f,[v])? }
+                }
+            }
+            .Table(t)
+        },
+        "Table.ReplaceValue" => {
+            let t = m_table_arg(args,0)?
+            let old = m_arg(args,1)
+            let new = m_arg(args,2)
+            let .Function(replacer) = m_arg(args,3) else { fail m_err("Expected a replacer function.") }
+            let cols: Vec<u64> = []
+            for n in m_names(m_arg(args,4))? { cols.push(m_column(t,n)?) }
+            for row in mut t.rows {
+                for c in cols { row[c] = menv_cell(mut env,replacer,[row[c].clone(),old.clone(),new.clone()])? }
+            }
+            .Table(t)
+        },
+        "Replacer.ReplaceValue" => if m_equal(m_arg(args,0),m_arg(args,1)) { m_arg(args,2) } else { m_arg(args,0) },
+        "Replacer.ReplaceText" => {
+            let v = m_arg(args,0)
+            let .Text(s) = v else { return v }
+            let old = m_text_arg(args,1)?
+            if old.is_empty() { return v }
+            .Text(s.replace(old,m_text_arg(args,2)?))
+        },
+        "Table.FillDown" => {
+            let t = m_table_arg(args,0)?
+            for n in m_names(m_arg(args,1))? {
+                let c = m_column(t,n)?
+                let last = MValue.Null
+                for row in mut t.rows {
+                    if row[c] is .Null { row[c] = last.clone() } else { last = row[c].clone() }
+                }
+            }
+            .Table(t)
+        },
+        "Table.Sort" => .Table(menv_sort_rows(mut env,m_table_arg(args,0)?,m_arg(args,1))?),
+        "Table.Group" => {
+            let t = m_table_arg(args,0)?
+            let keys = m_names(m_arg(args,1))?
+            let key_cols: Vec<u64> = []
+            for k in keys { key_cols.push(m_column(t,k)?) }
+            let groups: Vec<Vec<u64>> = []
+            let index: Map<str,u64> = Map.new()
+            for i in 0..t.rows.len() {
+                let key: Vec<MValue> = []
+                for c in key_cols { key.push(t.rows[i][c].clone()) }
+                let k = m_key(key)
+                if index.lookup(k) is .Some(g) { groups[g].push(i) }
+                else { index.insert(k,groups.len())
+                    groups.push([i]) }
+            }
+            let specs = m_pairs(m_arg(args,2))?
+            let out = MTable { columns: keys.clone() }
+            for s in specs {
+                if s.len()<2 { fail m_err("Each aggregation needs a name and a function.") }
+                out.columns.push(m_text(s[0])?)
+            }
+            for g in groups {
+                let sub = MTable { columns: t.columns.clone() }
+                for i in g { sub.rows.push(t.rows[i].clone()) }
+                let row: Vec<MValue> = []
+                for c in key_cols { row.push(t.rows[g[0]][c].clone()) }
+                for s in specs {
+                    let .Function(f) = s[1] else { fail m_err("Expected a function.") }
+                    row.push(menv_cell(mut env,f,[.Table(sub.clone())])?)
+                }
+                out.rows.push(move row)
+            }
+            .Table(out)
+        },
+        "Table.NestedJoin" => {
+            let left = m_table_arg(args,0)?
+            let lkeys = m_names(m_arg(args,1))?
+            let right = m_table_arg(args,2)?
+            let rkeys = m_names(m_arg(args,3))?
+            let col = m_text_arg(args,4)?
+            let kind = m_opt_num(args,5,1.0)?.to_u64()
+            if lkeys.len()!=rkeys.len() || lkeys.is_empty() { fail m_err("The join needs the same number of keys on both sides.") }
+            if m_find(left.columns,col).is_some() { fail m_err("The field '$col' already exists in the record.") }
+            let lc: Vec<u64> = []
+            for k in lkeys { lc.push(m_column(left,k)?) }
+            let rc: Vec<u64> = []
+            for k in rkeys { rc.push(m_column(right,k)?) }
+            let index: Map<str,Vec<u64>> = Map.new()
+            for i in 0..right.rows.len() {
+                let key: Vec<MValue> = []
+                for c in rc { key.push(right.rows[i][c].clone()) }
+                let k = m_key(key)
+                let hits = index.lookup(k) ?? []
+                hits.push(i)
+                index.insert(k,hits)
+            }
+            let used: std.Set<u64> = std.Set.new()
+            let out = MTable { columns: left.columns.clone() }
+            out.columns.push(col)
+            for row in left.rows {
+                let key: Vec<MValue> = []
+                for c in lc { key.push(row[c].clone()) }
+                let hits = index.lookup(m_key(key)) ?? []
+                for h in hits { let _ = used.insert(h) }
+                let keep = match kind { 0 => !hits.is_empty(), 4 => hits.is_empty(), 5 => false, 2 => !hits.is_empty(), _ => true }
+                if !keep { continue }
+                let nested = MTable { columns: right.columns.clone() }
+                for h in hits { nested.rows.push(right.rows[h].clone()) }
+                let r = row.clone()
+                r.push(.Table(nested))
+                out.rows.push(move r)
+            }
+            if kind==2 || kind==3 || kind==5 {
+                for i in 0..right.rows.len() {
+                    if used.contains(i) { continue }
+                    let r: Vec<MValue> = Vec.filled(left.columns.len(),MValue.Null)
+                    r.push(.Table(MTable { columns: right.columns.clone(), rows: [right.rows[i].clone()] }))
+                    out.rows.push(move r)
+                }
+            }
+            .Table(out)
+        },
+        "Table.ExpandTableColumn" => {
+            let t = m_table_arg(args,0)?
+            let col = m_column(t,m_text_arg(args,1)?)?
+            let names = m_names(m_arg(args,2))?
+            let labels = if m_arg(args,3) is .Null { names.clone() } else { m_names(m_arg(args,3))? }
+            if labels.len()!=names.len() { fail m_err("The new column names must match the expanded columns.") }
+            let out = MTable {}
+            for i in 0..t.columns.len() {
+                if i==col { for l in labels { out.columns.push(m_unique(out.columns,l)) } } else { out.columns.push(t.columns[i].clone()) }
+            }
+            for row in t.rows {
+                let nested: Vec<Vec<MValue>> = []
+                match row[col] {
+                    .Table(inner) => {
+                        let picks: Vec<Option<u64>> = []
+                        for n in names { picks.push(m_find(inner.columns,n)) }
+                        for r in inner.rows {
+                            let values: Vec<MValue> = []
+                            for p in picks { values.push(if p is .Some(j) { r[j].clone() } else { .Null }) }
+                            nested.push(move values)
+                        }
+                    },
+                    .Null => {},
+                    _ => fail m_err("We cannot expand a value of type ${m_kind(row[col])}."),
+                }
+                if nested.is_empty() { nested.push(Vec.filled(names.len(),MValue.Null)) }
+                for values in nested {
+                    let r: Vec<MValue> = []
+                    for i in 0..row.len() {
+                        if i==col { for v in values { r.push(v.clone()) } } else { r.push(row[i].clone()) }
+                    }
+                    out.rows.push(move r)
+                }
+            }
+            .Table(out)
+        },
+        "Table.RowCount" => .Number(m_table_arg(args,0)?.rows.len().to_f64()),
+        "Table.ColumnNames" => {
+            let items: Vec<MValue> = []
+            for c in m_table_arg(args,0)?.columns { items.push(.Text(c.clone())) }
+            .List(items)
+        },
+        "Table.FirstN" | "Table.Skip" | "Table.RemoveFirstN" => {
+            let t = m_table_arg(args,0)?
+            let out = MTable { columns: t.columns.clone() }
+            let count = if m_arg(args,1) is .Function(f) {
+                let n: u64 = 0
+                while n<t.rows.len() && menv_call(mut env,f,[m_row(t,n)])? is .Logical(true) { n += 1 }
+                n
+            } else { m_opt_num(args,1,1.0)?.to_u64() }
+            let n = std.num.min(count,t.rows.len())
+            let (a,b): (u64,u64) = if name=="Table.FirstN" { (0,n) } else { (n,t.rows.len()) }
+            for i in a..b { out.rows.push(t.rows[i].clone()) }
+            .Table(out)
+        },
+        "Table.Distinct" => {
+            let t = m_table_arg(args,0)?
+            let cols: Vec<u64> = []
+            if m_arg(args,1) is .Null { for i in 0..t.columns.len() { cols.push(i) } }
+            else { for n in m_names(m_arg(args,1))? { cols.push(m_column(t,n)?) } }
+            let seen: std.Set<str> = std.Set.new()
+            let out = MTable { columns: t.columns.clone() }
+            for row in t.rows {
+                let key: Vec<MValue> = []
+                for c in cols { key.push(row[c].clone()) }
+                if seen.insert(m_key(key)) { out.rows.push(row.clone()) }
+            }
+            .Table(out)
+        },
+        "Table.FromRecords" => {
+            let out = MTable {}
+            let records = m_list_arg(args,0)?
+            for r in records {
+                let .Record(rec) = r else { fail m_err("Table.FromRecords needs a list of records.") }
+                for n in rec.names { if m_find(out.columns,n).is_none() { out.columns.push(n.clone()) } }
+            }
+            for r in records {
+                let .Record(rec) = r else { continue }
+                let row: Vec<MValue> = []
+                for c in out.columns { row.push(if m_find(rec.names,c) is .Some(i) { rec.values[i].clone() } else { .Null }) }
+                out.rows.push(move row)
+            }
+            .Table(out)
+        },
+        "Table.FromRows" | "Table.FromList" => {
+            let rows = m_list_arg(args,0)?
+            let out = MTable {}
+            let spec = if name=="Table.FromList" { m_arg(args,2) } else { m_arg(args,1) }
+            let width: u64 = 0
+            for r in rows {
+                let values: Vec<MValue> = if r is .List(v) { v.clone() } else { [r.clone()] }
+                width = std.num.max(width,values.len())
+                out.rows.push(values)
+            }
+            if spec is .List(_) { out.columns = m_names(spec)?
+                width = out.columns.len() }
+            else { for i in 0..width { out.columns.push("Column${i+1}") } }
+            for row in mut out.rows {
+                if row.len()<width { row.reserve(width-row.len()) }
+                while row.len()<width { row.push(.Null) }
+                row.truncate(width)
+            }
+            .Table(out)
+        },
+        "Table.ToRecords" => {
+            let t = m_table_arg(args,0)?
+            let items: Vec<MValue> = []
+            for i in 0..t.rows.len() { items.push(m_row(t,i)) }
+            .List(items)
+        },
+        "Table.Column" => {
+            let t = m_table_arg(args,0)?
+            let c = m_column(t,m_text_arg(args,1)?)?
+            let items: Vec<MValue> = []
+            for row in t.rows { items.push(row[c].clone()) }
+            .List(items)
+        },
+        "Table.Combine" => {
+            let out = MTable {}
+            let tables: Vec<MTable> = []
+            for v in m_list_arg(args,0)? {
+                let .Table(t) = v else { fail m_err("Table.Combine needs a list of tables.") }
+                for c in t.columns { if m_find(out.columns,c).is_none() { out.columns.push(c.clone()) } }
+                tables.push(t.clone())
+            }
+            for t in tables {
+                let picked = m_select_columns(t,out.columns,2)?
+                for r in move picked.rows { out.rows.push(move r) }
+            }
+            .Table(out)
+        },
+        "List.Sum" | "List.Average" => {
+            let total: f64 = 0.0
+            let n: u64 = 0
+            for v in m_list_arg(args,0)? {
+                if v is .Null { continue }
+                total += m_number(v)?
+                n += 1
+            }
+            if n==0 { return .Null }
+            .Number(if name=="List.Sum" { total } else { total/n.to_f64() })
+        },
+        "List.Count" => .Number(m_list_arg(args,0)?.len().to_f64()),
+        "List.Min" | "List.Max" => {
+            let best = MValue.Null
+            for v in m_list_arg(args,0)? {
+                if v is .Null { continue }
+                if v is .Error(e) { fail m_err(e) }
+                if best is .Null { best = v.clone()
+                    continue }
+                let o = m_order(v,best)
+                if (name=="List.Min" && o is .Less) || (name=="List.Max" && o is .Greater) { best = v.clone() }
+            }
+            if best is .Null { return m_arg(args,1) }
+            best
+        },
+        "List.Distinct" => {
+            let seen: std.Set<str> = std.Set.new()
+            let out: Vec<MValue> = []
+            for v in m_list_arg(args,0)? { if seen.insert(m_key([v.clone()])) { out.push(v.clone()) } }
+            .List(out)
+        },
+        "List.Select" | "List.Transform" => {
+            let f = m_func_arg(args,1)?
+            let out: Vec<MValue> = []
+            for v in m_list_arg(args,0)? {
+                let r = menv_call(mut env,f,[v.clone()])?
+                if name=="List.Transform" { out.push(r) } else if r is .Logical(true) { out.push(v.clone()) }
+            }
+            .List(out)
+        },
+        "List.First" | "List.Last" => {
+            let items = m_list_arg(args,0)?
+            if items.is_empty() { return m_arg(args,1) }
+            if name=="List.First" { items[0].clone() } else { items[items.len()-1].clone() }
+        },
+        "List.Contains" => {
+            let x = m_arg(args,1)
+            for v in m_list_arg(args,0)? { if m_equal(v,x) { return .Logical(true) } }
+            .Logical(false)
+        },
+        "List.Sort" => {
+            let items = m_list_arg(args,0)?
+            let desc = m_opt_num(args,1,0.0)?==1.0
+            let t = MTable { columns: ["v"] }
+            for v in items { t.rows.push([v.clone()]) }
+            let sorted = menv_sort_rows(mut env,t,.List([.Text("v"),.Number(if desc { 1.0 } else { 0.0 })]))?
+            let out: Vec<MValue> = []
+            for r in sorted.rows { out.push(r[0].clone()) }
+            .List(out)
+        },
+        "List.Combine" => {
+            let out: Vec<MValue> = []
+            for v in m_list_arg(args,0)? {
+                let .List(xs) = v else { fail m_err("List.Combine needs a list of lists.") }
+                for x in xs { out.push(x.clone()) }
+            }
+            .List(out)
+        },
+        "List.RemoveNulls" => {
+            let out: Vec<MValue> = []
+            for v in m_list_arg(args,0)? { if !(v is .Null) { out.push(v.clone()) } }
+            .List(out)
+        },
+        "Record.Field" => {
+            let .Record(r) = m_arg(args,0) else { fail m_err("Expected a record.") }
+            m_field(r,m_text_arg(args,1)?,false)?
+        },
+        "Record.FieldNames" => {
+            let .Record(r) = m_arg(args,0) else { fail m_err("Expected a record.") }
+            let items: Vec<MValue> = []
+            for n in r.names { items.push(.Text(n.clone())) }
+            .List(items)
+        },
+        "Text.From" => m_text_from(m_arg(args,0))?,
+        "Number.From" => m_number_from(m_arg(args,0))?,
+        "Int64.From" => {
+            let .Number(n) = m_number_from(m_arg(args,0))? else { return .Null }
+            .Number(m_round(n,0,4))
+        },
+        "Logical.From" => m_convert(m_arg(args,0),"logical"),
+        "Value.Is" => {
+            let .Type(t) = m_arg(args,1) else { fail m_err("Expected a type.") }
+            .Logical(m_is_type(m_arg(args,0),std.text.ascii_lower_str(t.replace(".Type","")),false))
+        },
+        "Number.ToText" => m_text_from(m_arg(args,0))?,
+        "Text.Combine" => {
+            let sep = if m_arg(args,1) is .Null { "" } else { m_text_arg(args,1)? }
+            let parts: Vec<str> = []
+            for v in m_list_arg(args,0)? { if !(v is .Null) { parts.push(m_text(v)?) } }
+            .Text(std.text.join(parts,sep))
+        },
+        _ => menv_library_scalar(mut env,name,args)?,
+    }
+}
+
+// Text and number functions take null and return null.
+priv fn menv_library_scalar(mut env: MEnv, name: str, args: Vec<MValue>) -> MValue fails { MFault } {
+    let _ = env.fuel
+    let first = m_arg(args,0)
+    if first is .Null { return .Null }
+    if first is .Error(e) { fail m_err(e) }
+    if name.starts_with("Number.") {
+        let x = m_number(first)?
+        return .Number(match name {
+            "Number.Round" => m_round(x,m_opt_num(args,1,0.0)?.to_i64(),m_opt_num(args,2,4.0)?.to_u64()),
+            "Number.RoundUp" => m_round(x,m_opt_num(args,1,0.0)?.to_i64(),0),
+            "Number.RoundDown" => m_round(x,m_opt_num(args,1,0.0)?.to_i64(),1),
+            "Number.Abs" => x.abs(),
+            "Number.Sqrt" => x.sqrt(),
+            "Number.Power" => std.f64.pow(x,m_num_arg(args,1)?),
+            "Number.Mod" => { let y = m_num_arg(args,1)?
+                if y==0.0 { fail m_err("Division by zero.") }
+                x-y*(x/y).trunc() },
+            "Number.IntegerDivide" => { let y = m_num_arg(args,1)?
+                if y==0.0 { fail m_err("Division by zero.") }
+                (x/y).trunc() },
+            _ => fail m_err("The name '$name' wasn't recognized."),
+        })
+    }
+    let s = m_text(first)?
+    let ignore_case = (m_opt_num(args,2,0.0) ?? 0.0)==1.0
+    match name {
+        "Text.Upper" => .Text(std.text.upper(s)),
+        "Text.Lower" => .Text(std.text.lower(s)),
+        "Text.Proper" => {
+            let out = ""
+            let start = true
+            for c in m_chars(s) {
+                let letter = std.text.upper(c)!=std.text.lower(c)
+                out.push(if start && letter { std.text.upper(c) } else { std.text.lower(c) })
+                start = !letter && !(c.len()==1 && (c.byte(0)==39 || (c.byte(0)>=48 && c.byte(0)<=57)))
+            }
+            .Text(out)
+        },
+        "Text.Trim" => .Text(s.trim()),
+        "Text.TrimStart" => .Text(std.text.trim_start(s)),
+        "Text.TrimEnd" => .Text(std.text.trim_end(s)),
+        "Text.Length" => .Number(std.text.char_count(s).to_f64()),
+        "Text.Start" => { let c = m_chars(s)
+            .Text(m_join(c,0,m_num_arg(args,1)?.to_u64())) },
+        "Text.End" => { let c = m_chars(s)
+            let n = std.num.min(m_num_arg(args,1)?.to_u64(),c.len())
+            .Text(m_join(c,c.len()-n,c.len())) },
+        "Text.Middle" | "Text.Range" => {
+            let c = m_chars(s)
+            let at = m_num_arg(args,1)?.to_u64()
+            if name=="Text.Range" && at>c.len() { fail m_err("The offset is outside the text.") }
+            let count = if m_arg(args,2) is .Null { c.len() } else { m_num_arg(args,2)?.to_u64() }
+            .Text(m_join(c,at,std.num.min(at+count,c.len())))
+        },
+        "Text.Contains" | "Text.StartsWith" | "Text.EndsWith" => {
+            let sub = m_text_arg(args,1)?
+            let (a,b) = if ignore_case { (std.text.upper(s),std.text.upper(sub)) } else { (s.clone(),sub) }
+            .Logical(match name { "Text.Contains" => a.contains(b), "Text.StartsWith" => a.starts_with(b), _ => a.ends_with(b) })
+        },
+        "Text.Replace" => {
+            let old = m_text_arg(args,1)?
+            if old.is_empty() { return .Text(s) }
+            .Text(s.replace(old,m_text_arg(args,2)?))
+        },
+        "Text.Split" => {
+            let sep = m_text_arg(args,1)?
+            let items: Vec<MValue> = []
+            if sep.is_empty() { items.push(.Text(s)) } else { for part in s.split(sep) { items.push(.Text(part.clone())) } }
+            .List(items)
+        },
+        "Text.PadStart" | "Text.PadEnd" => {
+            let width = m_num_arg(args,1)?.to_u64()
+            let pad = if m_arg(args,2) is .Null { " " } else { m_text_arg(args,2)? }
+            let n = std.text.char_count(s)
+            if n>=width || pad.is_empty() { return .Text(s) }
+            let fill = std.text.repeat(pad,width-n)
+            .Text(if name=="Text.PadStart" { "$fill$s" } else { "$s$fill" })
+        },
+        "Text.BeforeDelimiter" | "Text.AfterDelimiter" => {
+            let d = m_text_arg(args,1)?
+            let .Ok(at) = try s.find(d) else { return .Text(if name=="Text.BeforeDelimiter" { s } else { "" }) }
+            .Text(if name=="Text.BeforeDelimiter" { s[0..at].clone() } else { s[at+d.len()..s.len()].clone() })
+        },
+        _ => fail m_err("The name '$name' wasn't recognized."),
+    }
+}
+
+test "M table library transforms, groups, joins and expands tables" {
+    let src = "let
+        Source = #table({\"Region\", \"Units\", \"Price\"}, {{\"East\", \"12\", \"1.5\"}, {\"West\", \"4\", \"6.25\"}, {\"East\", \"3\", \"9\"}, {\"North\", \"x\", \"1\"}}),
+        Typed = Table.TransformColumnTypes(Source, {{\"Units\", Int64.Type}, {\"Price\", type number}}),
+        Good = Table.SelectRows(Typed, each [Region] <> \"North\"),
+        Revenue = Table.AddColumn(Good, \"Revenue\", each [Units] * [Price], type number),
+        Grouped = Table.Group(Revenue, {\"Region\"}, {{\"Count\", each Table.RowCount(_), Int64.Type}, {\"Total\", each List.Sum([Revenue]), type number}}),
+        Sorted = Table.Sort(Grouped, {{\"Total\", Order.Descending}}),
+        People = #table({\"Region\", \"Boss\"}, {{\"East\", \"Ada\"}, {\"South\", \"Bo\"}}),
+        Joined = Table.NestedJoin(Sorted, {\"Region\"}, People, {\"Region\"}, \"P\", JoinKind.LeftOuter),
+        Wide = Table.ExpandTableColumn(Joined, \"P\", {\"Boss\"}, {\"Manager\"}),
+        Named = Table.RenameColumns(Wide, {\"Total\", \"Sales\"})
+    in
+        Named"
+    let v = m_eval_text(src)?
+    let .Table(t) = v else { assert false
+        return }
+    assert t.columns==["Region","Count","Sales","Manager"]
+    assert t.rows.len()==2
+    assert m_show(t.rows[0][0])=="\"East\"" && m_show(t.rows[0][1])=="2" && m_show(t.rows[0][2])=="45" && m_show(t.rows[0][3])=="\"Ada\""
+    assert m_show(t.rows[1][0])=="\"West\"" && m_show(t.rows[1][2])=="25" && m_show(t.rows[1][3])=="null"
+    assert m_eval_show("Table.TransformColumnTypes(#table({\"A\"}, {{\"x\"}}), {\"A\", type number}){0}[A]")=="Error: We couldn't convert to Number."
+    assert m_eval_show("Table.RowCount(Table.NestedJoin(#table({\"K\"},{{1},{2}}), \"K\", #table({\"K\"},{{2}}), \"K\", \"J\", JoinKind.LeftAnti))")=="1"
+    assert m_eval_show("Table.RowCount(Table.NestedJoin(#table({\"K\"},{{1},{2}}), \"K\", #table({\"K\"},{{2},{3}}), \"K\", \"J\", JoinKind.FullOuter))")=="3"
+    assert m_eval_show("Table.ColumnNames(Table.RemoveColumns(Table.SelectColumns(#table({\"A\",\"B\",\"C\"},{}), {\"C\",\"A\"}), \"C\"))")=="[List 1]"
+    assert m_eval_show("Table.ColumnNames(Table.PromoteHeaders(#table(2, {{\"x\", \"x\"}, {1, 2}}))){1}")=="\"x_1\""
+    assert m_eval_show("Table.Sort(#table({\"A\"}, {{\"b\"}, {null}, {\"a\"}}), \"A\"){0}[A]")=="null"
+    assert m_eval_show("Table.Skip(Table.AddIndexColumn(#table({\"A\"}, {{1},{2},{3}}), \"I\", 1), 2){0}[I]")=="3"
+}
+
+test "M text, number and list functions follow Power Query rules" {
+    assert m_eval_show("Number.Round(2.5) + Number.Round(3.5) + Number.Round(1.25, 1)")=="7.2"
+    assert m_eval_show("Number.Round(2.5, 0, RoundingMode.AwayFromZero)")=="3"
+    assert m_eval_show("Text.Upper(\"east\") & Text.Start(\"abcdef\", 2) & Text.End(\"abcdef\", 2) & Text.Middle(\"abcdef\", 1, 3)")=="\"EASTabefbcd\""
+    assert m_eval_show("Text.Proper(\"hello wORLD\")")=="\"Hello World\""
+    assert m_eval_show("Text.Contains(\"Sheets\", \"EE\", Comparer.OrdinalIgnoreCase)")=="true"
+    assert m_eval_show("Text.Combine({\"a\", null, \"b\"}, \"-\") & Text.PadStart(\"7\", 3, \"0\")")=="\"a-b007\""
+    assert m_eval_show("Text.Length(Text.Trim(\"  é  \")) + List.Sum({1, null, 2}) + List.Count({1, 2})")=="6"
+    assert m_eval_show("List.Max({3, 9, 2}) - List.Min({3, 9, 2}) + List.Average({2, 4})")=="10"
+    assert m_eval_show("List.Sum({})")=="null"
+    assert m_eval_show("Text.BeforeDelimiter(\"a-b-c\", \"-\") & Text.AfterDelimiter(\"a-b-c\", \"-\")")=="\"ab-c\""
+    assert m_eval_show("Number.From(\"1,234.5\") + Number.From(\"50%\")")=="1235"
+    assert m_eval_show("List.Transform(List.Select({1..5}, each _ > 2), each _ * 10){2}")=="50"
+    assert m_eval_show("Text.From(null) = null and Text.Upper(null) = null")=="true"
+}
