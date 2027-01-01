@@ -1,0 +1,128 @@
+namespace sheets
+
+priv fn decimal_part(digits: u64) -> str {
+    if digits==0 { "" } else { ".${std.text.repeat("0",digits)}" }
+}
+
+// Match Excel's US Accounting and Comma styles, including parentheses
+// for negatives, a dash for zero, and a final text section.
+priv fn accounting_mask(currency: bool,digits: u64) -> str {
+    let symbol = if currency { "$" } else { "" }
+    let number = "#,##0${decimal_part(digits)}"
+    let pad = std.text.repeat("?",digits)
+    "_(${symbol}* ${number}_);_(${symbol}* ($number);_(${symbol}* \"-\"${pad}_);_(@_)"
+}
+
+priv fn accounting_places(mask: str) -> Option<u64> {
+    if !mask.starts_with("_(") { return .None }
+    let currency = mask.starts_with("_($")
+    let first = mask.split(";")[0]
+    let parts = first.split(".")
+    let digits = if parts.len()==2 && parts[1].len()>=2 { parts[1].len()-2 } else { 0 }
+    if digits>15 || mask!=accounting_mask(currency,digits) { return .None }
+    .Some(digits)
+}
+
+priv fn accounting_amount(value: f64,mask: str,digits: u64) -> str fails { Fault } {
+    let prefix = if mask.starts_with("_($") { "$ " } else { "" }
+    if value==0.0 { return "${prefix}-" }
+    let amount = number_text(value.abs(),"#,##0${decimal_part(digits)}")?
+    if value<0.0 { "$prefix($amount)" } else { "$prefix$amount" }
+}
+
+priv fn scientific_amount(value: f64,mask: str) -> str fails { Fault } {
+    let code = mask[0..mask.len()-4]
+    let digits = if code.len()>2 { code.len()-2 } else { 0 }
+    if !value.is_finite() || digits>14 || code!="0${decimal_part(digits)}" { fail .Value }
+    let parts = std.text.fmt_f64_sci(value,digits).split("e")
+    if parts.len()!=2 { fail .Value }
+    "${parts[0]}E${parts[1]}"
+}
+
+priv fn fraction_amount(value: f64,limit: u64) -> str {
+    let n = value.abs()
+    let whole = std.f64.floor(n)
+    let rest = n-whole
+    let sign = if value<0.0 { "-" } else { "" }
+    let num: u64 = 0
+    let den: u64 = 1
+    let error = rest
+    for d in 1..=limit {
+        let x = std.f64.floor(rest*d.to_f64()+0.5)
+        let dist = (rest-x/d.to_f64()).abs()
+        if dist<error {
+            num = x.to_u64()
+            den = d
+            error = dist
+            if error==0.0 { break }
+        }
+    }
+    if num==den { whole += 1.0
+        num = 0 }
+    if num==0 && whole==0.0 { return "0" }
+    let out = sign.clone()
+    if whole>0.0 { out.push(std.text.fmt_f64_fixed(whole,0)) }
+    if num>0 {
+        if whole>0.0 { out.push(" ") }
+        out.push("$num/$den")
+    }
+    out
+}
+
+priv fn long_date_amount(value: f64) -> str fails { Fault } {
+    if value<0.0 || value>=2958466.0 { fail .Num }
+    let days = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"]
+    let months = ["January","February","March","April","May","June","July","August","September","October","November","December"]
+    let date = serial_date(value.to_i64())
+    let weekday = days[(value.to_u64()+6)%7]
+    let name = months[date.month.to_u64()-1]
+    "$weekday, $name ${date.day.to_u64()}, ${date.year.to_i64()}"
+}
+
+priv fn adjust_precision(p: Page,k: u64,more: bool) -> Option<str> {
+    let mask = p.formats.get(k) ?? "General"
+    let digits: u64 = 0
+    let prefix = "0"
+    let suffix = ""
+    let accounting = accounting_places(mask)
+    if accounting is .Some(n) { digits = n }
+    else if mask=="General" {
+        if value_at(p,k) is .Num(value) {
+            let decimal = general_digits(value).split("E")
+            let pieces = decimal[0].split(".")
+            if pieces.len()==2 { digits = std.num.min(15,pieces[1].len()) }
+            if decimal.len()>1 { suffix = "E+00" }
+        }
+    } else {
+        if mask.ends_with("%") { suffix = "%" }
+        if std.text.ascii_upper_str(mask).ends_with("E+00") { suffix = "E+00" }
+        let raw = mask[0..mask.len()-suffix.len()].clone()
+        let pieces = raw.split(".")
+        if pieces.len()>2 || pieces.is_empty() { return .None }
+        prefix = pieces[0].clone()
+        if prefix!="#,##0" && prefix!="$#,##0" && prefix!="$0" && (prefix.is_empty() || !prefix.replace("0","").is_empty()) { return .None }
+        if pieces.len()==2 {
+            if !pieces[1].replace("0","").is_empty() { return .None }
+            digits = pieces[1].len()
+        }
+    }
+    let max = if suffix=="E+00" { 14u64 } else { 15 }
+    digits = if more { std.num.min(digits+1,max) } else { digits-std.num.min(1,digits) }
+    if accounting.is_some() { return .Some(accounting_mask(mask.starts_with("_($"),digits)) }
+    .Some("$prefix${decimal_part(digits)}$suffix")
+}
+
+priv fn precision_command(op: str) -> bool { op=="increaseDecimal" || op=="decreaseDecimal" }
+
+priv fn number_buttons(p: Page,mut commands: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId) {
+    let labels = ["General","Number","Currency","Accounting","Percent","Comma Style","Date","Long Date","Time","Fraction","Scientific"]
+    let masks = ["General","0.00","$#,##0.00",accounting_mask(true,2),"0.00%",accounting_mask(false,2),"yyyy-mm-dd","dddd, mmmm d, yyyy","h:mm:ss","# ?/?","0.00E+00"]
+    let current = p.formats.get(p.selected) ?? "General"
+    for n in 0..labels.len() {
+        if n==6 {
+            ribbon_button(mut commands,"increaseDecimal","Increase Decimal",normal,.Decorate { op: "increaseDecimal" })
+            ribbon_button(mut commands,"decreaseDecimal","Decrease Decimal",normal,.Decorate { op: "decreaseDecimal" })
+        }
+        ribbon_button(mut commands,labels[n],labels[n],if masks[n]==current { marked } else { normal },.Format { pattern: masks[n].clone() })
+    }
+}

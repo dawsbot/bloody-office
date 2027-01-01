@@ -1,0 +1,144 @@
+namespace sheets
+
+// Source analysis only. The path, file number and record expressions below
+// are token spans in the statement. None of their values are evaluated.
+@derive(std.Json)
+priv struct VbaFileSyntax {
+    mode: str = "",
+    access: str = "",
+    sharing: str = "",
+    roles: Vec<str> = [],
+    separators: Vec<u64> = [],
+}
+
+priv fn vba_io_part(t: Vec<VbaToken>,first: u64,end: u64,role: str,mut stmt: VbaStatement,mut info: VbaFileSyntax) fails { VbaExpressionError } {
+    let start = first
+    if role=="Handle" && vba_key(t,start,end)=="#" { start += 1 }
+    let tree = vba_expression(t,start,end)?
+    if role=="Destination" && !(tree.nodes[tree.root].kind is .Name | .Member | .Call) {
+        fail vba_expr_error(t,start,"Expected a variable to receive file input")
+    }
+    stmt.expressions.push(move tree)
+    info.roles.push(role.clone())
+}
+
+priv fn vba_io_access(t: Vec<VbaToken>,mut at: u64,end: u64) -> str fails { VbaExpressionError } {
+    let word = vba_key(t,at,end)
+    if word!="READ" && word!="WRITE" { fail vba_expr_error(t,at,"Expected Read or Write") }
+    at += 1
+    if word=="READ" && vba_key(t,at,end)=="WRITE" {
+        at += 1
+        return "READ WRITE"
+    }
+    word
+}
+
+priv fn vba_open_syntax(t: Vec<VbaToken>,first: u64,mut stmt: VbaStatement,mut info: VbaFileSyntax) fails { VbaExpressionError } {
+    let end = stmt.end
+    let as_pos = vba_boundary(t,first,end,"AS")
+    if as_pos==end { fail vba_expr_error(t,as_pos,"Expected As and a file number") }
+    let at = vba_boundary(t,first,as_pos,"FOR")
+    vba_io_part(t,first,at,"Path",mut stmt,mut info)?
+    if at<as_pos {
+        at += 1
+        info.mode = vba_key(t,at,as_pos)
+        match info.mode {
+            "APPEND" | "BINARY" | "INPUT" | "OUTPUT" | "RANDOM" => {},
+            _ => fail vba_expr_error(t,at,"Expected Append, Binary, Input, Output or Random"),
+        }
+        at += 1
+        if vba_key(t,at,as_pos)=="ACCESS" {
+            at += 1
+            info.access = vba_io_access(t,mut at,as_pos)?
+        }
+        if vba_key(t,at,as_pos)=="SHARED" { info.sharing = "SHARED"
+            at += 1 }
+        else if vba_key(t,at,as_pos)=="LOCK" {
+            at += 1
+            let access = vba_io_access(t,mut at,as_pos)?
+            info.sharing = "LOCK $access"
+        }
+        if at!=as_pos { fail vba_expr_error(t,at,"Unexpected file access clause") }
+    }
+    let len = vba_boundary(t,as_pos+1,end,"LEN")
+    vba_io_part(t,as_pos+1,len,"Handle",mut stmt,mut info)?
+    if len<end {
+        if vba_key(t,len+1,end)!="=" { fail vba_expr_error(t,len+1,"Expected = after Len") }
+        vba_io_part(t,len+2,end,"RecordLength",mut stmt,mut info)?
+    }
+}
+
+priv fn vba_io_list(t: Vec<VbaToken>,first: u64,role: str,mut stmt: VbaStatement,mut info: VbaFileSyntax) fails { VbaExpressionError } {
+    let depth: u64 = 0
+    let start = first
+    let output = role=="Output"
+    // One pass over the list keeps a long series of semicolons linear.
+    for i in first..stmt.end {
+        if t[i].text=="(" { depth += 1 }
+        if t[i].text==")" && depth>0 { depth -= 1 }
+        if depth!=0 || !(t[i].text=="," || output && t[i].text==";") { continue }
+        if start<i || !output { vba_io_part(t,start,i,role,mut stmt,mut info)? }
+        info.separators.push(i)
+        start = i+1
+    }
+    if start<stmt.end || !output { vba_io_part(t,start,stmt.end,role,mut stmt,mut info)? }
+}
+
+priv fn vba_io_syntax(t: Vec<VbaToken>,first: u64,mut stmt: VbaStatement) fails { VbaExpressionError } {
+    let end = stmt.end
+    let kind = vba_key(t,first,end)
+    let start = first+1
+    let info = VbaFileSyntax {}
+    stmt.kind = kind.clone()
+    if kind=="OPEN" { vba_open_syntax(t,start,mut stmt,mut info)? }
+    else if kind=="NAME" {
+        let split = vba_boundary(t,start,end,"AS")
+        if split==end { fail vba_expr_error(t,split,"Expected As between paths") }
+        vba_io_part(t,start,split,"Path",mut stmt,mut info)?
+        vba_io_part(t,split+1,end,"NewPath",mut stmt,mut info)?
+    } else if kind=="CLOSE" {
+        if start<end { vba_io_list(t,start,"Handle",mut stmt,mut info)? }
+    } else if kind=="PRINT" && vba_key(t,start,end)!="#" {
+        vba_io_list(t,start,"Output",mut stmt,mut info)?
+    } else {
+        if kind=="LINE" {
+            if vba_key(t,start,end)!="INPUT" { fail vba_expr_error(t,start,"Expected Input after Line") }
+            start += 1
+            stmt.kind = "LINE INPUT"
+        }
+        if (kind=="WRITE" || kind=="LINE" || kind=="INPUT") && vba_key(t,start,end)!="#" {
+            fail vba_expr_error(t,start,"Expected # before the file number")
+        }
+        let comma = vba_boundary(t,start,end,",")
+        vba_io_part(t,start,comma,"Handle",mut stmt,mut info)?
+        if comma<end { info.separators.push(comma) }
+        else if kind!="LOCK" && kind!="UNLOCK" { fail vba_expr_error(t,end,"Expected comma after file number") }
+        start = comma+1
+        match kind {
+            "INPUT" => vba_io_list(t,start,"Destination",mut stmt,mut info)?,
+            "LINE" => vba_io_part(t,start,end,"Destination",mut stmt,mut info)?,
+            "PRINT" | "WRITE" => vba_io_list(t,start,"Output",mut stmt,mut info)?,
+            "GET" | "PUT" => {
+                let split = vba_boundary(t,start,end,",")
+                if split==end { fail vba_expr_error(t,split,"Expected comma before record variable") }
+                if start<split { vba_io_part(t,start,split,"Record",mut stmt,mut info)? }
+                info.separators.push(split)
+                vba_io_part(t,split+1,end,if kind=="GET" { "Destination" } else { "Source" },mut stmt,mut info)?
+            },
+            "SEEK" => vba_io_part(t,start,end,"Position",mut stmt,mut info)?,
+            _ => {
+                if comma<end {
+                    let split = vba_boundary(t,start,end,"TO")
+                    if split!=start || split==end { vba_io_part(t,start,split,"Record",mut stmt,mut info)? }
+                    if split<end { vba_io_part(t,split+1,end,"LastRecord",mut stmt,mut info)? }
+                }
+            },
+        }
+    }
+    stmt.file_syntax = .Some(move info)
+}
+
+priv fn vba_input_function(name: str) -> bool {
+    let key = std.text.ascii_upper_str(name)
+    key=="INPUT" || key=="INPUT$$" || key=="INPUTB" || key=="INPUTB$$"
+}

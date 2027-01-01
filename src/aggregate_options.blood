@@ -52,8 +52,7 @@ priv fn rollup_rank(op: u64,values: Vec<f64>,k: f64) -> f64 fails { Fault } {
     if n==0 || !k.is_finite() { fail .Num }
     if op==14 || op==15 {
         if k<1.0 || k>n.to_f64() { fail .Num }
-        let rank = k.to_u64()
-        return values[if op==14 { n-rank } else { rank-1 }]
+        return values[if op==14 { (n.to_f64()-k).to_u64() } else { k.to_u64()-1 }]
     }
     let fraction = if op==17 || op==19 { std.f64.trunc(k)/4.0 } else { k }
     let location = if op>=18 { fraction*(n+1).to_f64()-1.0 } else { fraction*(n-1).to_f64() }
@@ -107,27 +106,24 @@ priv fn aggregate_nested(sh: Sheet,id: u64) -> bool {
     false
 }
 
-priv fn aggregate_options(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
-    if parts.len()<3 { fail .Syntax }
-    let code = std.f64.trunc(numeric(expr(mut sh,parts[0],depth,mut env)?)?)
-    let option = if parts[1].is_empty() { 0.0 } else { std.f64.trunc(numeric(expr(mut sh,parts[1],depth,mut env)?)?) }
-    if code<1.0 || code>19.0 || option<0.0 || option>7.0 { fail .Value }
-    let op = code.to_u64()
-    let mode = option.to_u64()
+priv enum RollupSource { Cells(Rect), Data(Grid), Ranks }
+priv enum RollupResult { Number(f64), Sorted(Vec<f64>), Error(Fault) }
+
+// Preserve references through the scan. Hidden rows and nested subtotals
+// must be excluded before evaluating a potentially erroneous formula.
+priv fn prepare_rollup(mut sh: Sheet,subtotal: bool,op: u64,mode: u64,sources: Vec<RollupSource>,depth: u64) -> RollupResult fails { Fault } {
     let ignore_errors = mode%4>=2
     let ignore_hidden = mode%2==1
-    let count = if op>=14 { 3 } else { parts.len() }
-    if op>=14 && parts.len()!=4 { fail .Value }
+    let count = if op>=14 { 1 } else { sources.len() }
+    if op>=14 && sources.len()!=2 { fail .Value }
     let total = Rollup { op }
-    for j in 2..count {
-        // Inspect reference cells before evaluation, so excluded records
-        // cannot inject an error or a nested subtotal into the result.
-        if (try subtotal_area(sh,parts[j])) is .Ok(area) {
+    for j in 0..count {
+        if sources[j] is .Cells(area) {
             let ids = total_ids(mut sh,area)?
             for id in ids {
                 let row = id/16384
                 if sh.filtered.contains(row) || ignore_hidden && sh.manual_hidden.contains(row) { continue }
-                if mode<4 && aggregate_nested(sh,id) { continue }
+                if mode<4 && (if subtotal { nested_subtotal(sh,id) } else { aggregate_nested(sh,id) }) { continue }
                 let outcome = try cell(mut sh,id,depth)
                 if outcome is .Err(e) {
                     if e is .Cycle | .Limit { fail e }
@@ -144,23 +140,21 @@ priv fn aggregate_options(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<
                     rollup_add(mut total,v)
                 }
             }
-        } else {
-            let data = expr(mut sh,parts[j],depth,mut env)?
+        } else if sources[j] is .Data(data) {
+            if op<14 { fail .Value }
+            charge(mut sh,data.items.len())?
             for item in data.items {
                 if item is .Error(e) {
-                    if ignore_errors || op==2 { continue }
-                    if op!=3 { fail e }
+                    if ignore_errors { continue }
+                    fail e
                 }
                 rollup_add(mut total,item)
             }
-        }
+        } else { fail .Value }
     }
-    if op<14 { return scalar(.Num(rollup_number(mut total)?)) }
-    let ranks = expr(mut sh,parts[3],depth,mut env)?
+    if op<14 { return .Number(rollup_number(mut total)?) }
     rollup_sort(mut total)
-    let items: Vec<Atom> = []
-    for item in ranks.items { items.push(.Num(rollup_rank(op,total.values,number(item)?)?)) }
-    Grid { width: ranks.width, items }
+    .Sorted(move total.values)
 }
 
 priv fn percent_of(args: Vec<Grid>) -> Grid fails { Fault } {

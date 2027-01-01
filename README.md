@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[16,787 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
+**[17,392 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
 
 - **Edit** with F2. Type `=SU` and click the SUM suggestion. The current argument turns bold green as you move the caret through a formula, including inside nested functions. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. References in the formula bar have colored underlines that match their grid outlines. Select part of a formula or place the caret where an operand belongs to pick a replacement cell, range, row or column, including on another sheet. The remaining formula stays in place. F4 cycles the reference at the caret or both ends of a range through absolute and mixed references. It also toggles anchors on whole rows, columns and spill references.
 - **Enter data** with Tab to move across the selected cells or Enter to move down. Hold Shift to reverse direction. Escape cancels the draft. Press Ctrl+Enter on Windows or Command+Enter on Mac to fill all selected cells and adjust relative references. Undo reverses the fill in one step.
@@ -54,6 +54,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 - **Clear Formats** under Home → Alignment resets direct cell styles and number formats while retaining data, formulas and conditional rules. Borders, alignment, number formats and Clear Formats work across nonadjacent areas with one Undo per command.
 - **Hide rows or columns** from Home → Cells → Hide & Unhide or by right-clicking selected headers. Use Ctrl+9 for rows or Ctrl+0 for columns on Windows. Use Command on Mac. To unhide, select across the gap and choose Unhide or add Shift to the shortcut. Hide up to 100,000 rows per action. Visibility is saved to XLSX. Undo and Redo group a hide or unhide action across selections. Each completed resize drag takes one Undo step.
 - **Zoom** with the minus and plus buttons on View or at the bottom right. Click the percentage to reset to 100%. Zoom ranges from 60% to 200% and lasts for the current session on each sheet. Page Up and Page Down still move through rows.
+- **Rename a sheet** from Home → Cells → Rename Sheet. Sheets updates direct formula references, defined names and supported table, PivotTable and chart sources. References built from text, for example with INDIRECT, need separate review.
 - **Hide a sheet** from Home → Cells → Hide & Unhide. Unhide Sheet lists ordinary hidden sheets. Excel’s VeryHidden sheets stay hidden.
 - **Wrap Text** from Home → Alignment and choose Top, Middle or Bottom. Row height estimates wrapped lines. Manual heights and merged cells keep their height. The grid draws up to 30 lines per cell.
 - **Switch sheets** with the arrows next to the tabs, Ctrl+Page Up or Ctrl+Page Down on Windows, or Option+Left or Option+Right on Mac. Shift+F11 or **+** adds a worksheet at the end.
@@ -88,11 +89,11 @@ Use **Formulas → Show Formulas** to switch between expressions and results. **
 
 | Tab | Try it |
 |---|---|
-| Home → Number Format | Select cells and choose Number, Currency, Percent or Date. Apply a custom mask like `000000`, `#,##0.00`, `0.0%` or `dd/mm/yyyy`. Formulas still use the numeric value. |
+| Home → Number Format | Select cells and choose Number, Currency, Percent or Date. Choose **Accounting**, **Comma**, **Long Date**, **Scientific** or **Fraction**. Increase or decrease decimal places across a selection. Accounting uses US dollar formatting with approximate spacing. Apply a custom mask like `000000`, `#,##0.00`, `0.0%` or `dd/mm/yyyy`. Formulas still use the numeric value. |
 | Data | Select whole records without the header. Sort uses the active cell’s column. Filter by value matches the selected cell’s displayed value. Add filters on other columns to narrow the results. **Clear Column** removes one filter, **Reapply** updates matches after edits and **Show all** clears the sheet’s filters. Simple Excel table filters save to XLSX. Ordinary range and PivotTable filters last for the current session. |
 | Home → Cells → Fill | Fill Down, Right, Up or Left copies the source edge with adjusted formula references. Series Down and Series Right extend two numbers. Dragging the fill handle extends a two-number series or repeats the selected pattern. |
 | Insert → Table or Formulas → Name Manager | Select a rectangle, enter a name and choose **Set table** or **Set name**. Repeat with the same name to resize. **Go to** selects the named rectangle. |
-| Home → Alignment | Toggle thin borders and align text. **Merge & Center** or **Merge Cells** keeps the upper-left value. **Merge Across** joins each row separately and keeps its first value, up to 10,000 rows. Sheets rejects a merge that would discard other values. **Unmerge Cells** separates all merged ranges touching the selection. Each operation supports Undo. |
+| Home → Alignment | Choose **Borders** for outside, inside, individual edges, double bottom or thick outline. The grid approximates some imported line styles and colors. **Merge & Center** or **Merge Cells** keeps the upper-left value. **Merge Across** joins each row separately and keeps its first value, up to 10,000 rows. Sheets rejects a merge that would discard other values. **Unmerge Cells** separates all merged ranges touching the selection. Each operation supports Undo. |
 | View | Select B2 and choose **Freeze panes** to keep row 1 and column A visible. A2 freezes just row 1. B1 freezes just column A. Choose **Unfreeze** to reset. |
 | Home → Conditional Formatting | Choose **Color scale**, **Data bars** or **Icons**, enter a numeric threshold for `>`, `<` or `=`, or enter a formula like `=$B2>15` and click **Formula**. **Clear rules** removes whole supported rules intersecting the selection. |
 | Data → Data Validation | Use **Allow** to choose a list, whole number, decimal, date, time, text length or custom formula. Enter the criteria and choose **Apply**. A list can contain `Open,Closed` or refer to a range. Use **Input Message** for selection prompts and **Error Alert** for the alert style, title and message. Select the same range to edit or clear the rule. |
@@ -164,6 +165,8 @@ In implementation order. Each box covers the full item.
 - [x] Create nested PivotTables with multiple row, column and value fields. Verify refresh and GETPIVOTDATA after Excel saves and reopens them.
 - [x] Hide and unhide worksheets and keep the active sheet visible.
 - [x] Wrap cell text and set vertical alignment.
+- [x] Rename sheets and verify references and reports after an Excel round trip.
+- [x] Apply individual borders, scientific, accounting and fraction formats and adjust decimal places.
 - [ ] Add date grouping, slicer synchronization and editing arbitrary imported charts.
 - [x] Navigate selected ranges, cancel pending edits and fill a selection with Ctrl+Enter or Command+Enter.
 - [x] Apply seven types of data validation and check them in desktop Excel.
@@ -204,7 +207,7 @@ In implementation order. Each box covers the full item.
 
 ### Check against desktop Excel
 
-Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 16,787 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 17,392 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 

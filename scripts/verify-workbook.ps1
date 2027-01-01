@@ -229,6 +229,27 @@ try {
             }
         }
         Write-Output 'Verified Wrap Text, row height and vertical and horizontal alignment'
+        $box = $metrics.Range('AE3:AG5')
+        foreach ($side in @(7,8,10)) {
+            if ($box.Borders.Item($side).Weight -ne 4) { throw "Thick outside border mismatch $side" }
+        }
+        foreach ($side in @(11,12)) {
+            if ($box.Borders.Item($side).Weight -ne 2) { throw "Thin inside border mismatch $side" }
+        }
+        if ($box.Borders.Item(9).LineStyle -ne -4119 -or $metrics.Range('AH3').Borders.Item(9).Weight -ne -4138) {
+            throw 'Double or medium bottom border lost'
+        }
+        Write-Output 'Verified thick outside, thin inside, double bottom and medium bottom borders'
+        $styledValues = @(12345.678,1.25,45292,12.3456,0.125,-1234.5,0)
+        $styledText = @('1.23E+04','11/4','Monday,January1,2024','12.346','12.5%','$(1,234.50)','-')
+        for ($j = 0; $j -lt $styledText.Count; $j++) {
+            $probe = $metrics.Cells.Item(7,28+$j)
+            if ($probe.Value2 -is [string] -or [math]::Abs($probe.Value2-$styledValues[$j]) -gt 0.0000001 -or
+                ($probe.Text -replace '\s','') -ne $styledText[$j]) {
+                throw "Number format mismatch $($probe.Address()) got $($probe.Value2), $($probe.Text), $($probe.NumberFormat)"
+            }
+        }
+        Write-Output 'Verified numeric values, scientific, fraction, long date, decimal, percent, accounting and comma styles'
         $multi = $book.Worksheets.Item(5).PivotTables(1)
         if (!$multi.RefreshTable()) { throw 'Multi-value pivot refresh' }
         $fields = $multi.DataFields()

@@ -1,0 +1,155 @@
+namespace sheets
+
+priv struct SheetRename {
+    old: str,
+    title: str,
+    tabs: std.Set<str> = std.Set.new(),
+}
+
+priv fn valid_tab_title(title: str) -> bool {
+    if title.trim().is_empty() || std.utf16.utf8_to_utf16(title).len()>31 || std.text.upper(title)=="HISTORY" ||
+        title.starts_with("'") || title.ends_with("'") { return false }
+    for n in 0..title.len() {
+        let c = title.byte(n)
+        if c<32 || c==42 || c==47 || c==58 || c==63 || c==91 || c==92 || c==93 { return false }
+    }
+    true
+}
+
+priv fn qualifier_title(token: str) -> str {
+    if token.len()>=2 && token.starts_with("'") && token.ends_with("'") {
+        return token[1..token.len()-1].clone().replace("''","'")
+    }
+    token.clone()
+}
+
+// Only rewrite local qualifiers followed by !. Skip string literals (including
+// INDIRECT text), structured references, error tokens and external workbooks.
+priv fn rename_qualifiers(text: str,change: SheetRename) -> str {
+    if !text.contains("!") { return text.clone() }
+    let result = ""
+    let i: u64 = 0
+    let last: u64 = 0
+    while i<text.len() {
+        let c = text.byte(i)
+        if c==34 || c==91 { i = move_quote(text,i)
+            continue }
+        if c!=39 && !reference_char(c) { i += 1
+            continue }
+        let start = i
+        i = if c==39 { move_quote(text,i) } else { move_word_end(text,i) }
+        if i>=text.len() || (text.byte(i)!=33 && text.byte(i)!=58) { continue }
+        let external = start>0 && (text.byte(start-1)==93 || text.byte(start-1)==35)
+        let name = qualifier_title(text[start..i].clone())
+        // Excel normally quotes both ends together. Also handle bare 3D spans.
+        if text.byte(i)==58 && i+1<text.len() && (external || change.tabs.contains(std.text.upper(name))) &&
+            !(start>0 && text.byte(start-1)==33) {
+            let next = if text.byte(i+1)==39 { move_quote(text,i+1) } else { move_word_end(text,i+1) }
+            if next<text.len() && text.byte(next)==33 {
+                let right = qualifier_title(text[i+1..next].clone())
+                if external || change.tabs.contains(std.text.upper(right)) {
+                    name = "$name:$right"
+                    i = next
+                }
+            }
+        }
+        if external || text.byte(i)!=33 || name.contains("[") || name.contains("]") { continue }
+        let pieces = name.split(":")
+        if pieces.len()>2 { continue }
+        let changed = false
+        for j in 0..pieces.len() {
+            if std.text.upper(pieces[j])==change.old {
+                pieces[j] = change.title.clone()
+                changed = true
+            }
+        }
+        if !changed { continue }
+        result.push(text[last..start])
+        result.push(sheet_title(std.text.join(pieces,":")))
+        last = i
+    }
+    result.push(text[last..text.len()])
+    result
+}
+
+priv fn rename_rules(mut rules: Vec<Rule>,change: SheetRename) {
+    for i in 0..rules.len() { rules[i].formula = rename_qualifiers(rules[i].formula,change) }
+}
+
+priv fn rename_history(mut edits: Vec<Edit>,change: SheetRename) {
+    for i in 0..edits.len() {
+        if edits[i].before.starts_with("=") { edits[i].before = rename_qualifiers(edits[i].before,change) }
+        if edits[i].after.starts_with("=") { edits[i].after = rename_qualifiers(edits[i].after,change) }
+        if edits[i].layout is .Some(.MoveName { key,before,after }) {
+            edits[i].layout = .Some(.MoveName { key: key.clone(),before: rename_qualifiers(before,change),after: rename_qualifiers(after,change) })
+        } else if edits[i].layout is .Some(.RuleChange { before,after }) {
+            let a = before.clone()
+            let b = after.clone()
+            rename_rules(mut a.rules,change)
+            rename_rules(mut b.rules,change)
+            edits[i].layout = .Some(.RuleChange { before: a,after: b })
+        }
+    }
+}
+
+priv fn rename_page_refs(mut p: Page,change: SheetRename) {
+    let keys = p.formulas.items_view().to_vec()
+    for k in keys {
+        let raw = p.data.raw.get(k) ?? ""
+        let next = rename_qualifiers(raw,change)
+        // Imported XML was updated in place, including shared and array tags.
+        // Avoid marking those cells as replaced scalar formulas during save.
+        if next!=raw { p.data.raw.insert(k,next) }
+    }
+    for i in 0..p.lists.len() {
+        p.lists[i].first = rename_qualifiers(p.lists[i].first,change)
+        p.lists[i].second = rename_qualifiers(p.lists[i].second,change)
+    }
+    rename_rules(mut p.rules,change)
+    rename_history(mut p.undo,change)
+    rename_history(mut p.redo,change)
+    p.cursor = FormulaCursor {}
+    p.editing = false
+    p.highlights.clear()
+}
+
+priv fn rename_worksheet(mut b: Book,title: str) -> bool {
+    if block_structure(mut b) { return false }
+    if !valid_tab_title(title) { b.info = "Use 1 to 31 characters without : / \\ ? * [ ] or leading or trailing apostrophes"
+        return false }
+    let change = SheetRename { old: std.text.upper(b.pages[b.tab].name),title: title.clone() }
+    for i in 0..b.pages.len() {
+        let name = std.text.upper(b.pages[i].name)
+        if i!=b.tab && name==std.text.upper(title) { b.info = "That sheet name already exists"
+            return false }
+        let _ = change.tabs.insert(name)
+    }
+    if title==b.pages[b.tab].name { return true }
+    if !b.original_xlsx.is_empty() {
+        let .Ok(updated) = try renamed_package(b,change) else { b.info = "Could not safely update the workbook's sheet references"
+            return false }
+        b.original_xlsx = move updated
+    }
+    b.pages[b.tab].name = title.clone()
+    let names = b.pages[0].data.names.keys_view().to_vec()
+    for key in names {
+        let value = b.pages[0].data.names.get(key) ?? ""
+        b.pages[0].data.names.insert(key.clone(),rename_qualifiers(value,change))
+    }
+    for i in 0..b.pages[0].data.tables.len() {
+        let cols = b.pages[0].data.tables[i].calculated.keys_view().to_vec()
+        for col in cols {
+            let value = b.pages[0].data.tables[i].calculated.get(col) ?? ""
+            b.pages[0].data.tables[i].calculated.insert(col,rename_qualifiers(value,change))
+        }
+    }
+    clear_copy(mut b)
+    for i in 0..b.pages.len() {
+        rename_page_refs(mut b.pages[i],change)
+        recalc(mut b.pages[i])
+    }
+    recalc_links(mut b.pages,false)
+    b.info = "Renamed worksheet to $title"
+    b.dirty = true
+    true
+}

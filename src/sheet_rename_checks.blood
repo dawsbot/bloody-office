@@ -1,0 +1,93 @@
+namespace sheets
+
+priv fn check_sheet_rename() -> bool {
+    let b = Book { pages: [page("Data"),page("Review")] }
+    put(mut b.pages[0],0,"12")
+    put(mut b.pages[1],0,"=Data!A1+2")
+    recalc(mut b.pages[0])
+    recalc(mut b.pages[1])
+    recalc_links(mut b.pages,false)
+    edit(mut b.pages[1],"=DATA!A1+3")
+    if rename_worksheet(mut b,"review") || rename_worksheet(mut b,"Bad:Name") { return false }
+    if !rename_worksheet(mut b,"Jack's & Jill's") || shown(b.pages[1],0)!="15" { return false }
+    if !replay(mut b.pages[1],true) { return false }
+    recalc_links(mut b.pages,false)
+    if shown(b.pages[1],0)!="14" || b.pages[1].data.raw.lookup(0)!=.Some("='Jack''s & Jill''s'!A1+2") { return false }
+    b.pages[0].structure_locked = true
+    if rename_worksheet(mut b,"Closed") { return false }
+    b.pages[0].structure_locked = false
+    if !rename_worksheet(mut b,"Data") || !replay(mut b.pages[1],false) { return false }
+    recalc_links(mut b.pages,false)
+    shown(b.pages[1],0)=="15" && b.pages[1].data.raw.lookup(0)==.Some("='Data'!A1+3")
+}
+
+test "Rename sheet handles case, apostrophes, protection and history" {
+    assert check_sheet_rename()
+    for name in ["","  ","A?","/","\\","[foo]","A*","'Hello","Hello'","HISTORY","12345678901234567890123456789012"] {
+        assert !valid_tab_title(name)
+    }
+    assert valid_tab_title("1234567890123456789012345678901")
+    assert valid_tab_title("値 & O'Brien")
+}
+
+test "Rename changes local sheet qualifiers without touching quoted text or other workbooks" {
+    let change = SheetRename { old: "DATA",title: "New Tab" }
+    let _ = change.tabs.insert("DATA")
+    let _ = change.tabs.insert("END")
+    assert rename_qualifiers("=SUM(Data:End!A1)",change)=="=SUM('New Tab:End'!A1)"
+    assert rename_qualifiers("=SUM('End:Data'!A1)",change)=="=SUM('End:New Tab'!A1)"
+    assert rename_qualifiers("=Data!A1:Data!B2",change)=="='New Tab'!A1:'New Tab'!B2"
+    let unchanged = "=INDIRECT(\"Data!B4\")&OtherData!A1&[1]Data!A2&'[2]Data'!A2&Sales[Data!A1]"
+    assert rename_qualifiers(unchanged,change)==unchanged
+    let original = "<worksheet><sheetData><row r='1'><c r='A1'><f t='shared' si='2'>Data!A1</f><v>12</v></c></row></sheetData><hyperlinks><hyperlink ref='B2' location='Data!A1'/></hyperlinks><dataValidations><dataValidation><formula1>DATA!A2</formula1></dataValidation></dataValidations></worksheet>"
+    let edited = rename_xml_refs(original,change,false)?
+    assert edited.contains("<f t='shared' si='2'>") && edited.contains("<v>12</v>")
+    assert attr(element(edited,"hyperlink")?.tag,edited,"location")=="'New Tab'!A1"
+    assert validation_formula(edited,"formula1")=="'New Tab'!A2"
+    assert !edited.contains("Data!")
+}
+
+test "Rename sheet keeps unrelated parts and renames imported sheets repeatedly" {
+    let z = zip.Archive.from_bytes(pack([page("Start"),page("Other")])?)?
+    let raw = "<custom><f>Start!A1</f></custom>"
+    store_part(mut z,"customXml/item1.xml",raw)?
+    let bytes = z.to_bytes()
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes }
+    assert rename_worksheet(mut b,"O'Brien & Co")
+    assert rename_worksheet(mut b,"A < B")
+    let saved = workbook_bytes(b)?
+    assert xml_part(zip.Archive.from_bytes(saved)?,"customXml/item1.xml")?==raw
+    assert unpack(saved)?[0].name=="A < B"
+}
+
+test "Excel tabs round trip" {
+    let initial = probe_book()
+    let extra = page("Supporting")
+    extra.state = .VeryHidden
+    put(mut extra,0,"=SUM(Data!B2:B4)")
+    recalc(mut extra)
+    initial.pages.push(move extra)
+    recalc_links(mut initial.pages,false)
+    let bytes = workbook_bytes(initial)?
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes }
+    assert rename_worksheet(mut b,"West's & East")
+    set_sheet_state(mut b,"")
+    assert b.tab==1
+    assert rename_worksheet(mut b,"Totals")
+    b.tab = 2
+    assert rename_worksheet(mut b,"Revenue Trend")
+    let saved = workbook_bytes(b)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,saved)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { saved = std.sys.Fs.read(path)? }
+    }
+    let pages = unpack(saved)?
+    assert pages.len()==4 && pages[0].opening_tab==1
+    assert pages[0].name=="West's & East" && pages[0].state is .Hidden
+    assert pages[1].name=="Totals" && pages[2].name=="Revenue Trend"
+    assert pages[3].state is .VeryHidden
+    assert pages[1].report is .Some(pivot) && !pivot.chart && pivot.tab==0
+    assert pages[2].report is .Some(chart) && chart.chart && chart.tab==0
+    assert shown(pages[0],3)=="37" && shown(pages[0],16387)=="37"
+    assert shown(pages[2],16385)=="12" && shown(pages[3],0)=="37"
+}

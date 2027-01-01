@@ -13,7 +13,8 @@ unset SHEETS_PROBE_IN SHEETS_PROBE_OUT
 case ${1:-} in
     "") probe='Excel workbook round trip'; runner=verify-workbook.ps1 ;;
     --pivots) probe='Excel pivot axes round trip'; runner=verify-pivots.ps1 ;;
-    *) echo "Usage: $0 [--pivots]" >&2; exit 2 ;;
+    --tabs) probe='Excel tabs round trip'; runner=verify-tabs.ps1 ;;
+    *) echo "Usage: $0 [--pivots|--tabs]" >&2; exit 2 ;;
 esac
 SHEETS_PROBE_OUT="$work/input.xlsx" blood test -k "$probe"
 python3 - "$host" "$work" "$runner" <<'PY'

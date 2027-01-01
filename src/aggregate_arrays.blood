@@ -1,0 +1,131 @@
+namespace sheets
+
+// A fourth argument supplied as a reference intersects the formula cell
+// for order statistics. Array expressions instead supply a grid of ranks.
+priv fn aggregate_rank_cell(mut sh: Sheet,r: Rect,depth: u64) -> Atom fails { Fault } {
+    let id = sh.evaluating ?? 0
+    let y = if r.t==r.b { r.t } else { r.t/1048576*1048576+id%TAB_SIZE/16384 }
+    let x = if r.l==r.r { r.l } else { id%16384 }
+    if y<r.t || y>r.b || x<r.l || x>r.r || r.l!=r.r && r.t!=r.b { fail .Value }
+    let k = y*16384+x
+    one(read_area(mut sh,rect(k,k),depth)?)?
+}
+
+priv fn aggregate_item(mut sh: Sheet,subtotal: bool,code: Atom,option: Atom,rank: Atom,sources: Vec<RollupSource>,depth: u64,mut cache: Map<u64,RollupResult>) -> f64 fails { Fault } {
+    let function = std.f64.trunc(number(code)?)
+    let setting = std.f64.trunc(number(option)?)
+    if function<1.0 || function>111.0 || setting<0.0 || setting>7.0 { fail .Value }
+    let op = function.to_u64()
+    let mode = setting.to_u64()
+    if subtotal {
+        if op>=101 {
+            op -= 100
+            mode = 1
+        }
+        if op>11 { fail .Value }
+    } else if op>19 { fail .Value }
+    // Every order statistic uses the same sorted sample for a given
+    // hidden-row, nested-formula and error policy. Scan and sort once.
+    let key = 8*std.num.min(op,14)+mode
+    if !cache.contains(key) {
+        match (try prepare_rollup(mut sh,subtotal,op,mode,sources,depth)) {
+            .Ok(value) => cache.insert(key,move value),
+            .Err(e) => {
+                if e is .Limit | .Cycle { fail e }
+                cache.insert(key,.Error(e))
+            },
+        }
+    }
+    let .Some(result) = cache.get_view(key) else { fail .Value }
+    match result {
+        .Number(value) => value,
+        .Sorted(values) => rollup_rank(op,values,number(rank)?)?,
+        .Error(e) => fail e,
+    }
+}
+
+priv fn aggregate_options(mut sh: Sheet,subtotal: bool,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let first: u64 = if subtotal { 1 } else { 2 }
+    if parts.len()<=first { fail .Syntax }
+    let codes = branch_grid(mut sh,parts[0],depth,mut env)?
+    let options = if subtotal || parts[1].is_empty() { scalar(.Num(0.0)) }
+        else { branch_grid(mut sh,parts[1],depth,mut env)? }
+    let sources: Vec<RollupSource> = []
+    let ranks = scalar(.Blank)
+    let ordered = !subtotal && for item in codes.items {
+        if (number(item) ?? 0.0)>=14.0 { break true }
+    } else { false }
+    for i in first..parts.len() {
+        match (try endpoint_area(mut sh,parts[i],depth,mut env)) {
+            .Ok(area) => {
+                if ordered && i==3 && parts.len()==4 {
+                    match (try aggregate_rank_cell(mut sh,area,depth)) {
+                        .Ok(a) => ranks = scalar(move a),
+                        .Err(e) => {
+                            if e is .Limit | .Cycle { fail e }
+                            ranks = scalar(.Error(e))
+                        },
+                    }
+                }
+                sources.push(.Cells(area))
+            },
+            .Err(e) => {
+                if e is .Limit | .Cycle | .Ref || subtotal { fail e }
+                if i==3 && parts.len()==4 {
+                    ranks = branch_grid(mut sh,parts[i],depth,mut env)?
+                    sources.push(.Ranks)
+                } else {
+                    sources.push(.Data(branch_grid(mut sh,parts[i],depth,mut env)?))
+                }
+            },
+        }
+    }
+    let width = std.num.max(ranks.width,std.num.max(codes.width,options.width))
+    let height = std.num.max(ranks.items.len()/ranks.width,std.num.max(codes.items.len()/codes.width,options.items.len()/options.width))
+    reshape_charge(mut sh,width,height)?
+    let cache: Map<u64,RollupResult> = Map.new()
+    let items: Vec<Atom> = []
+    for y in 0..height {
+        for x in 0..width {
+            let code = broadcast_item(codes,x,y)
+            let option = broadcast_item(options,x,y)
+            let rank = broadcast_item(ranks,x,y)
+            match (try aggregate_item(mut sh,subtotal,code,option,rank,sources,depth,mut cache)) {
+                .Ok(n) => items.push(.Num(n)),
+                .Err(e) => {
+                    if width*height==1 || e is .Limit | .Cycle { fail e }
+                    items.push(.Error(e))
+                },
+            }
+        }
+    }
+    Grid { width,items,array_value: width*height>1 }
+}
+
+test "Aggregate and subtotal arrays compatibility" {
+    provide { std.sys.Host } { check_cases("tests/aggregate_arrays.tsv",71)? }
+}
+
+test "Aggregate arrays honor hidden rows, intersect rank references and reuse scans" {
+    let p = page("Sales")
+    put(mut p,0,"100")
+    put(mut p,16384,"200")
+    put(mut p,32768,"300")
+    put(mut p,1,"1")
+    put(mut p,16385,"2")
+    put(mut p,2,"=SUBTOTAL({9,109},A:A)")
+    put(mut p,4,"=AGGREGATE({14;15},{6,7},A:A,1)")
+    put(mut p,16386,"=AGGREGATE(14,6,A:A,B1:B2)")
+    let _ = p.data.manual_hidden.insert(2)
+    recalc(mut p)
+    assert shown(p,2)=="600" && shown(p,3)=="300"
+    assert shown(p,4)=="300" && shown(p,5)=="200"
+    assert shown(p,16388)=="100" && shown(p,16389)=="100"
+    assert shown(p,16386)=="200"
+    let sh = blank()
+    sh.fuel = 2000
+    let env: Vec<Binding> = []
+    let result = aggregate_options(mut sh,false,["{14,15}","6","SEQUENCE(100)","SEQUENCE(100)"],0,mut env)?
+    assert result.items.len()==200
+    assert result.items[0]==.Num(100.0) && result.items[199]==.Num(100.0)
+}
