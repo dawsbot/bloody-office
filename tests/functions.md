@@ -1,6 +1,6 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 113 functions. 113 appear in the 7,322 formula fixtures.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 117 functions. 117 appear in the 7,547 formula fixtures.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.
 
@@ -232,7 +232,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `HEX2DEC` | Missing | 0 |
 | `HEX2OCT` | Missing | 0 |
 | `HLOOKUP` | Implemented | 10 |
-| `HOUR` | Missing | 0 |
+| `HOUR` | Implemented | 57 |
 | `HSTACK` | Missing | 0 |
 | `HYPERLINK` | Missing | 0 |
 | `HYPGEOM.DIST` | Missing | 0 |
@@ -326,7 +326,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `MIN` | Implemented | 200 |
 | `MINA` | Missing | 0 |
 | `MINIFS` | Implemented | 1 |
-| `MINUTE` | Missing | 0 |
+| `MINUTE` | Implemented | 57 |
 | `MINVERSE` | Missing | 0 |
 | `MIRR` | Missing | 0 |
 | `MMULT` | Missing | 0 |
@@ -432,7 +432,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `SEARCHB` | Missing | 0 |
 | `SEC` | Missing | 0 |
 | `SECH` | Missing | 0 |
-| `SECOND` | Missing | 0 |
+| `SECOND` | Implemented | 57 |
 | `SEQUENCE` | Implemented | 682 |
 | `SERIESSUM` | Missing | 0 |
 | `SHEET` | Missing | 0 |
@@ -484,12 +484,12 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `TBILLPRICE` | Missing | 0 |
 | `TBILLYIELD` | Missing | 0 |
 | `TDIST` | Missing | 0 |
-| `TEXT` | Implemented | 1 |
+| `TEXT` | Implemented | 41 |
 | `TEXTAFTER` | Missing | 0 |
 | `TEXTBEFORE` | Missing | 0 |
 | `TEXTJOIN` | Implemented | 12 |
 | `TEXTSPLIT` | Missing | 0 |
-| `TIME` | Missing | 0 |
+| `TIME` | Implemented | 54 |
 | `TIMEVALUE` | Missing | 0 |
 | `TINV` | Missing | 0 |
 | `TOCOL` | Missing | 0 |

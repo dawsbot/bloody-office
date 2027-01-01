@@ -21,6 +21,9 @@ try {
         Write-Output "Opened $([IO.Path]::GetFileName($file))"
         if ($book.RepairMode -or $book.Worksheets.Count -ne 9) { throw "Workbook failed integrity check. Repair $($book.RepairMode), sheets $($book.Worksheets.Count)" }
         $data = $book.Worksheets.Item(1)
+        $clockCell = $data.Range("BJ1")
+        if (!$clockCell.HasFormula -or $clockCell.Text -ne '13:05:09') { throw "Unexpected TIME display $($clockCell.Text)" }
+        Write-Output 'Verified formatted TIME formula'
         $orders = $data.ListObjects.Item("Orders")
         if (!$orders.AutoFilter.Filters.Item(1).On -or !$data.Rows.Item(3).Hidden -or $data.Range("BI1").Value2 -ne 20) { throw 'Saved table filter or subtotal' }
         $salesFilter = $orders.AutoFilter.Filters.Item(2)

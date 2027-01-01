@@ -170,5 +170,31 @@ for serial, months, shifted, end in ((0,0,0,31),(0,1,31,59),(31,1,59,59),(60,0,5
     cases[f"=EOMONTH({serial},{months})"] = end
 for mode in (0,4,18):
     cases[f"=WEEKDAY(61,{mode})"] = "#NUM!"
-assert len(cases) == 6554
+for h,m,s in [(0,0,0),(12,0,0),(23,59,59),(24,0,0),(36,0,5),(0,61,60),(1,-10,0),
+              (0,1,-1),(0,0,-1),(0,-1,1),(-1,120,0),(32767,0,0),(0,32768,0),(1.9,2.9,3.9)]:
+    seconds = trunc(h)*3600+trunc(m)*60+trunc(s)
+    cases[f"=TIME({h},{m},{s})"] = "#NUM!" if seconds<0 or max(h,m,s)>32767 else seconds%86400/86400
+for day in (0,1,60,45001,2958465):
+    for second in (0,1,59,60,3599,3600,43200,86399,59.75,3599.75,86399.75):
+        rounded = floor(second+0.5)%86400
+        for name, v in zip(("HOUR","MINUTE","SECOND"), (rounded//3600,rounded//60%60,rounded%60)):
+            cases[f"={name}({day}+{second}/86400)"] = "#NUM!" if day==2958465 and second>=86399.5 else v
+for name in ("HOUR","MINUTE","SECOND"):
+    for n in (-1,2958466):
+        cases[f"={name}({n})"] = "#NUM!"
+for h,m,s in [(0,0,0),(1,2,3),(12,0,0),(13,45,50),(23,59,59)]:
+    for padded in (False,True):
+        for precise in (False,True):
+            for ampm in (False,True):
+                mask = ("hh" if padded else "h")+":mm"+(":ss" if precise else "")+(" AM/PM" if ampm else "")
+                minutes = h*60+m
+                hr = minutes//60
+                display = (hr-1)%12+1 if ampm else hr
+                out = str(display).zfill(2 if padded else 1)+f":{minutes%60:02}"
+                if precise:
+                    out += f":{s:02}"
+                if ampm:
+                    out += " AM" if hr<12 else " PM"
+                cases[f'=TEXT(TIME({h},{m},{s}),"{mask}")'] = out
+assert len(cases) == 6779
 (tests/"coverage.tsv").write_text("".join(f"{f}\t{v}\n" for f,v in cases.items()))
