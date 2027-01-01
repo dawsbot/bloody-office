@@ -1,0 +1,160 @@
+namespace sheets
+
+priv fn debug_book() -> Book {
+    let code = "Attribute VB_Name = \"Debugger\"\nSub Main()\n    Dim total As Long\n    total = 1\n    Helper total\n    Debug.Print total\nEnd Sub\nSub Helper(n As Long)\n    n = n * 10\nEnd Sub\nSub Ask()\n    Dim s\n    s = InputBox(\"Name?\", \"Who\", \"anon\")\n    Debug.Print \"[\" & s & \"]\"\n    If MsgBox(\"Again?\", vbYesNo + vbDefaultButton2) = vbYes Then Debug.Print \"yes\"\nEnd Sub\nSub Forever()\n    Do\n    Loop\nEnd Sub\n"
+    let b = Book { pages: [sample()],path: "Debug.xlsm" }
+    let sources: Vec<VbaSource> = [VbaSource { name: "Debugger",text: code }]
+    b.macros = MacroSession { macros: macro_list(sources),package: true,enabled: true }
+    b.macros.sources = move sources
+    b
+}
+
+priv fn debug_line(b: Book) -> u64 {
+    if macro_current_line(b.macros) is .Some((_,line)) { line } else { 0 }
+}
+
+test "Step Into from the Macros dialog stops in the inspector and steps through calls" {
+    provide { std.sys.Host } {
+        let b = debug_book()
+        let cmds = ui.Cmds.new<Msg>()
+        macro_action(mut b,.Open,mut cmds)
+        macro_action(mut b,.Pick(2),mut cmds)
+        assert b.macros.macros[b.macros.selected].qualified=="Debugger.Main"
+        macro_action(mut b,.StepMacro,mut cmds)
+        assert macro_breaking(b.macros) && !macro_modal(b) && debug_line(b)==4
+        let assert .Some(state) = b.inspector
+        assert state.workbook && state.line==4 && state.project.modules[state.module].name=="Debugger"
+        macro_action(mut b,.StepInto,mut cmds)
+        assert debug_line(b)==5
+        macro_action(mut b,.StepInto,mut cmds)
+        let assert .Some(run) = b.macros.run
+        assert debug_line(b)==9 && run.stack.len()==2 && run.stack[0].procedure=="Helper" && run.stack[1].line==5
+        assert run.locals.len()==1 && run.locals[0].name=="n" && run.locals[0].value=="1"
+        macro_action(mut b,.StepOut,mut cmds)
+        assert debug_line(b)==6
+        let assert .Some(after) = b.macros.run
+        assert after.locals[0].name=="total" && after.locals[0].value=="10"
+        // The sheet cannot be left while the macro is paused.
+        vba_inspector_navigate(mut b,.Back)
+        assert b.inspector.is_some() && b.macros.status.contains("paused")
+        macro_action(mut b,.Continue,mut cmds)
+        assert b.macros.run.is_none() && b.macros.log==[" 10 "] && b.info.contains("finished")
+        vba_inspector_navigate(mut b,.Back)
+        assert b.inspector.is_none()
+    }
+}
+
+test "Breakpoints, watches, Step Over, Run to Cursor and Stop in break mode" {
+    provide { std.sys.Host } {
+        let b = debug_book()
+        let cmds = ui.Cmds.new<Msg>()
+        macro_edit(mut b,b.macros.macros[2].clone())
+        assert b.macros.macros[2].qualified=="Debugger.Main"
+        // F9 on the cursor line, and a click in the margin.
+        vba_inspector_navigate(mut b,.Line(5))
+        macro_action(mut b,.Breakpoint(0),mut cmds)
+        assert macro_has_breakpoint(b.macros,"Debugger",5)
+        macro_action(mut b,.Breakpoint(9),mut cmds)
+        macro_action(mut b,.Breakpoint(9),mut cmds)
+        assert !macro_has_breakpoint(b.macros,"Debugger",9) && b.macros.breakpoints.len()==1
+        vba_inspector_navigate(mut b,.Line(3))
+        macro_action(mut b,.RunSelected,mut cmds)
+        assert macro_breaking(b.macros) && debug_line(b)==5
+        b.macros.watch_input = "total * 2"
+        macro_action(mut b,.AddWatch,mut cmds)
+        let assert .Some(run) = b.macros.run
+        assert b.macros.watches==["total * 2"] && run.watched==["2"]
+        macro_action(mut b,.StepOver,mut cmds)
+        let assert .Some(next) = b.macros.run
+        assert debug_line(b)==6 && next.watched==["20"]
+        macro_action(mut b,.RemoveWatch(0),mut cmds)
+        assert b.macros.watches.is_empty()
+        macro_action(mut b,.Stop,mut cmds)
+        assert b.macros.run.is_none() && b.macros.log.is_empty() && b.macros.report.is_none() && b.info.contains("ended")
+        // Run to Cursor starts the macro at the cursor and stops on the line.
+        vba_inspector_navigate(mut b,.Line(6))
+        let _ = b.macros.breakpoints.remove("DEBUGGER:5")
+        macro_action(mut b,.RunToCursor,mut cmds)
+        assert macro_breaking(b.macros) && debug_line(b)==6
+        macro_action(mut b,.Continue,mut cmds)
+        assert b.macros.run.is_none() && b.macros.log==[" 10 "]
+    }
+}
+
+test "InputBox and MsgBox wait for the user inside a running macro" {
+    provide { std.sys.Host } {
+        let b = debug_book()
+        let cmds = ui.Cmds.new<Msg>()
+        macro_action(mut b,.RunNamed("Debugger.Ask"),mut cmds)
+        let assert .Some(d) = macro_dialog(b.macros)
+        assert d.kind=="InputBox" && d.title=="Who" && macro_modal(b)
+        let assert .Some(run) = b.macros.run
+        assert run.input=="anon"
+        macro_action(mut b,.DialogInput("Ada"),mut cmds)
+        macro_action(mut b,.DialogOk,mut cmds)
+        let assert .Some(ask) = macro_dialog(b.macros)
+        assert ask.kind=="MsgBox" && ask.prompt=="Again?"
+        macro_action(mut b,.Answer("6"),mut cmds)
+        assert b.macros.run.is_none() && b.macros.log==["[Ada]","yes"] && b.macros.report.is_none()
+        macro_action(mut b,.RunNamed("Debugger.Ask"),mut cmds)
+        macro_action(mut b,.DialogCancel,mut cmds)
+        // A Yes/No MsgBox has no Cancel, so closing it is ignored as in Excel.
+        macro_modal_input(mut b,.Collapse,mut cmds)
+        assert macro_dialog(b.macros).is_some()
+        macro_action(mut b,.Answer("7"),mut cmds)
+        assert b.macros.run.is_none() && b.macros.log==["[Ada]","yes","[]"]
+    }
+}
+
+test "Esc stops a long-running macro with run-time error 18" {
+    provide { std.sys.Host } {
+        let b = debug_book()
+        let cmds = ui.Cmds.new<Msg>()
+        macro_action(mut b,.RunNamed("Debugger.Forever"),mut cmds)
+        assert macro_running(b.macros)
+        macro_action(mut b,.Slice,mut cmds)
+        assert macro_running(b.macros)
+        macro_modal_input(mut b,.Collapse,mut cmds)
+        assert !macro_running(b.macros)
+        let assert .Some(r) = b.macros.report
+        assert r.failed && r.number==18
+    }
+}
+
+test "Break mode, running and dialog views render" {
+    let kinds = ["break","running","msgbox","inputbox"]
+    for kind in kinds {
+        provide { std.sys.Host } {
+            let b = debug_book()
+            let cmds = ui.Cmds.new<Msg>()
+            if kind=="break" {
+                macro_action(mut b,.Open,mut cmds)
+                macro_action(mut b,.Pick(2),mut cmds)
+                macro_action(mut b,.StepMacro,mut cmds)
+                b.macros.watches = ["total"]
+                macro_action(mut b,.StepInto,mut cmds)
+            }
+            if kind=="running" { macro_action(mut b,.RunNamed("Debugger.Forever"),mut cmds) }
+            if kind=="msgbox" || kind=="inputbox" {
+                macro_action(mut b,.RunNamed("Debugger.Ask"),mut cmds)
+                if kind=="msgbox" { macro_action(mut b,.DialogOk,mut cmds) }
+            }
+            let scene = ui.Scene.new<Msg>(1200.0,760.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let target = match kind {
+                "break" => ui.key("vba").child("debug").child("stack").child("frame0"),
+                "running" => ui.key("running").child("dialog").child("buttons").child("stop"),
+                "msgbox" => ui.key("msgbox").child("dialog").child("buttons").child("b7"),
+                _ => ui.key("inputbox").child("dialog").child("buttons").child("ok"),
+            }
+            let assert .Some(box) = scene.rect_of(target)
+            assert box.w>0.0 && box.x+box.w<=1200.0 && box.y+box.h<=760.0
+            if kind=="break" {
+                assert scene.rect_of(ui.key("vba").child("toolbar").child("continue")).is_some()
+                assert scene.rect_of(ui.key("vba").child("debug").child("watches").child("watch0")).is_some()
+            }
+        }
+    }
+}

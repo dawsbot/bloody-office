@@ -1,0 +1,338 @@
+namespace sheets
+
+priv const QUERY_FILE_LIMIT: u64 = 67108864
+
+priv fn cell_mvalue(p: Page, id: u64) -> MValue {
+    match value_at(p,id) {
+        .Blank => .Null,
+        .Num(n) => .Number(n),
+        .Text(t) => .Text(t.clone()),
+        .Bool(v) => .Logical(v),
+        .Error(e) => .Error(fault_text(e)),
+        _ => .Text(formatted(p,id)),
+    }
+}
+
+// Excel.CurrentWorkbook(): every table with its header row as column names.
+priv fn workbook_tables(pages: Vec<Page>) -> Vec<(str,MTable)> {
+    let out: Vec<(str,MTable)> = []
+    if pages.is_empty() { return out }
+    for def in pages[0].data.tables {
+        let tab = def.area.t/1048576
+        if tab>=pages.len() { continue }
+        let p = pages[tab]
+        let r = local_area(def.area)
+        let t = MTable {}
+        let first = r.t+def.headers
+        for x in r.l..=r.r {
+            let name = if def.headers>0 { shown(p,r.t*16384+x) } else { "Column${x-r.l+1}" }
+            t.columns.push(name)
+        }
+        if r.b+1>=first+def.totals {
+            for y in first..r.b+1-def.totals {
+                let row: Vec<MValue> = []
+                for x in r.l..=r.r { row.push(cell_mvalue(p,y*16384+x)) }
+                t.rows.push(move row)
+            }
+        }
+        out.push((def.title.clone(),move t))
+    }
+    out
+}
+
+priv fn m_cell_input(v: MValue) -> str {
+    match v {
+        .Null | .Error(_) => "",
+        .Number(n) => if n.is_finite() { let s = std.text.show(n)
+            if s.ends_with(".0") { s[0..s.len()-2].clone() } else { s } } else { "#NUM!" },
+        .Logical(b) => if b { "TRUE" } else { "FALSE" },
+        .Text(t) => if t.is_empty() { "" } else { label_input(t) },
+        .Table(_) => label_input("[Table]"),
+        .List(_) => label_input("[List]"),
+        .Record(_) => label_input("[Record]"),
+        .Function(_) => label_input("[Function]"),
+        .Binary(_) => label_input("[Binary]"),
+        .Type(_) => label_input("[Type]"),
+    }
+}
+
+priv fn query_section(s: WorkbookQueries) -> str {
+    let text = if s.section.is_empty() { "section Section1;\r\n" } else { s.section.clone() }
+    for q in s.items {
+        if !q.created { continue }
+        text.push("\r\nshared #\"${q.name.replace("\"","\"\"")}\" = ${q.formula};")
+    }
+    text
+}
+
+// Only files the user allowed are read, and only by the host, before the
+// evaluator runs. The evaluator itself has no file or network capability.
+priv fn query_env(b: Book) -> MEnv needs { std.sys.Fs } fails { MFault } {
+    let .Ok(program) = try m_parse_section(query_section(b.queries)) else { fail m_err("The query formulas could not be parsed.") }
+    let env = m_program_env(program)
+    env.workbook = workbook_tables(b.pages)
+    env.files = b.queries.access.files.clone()
+    env.sources = b.queries.access.web.clone()
+    if !b.pages.is_empty() {
+        for url in b.pages[0].data.assets.keys_view() { env.assets.insert(url.clone(),b.pages[0].data.assets.get(url) ?? []) }
+    }
+    for path in b.queries.access.files.items_view() {
+        if (try std.sys.Fs.read_regular_bounded(path,QUERY_FILE_LIMIT)) is .Ok(bytes) { env.assets.insert("file:$path",bytes.view_of().to_vec()) }
+    }
+    env
+}
+
+priv fn rect_has(r: Rect, x: u64, y: u64) -> bool { x>=r.l && x<=r.r && y>=r.t && y<=r.b }
+
+priv fn absolute_area(r: Rect) -> str { "${absolute_cell(r.l,r.t)}:${absolute_cell(r.r,r.b)}" }
+
+// Move ExternalData_N names that covered the old table to the new extent.
+priv fn move_query_names(mut p: Page, tab: u64, old: Rect, new: Rect) {
+    let keys: Vec<str> = []
+    for k in p.data.names.keys_view() { keys.push(k.clone()) }
+    let wanted = std.text.upper(absolute_area(old))
+    for key in keys {
+        let value = p.data.names.get(key) ?? ""
+        let bang = std.text.rfind(value,"!") ?? value.len()
+        if bang>=value.len() || std.text.upper(value[bang+1..value.len()])!=wanted { continue }
+        let split = key.find(":") ?? 0
+        if key[0..split]!="$tab" && !key[0..split].is_empty() { continue }
+        p.data.names.insert(key.clone(),"${value[0..bang+1]}${absolute_area(new)}")
+        let title = p.name_titles.get(key) ?? key[split+1..key.len()].clone()
+        p.edited_names.insert(key.clone(),title)
+    }
+}
+
+// Replace a table's contents with a query result, growing or shrinking it
+// in place. Cells next to the table are never overwritten.
+priv fn load_query_table(mut b: Book, target: str, t: MTable) -> str fails { MFault } {
+    let found: Option<u64> = .None
+    for i in 0..b.pages[0].data.tables.len() {
+        if std.text.upper(b.pages[0].data.tables[i].title)==std.text.upper(target) { found = .Some(i) }
+    }
+    let .Some(di) = found else { fail m_err("The destination table $target no longer exists.") }
+    let def = b.pages[0].data.tables[di].clone()
+    let tab = def.area.t/1048576
+    if tab>=b.pages.len() { fail m_err("The destination table $target no longer exists.") }
+    if def.totals>0 || def.headers!=1 { fail m_err("Sheets can only refresh a table with one header row and no total row.") }
+    if t.columns.is_empty() { fail m_err("The query returned no columns.") }
+    if b.pages[tab].locked { fail m_err("Unprotect the sheet to refresh this query.") }
+    let old = local_area(def.area)
+    let rows = std.num.max(t.rows.len(),1)
+    if old.l+t.columns.len()>16384 || old.t+rows>=1048576 { fail m_err("The query result does not fit on the worksheet.") }
+    let new = Rect { l: old.l, t: old.t, r: old.l+t.columns.len()-1, b: old.t+rows }
+    let global = table_bounds(tab,new)
+    for i in 0..b.pages[0].data.tables.len() {
+        if i!=di && intersects(b.pages[0].data.tables[i].area,global) { fail m_err("The query result would overlap table ${b.pages[0].data.tables[i].title}.") }
+    }
+    for y in new.t..=new.b {
+        for x in new.l..=new.r {
+            if !rect_has(old,x,y) && occupied(b.pages[tab],y*16384+x) { fail m_err("The query result would overwrite ${label(y*16384+x)}. Move that data and refresh again.") }
+        }
+    }
+    let seen: std.Set<str> = std.Set.new()
+    for c in t.columns {
+        if c.trim().is_empty() || !seen.insert(std.text.upper(c)) { fail m_err("The query returned a blank or repeated column name.") }
+    }
+    for y in old.t..=old.b {
+        for x in old.l..=old.r { if !rect_has(new,x,y) { put(mut b.pages[tab],y*16384+x,"") } }
+    }
+    let errors: u64 = 0
+    for j in 0..t.columns.len() { put(mut b.pages[tab],new.t*16384+new.l+j,label_input(t.columns[j])) }
+    for i in 0..rows {
+        for j in 0..t.columns.len() {
+            let v = if i<t.rows.len() { t.rows[i][j].clone() } else { MValue.Null }
+            if v is .Error(_) { errors += 1 }
+            put(mut b.pages[tab],(new.t+1+i)*16384+new.l+j,m_cell_input(v))
+        }
+    }
+    b.pages[tab].undo.clear()
+    b.pages[tab].redo.clear()
+    let columns: Map<str,u64> = Map.new()
+    let origin: Vec<u64> = []
+    for j in 0..t.columns.len() {
+        columns.insert(std.text.upper(t.columns[j]),new.l+j)
+        let before = def.columns.lookup(std.text.upper(t.columns[j])) ?? std.u64.MAX
+        origin.push(if before==std.u64.MAX { before } else { before-old.l })
+    }
+    let updated = TableRef { area: global, columns, origin_columns: origin, calculated: Map.new(), edited: true, ..def }
+    b.pages[0].data.tables[di] = move updated
+    move_query_names(mut b.pages[0],tab,old,new)
+    recalc(mut b.pages[tab])
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    let loaded = if t.rows.len()==1 { "1 row loaded" } else { "${t.rows.len()} rows loaded" }
+    if errors==1 { return "$loaded, 1 error" }
+    if errors>1 { return "$loaded, $errors errors" }
+    loaded
+}
+
+// A new table on a new worksheet for queries created in Sheets.
+priv fn query_destination(mut b: Book, q: WorkbookQuery) -> str {
+    let base = if q.name.len()>28 { q.name[0..q.name.floor_char_boundary(28)].clone() } else { q.name.clone() }
+    let name = base.clone()
+    let used: std.Set<str> = std.Set.new()
+    for p in b.pages { let _ = used.insert(std.text.upper(p.name)) }
+    let n: u64 = 2
+    while used.contains(std.text.upper(name)) {
+        name = "$base ($n)"
+        n += 1
+    }
+    let tab = b.pages.len()
+    let p = page(name)
+    put(mut p,0,label_input("Column1"))
+    b.pages.push(move p)
+    let title = query_table_name(b,q.name)
+    let columns: Map<str,u64> = Map.new()
+    columns.insert("COLUMN1",0)
+    b.pages[0].data.tables.push(TableRef { name: std.text.upper(title), title: title.clone(), area: table_bounds(tab,Rect { l: 0, t: 0, r: 0, b: 1 }), headers: 1, totals: 0, columns, edited: true, fixed_layout: true })
+    title
+}
+
+priv fn query_table_name(b: Book, query: str) -> str {
+    let clean = ""
+    for c in query.chars() {
+        let s = std.text.from_scalar(c)
+        clean.push(if c<128 && (std.text.is_ascii_alpha(c.to_u8()) || std.text.is_ascii_digit(c.to_u8()) || c==95) { s } else { "_" })
+    }
+    if clean.is_empty() || !std.text.is_ascii_alpha(clean.byte(0)) { clean = "Query_$clean" }
+    let taken: std.Set<str> = std.Set.new()
+    for def in b.pages[0].data.tables { let _ = taken.insert(def.name.clone()) }
+    for k in b.pages[0].data.names.keys_view() { let _ = taken.insert(k[(k.find(":") ?? 0)+1..k.len()].clone()) }
+    let name = clean.clone()
+    let n: u64 = 2
+    while taken.contains(std.text.upper(name)) {
+        name = "${clean}_$n"
+        n += 1
+    }
+    name
+}
+
+// Refresh the listed queries. Connection-only queries are checked but not
+// loaded. A permission request stops the run until the user answers it.
+priv fn refresh_queries(mut b: Book, which: Vec<u64>) -> str needs { std.sys.Fs } {
+    b.queries.access.pending = ""
+    let .Ok(env) = try query_env(b) else {
+        b.queries.problem = "The query formulas could not be parsed."
+        return b.queries.problem.clone()
+    }
+    let loaded: u64 = 0
+    let failed: u64 = 0
+    for i in which {
+        if i>=b.queries.items.len() { continue }
+        let q = b.queries.items[i].clone()
+        let r = try menv_lookup(mut env,0,q.name)
+        let status = if r is .Ok(v) {
+            if q.load=="Connection only" { "Checked" }
+            else if q.load=="Data Model" { "Sheets does not load queries into the Data Model" }
+            else if v is .Table(t) {
+                let target = q.target.clone()
+                if target.is_empty() {
+                    target = query_destination(mut b,q)
+                    b.queries.items[i].target = target.clone()
+                }
+                let result = try load_query_table(mut b,target,t)
+                if result is .Ok(text) {
+                    loaded += 1
+                    text.clone()
+                } else if result is .Err(e) {
+                    failed += 1
+                    e.message.clone()
+                } else { "" }
+            } else {
+                failed += 1
+                "The query returned a ${m_kind(v)}, not a table."
+            }
+        } else if r is .Err(e) {
+            if !e.request.is_empty() {
+                b.queries.access.pending = e.request.clone()
+                b.queries.selected = i
+                b.queries.items[i].status = "Waiting for permission"
+                return e.message.clone()
+            }
+            failed += 1
+            e.message.clone()
+        } else { "" }
+        b.queries.items[i].status = status
+        if !b.queries.items[i].target.is_empty() { b.queries.items[i].destination = query_target_text(b,b.queries.items[i].target) }
+    }
+    if failed>0 { return if failed==1 { "1 query failed. See Queries & Connections" } else { "$failed queries failed. See Queries & Connections" } }
+    if loaded==1 { return "Refreshed 1 query" }
+    "Refreshed $loaded queries"
+}
+
+priv fn query_target_text(b: Book, target: str) -> str {
+    for def in b.pages[0].data.tables {
+        if std.text.upper(def.title)!=std.text.upper(target) { continue }
+        let tab = def.area.t/1048576
+        if tab<b.pages.len() { return "${b.pages[tab].name}!${area_text(local_area(def.area))}" }
+    }
+    ""
+}
+
+priv fn query_all(b: Book) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..b.queries.items.len() { out.push(i) }
+    out
+}
+
+priv fn answer_access(mut b: Book, allow: bool) -> bool {
+    let request = b.queries.access.pending.clone()
+    if request.is_empty() { return false }
+    b.queries.access.pending = ""
+    if !allow {
+        b.queries.items[std.num.min(b.queries.selected,b.queries.items.len()-1)].status = "Blocked: ${access_label(request)} was denied"
+        return false
+    }
+    if request.starts_with("file:") { let _ = b.queries.access.files.insert(request[5..request.len()].clone()) }
+    else { let _ = b.queries.access.web.insert(request.clone()) }
+    true
+}
+
+test "refreshing the fixture reproduces the cached query tables" {
+    provide { std.sys.Host } {
+        let data = query_fixture_bytes()
+        let b = Book { pages: unpack(data)?, original_xlsx: data.clone() }
+        b.queries = read_queries(data,b.pages)
+        let before1: Vec<str> = []
+        let before2: Vec<str> = []
+        for id in 0..4*16384 { before1.push(shown(b.pages[1],id)) }
+        for id in 0..4*16384 { before2.push(shown(b.pages[2],id)) }
+        assert refresh_queries(mut b,query_all(b))=="Refreshed 2 queries"
+        assert b.queries.items[0].status=="3 rows loaded" && b.queries.items[1].status=="Checked"
+        let after1: Vec<str> = []
+        let after2: Vec<str> = []
+        for id in 0..4*16384 { after1.push(shown(b.pages[1],id)) }
+        for id in 0..4*16384 { after2.push(shown(b.pages[2],id)) }
+        assert after1==before1 && after2==before2
+    }
+}
+
+test "refresh grows a query table, moves its name and keeps the query table parts consistent" {
+    provide { std.sys.Host } {
+        let data = query_fixture_bytes()
+        let b = Book { pages: unpack(data)?, original_xlsx: data.clone() }
+        b.queries = read_queries(data,b.pages)
+        b.pages[0].selected = 7*16384
+        edit(mut b.pages[0],"South")
+        b.pages[0].selected = 7*16384+2
+        edit(mut b.pages[0],"5")
+        b.pages[0].selected = 7*16384+3
+        edit(mut b.pages[0],"2")
+        b.pages[0].data.tables[0].area.b += 1
+        b.pages[0].data.tables[0].edited = true
+        assert refresh_queries(mut b,[0])=="Refreshed 1 query"
+        assert shown(b.pages[1],4*16384)=="South" && shown(b.pages[1],4*16384+2)=="10"
+        assert b.queries.items[0].destination=="Summary!A1:C5"
+        assert (b.pages[0].data.names.get("1:EXTERNALDATA_1") ?? "").ends_with("!$$A$$1:$$C$$5")
+        let saved = workbook_bytes(b)?
+        let z = zip.Archive.from_bytes(saved)?
+        let table = xml_part(z,"xl/tables/table2.xml")?
+        assert table.contains("ref=\"A1:C5\"") || table.contains("ref='A1:C5'")
+        assert table.contains("tableType=\"queryTable\"")
+        assert xml_part(z,"xl/workbook.xml")?.contains("$$A$$1:$$C$$5")
+        assert part(z,"customXml/item1.xml")? == part(zip.Archive.from_bytes(data)?,"customXml/item1.xml")?
+        let reopened = unpack(saved)?
+        assert shown(reopened[1],4*16384)=="South"
+    }
+}

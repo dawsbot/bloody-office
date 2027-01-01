@@ -103,7 +103,7 @@ Use `=SORT(A1:D5,{1,3},{1,-1})` to sort rows by the first column ascending and t
 
 Sheets supports standard dynamic array metadata for SEQUENCE, SORT, FILTER, UNIQUE, TAKE, DROP, CHOOSECOLS, CHOOSEROWS and TRANSPOSE. If a nested formula fails to calculate, unrelated edits and formatting preserve its original array and cached results in the XLSX. Sheets may still display an error or blank results until Excel recalculates. Other metadata layouts or array expressions may not round-trip.
 
-Use [Developer → Visual Basic](docs/VBA.md) to edit macro source and add or remove modules. Open an .xlsm workbook to [run its macros](docs/VBA.md#run-macros) from **Developer → Macros** (Alt+F8 on Windows, Option+F8 on Mac) after you enable content. Macros never run when a workbook opens, and they cannot reach files, processes, the network or native libraries unless you allow it in the Trust Center. Sheets does not follow links to other workbooks.
+Use [Developer → Visual Basic](docs/VBA.md) to edit macro source and add or remove modules. Open an .xlsm workbook to [run its macros](docs/VBA.md#run-macros) from **Developer → Macros** (Alt+F8 on Windows, Option+F8 on Mac) after you enable content, step through them in the [Visual Basic debugger](docs/VBA.md#debug-macros) and answer their MsgBox and InputBox prompts. Macros never run when a workbook opens; Workbook_Open and the other [events](docs/VBA.md#events) run only once you enable content. Macros cannot reach files, processes, the network or native libraries unless you allow it in the Trust Center. Sheets does not follow links to other workbooks.
 
 ### Work with your data
 
@@ -291,8 +291,10 @@ In implementation order. Each box covers the full item.
 - [x] [Inspect and parse VBA source](docs/VBA.md) from the Developer tab or the command line.
 - [x] [Edit VBA code](docs/VBA.md#edit-code), insert, rename and remove modules, and save the project into .xlsm workbooks.
 - [x] [Run VBA macros](docs/VBA.md#run-macros) from the Macros dialog and the Immediate Window in a sandbox with Trust Center settings.
+- [x] [Debug VBA macros](docs/VBA.md#debug-macros) with breakpoints, stepping, locals, watches and the call stack, and answer MsgBox and InputBox while a macro runs.
+- [x] Run [workbook and worksheet events](docs/VBA.md#events) (Workbook_Open, Worksheet_Change, Worksheet_SelectionChange, Workbook_BeforeSave) after content is enabled.
 - [ ] Support the Excel object model in macros.
-- [ ] Support Power Query.
+- [ ] Support Power Query. Sheets keeps query parts intact, shows queries in **Data → Queries & Connections**, and refreshes a subset of M in a sandbox. See [Get & Transform](docs/EXTERNAL_DATA.md#get--transform-power-query) for what works. Not yet verified against desktop Excel.
 
 ### Working so far
 
