@@ -52,7 +52,7 @@ priv fn vba_make_number(tag: VbaTag,x: f64,boxed: bool) -> VbaValue fails { VbaE
         if t==.Single {
             if vba_fits(.Single,x) { return VbaValue { tag: t, f: x.to_f32().to_f64(), boxed } }
         } else if t==.Currency {
-            if vba_fits(.Currency,x) { return VbaValue { tag: t, i: vba_round_even(x*10000.0).to_i64(), boxed } }
+            if vba_fits(.Currency,x) { return VbaValue { tag: t, i: vba_currency_of(x)?, boxed } }
             fail vba_fail(6)
         } else if vba_fits(t,x) {
             return VbaValue { tag: t, i: x.to_i64(), boxed }
@@ -64,6 +64,24 @@ priv fn vba_make_number(tag: VbaTag,x: f64,boxed: bool) -> VbaValue fails { VbaE
 
 priv fn vba_add_numbers(a: VbaValue,b: VbaValue,op: str) -> VbaValue fails { VbaError } {
     let boxed = a.boxed || b.boxed
+    // Date operands: + and - keep a Date (two dates subtract to Double);
+    // * treats a Date as its Double serial.
+    if a.tag==.Date || b.tag==.Date {
+        let x = vba_num(a)?
+        let y = vba_num(b)?
+        if op=="*" {
+            let r = x*y
+            if !r.is_finite() { fail vba_fail(6) }
+            return VbaValue { tag: .Double, f: r, boxed }
+        }
+        let r = if op=="+" { x+y } else { x-y }
+        if op=="-" && a.tag==.Date && b.tag==.Date { return VbaValue { tag: .Double, f: r, boxed } }
+        if r< -657434.0 || r>=2958466.0 {
+            if boxed { return VbaValue { tag: .Double, f: r, boxed } }
+            fail vba_fail(if a.tag==.Date { 6 } else { 5 })
+        }
+        return VbaValue { tag: .Date, f: r, boxed }
+    }
     let tag = vba_arith_tag(a,b)
     if tag==.LongLong && a.tag!=.Single && b.tag!=.Single {
         let x = vba_to_tag(a,.LongLong)?.i
@@ -75,23 +93,34 @@ priv fn vba_add_numbers(a: VbaValue,b: VbaValue,op: str) -> VbaValue fails { Vba
         }
         return VbaValue { tag: .LongLong, i: r, boxed }
     }
+    // Currency times a floating-point or string operand is a Double.
+    if tag==.Currency && op=="*" && (a.tag is .Single | .Double | .String || b.tag is .Single | .Double | .String) {
+        let r = vba_num(a)?*vba_num(b)?
+        return vba_make_number(.Double,r,boxed)?
+    }
     if tag==.Currency {
-        let x = vba_to_tag(a,.Currency)?.i.to_f64()
-        let y = vba_to_tag(b,.Currency)?.i.to_f64()
-        let r = match op { "+" => x+y, "-" => x-y, _ => x*y/10000.0 }
-        if r.abs()>9.223372036854775807e18 { fail vba_fail(6) }
-        return VbaValue { tag: .Currency, i: if op=="*" { vba_round_even(r).to_i64() } else { r.to_i64() }, boxed }
+        return vba_currency_arith(vba_to_tag(a,.Currency)?.i,vba_to_tag(b,.Currency)?.i,op,boxed)?
     }
     let x = vba_num(a)?
     let y = vba_num(b)?
     let r = match op { "+" => x+y, "-" => x-y, _ => x*y }
-    // Date plus or minus a number stays a Date; two dates subtract to Double.
-    if (a.tag==.Date || b.tag==.Date) && op!="*" {
-        if op=="-" && a.tag==.Date && b.tag==.Date { return VbaValue { tag: .Double, f: r, boxed } }
-        if r< -657434.0 || r>=2958466.0 { fail vba_fail(6) }
-        return VbaValue { tag: .Date, f: r, boxed }
-    }
     vba_make_number(tag,r,boxed)?
+}
+
+// Exact Currency arithmetic on values scaled by 10,000. Products round
+// half to even at the fourth decimal.
+priv fn vba_currency_arith(x: i64,y: i64,op: str,boxed: bool) -> VbaValue fails { VbaError } {
+    if op=="+" { return VbaValue { tag: .Currency, i: std.i64.checked_add(x,y) catch { _ => fail vba_fail(6) }, boxed } }
+    if op=="-" { return VbaValue { tag: .Currency, i: std.i64.checked_sub(x,y) catch { _ => fail vba_fail(6) }, boxed } }
+    let neg = (x<0)!=(y<0)
+    let ax = if x<0 { (0-x).to_u64() } else { x.to_u64() }
+    let ay = if y<0 { (0-y).to_u64() } else { y.to_u64() }
+    let (q,r) = std.u64.div_rem_wide(std.u64.mul_wide(ax,ay),10000) catch { _ => fail vba_fail(6) }
+    // Round half to even.
+    if r*2>10000 || (r*2==10000 && q%2==1) { q += 1 }
+    if q>9223372036854775807 { fail vba_fail(6) }
+    let v = q.to_i64()
+    VbaValue { tag: .Currency, i: if neg { 0-v } else { v }, boxed }
 }
 
 priv fn vba_long_operand(v: VbaValue) -> i64 fails { VbaError } {
@@ -133,7 +162,8 @@ priv fn vba_logic(op: str,a: VbaValue,b: VbaValue) -> VbaValue fails { VbaError 
     }
     if a.tag==.Boolean && b.tag==.Boolean { return vba_bool(r!=0) }
     let tag = vba_int_result_tag(a,b)
-    if tag==.Byte { return VbaValue { tag, i: r & 255 } }
+    if tag==.Byte && b.tag==.Byte && a.tag==.Byte { return VbaValue { tag, i: r & 255 } }
+    if tag==.Byte { tag = .Integer }
     VbaValue { tag, i: r }
 }
 
@@ -165,6 +195,9 @@ priv fn vba_compare(a: VbaValue,b: VbaValue,text: bool) -> Option<i64> fails { V
         let boxed_string = if sa { a.boxed } else { b.boxed }
         let boxed_number = if sa { b.boxed } else { a.boxed }
         if boxed_string && boxed_number { return .Some(if sa { 1 } else { -1 }) }
+        // A Variant on either side compares numerically when the string
+        // converts; otherwise the string is greater.
+        if (boxed_string || boxed_number) && !(try vba_parse_number(if sa { a.s } else { b.s })).is_ok() { return .Some(if sa { 1 } else { -1 }) }
         let x = vba_num(a)?
         let y = vba_num(b)?
         return .Some(if x==y { 0 } else if x<y { -1 } else { 1 })
@@ -173,7 +206,10 @@ priv fn vba_compare(a: VbaValue,b: VbaValue,text: bool) -> Option<i64> fails { V
         return .Some(if a.i==b.i { 0 } else if a.i<b.i { -1 } else { 1 })
     }
     if (a.tag==.LongLong || vba_is_integral_tag(a.tag)) && (b.tag==.LongLong || vba_is_integral_tag(b.tag)) {
-        return .Some(if a.i==b.i { 0 } else if a.i<b.i { -1 } else { 1 })
+        // A Boolean compared with a Byte converts to Byte, so True is 255.
+        let x = if a.tag==.Boolean && b.tag==.Byte { a.i & 255 } else { a.i }
+        let y = if b.tag==.Boolean && a.tag==.Byte { b.i & 255 } else { b.i }
+        return .Some(if x==y { 0 } else if x<y { -1 } else { 1 })
     }
     let x = vba_num(a)?
     let y = vba_num(b)?
@@ -206,7 +242,13 @@ priv fn vba_binary(op: str,a: VbaValue,b: VbaValue,text: bool) -> VbaValue fails
         return vba_bool(vba_like(vba_text(a)?,vba_text(b)?,text)?)
     }
     if op=="AND" || op=="OR" || op=="XOR" || op=="EQV" || op=="IMP" { return vba_logic(op,a,b)? }
-    if a.tag==.Null || b.tag==.Null { return vba_null() }
+    if a.tag==.Null || b.tag==.Null {
+        // Arithmetic other than + still converts the other operand.
+        let other = if a.tag==.Null { b } else { a }
+        if op!="+" && other.tag==.String { let _ = vba_parse_number(other.s)? }
+        if other.tag is .Object | .Array | .Error | .Missing { fail vba_fail(13) }
+        return vba_null()
+    }
     if op=="+" && a.tag==.String && b.tag==.String {
         let s = a.s.clone()
         s.push(b.s)
@@ -222,20 +264,23 @@ priv fn vba_binary(op: str,a: VbaValue,b: VbaValue,text: bool) -> VbaValue fails
         if y==0.0 { fail vba_fail(if x==0.0 { 6 } else { 11 }) }
         let tag = if (a.tag==.Single || a.tag==.Integer || a.tag==.Byte || a.tag==.Boolean || a.tag==.Empty) &&
             (b.tag==.Single || b.tag==.Integer || b.tag==.Byte || b.tag==.Boolean || b.tag==.Empty) && (a.tag==.Single || b.tag==.Single) { VbaTag.Single }
-            else if a.tag==.Currency || b.tag==.Currency { VbaTag.Currency } else { VbaTag.Double }
+            else { VbaTag.Double }
         return vba_make_number(tag,x/y,boxed)?
     }
     if op=="\\" || op=="MOD" {
-        let tag = vba_int_result_tag(a,b)
+        let floating = a.tag is .Single | .Double | .String | .Currency | .Date || b.tag is .Single | .Double | .String | .Currency | .Date
+        let tag = if a.tag==.LongLong || b.tag==.LongLong { VbaTag.LongLong } else if floating { VbaTag.Long } else { vba_int_result_tag(a,b) }
+        // Typed Boolean with a typed String converts the string to Boolean.
+        let bool_text = !boxed && (a.tag==.Boolean && b.tag==.String || a.tag==.String && b.tag==.Boolean) && a.tag==.Boolean
         let x = if tag==.LongLong { vba_to_tag(a,.LongLong)?.i } else { vba_long_operand(a)? }
-        let y = if tag==.LongLong { vba_to_tag(b,.LongLong)?.i } else { vba_long_operand(b)? }
+        let y = if bool_text { vba_to_tag(b,.Boolean)?.i } else if tag==.LongLong { vba_to_tag(b,.LongLong)?.i } else { vba_long_operand(b)? }
         if y==0 { fail vba_fail(11) }
-        let r = if op=="MOD" { x%y } else { x/y }
-        if a.tag==.Single || a.tag==.Double || a.tag==.String || a.tag==.Currency || a.tag==.Date ||
-            b.tag==.Single || b.tag==.Double || b.tag==.String || b.tag==.Currency || b.tag==.Date {
-            if op=="MOD" && (a.tag==.Double || b.tag==.Double || a.tag==.Single || b.tag==.Single || a.tag==.String || b.tag==.String) { return VbaValue { tag: .Long, i: r, boxed } }
-            return VbaValue { tag: .Long, i: r, boxed }
+        let r = if op=="MOD" { x%y } else {
+            if x==std.i64.MIN && y==-1 { fail vba_fail(6) }
+            x/y
         }
+        if bool_text { return VbaValue { tag: .Boolean, i: if r!=0 { -1 } else { 0 }, boxed } }
+        if tag==.LongLong { return VbaValue { tag, i: r, boxed } }
         return vba_make_number(tag,r.to_f64(),boxed)?
     }
     if op=="^" {
@@ -310,6 +355,9 @@ priv fn vba_like_at(a: Vec<u32>,i0: u64,p: Vec<u32>,j0: u64) -> bool {
             }
             return false
         }
+        // An empty list [] matches the empty string.
+        if c==91 && j+1<p.len() && p[j+1]==93 { j += 2
+            continue }
         if i>=a.len() { return false }
         if c==63 { i += 1
             j += 1
