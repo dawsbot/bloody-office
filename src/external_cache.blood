@@ -1,0 +1,134 @@
+namespace sheets
+
+// Cache-only external references. Indices refer to workbook.xml's ordered
+// externalReferences list, not to the numeric part of a relationship ID.
+// Only read embedded externalLink parts. Never follow externalLinkPath links.
+priv fn snapshot_value(node: str) -> Atom fails { Invalid } {
+    let c = element(node,"cell")?
+    let values = elements(node,"v")?
+    if values.is_empty() { return .Blank }
+    if values.len()!=1 { fail .File }
+    let e = values[0]
+    let value = if e.tag.kind is .EmptyTag { "" } else { xml.decode(node[e.tag.end..e.close]) }
+    match attr(c.tag,node,"t") {
+        "str" => .Text(value),
+        "b" => {
+            if value=="1" || value=="true" { return .Bool(true) }
+            if value=="0" || value=="false" { return .Bool(false) }
+            fail .File
+        },
+        "e" => .Error(literal_fault(value) ?? .Value),
+        "" | "n" => {
+            if value.is_empty() { return .Blank }
+            let .Ok(n) = try std.num.parse_f64(value) else { fail .File }
+            if !n.is_finite() { fail .File }
+            .Num(n)
+        },
+        _ => fail .File,
+    }
+}
+
+priv fn external_book(mut sh: Sheet,book: u64,source: str,mut remaining: u64) fails { Invalid } {
+    let block = element(source,"externalBook")?
+    let part = source[block.tag.start..block.end].clone()
+    let names = records(part,"sheetNames","sheetName")?
+    if names.is_empty() || names.len()>1024 { fail .File }
+    for sheet in records(part,"sheetDataSet","sheetData")? {
+        let tag = element(sheet,"sheetData")?.tag
+        let index = std.num.parse_u64(attr(tag,sheet,"sheetId")) ?? std.u64.MAX
+        if index>=names.len() { continue }
+        let name = attr(element(names[index],"sheetName")?.tag,names[index],"val")
+        if name.is_empty() || name.len()>128 { continue }
+        let key = "[$book]${std.text.upper(name)}"
+        let base = (book*1024+index)*TAB_SIZE
+        let cells = elements(sheet,"cell")?
+        if cells.len()>remaining { fail .File }
+        remaining -= cells.len()
+        for cell in cells {
+            let .Ok(id) = try address(attr(cell.tag,sheet,"r")) else { continue }
+            let value = snapshot_value(sheet[cell.tag.start..cell.end]) ?? .Error(.Ref)
+            sh.external_values.insert(base+id,value)
+        }
+        if !cells.is_empty() || attr(tag,sheet,"refreshError")!="1" { sh.external_sheets.insert(key,base) }
+    }
+    // External names can only alias a static address in this same cache.
+    // Never pass their definitions to the expression evaluator.
+    for entry in elements(part,"definedName")? {
+        if sh.external_names.len()>=4096 { break }
+        let name = std.text.upper(attr(entry.tag,part,"name"))
+        if name.is_empty() || name.len()>512 { continue }
+        let target = attr(entry.tag,part,"refersTo")
+        if !target.starts_with("=") || target.len()>1024 { continue }
+        let .Ok(at) = try std.text.rfind(target,"!") else { continue }
+        let label = target[1..at].trim()
+        if label.starts_with("'") && (label.len()<2 || !label.ends_with("'") || label[1..label.len()-1].clone().replace("''","").contains("'")) { continue }
+        let tab = std.text.upper(qualifier_title(label))
+        let .Some(base) = sh.external_sheets.lookup("[$book]$tab") else { continue }
+        let .Ok(r) = try simple_area(std.text.upper(target[at+1..target.len()]).replace("$","")) else { continue }
+        let scope = ""
+        let sheet_id = attr(entry.tag,part,"sheetId")
+        if !sheet_id.is_empty() {
+            let index = std.num.parse_u64(sheet_id) ?? std.u64.MAX
+            if index>=names.len() { continue }
+            scope = std.text.upper(attr(element(names[index],"sheetName")?.tag,names[index],"val"))
+        }
+        r.t += base/16384
+        r.b += base/16384
+        sh.external_names.insert("[$book]$scope!$name",r)
+    }
+}
+
+priv fn read_external_cache(mut sh: Sheet,z: zip.Archive,workbook: str,rels: str) fails { Invalid } {
+    if !workbook.contains("externalReferences") { return }
+    let refs = records(workbook,"externalReferences","externalReference")?
+    if refs.is_empty() { return }
+    sh.external_count = refs.len()
+    let paths: Map<str,str> = Map.new()
+    for rel in elements(rels,"Relationship")? {
+        if attr(rel.tag,rels,"Type")!="$DOC_REL/externalLink" { continue }
+        let mode = attr(rel.tag,rels,"TargetMode")
+        if !mode.is_empty() && mode!="Internal" { continue }
+        let target = attr(rel.tag,rels,"Target")
+        let path = if target.starts_with("/") { target[1..target.len()].clone() } else { "xl/$target" }
+        if !path.starts_with("xl/externalLinks/") || !path.ends_with(".xml") || path.contains("..") || path.contains("\\") { continue }
+        paths.insert(attr(rel.tag,rels,"Id"),path)
+    }
+    let remaining: u64 = 100000
+    let budget: u64 = 16777216
+    for i in 0..std.num.min(refs.len(),128) {
+        if remaining==0 || budget==0 { break }
+        let id = attr(element(refs[i],"externalReference")?.tag,refs[i],"id")
+        let .Some(path) = paths.lookup(id) else { continue }
+        let .Ok(bytes) = try z.bytes(path,zip.Options { max_entry_bytes: budget,max_inflate_bytes: budget }) else { continue }
+        budget -= bytes.len()
+        let .Ok(data) = try std.text.from_utf8(bytes) else { continue }
+        if (try external_book(mut sh,i+1,data,mut remaining)).is_err() { continue }
+    }
+}
+
+priv fn external_grid(mut sh: Sheet,text: str) -> Grid fails { Fault } {
+    let .Ok(at) = try std.text.rfind(text,"!") else { fail .Ref }
+    let qualifier = std.text.upper(qualifier_title(text[0..at].trim()))
+    let ref = std.text.upper(text[at+1..text.len()].trim())
+    let r = if sh.external_names.lookup("$qualifier!$ref") is .Some(named) { named }
+    else {
+        let .Some(base) = sh.external_sheets.lookup(qualifier) else { fail .Ref }
+        let .Ok(area) = try simple_area(ref.replace("$","")) else { fail .Ref }
+        area.t += base/16384
+        area.b += base/16384
+        area
+    }
+    let width = r.r-r.l+1
+    let count = (r.b-r.t+1)*width
+    if count>100000 { fail .Limit }
+    charge(mut sh,count)?
+    let items: Vec<Atom> = []
+    for y in r.t..=r.b {
+        for x in r.l..=r.r {
+            // Excel omits blanks even when another formula directly refers
+            // to the blank cell. A missing sheet still fails above.
+            items.push(sh.external_values.lookup(y*16384+x) ?? .Blank)
+        }
+    }
+    Grid { width,items,from_range: true }
+}

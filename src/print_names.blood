@@ -1,0 +1,128 @@
+namespace sheets
+
+priv fn print_reference(part: str,sheet: str) -> Rect fails { Invalid } {
+    let .Ok(mark) = try std.text.rfind(part,"!") else { fail .File }
+    if std.text.upper(qualifier_title(part[0..mark].clone()))!=std.text.upper(sheet) { fail .File }
+    let pieces = std.text.upper(part[mark+1..part.len()]).replace("$","").split(":")
+    if pieces.len()==1 {
+        let .Ok(k) = try address(pieces[0]) else { fail .File }
+        return rect(k,k)
+    }
+    if pieces.len()!=2 { fail .File }
+    let .Ok(r) = try reference_area(pieces[0],pieces[1]) else { fail .File }
+    r
+}
+
+priv fn read_print_names(mut pages: Vec<Page>,workbook: str) fails { Invalid } {
+    for e in elements(workbook,"definedName")? {
+        let name = std.text.upper(attr(e.tag,workbook,"name"))
+        if name!="_XLNM.PRINT_AREA" && name!="_XLNM.PRINT_TITLES" { continue }
+        let i = std.num.parse_u64(attr(e.tag,workbook,"localSheetId")) ?? pages.len()
+        if i>=pages.len() || e.tag.kind is .EmptyTag { continue }
+        let target = xml.decode(workbook[e.tag.end..e.close])
+        let parts = split_args(target,44) ?? []
+        let ranges: Vec<Rect> = []
+        let invalid = parts.is_empty() || parts.len()>256
+        if !invalid {
+            for part in parts {
+                let .Ok(r) = try print_reference(part,pages[i].name) else { invalid = true
+                    break }
+                ranges.push(r)
+            }
+        }
+        if name=="_XLNM.PRINT_AREA" {
+            pages[i].setup.invalid_area = invalid
+            if !invalid { pages[i].setup.areas = move ranges }
+        } else {
+            for r in ranges {
+                if r.l==0 && r.r==16383 && pages[i].setup.rows.is_none() { pages[i].setup.rows = .Some(r) }
+                else if r.t==0 && r.b==1048575 && pages[i].setup.columns.is_none() { pages[i].setup.columns = .Some(r) }
+                else { invalid = true }
+            }
+            pages[i].setup.invalid_titles = invalid
+        }
+    }
+}
+
+priv fn print_name_target(p: Page,titles: bool) -> str {
+    let parts: Vec<str> = []
+    let sheet = sheet_title(p.name)
+    if titles {
+        if p.setup.columns is .Some(r) { parts.push("$sheet!$$${column(r.l)}:$$${column(r.r)}") }
+        if p.setup.rows is .Some(r) { parts.push("$sheet!$$${r.t+1}:$$${r.b+1}") }
+    } else {
+        for r in p.setup.areas { parts.push(definition_target(p.name,r)) }
+    }
+    std.text.join(parts,",")
+}
+
+priv fn patch_print_name(text: str,p: Page,i: u64,titles: bool) -> str fails { Invalid } {
+    let name = if titles { "_xlnm.Print_Titles" } else { "_xlnm.Print_Area" }
+    let target = escaped_attr(print_name_target(p,titles))
+    for e in elements(text,"definedName")? {
+        if attr(e.tag,text,"localSheetId")!="$i" || std.text.upper(attr(e.tag,text,"name"))!=std.text.upper(name) { continue }
+        if target.is_empty() { return replace_element(text,e,"") }
+        if e.tag.kind is .EmptyTag { return splice(text,e.close,e.end,">$target</definedName>") }
+        return splice(text,e.tag.end,e.close,target)
+    }
+    if target.is_empty() { return text.clone() }
+    let node = "<definedName name='$name' localSheetId='$i'>$target</definedName>"
+    if !elements(text,"definedNames")?.is_empty() { return append_xml(text,"definedNames",node)? }
+    insert_xml(text,"workbook",["calcPr","oleSize","customWorkbookViews","pivotCaches","smartTagPr","extLst"],"<definedNames>$node</definedNames>")?
+}
+
+priv fn save_print_names(mut z: zip.Archive,pages: Vec<Page>) fails { Invalid } {
+    let path = "xl/workbook.xml"
+    let wb = ""
+    for i in 0..pages.len() {
+        for key in ["area","repeat"] {
+            if !pages[i].setup.changes.contains(key) { continue }
+            if wb.is_empty() { wb = xml_part(z,path)? }
+            wb = patch_print_name(wb,pages[i],i,key=="repeat")?
+        }
+    }
+    if !wb.is_empty() { store_part(mut z,path,wb)? }
+}
+
+priv fn set_print_range(mut b: Book,op: str) {
+    let tab = b.tab
+    let r = selection(b.pages[tab])
+    if b.pages[tab].locked { b.info = "Protected sheet"
+        return }
+    let key = "repeat"
+    if op=="area" || op=="clearArea" {
+        key = "area"
+        let ranges: Vec<Rect> = []
+        if op=="area" {
+            ranges = b.pages[tab].extra_ranges.clone()
+            ranges.push(r)
+            if ranges.len()>256 { b.info = "Select fewer print areas"
+                return }
+        }
+        b.pages[tab].setup.areas = move ranges
+        b.pages[tab].setup.invalid_area = false
+        b.info = if op=="area" { "Print area set" } else { "Print area cleared" }
+    } else if op=="clearTitles" {
+        b.pages[tab].setup.rows = .None
+        b.pages[tab].setup.columns = .None
+        b.pages[tab].setup.invalid_titles = false
+        b.info = "Print titles cleared"
+    } else {
+        if b.pages[tab].setup.invalid_titles { b.info = "Clear unsupported print titles first"
+            return }
+        if !b.pages[tab].extra_ranges.is_empty() { b.info = "Select one range for print titles"
+            return }
+        if op=="rows" {
+            b.pages[tab].setup.rows = .Some(Rect { l: 0,r: 16383,..r })
+            b.info = "Repeat rows ${r.t+1} to ${r.b+1}"
+        } else if op=="columns" {
+            b.pages[tab].setup.columns = .Some(Rect { t: 0,b: 1048575,..r })
+            b.info = "Repeat columns ${column(r.l)} to ${column(r.r)}"
+        } else { return }
+    }
+    let _ = b.pages[tab].setup.changes.insert(key)
+    b.print_options.index = 0
+    b.print_options.scope = .Sheet
+    b.clip_notice = true
+    b.dirty = true
+}

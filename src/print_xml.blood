@@ -1,0 +1,195 @@
+namespace sheets
+
+priv struct PageSetup {
+    areas: Vec<Rect> = [],
+    rows: Option<Rect> = .None,
+    columns: Option<Rect> = .None,
+    invalid_area: bool = false,
+    invalid_titles: bool = false,
+    settings: PrintOptions = PrintOptions {},
+    changes: std.Set<str> = std.Set.new(),
+}
+
+// Ignore similarly named nodes inside customSheetViews and extensions.
+priv fn print_tags(text: str) -> Map<str,xml.Token> fails { Invalid } {
+    let tags: Map<str,xml.Token> = Map.new()
+    if !text.contains("printOptions") && !text.contains("pageSetup") && !text.contains("pageMargins") { return tags }
+    let sc = xml.Scanner.new()
+    sc.push(text)
+    sc.finish()
+    let depth: u64 = 0
+    loop {
+        let .Ok(step) = try sc.next() else { fail .File }
+        let .Token { token: t } = step else { break }
+        if t.kind is .StartTag | .EmptyTag {
+            if depth==1 {
+                for name in ["printOptions","pageSetup","pageMargins"] {
+                    if t.named(sc.buffer(),name) { tags.insert(name.clone(),t) }
+                }
+            }
+            if t.kind is .StartTag { depth += 1 }
+        } else if t.kind is .EndTag {
+            if depth==0 { fail .File }
+            depth -= 1
+        }
+    }
+    tags
+}
+
+priv fn read_print_settings(text: str) -> PrintOptions fails { Invalid } {
+    let tags = print_tags(text)?
+    let result = PrintOptions {}
+    if tags.lookup("printOptions") is .Some(t) {
+        let grid = attr(t,text,"gridLines")
+        let heads = attr(t,text,"headings")
+        result.lines = grid=="1" || grid=="true"
+        result.headings = heads=="1" || heads=="true"
+    }
+    if tags.lookup("pageSetup") is .Some(t) {
+        result.orientation = match attr(t,text,"orientation") {
+            "portrait" => 1, "landscape" => 2, _ => 0,
+        }
+        result.paper = match attr(t,text,"paperSize") {
+            "1" => 1,"9" => 2,"5" => 3,"" => 0,_ => 4,
+        }
+    }
+    if tags.lookup("pageMargins") is .Some(t) {
+        let vals: Vec<f64> = []
+        for field in ["left","right","top","bottom"] {
+            let value = std.num.parse_f64(attr(t,text,field)) ?? -1.0
+            if !(value>=0.0 && value<100.0) { return result }
+            vals.push(value)
+        }
+        if vals[0]==vals[1] && vals[2]==vals[3] && vals[0]==0.25 && vals[2]==0.5 { result.margins = 1 }
+        else if vals[0]==1.0 && vals[1]==1.0 && vals[2]==1.0 && vals[3]==1.0 { result.margins = 2 }
+        else if vals[0]!=0.7 || vals[1]!=0.7 || vals[2]!=0.75 || vals[3]!=0.75 {
+            result.margins = 3
+            result.left = vals[0]
+            result.right = vals[1]
+            result.top = vals[2]
+            result.bottom = vals[3]
+        }
+    }
+    result
+}
+
+priv fn print_attribute(text: str,key: str,value: str) -> str fails { Invalid } {
+    let sc = xml.Scanner.new()
+    sc.push(text)
+    sc.finish()
+    let .Ok(step) = try sc.next() else { fail .File }
+    let .Token { token: t } = step else { fail .File }
+    if value.is_empty() {
+        if t.attr_qualified(text,key) is .Some(a) { return splice(text,a.name_start,a.value_end+1,"") }
+        return text.clone()
+    }
+    set_text_attr(text,t,key,value)
+}
+
+priv fn write_print_tag(text: str,tag: str,setup: PageSetup) -> str fails { Invalid } {
+    let settings = setup.settings
+    let changes = setup.changes
+    let node = text.clone()
+    if tag=="printOptions" {
+        if changes.contains("lines") {
+            node = print_attribute(node,"gridLines",if settings.lines { "1" } else { "0" })?
+            node = print_attribute(node,"gridLinesSet","1")?
+        }
+        if changes.contains("headings") { node = print_attribute(node,"headings",if settings.headings { "1" } else { "0" })? }
+    } else if tag=="pageSetup" {
+        if changes.contains("orientation") {
+            let values = ["","portrait","landscape"]
+            node = print_attribute(node,"orientation",values[settings.orientation])?
+        }
+        if changes.contains("paper") {
+            let values = ["","1","9","5"]
+            node = print_attribute(node,"paperSize",values[settings.paper])?
+        }
+    } else {
+        let side = ["0.7","0.25","1"]
+        let end = ["0.75","0.5","1"]
+        for key in ["left","right"] { node = print_attribute(node,key,side[settings.margins])? }
+        for key in ["top","bottom"] { node = print_attribute(node,key,end[settings.margins])? }
+    }
+    node
+}
+
+priv fn patch_print_settings(source: str,setup: PageSetup) -> str fails { Invalid } {
+    let text = source.clone()
+    let changes = setup.changes
+    for name in ["printOptions","pageMargins","pageSetup"] {
+        if name=="printOptions" && !changes.contains("lines") && !changes.contains("headings") { continue }
+        if name=="pageMargins" && !changes.contains("margins") { continue }
+        if name=="pageSetup" && !changes.contains("orientation") && !changes.contains("paper") { continue }
+        let tags = print_tags(text)?
+        if tags.lookup(name) is .Some(t) {
+            let prefix = text[t.start..t.end].clone()
+            let value = if t.kind is .EmptyTag { prefix.clone() } else { splice(prefix,prefix.len()-1,prefix.len(),"/>") }
+            let result = write_print_tag(value,name,setup)?
+            let start = if t.kind is .EmptyTag { result.clone() } else { splice(result,result.len()-2,result.len(),">") }
+            text = splice(text,t.start,t.end,start)
+        } else {
+            let following: Vec<str> = ["headerFooter","rowBreaks","colBreaks","customProperties","cellWatches","ignoredErrors","smartTags","drawing","legacyDrawing","legacyDrawingHF","picture","oleObjects","controls","webPublishItems","tableParts","extLst"]
+            if name!="pageSetup" { following.push("pageSetup") }
+            if name=="printOptions" { following.push("pageMargins") }
+            let node = if name=="pageMargins" { "<pageMargins header='0.3' footer='0.3'/>" } else { "<$name/>" }
+            text = insert_xml(text,"worksheet",following,write_print_tag(node,name,setup)?)?
+        }
+    }
+    text
+}
+
+priv fn save_print_settings(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
+    save_print_names(mut z,pages)?
+    for i in 0..pages.len() {
+        let changes = pages[i].setup.changes
+        if !changes.contains("orientation") && !changes.contains("paper") && !changes.contains("lines") && !changes.contains("headings") && !changes.contains("margins") { continue }
+        let source = xml_part(z,paths[i])?
+        let updated = patch_print_settings(source,pages[i].setup)?
+        store_part(mut z,paths[i],updated)?
+    }
+}
+
+test "Page setup patches direct worksheet attributes and preserves custom views, headers, and unknown print properties" {
+    let nested = "<customSheetViews><customSheetView><pageSetup orientation='portrait'/></customSheetView></customSheetViews>"
+    let source = "<worksheet><sheetData/>$nested<printOptions horizontalCentered='1'/><pageMargins left='0.6' right='0.55' bottom='0.7' top='1' header='0.1' footer='0.2'/><pageSetup scale='80' orientation='portrait' paperSize='7'><extra/></pageSetup><headerFooter/></worksheet>"
+    let layout = PageSetup { settings: read_print_settings(source)? }
+    assert layout.settings.orientation==1 && layout.settings.paper==4 && layout.settings.margins==3
+    assert layout.settings.right==0.55 && layout.settings.left==0.6
+    layout.settings.orientation = 2
+    layout.settings.headings = true
+    let _ = layout.changes.insert("orientation")
+    let _ = layout.changes.insert("headings")
+    let first = patch_print_settings(source,layout)?
+    assert first.contains(nested) && first.contains("horizontalCentered='1'") && first.contains("scale='80' orientation='landscape' paperSize='7'><extra/>")
+    assert first.contains("left='0.6' right='0.55'") && read_print_settings(first)?.headings
+    let _ = layout.changes.insert("margins")
+    let _ = layout.changes.insert("paper")
+    layout.settings.margins = 1
+    layout.settings.paper = 0
+    let second = patch_print_settings(first,layout)?
+    assert second.contains("header='0.1' footer='0.2'") && !second.contains("paperSize")
+    assert read_print_settings(second)?.margins==1
+}
+
+test "Page settings survive save and reopen without changing unrelated workbook parts" {
+    let b = Book { pages: [sample(),page("Second")] }
+    print_option(mut b,"orientation")
+    print_option(mut b,"paper")
+    print_option(mut b,"lines")
+    let bytes = workbook_bytes(b)?
+    let edited = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+    assert edited.pages[0].setup.settings.lines && edited.pages[0].setup.settings.paper==1
+    assert edited.pages[0].setup.settings.orientation==1 && !edited.pages[1].setup.settings.lines
+    assert workbook_bytes(edited)?==bytes
+    print_option(mut edited,"margins")
+    print_option(mut edited,"orientation")
+    let next = workbook_bytes(edited)?
+    let pages = unpack(next)?
+    assert pages[0].setup.settings.margins==1 && pages[0].setup.settings.orientation==2
+    let old = zip.Archive.from_bytes_with(bytes,xlsx_limits())?
+    let new = zip.Archive.from_bytes_with(next,xlsx_limits())?
+    for path in ["xl/workbook.xml","xl/styles.xml","xl/worksheets/sheet2.xml","xl/_rels/workbook.xml.rels"] {
+        assert xml_part(old,path)?==xml_part(new,path)?
+    }
+}

@@ -22,6 +22,10 @@ try {
         if ($book.RepairMode -or $book.Worksheets.Count -ne 4) { throw 'Chart workbook integrity failure' }
         for ($i=1; $i -le 3; $i++) {
             $chart=$book.Worksheets.Item($i+1).ChartObjects(1).Chart
+            if ($i -eq 1) {
+                $expected = if ($edited) { 52 } else { 57 }
+                if ($chart.ChartType -ne $expected) { throw "Chart type $($chart.ChartType), expected $expected" }
+            }
             $values = $chart.SeriesCollection(1).Values
             if (($values -join ',') -ne '12,18,9') { throw "Series values changed for chart $i" }
             if ($edited -and $i -eq 2) {

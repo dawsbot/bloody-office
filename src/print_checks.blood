@@ -1,0 +1,115 @@
+namespace sheets
+
+priv fn print_probe() -> Book fails { Invalid } {
+    let first = Book { pages: [page("O'Brien, Print"),page("Budget")] }
+    put(mut first.pages[0],0,"Titles")
+    put(mut first.pages[0],16384,"Header")
+    put(mut first.pages[0],2*16384+2,"Body")
+    put(mut first.pages[0],4*16384+3,"=40+2")
+    put(mut first.pages[1],0,"Budget")
+    first.tab = 1
+    first.pages[1].anchor = .Some(0)
+    first.pages[1].selected = 16385
+    set_print_range(mut first,"area")
+    print_option(mut first,"orientation")
+    let bytes = workbook_bytes(first)?
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+    b.pages[0].anchor = .Some(0)
+    b.pages[0].selected = 4*16384+3
+    set_print_range(mut b,"area")
+    b.pages[0].selected = 16385
+    set_print_range(mut b,"rows")
+    set_print_range(mut b,"columns")
+    for name in ["paper","paper","orientation","orientation","margins","lines","headings"] { print_option(mut b,name) }
+    b
+}
+
+test "Excel print setup round trip" {
+    let b = print_probe()?
+    let bytes = workbook_bytes(b)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+    }
+    let pages = unpack(bytes)?
+    assert check_print_pages(pages)
+}
+
+priv fn check_print_setup() -> bool {
+    let .Ok(b) = try print_probe() else { return false }
+    let .Ok(bytes) = try workbook_bytes(b) else { return false }
+    let .Ok(pages) = try unpack(bytes) else { return false }
+    check_print_pages(pages)
+}
+
+priv fn check_print_pages(pages: Vec<Page>) -> bool {
+    if !(pages.len()==2 && pages[0].name=="O'Brien, Print") { return false }
+    let setup = pages[0].setup
+    if !(setup.settings.orientation==2 && setup.settings.paper==2 && setup.settings.margins==1) { return false }
+    if !(setup.settings.lines && setup.settings.headings) { return false }
+    if !(setup.areas.len()==1 && setup.areas[0]==rect(0,4*16384+3)) { return false }
+    if !(!setup.invalid_area && !setup.invalid_titles) { return false }
+    if !(setup.rows==.Some(rect(0,32767)) && setup.columns==.Some(rect(0,1048575*16384+1))) { return false }
+    if !(pages[1].setup.areas.len()==1 && pages[1].setup.areas[0]==rect(0,16385)) { return false }
+    if !(pages[1].setup.settings.orientation==1 && pages[1].setup.rows.is_none()) { return false }
+    if !(shown(pages[0],4*16384+3)=="42") { return false }
+    true
+}
+
+test "Multi-area print names are sheet scoped, support clear and do not expose dynamic areas" {
+    let b = print_probe()?
+    b.pages[0].anchor = .Some(32770)
+    b.pages[0].selected = 65539
+    b.pages[0].extra_ranges.push(rect(16389,49158))
+    set_print_range(mut b,"area")
+    let bytes = workbook_bytes(b)?
+    let edited = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+    assert edited.pages[0].setup.areas.len()==2 && edited.pages[1].setup.areas.len()==1
+    let areas = print_areas(edited,.Sheet)
+    let html = print_document(edited,areas).to_str() ?? ""
+    assert html.contains("<thead>") && html.contains(">Titles</td>") && html.contains(">Header</td>") && html.contains(">Body</td>")
+    set_print_range(mut edited,"clearTitles")
+    set_print_range(mut edited,"clearArea")
+    let pages = unpack(workbook_bytes(edited)?)?
+    assert pages[0].setup.areas.is_empty() && pages[0].setup.rows.is_none() && pages[0].setup.columns.is_none()
+    assert pages[1].setup.areas[0]==rect(0,16385)
+    let unknown = "<definedNames><definedName name='_xlnm.Print_Area' localSheetId='0'>OFFSET(A1,0,0,3,4)</definedName></definedNames>"
+    read_print_names(mut edited.pages,unknown)?
+    assert !printable_areas(print_areas(edited,.Sheet))
+    assert printable_areas(print_areas(edited,.Selection))
+}
+
+test "Page Layout mouse actions set, clear, and persist print area and row and column titles" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [page("Native Print")],ribbon: "Page Layout" }
+            b.pages[0].anchor = .Some(0)
+            b.pages[0].selected = 16385
+            let scene = ui.Scene.new<Msg>(1180.0,720.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let tools = ui.key("root").child("tools")
+            let names = ["area","set","back","titles","rows","columns","clear","back","area","clear"]
+            for i in 0..names.len() {
+                let events = menu_click(scene,tools.child(names[i]),1180.0)
+                assert events.len()==2
+                for ev in events {
+                    scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                            move cmds })
+                    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                }
+                if i==1 { assert b.dirty && b.pages[0].setup.areas[0]==rect(0,16385) }
+                if i==5 {
+                    let pages = unpack(workbook_bytes(b)?)?
+                    assert pages[0].setup.rows==.Some(rect(0,32767))
+                    assert pages[0].setup.columns==.Some(rect(0,1048575*16384+1))
+                    assert pages[0].setup.areas[0]==rect(0,16385)
+                }
+                if i==6 { assert b.pages[0].setup.rows.is_none() && b.pages[0].setup.columns.is_none() }
+            }
+            assert b.pages[0].setup.areas.is_empty() && selection(b.pages[0])==rect(0,16385)
+        }
+    }
+}

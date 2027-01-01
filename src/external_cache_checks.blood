@@ -1,0 +1,149 @@
+namespace sheets
+
+priv fn external_fixture() -> Vec<u8> fails { Invalid } {
+    let p = page("Report")
+    let formulas = ["=[1]Rates!A1+B1","=SUM([1]Rates!A1:A3)","=INDEX([1]Rates!B1:B3,2)",
+        "=[1]Rates!C1","=[1]Rates!C2","=IFERROR([1]Rates!C3,99)","=SUM('[1]Q1 O''Brien'!A1:B1)",
+        "=SUM([1]Rates!D1:D3)","=[1]Rates!D2","=SHEETS()","=SUM([1]!RateBand)","=[1]!Fee","=SUM([1]!Quarter)","=[1]Rates!BaseRate"]
+    put(mut p,1,"3")
+    for j in 0..formulas.len() { put(mut p,j*16384,formulas[j]) }
+    let .Ok(z) = try zip.Archive.from_bytes(pack([p])?) else { fail .File }
+    let wb = append_xml(xml_part(z,"xl/workbook.xml")?,"workbook","<externalReferences><externalReference r:id='rId9'/></externalReferences>")?
+    let rels = append_xml(xml_part(z,"xl/_rels/workbook.xml.rels")?,"Relationships","<Relationship Id='rId9' Type='$DOC_REL/externalLink' Target='externalLinks/externalLink1.xml'/>")?
+    let data = "<externalLink xmlns='$MAIN_XML'><externalBook xmlns:r='$DOC_REL' r:id='rId1'>"
+    data.push("<sheetNames><sheetName val='Q1 O&apos;Brien'/><sheetName val='Rates'/></sheetNames>")
+    data.push("<definedNames><definedName name='BaseRate' refersTo='=&apos;Rates&apos;!$$A$$1' sheetId='1'/><definedName name='Fee' refersTo='#REF!'/><definedName name='Quarter' refersTo='#REF!'/><definedName name='RateBand' refersTo='=&apos;Rates&apos;!$$A$$1:$$A$$3'/></definedNames>")
+    data.push("<sheetDataSet><sheetData sheetId='0'><row r='1'><cell r='A1'><v>100</v></cell><cell r='B1'><v>101</v></cell></row></sheetData>")
+    data.push("<sheetData sheetId='1'><row r='1'><cell r='A1'><v>5</v></cell><cell r='B1' t='str'><v>Mercury</v></cell><cell r='C1' t='b'><v>1</v></cell><cell r='D1'><v>42</v></cell></row>")
+    data.push("<row r='2'><cell r='A2'><v>8</v></cell><cell r='B2' t='str'><v>Venus</v></cell><cell r='C2' t='b'><v>0</v></cell></row>")
+    data.push("<row r='3'><cell r='A3'><v>13</v></cell><cell r='B3' t='str'><v>Earth</v></cell><cell r='C3' t='e'><v>#DIV/0!</v></cell><cell r='D3'><v>67</v></cell></row></sheetData></sheetDataSet></externalBook></externalLink>")
+    let types = append_xml(xml_part(z,"[Content_Types].xml")?,"Types","<Override PartName='/xl/externalLinks/externalLink1.xml' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml'/>")?
+    let external = "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'><Relationship Id='rId1' Type='$DOC_REL/externalLinkPath' Target='Rates.xlsx' TargetMode='External'/></Relationships>"
+    store_part(mut z,"[Content_Types].xml",types)?
+    store_part(mut z,"xl/externalLinks/_rels/externalLink1.xml.rels",external)?
+    store_part(mut z,"xl/workbook.xml",wb)?
+    store_part(mut z,"xl/_rels/workbook.xml.rels",rels)?
+    store_part(mut z,"xl/externalLinks/externalLink1.xml",data)?
+    z.to_bytes()
+}
+
+priv fn external_values_match(p: Page,first: str) -> bool {
+    let expected = [first.clone(),"26","Venus","TRUE","FALSE","99","201","109","0","1","26","#REF!","#REF!","5"]
+    for i in 0..expected.len() { if shown(p,i*16384)!=expected[i] { return false } }
+    true
+}
+
+priv fn check_external_cache() -> bool {
+    let .Ok(bytes) = try external_fixture() else { return false }
+    let .Ok(pages) = try unpack(bytes) else { return false }
+    if !external_values_match(pages[0],"8") { return false }
+    put(mut pages[0],1,"4")
+    recalc(mut pages[0])
+    recalc_links(mut pages,false)
+    external_values_match(pages[0],"9")
+}
+
+test "Excel embedded external cache round trip" {
+    let bytes = external_fixture()?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+    }
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes }
+    let expected = ["8","26","Venus","TRUE","FALSE","99","201","109","0","1","26","#REF!","#REF!","5"]
+    assert b.pages[0].data.external_count==1
+    for i in 0..expected.len() {
+        let actual = shown(b.pages[0],i*16384)
+        if actual!=expected[i] { provide { std.sys.Host } { std.sys.Stdio.eprintln("Unexpected link $i $actual") } }
+        assert actual==expected[i]
+    }
+    put(mut b.pages[0],1,"4")
+    recalc(mut b.pages[0])
+    recalc_links(mut b.pages,false)
+    let updated = workbook_bytes(b)?
+    let loaded = unpack(updated)?
+    assert external_values_match(loaded[0],"9")
+    let old = zip.Archive.from_bytes(b.original_xlsx)?
+    let saved = zip.Archive.from_bytes(updated)?
+    for name in ["xl/externalLinks/externalLink1.xml","xl/externalLinks/_rels/externalLink1.xml.rels"] {
+        if old.find(name).is_some() { assert xml_part(old,name)?==xml_part(saved,name)? }
+    }
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,updated)? }
+    }
+}
+
+test "External cache treats formula-like strings as data and preserves typed errors" {
+    let bytes = external_fixture()?
+    let z = zip.Archive.from_bytes(bytes)?
+    let path = "xl/externalLinks/externalLink1.xml"
+    let original = xml_part(z,path)?
+    store_part(mut z,path,original.replace("Venus","=1+2"))?
+    let pages = unpack(z.to_bytes())?
+    assert shown(pages[0],32768)=="=1+2"
+    put(mut pages[0],2,"=[1]Rates!C3")
+    put(mut pages[0],3,"=XLOOKUP(8,[1]Rates!A1:A3,[1]Rates!B1:B3)")
+    put(mut pages[0],4,"=SUM(ExtRate)")
+    put(mut pages[0],5,"=[1]Rates!A1:XFD1048576")
+    put(mut pages[0],6,"='[2]Missing'!A1")
+    pages[0].data.names.insert(":EXTRATE","[1]Rates!$$A$$1:$$A$$3")
+    recalc(mut pages[0])
+    recalc_links(mut pages,false)
+    assert shown(pages[0],2)=="#DIV/0!"
+    assert shown(pages[0],3)=="=1+2"
+    assert shown(pages[0],4)=="26"
+    assert shown(pages[0],5)=="#LIMIT!"
+    assert shown(pages[0],6)=="#REF!"
+}
+
+test "External cache uses reference list order and ignores non-embedded links" {
+    let z = zip.Archive.from_bytes(external_fixture()?)?
+    let path = "xl/workbook.xml"
+    let workbook = xml_part(z,path)?
+    let refs = "<externalReference r:id='rId1'/><externalReference r:id='rId3'/><externalReference r:id='rId9'/>"
+    store_part(mut z,path,workbook.replace("<externalReference r:id='rId9'/>",refs))?
+    let rel = "xl/_rels/workbook.xml.rels"
+    let blocked = "<Relationship Id='rId3' Type='$DOC_REL/externalLink' Target='externalLinks/externalLink1.xml' TargetMode='External'/>"
+    store_part(mut z,rel,append_xml(xml_part(z,rel)?,"Relationships",blocked)?)?
+    let pages = unpack(z.to_bytes())?
+    assert pages[0].data.external_count==3
+    assert shown(pages[0],0)=="#REF!"
+    put(mut pages[0],2,"=[2]Rates!A1")
+    put(mut pages[0],3,"=[3]Rates!A1")
+    put(mut pages[0],4,"=[Rates.xlsx]Rates!A1")
+    recalc(mut pages[0])
+    recalc_links(mut pages,false)
+    assert shown(pages[0],2)=="#REF!"
+    assert shown(pages[0],3)=="5"
+    assert shown(pages[0],4)=="#REF!"
+}
+
+test "Missing or malformed external caches leave the local workbook usable" {
+    let z = zip.Archive.from_bytes(external_fixture()?)?
+    let path = "xl/externalLinks/externalLink1.xml"
+    for value in ["<externalLink><ddeLink/></externalLink>","<externalLink><externalBook>","<externalLink/>"] {
+        store_part(mut z,path,value)?
+        let pages = unpack(z.to_bytes())?
+        assert shown(pages[0],0)=="#REF!"
+        assert shown(pages[0],1)=="3"
+    }
+}
+
+test "External names resolve static aliases without evaluating definitions" {
+    let bytes = external_fixture()?
+    let z = zip.Archive.from_bytes(bytes)?
+    let path = "xl/externalLinks/externalLink1.xml"
+    let original = xml_part(z,path)?
+    let more = "<definedName name='LocalOnly' refersTo='=Rates!A1' sheetId='1'/><definedName name='Computed' refersTo='=SUM(Rates!A1:A3)'/>"
+    store_part(mut z,path,append_xml(original,"definedNames",more)?)?
+    let pages = unpack(z.to_bytes())?
+    put(mut pages[0],2,"=[1]Rates!LocalOnly")
+    put(mut pages[0],3,"=[1]!LocalOnly")
+    put(mut pages[0],4,"=[1]!Computed")
+    put(mut pages[0],5,"=SUM([1]!rateband)")
+    recalc(mut pages[0])
+    recalc_links(mut pages,false)
+    assert shown(pages[0],2)=="5"
+    assert shown(pages[0],3)=="#REF!"
+    assert shown(pages[0],4)=="#REF!"
+    assert shown(pages[0],5)=="26"
+}
