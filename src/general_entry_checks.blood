@@ -1,0 +1,146 @@
+namespace sheets
+
+test "Excel General entry types, values and formats" {
+    provide { std.sys.Host } {
+        // US desktop Excel Formula2 entries, recorded with the year set to 2026.
+        // Each row has original mask, input, display, final mask, Value2 and TYPE.
+        let cases = std.sys.Fs.read_text("tests/general_entry.txt")?
+        let matched: u64 = 0
+        let total: u64 = 0
+        for row in cases.lines() {
+            let parts = row.split("|")
+            assert parts.len()==6
+            let b = Book { pages: [page("Test")] }
+            b.pages[0].data.today = 46023.0
+            if parts[0]!="General" { b.pages[0].formats.insert(0,parts[0].clone()) }
+            begin_entry(mut b)
+            draft(mut b,parts[1])
+            assert finish_entry(mut b,false)
+            let p = b.pages[0]
+            let a = value_at(p,0)
+            let mask = p.formats.get(0) ?? "General"
+            let valid = a==.Text(parts[4].clone()) && parts[5]=="2"
+            if a is .Num(n) && parts[5]=="1" {
+                let want = std.num.parse_f64(parts[4]) ?? 0.0
+                valid = (n-want).abs() <= (1.0+want.abs())*0.00000000000001
+            }
+            // The grid intentionally compacts fraction padding. Very large
+            // General numbers use a width-dependent scientific display in Excel.
+            if mask.starts_with("# ?") {
+                valid = valid && formatted(p,0).replace(" ","")==parts[2].replace(" ","")
+            } else if mask!="General" || !parts[2].contains("E+") {
+                valid = valid && formatted(p,0)==parts[2]
+            }
+            total += 1
+            if valid && mask==parts[3] { matched += 1 }
+            else { std.sys.Stdio.eprintln("Case $row got ${display(a)} | $mask") }
+        }
+        std.sys.Stdio.eprintln("Entry matches $matched/$total")
+        assert total==matched && total==653
+    }
+}
+
+test "Calendar input kinds" {
+    assert entry_format("h:mm:ss")==.Time
+    assert entry_format("m/d/yyyy")==.Date
+    assert entry_format("d-mmm")==.Date
+}
+
+test "Input conversion commits one validated edit and undo restores both value and look" {
+    let b = Book { pages: [page("Test")] }
+    b.pages[0].lists.push(Validation { area: rect(0,0),kind: "decimal",first: "0",second: "1" })
+    begin_entry(mut b)
+    draft(mut b,"200%")
+    assert !finish_entry(mut b,false)
+    assert b.pages[0].undo.is_empty() && b.pages[0].formats.is_empty() && b.pages[0].data.raw.is_empty()
+    begin_entry(mut b)
+    draft(mut b,"25%")
+    assert finish_entry(mut b,false)
+    assert value_at(b.pages[0],0)==.Num(0.25) && formatted(b.pages[0],0)=="25%"
+    assert replay(mut b.pages[0],true)
+    assert b.pages[0].formats.is_empty() && b.pages[0].data.raw.is_empty()
+    assert replay(mut b.pages[0],false)
+    assert value_at(b.pages[0],0)==.Num(0.25) && formatted(b.pages[0],0)=="25%"
+    begin_entry(mut b)
+    draft(mut b,"5:00")
+    assert finish_entry(mut b,true)
+    assert formatted(b.pages[0],0)=="25%"
+}
+
+test "Range entry and external paste convert numbers but keep internal text" {
+    let b = Book { pages: [page("Test")] }
+    let cmds = ui.Cmds.new<Msg>()
+    navigate(mut b,"A1:B2")
+    begin_entry(mut b)
+    draft(mut b,"$$2.50")
+    fill_entry(mut b,mut cmds)
+    for k in [0u64,1,16384,16385] {
+        assert value_at(b.pages[0],k)==.Num(2.5) && formatted(b.pages[0],k)=="$$2.50 "
+    }
+    assert replay(mut b.pages[0],true)
+    assert b.pages[0].formats.is_empty() && b.pages[0].data.raw.is_empty()
+    navigate(mut b,"A1")
+    b.pages[0].formats.insert(3,"@")
+    paste_text(mut b,"1/31/2024\t20%\t00123\t00123\t'5%\t=SUM(B1:C1)",.Paste)
+    assert value_at(b.pages[0],0)==.Num(45322.0) && formatted(b.pages[0],0)=="1/31/2024"
+    assert value_at(b.pages[0],1)==.Num(0.2) && formatted(b.pages[0],1)=="20%"
+    assert value_at(b.pages[0],2)==.Num(123.0) && value_at(b.pages[0],3)==.Text("00123")
+    assert value_at(b.pages[0],4)==.Text("5%") && value_at(b.pages[0],5)==.Num(123.2)
+    navigate(mut b,"E1")
+    let plan = copy_plan(b.pages[0])?
+    let text = copy_text(b.pages[0],plan)
+    snapshot_copy(mut b,plan,text,false)
+    navigate(mut b,"E2")
+    paste_text(mut b,text,.PasteValues)
+    assert value_at(b.pages[0],16388)==.Text("5%")
+}
+
+test "Excel inferred formats round trip" {
+    let b = Book { pages: [page("Entries")] }
+    let entries = ["00123","1E3","1,234.00","12.50%","$$12.35","($$123.50)","1/2/2024","2/29/1900","Dec 1, 2025","0 1/2","1 7/16","12:34","1:23 PM","25:30","3/14/2024 12:34 PM","'25%","00123","1/2","1/2"]
+    let expected = ["123","1.00E+03","1,234.00","12.50%","$$12.35 ","($$123.50)","1/2/2024","2/29/1900","1-Dec-25","1/2","1 7/16","12:34","1:23 PM","25:30:00","3/14/2024 12:34","25%","00123","0.50","2-Jan"]
+    b.pages[0].data.today = 46023.0
+    for i in 0..entries.len() {
+        let k = i*16384
+        b.pages[0].selected = k
+        if i==16 { assert apply_number_format(mut b.pages[0],"@") }
+        if i==17 { assert apply_number_format(mut b.pages[0],"0.00") }
+        begin_entry(mut b)
+        draft(mut b,entries[i])
+        assert finish_entry(mut b,false)
+        put(mut b.pages[0],k+1,"=TYPE(A${i+1})")
+    }
+    recalc(mut b.pages[0])
+    let saved = pack(b.pages)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,saved)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { saved = std.sys.Fs.read(path)? }
+    }
+    let pages = unpack(saved)?
+    for i in 0..entries.len() {
+        let k = i*16384
+        assert formatted(pages[0],k)==expected[i]
+        assert shown(pages[0],k+1)==(if i==15 || i==16 { "2" } else { "1" })
+        if value_at(b.pages[0],k) is .Num(n) {
+            let .Num(v) = value_at(pages[0],k) else { assert false
+                continue }
+            assert (v-n).abs()<0.000000001
+        }
+    }
+}
+
+test "Ctrl Enter respects explicit formats inside the selection" {
+    let b = Book { pages: [page("Test")] }
+    let cmds = ui.Cmds.new<Msg>()
+    b.pages[0].data.today = 46023.0
+    b.pages[0].formats.insert(1,"@")
+    b.pages[0].formats.insert(2,"0.00")
+    navigate(mut b,"A1:C1")
+    begin_entry(mut b)
+    draft(mut b,"1/2")
+    fill_entry(mut b,mut cmds)
+    assert value_at(b.pages[0],0)==.Num(46024.0)
+    assert value_at(b.pages[0],1)==.Text("1/2")
+    assert value_at(b.pages[0],2)==.Num(0.5)
+    assert formatted(b.pages[0],0)=="2-Jan" && formatted(b.pages[0],2)=="0.50"
+}

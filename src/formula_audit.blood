@@ -1,0 +1,122 @@
+namespace sheets
+
+// Session-only worksheet arrows. Each click traces one more level from
+// the active root. Histories for separate roots and directions coexist.
+@derive(Copy, Eq)
+priv struct AuditLink { source: Rect,target: u64 }
+
+priv struct AuditLevel {
+    origin: u64,
+    precedents: bool,
+    arrows: Vec<AuditLink> = [],
+}
+
+priv fn audit_buttons(mut strip: RibbonStrip,normal: ui.StyleId,visible: bool) {
+    ribbon_button(mut strip,"tracePrecedents","Trace Precedents",normal,.Run { op: "audit:precedents" })
+    ribbon_button(mut strip,"traceDependents","Trace Dependents",normal,.Run { op: "audit:dependents" })
+    ribbon_button(mut strip,"removeArrows","Remove Arrows",normal,.Run { op: "audit:clear" })
+    if visible {
+        ribbon_button(mut strip,"removePrecedents","Remove Precedent Arrows",normal,.Run { op: "audit:removePrecedents" })
+        ribbon_button(mut strip,"removeDependents","Remove Dependent Arrows",normal,.Run { op: "audit:removeDependents" })
+    }
+}
+
+priv fn audit_add(mut level: AuditLevel,mut previous: Vec<AuditLink>,mut total: u64,link: AuditLink,mut budget: u64) fails { Invalid } {
+    move_charge(mut budget,previous.len()+1)?
+    if previous.contains(link) { return }
+    if total>=128 { fail .File }
+    total += 1
+    level.arrows.push(link)
+    previous.push(link)
+}
+
+priv fn audit_level(b: Book,precedents: bool) -> AuditLevel fails { Invalid } {
+    let p = b.pages[b.tab]
+    let origin = p.selected
+    let level = AuditLevel { origin,precedents }
+    let frontier: Vec<Rect> = [rect(origin,origin)]
+    let previous: Vec<AuditLink> = []
+    let total: u64 = 0
+    for prior in p.audit {
+        total += prior.arrows.len()
+        if prior.origin!=origin || prior.precedents!=precedents { continue }
+        frontier.clear()
+        for a in prior.arrows {
+            previous.push(a)
+            frontier.push(if precedents { a.source } else { p.data.shapes.get(a.target) ?? rect(a.target,a.target) })
+        }
+    }
+    let budget: u64 = 16000000
+    let index = build_trace(b,precedents,mut budget)?
+    for area in frontier {
+        if precedents {
+            // A range may contain many formulas, each with its own arrows.
+            let point = area.l==area.r && area.t==area.b
+            move_charge(mut budget,index.spans.len()+if point { 1 } else { index.points.len() })?
+            let targets: Vec<u64> = []
+            if point { targets.push(line_anchor(area)) }
+            else {
+                for target in index.points.keys_view() {
+                    if contains_cell(area,target) { targets.push(target) }
+                }
+            }
+            for target in targets {
+                if index.points.get_view(target) is .Some(inputs) {
+                    for source in inputs {
+                        audit_add(mut level,mut previous,mut total,AuditLink { source,target },mut budget)?
+                    }
+                }
+            }
+            for (owner,source) in index.spans {
+                if !intersects(owner,area) { continue }
+                let link = AuditLink { source,target: line_anchor(owner) }
+                audit_add(mut level,mut previous,mut total,link,mut budget)?
+            }
+        } else {
+            let queue = TraceQueue {}
+            trace_expand(index,area,mut queue,mut budget)?
+            for result in queue.todo {
+                let link = AuditLink { source: area,target: line_anchor(result) }
+                audit_add(mut level,mut previous,mut total,link,mut budget)?
+            }
+        }
+    }
+    level
+}
+
+priv fn audit_command(mut b: Book,op: str) {
+    let tab = b.tab
+    let origin = b.pages[tab].selected
+    b.clip_notice = true
+    if op=="clear" {
+        b.pages[tab].audit.clear()
+        b.info = "Arrows removed"
+        return
+    }
+    if op.starts_with("remove") {
+        let i = b.pages[tab].audit.len()
+        while i>0 {
+            i -= 1
+            let a = b.pages[tab].audit[i]
+            if a.origin==origin && a.precedents==(op=="removePrecedents") {
+                if (try b.pages[tab].audit.remove(i)).is_err() { break }
+                b.info = "Last level removed"
+                return
+            }
+        }
+        b.info = "No matching arrows for this cell"
+        return
+    }
+    let precedents = op=="precedents"
+    let .Ok(level) = try audit_level(b,precedents) else {
+        b.info = "Trace too large. Show up to 128 arrows at a time."
+        return
+    }
+    let count = level.arrows.len()
+    if count==0 {
+        b.info = if precedents { "No more precedents on this sheet" } else { "No more dependents on this sheet" }
+        return
+    }
+    b.pages[tab].audit.push(move level)
+    b.info = if count==1 { "1 arrow added on this sheet" } else { "$count arrows added on this sheet" }
+}

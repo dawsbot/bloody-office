@@ -1,0 +1,140 @@
+namespace sheets
+
+priv fn set_trend_kinds(mut b: Book,second: bool) fails { Invalid } {
+    let kinds = if second { ["power","log","poly","movingAvg","exp"] } else { ["poly","exp","log","power","movingAvg"] }
+    for i in 0..kinds.len() {
+        let tab = i+1
+        b.tab = tab
+        select_design(mut b,0)
+        let size = b.pages[tab].undo.len()
+        edit_chart(mut b,"chartTrendType${kinds[i]}")
+        if b.pages[tab].undo.len()!=size+1 { fail .File }
+        if second && (i==2 || i==3) {
+            b.trend_amount = "3"
+            edit_chart(mut b,"chartTrendAmount")
+            if b.pages[tab].undo.len()!=size+2 { fail .File }
+        }
+        if kinds[i]!="movingAvg" && !trend_at(b.pages[tab].charts[0],0).equation { edit_chart(mut b,"chartTrendEquation") }
+    }
+}
+
+priv fn kinds_match(pages: Vec<Page>,second: bool) -> bool {
+    if pages.len()!=7 { return false }
+    let kinds = if second { ["power","log","poly","movingAvg","exp"] } else { ["poly","exp","log","power","movingAvg"] }
+    for i in 0..kinds.len() {
+        let t = trend_at(pages[i+1].charts[0],0)
+        if !t.active || trend_code(t.kind)!=kinds[i] || t.equation==(t.kind==.Average) { return false }
+        if t.amount!=(if second && (i==2 || i==3) { 3 } else { 2 }) { return false }
+    }
+    true
+}
+
+priv fn check_trend_types() -> bool {
+    let b = grouped_charts()
+    if (try set_trend_kinds(mut b,false)).is_err() { return false }
+    let .Ok(data) = try workbook_bytes(b) else { return false }
+    let .Ok(pages) = try unpack(data) else { return false }
+    if !kinds_match(pages,false) { return false }
+    let copy = Book { pages,original_xlsx: data }
+    if (try set_trend_kinds(mut copy,true)).is_err() { return false }
+    let .Ok(saved) = try workbook_bytes(copy) else { return false }
+    let .Ok(after) = try unpack(saved) else { return false }
+    kinds_match(after,true) && replay(mut copy.pages[4],true) && trend_at(copy.pages[4].charts[0],0).amount==2
+}
+
+test "Excel trend types round trip" {
+    let b = grouped_charts()
+    set_trend_kinds(mut b,false)?
+    let bytes = workbook_bytes(b)?
+    let edited = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+        edited = std.sys.Env.var("SHEETS_EDITED").is_some()
+    }
+    let pages = unpack(bytes)?
+    assert kinds_match(pages,edited)
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_EDIT_OUT") is .Some(path) {
+            let book = Book { pages,original_xlsx: bytes }
+            set_trend_kinds(mut book,true)?
+            std.sys.Fs.write_atomic(path,workbook_bytes(book)?)?
+        }
+    }
+}
+
+test "Nonlinear trend types and moving average produce correct predictions and reject bad domains" {
+    assert check_trend_types()
+    let p = page("Sample")
+    for kind in [TrendKind.Polynomial,.Power,.Logarithmic,.Exponential] {
+        for j in 1..=6 {
+            let x = j.to_f64()
+            let y = match kind {
+                .Polynomial => 3.0*x*x-4.0*x+2.0, .Logarithmic => 2.0*std.f64.ln(x)+1.0,
+                .Power => 2.0*x*x, _ => 3.0*std.f64.exp(x),
+            }
+            put(mut p,j*16384+1,display(.Num(y)))
+        }
+        let t = ChartTrend { kind,active: true }
+        let model = sample_curve(p,1,6,false,t)
+        assert model.is_some()
+        if model is .Some(fit) {
+            assert (fit.r2-1.0).abs()<1.0e-8
+            for j in 1..=6 {
+                let prediction = curve_value(fit,kind,j.to_f64()) ?? -100.0
+                assert (prediction-point_value(p,j,1)).abs()<1.0e-7
+            }
+        }
+    }
+    let b = grouped_charts()
+    assert rolling_value(b.pages[1],1,2,2)==.Some(11.0)
+    b.tab = 1
+    select_design(mut b,0)
+    put(mut b.pages[1],16385,"-1")
+    b.pages[1].data.cache.insert(16385,.Num(-1.0))
+    edit_chart(mut b,"chartTrendTypeexp")
+    assert !b.dirty
+    edit_chart(mut b,"chartTrendTypepoly")
+    b.trend_amount = "4"
+    edit_chart(mut b,"chartTrendAmount")
+    assert trend_at(b.pages[1].charts[0],0).amount==2
+}
+
+test "Polynomial trend types accept a custom degree via native keyboard and pointer events" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = chart_source_book()?
+            b.tab = 1
+            select_design(mut b,0)
+            b.ribbon = "Chart Design"
+            navigate(mut b,"A1:B3")
+            let scene = ui.Scene.new<Msg>(1470.0,780.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let tools = ui.key("root").child("tools")
+            for key in ["chartElements","trendOptions","curvepoly","amount","type","trendApply"] {
+                let events: Vec<ui.Input> = if key=="type" { [.Key { key: .Char('a'),mods: ui.Mods { cmd: true } },.Commit { text: "3" }] }
+                    else { menu_click(scene,tools.child(key),1470.0) }
+                assert !events.is_empty()
+                for ev in events {
+                    scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                            move cmds })
+                    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                }
+                if key=="type" { assert b.trend_amount=="3" }
+            }
+            let t = trend_at(b.pages[1].charts[0],0)
+            assert t.active && t.kind==.Polynomial && t.amount==3
+        }
+    }
+}
+
+test "Excel trend types explicitly disable unused flags and ignore synthetic average equations" {
+    let source = "<c:ser><c:val/></c:ser>"
+    let xml = patch_trend(source,ChartTrend { active: true,kind: .Average,changed: true })?
+    assert xml.contains("dispEq") && xml.contains("dispRSqr") && xml.contains("val='0'")
+    let reloaded = read_trend(xml.replace("val='0'","val='1'"))?
+    assert reloaded.active && reloaded.kind==.Average && !reloaded.equation && !reloaded.squared
+}

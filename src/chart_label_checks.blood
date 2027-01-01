@@ -1,0 +1,104 @@
+namespace sheets
+
+priv fn change_chart_labels(mut b: Book,edit: bool) {
+    for tab in 1..=6 {
+        b.tab = tab
+        select_design(mut b,0)
+        if !edit || tab==6 { edit_chart(mut b,"chartLabels") }
+        if tab!=3 { edit_chart(mut b,"chartLabelCategory") }
+        if edit { edit_chart(mut b,"chartLabelSeries") }
+        if tab==1 || tab==4 { edit_chart(mut b,if edit { "chartLabelPosinEnd" } else { "chartLabelPosoutEnd" }) }
+        if tab==2 || tab==3 { edit_chart(mut b,if edit { "chartLabelPosb" } else { "chartLabelPost" }) }
+        if tab==6 && !edit { edit_chart(mut b,"chartLabelPercent") }
+    }
+}
+
+priv fn label_charts() -> Book {
+    let b = grouped_charts()
+    change_chart_labels(mut b,false)
+    b
+}
+
+priv fn verify_chart_labels(pages: Vec<Page>,edited: bool) -> bool {
+    if pages.len()!=7 { return false }
+    for tab in 1..=6 {
+        let e = pages[tab].charts[0].extras
+        if e.details.mixed || e.labels==(edited && tab==6) || e.details.category!=(!edited && tab!=3) { return false }
+        if e.details.series!=edited || e.details.percent!=(tab==6) { return false }
+        if (tab==1 || tab==4) && e.details.position!=(if edited { "inEnd" } else { "outEnd" }) { return false }
+        if (tab==2 || tab==3) && e.details.position!=(if edited { "b" } else { "t" }) { return false }
+    }
+    true
+}
+
+priv fn check_chart_labels() -> bool {
+    let .Ok(bytes) = try workbook_bytes(label_charts()) else { return false }
+    let .Ok(pages) = try unpack(bytes) else { return false }
+    if !verify_chart_labels(pages,false) { return false }
+    let b = Book { pages,original_xlsx: bytes }
+    change_chart_labels(mut b,true)
+    let .Ok(data) = try workbook_bytes(b) else { return false }
+    let .Ok(after) = try unpack(data) else { return false }
+    verify_chart_labels(after,true) && replay(mut b.pages[1],true) && b.pages[1].charts[0].extras.details.position=="outEnd"
+}
+
+test "Excel chart labels round trip" {
+    let bytes = workbook_bytes(label_charts())?
+    let edited = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+        edited = std.sys.Env.var("SHEETS_EDITED").is_some()
+    }
+    let pages = unpack(bytes)?
+    assert verify_chart_labels(pages,edited)
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_EDIT_OUT") is .Some(path) {
+            let b = Book { pages,original_xlsx: bytes }
+            change_chart_labels(mut b,true)
+            std.sys.Fs.write_atomic(path,workbook_bytes(b)?)?
+        }
+    }
+}
+
+test "Chart labels position and describe points without changing formats or series links" {
+    assert check_chart_labels()
+    let b = label_charts()
+    assert label_text(b.pages[6],1,1,80.0)=="1, 8, 10%"
+    let raw = "<c:dLbls><c:numFmt formatCode='0.0'/><c:txPr/><c:showVal val='0'/><c:separator> / </c:separator><c:extLst/></c:dLbls>"
+    let labels = label_settings(raw,b.pages[1].charts[0].extras,false)?
+    assert labels.contains("<c:numFmt formatCode='0.0'/><c:txPr/><c:dLblPos") && labels.contains("<c:separator> / </c:separator><c:extLst/>")
+    assert read_data_labels(labels)?.category
+    let mixed = labels.clone()
+    mixed.push(labels.replace("outEnd","inEnd"))
+    assert (try read_data_labels(mixed)).is_err()
+}
+
+test "Chart labels can be changed and positioned with native pointer events" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = grouped_charts()
+            b.tab = 1
+            select_design(mut b,0)
+            b.ribbon = "Chart Design"
+            navigate(mut b,"A1:B3")
+            let scene = ui.Scene.new<Msg>(1470.0,780.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let tools = ui.key("root").child("tools")
+            for key in ["chartElements","moreLabels","categoryLabel","valueLabel","posinEnd"] {
+                let events = menu_click(scene,tools.child(key),1470.0)
+                assert !events.is_empty()
+                for ev in events {
+                    scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                            move cmds })
+                    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                }
+            }
+            let e = b.pages[1].charts[0].extras
+            assert e.labels && e.details.category && e.details.position=="inEnd"
+        }
+    }
+}

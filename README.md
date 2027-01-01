@@ -51,6 +51,9 @@ Use `=@C1:C5` for the cell in column C on the formula’s row. Some Excel files 
 The [function inventory](tests/functions.md) lists the supported and missing functions separately.
 
 - **Edit** with F2. Type `=SU` and click the SUM suggestion. The current argument turns bold green as you move the caret through a formula, including inside nested functions. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. References in the formula bar have colored underlines that match their grid outlines. Select part of a formula or place the caret where an operand belongs to pick a replacement cell, range, row or column, including on another sheet. The remaining formula stays in place. F4 cycles the reference at the caret or both ends of a range through absolute and mixed references. It also toggles anchors on whole rows, columns and spill references.
+- **Formula suggestions** include functions, visible range names, named LAMBDAs and table columns. Press Up or Down to change the choice, then Tab to accept. Enter commits the cell.
+- **Formulas → Trace Precedents** and **Trace Dependents** draw arrows for direct references on this sheet. Click again to trace another level. Remove Arrows clears the view. Ctrl+[ and Ctrl+] select related cells. Use Command on Mac. Add Shift to include indirect references. The display is limited to 128 arrows.
+- **General format** recognizes US dates and times, currency, percentages, scientific notation and mixed fractions. Use Text to keep leading zeros.
 - **Name Box** beside the formula bar accepts references, including `Orders[Cost]` and `D1#`. Select a range, type an unused name and press Enter to define a workbook name. Choose a name from the dropdown to jump to it.
 - **Go To Special** selects constants or formulas by type, blanks, visible cells, notes, row and column differences, or same-sheet precedents and dependents. Dependency selection follows explicit references, static named ranges, tables and spills.
 - **Text** format preserves leading zeros and formulas entered as text. An initial apostrophe also forces literal input. General cells retain logical values and classic errors as typed constants. Like Excel, saving turns a transient `#GETTING_DATA` into `#N/A` on disk.
@@ -252,6 +255,7 @@ In implementation order. Each box covers the full item.
 - [x] Select validation and conditional formatting with Go To Special.
 - [x] Select by cell type, row or column differences and same-sheet dependencies.
 - [x] Navigate or define ranges with the editable Name Box.
+- [x] Show value, series, category and percentage labels on supported charts. Fit logarithmic, polynomial, power, exponential and moving average trendlines.
 - [x] Add linear trendlines with equations and R², chart data tables and editable value-axis bounds on supported charts. Scatter charts also support X bounds. Logarithmic and reversed scales remain read-only.
 - [x] Create radar charts, format supported series colors and show chart data tables.
 - [x] Add bubble charts, switch standard 2D chart types and edit imported 3D and radar source ranges.

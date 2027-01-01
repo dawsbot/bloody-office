@@ -1,0 +1,110 @@
+namespace sheets
+
+// Apply Excel's US entry conventions only to new input. Existing workbook
+// values, copied cells and formulas already carry their own types.
+@derive(Eq,Copy)
+priv enum EntryFormat { Auto, Fixed, Date, Time, Percent, Scientific, Fraction }
+
+priv fn entry_format(mask: str) -> EntryFormat {
+    if mask.is_empty() || mask=="General" { return .Auto }
+    let .Ok(sections) = try mask_sections(mask) else { return .Fixed }
+    let first = sections[0]
+    let kind = EntryFormat.Fixed
+    for u in first.units {
+        if u.literal { continue }
+        let token = std.text.ascii_upper_str(u.token)
+        if first.date {
+            if token.starts_with("D") || token.starts_with("Y") { return .Date }
+            if token.starts_with("H") || token.starts_with("S") || token.starts_with("[") { kind = .Time }
+        } else if token=="%" { return .Percent }
+        else if token=="E+" || token=="E-" { return .Scientific }
+        else if token=="/" { return .Fraction }
+    }
+    if first.date && kind!=.Time { return .Date }
+    kind
+}
+
+priv fn entry_decimal(text: str) -> (f64,str) fails { Fault } {
+    let value = parse_decimal_text(text,".",",",false)?
+    let digits = if text.contains(".") { ".00" } else { "" }
+    if text.contains("$") {
+        if text.contains("%") { fail .Value }
+        let currency = "$#,##0$digits"
+        return (value,"${currency}_);[Red]($currency)")
+    }
+    if text.contains("%") { return (value,"0$digits%") }
+    if text.contains("E") || text.contains("e") { return (value,"0.00E+00") }
+    if text.contains(",") { return (value,"#,##0$digits") }
+    (value,"")
+}
+
+// In General a bare 1/2 denotes a date. A whole part, even zero, makes
+// it a mixed fraction. Preformatted numeric cells accept bare fractions.
+priv fn entry_fraction(text: str,kind: EntryFormat) -> (f64,str) fails { Fault } {
+    let negative = text.starts_with("-")
+    let unsigned = if negative { text[1..text.len()].clone() } else { text.clone() }
+    let parts = unsigned.split("/")
+    if parts.len()!=2 { fail .Value }
+    let left = std.text.split_whitespace(parts[0])
+    let mixed = left.len()==2
+    if !mixed && (left.len()!=1 || kind is .Auto | .Date | .Time) { fail .Value }
+    let whole = if mixed { std.num.parse_u64(left[0]) ?? std.u64.MAX } else { 0 }
+    let top = std.num.parse_u64(left[left.len()-1]) ?? std.u64.MAX
+    let bottom = std.num.parse_u64(parts[1]) ?? 0
+    if top==std.u64.MAX || whole==std.u64.MAX || bottom==0 || top==0 && !mixed { fail .Value }
+    let value = whole.to_f64()+top.to_f64()/bottom.to_f64()
+    (if negative { -value } else { value },if bottom<10 { "# ?/?" } else { "# ??/??" })
+}
+
+priv fn entry_calendar(text: str,today: f64) -> (f64,str) fails { Fault } {
+    let upper = std.text.ascii_upper_str(text)
+    let ampm = upper.ends_with(" AM") || upper.ends_with(" PM")
+    if ampm || upper.contains(":") {
+        if (try clock_millis(upper)) is .Ok(ms) {
+            let mask = if ms>=86400000 { "[h]:mm:ss" }
+                else if upper.contains(".") { "mm:ss.0" }
+                else if upper.split(":").len()==3 { "h:mm:ss" } else { "h:mm" }
+            if ampm { mask.push(" AM/PM") }
+            return (ms.to_f64()/86400000.0,mask)
+        }
+        let (day,fraction) = date_clock(upper,today)?
+        return (day.to_f64()+fraction,"m/d/yyyy h:mm")
+    }
+    let tokens = std.text.split_whitespace(upper.replace(","," ").replace("/"," ").replace("-"," "))
+    if tokens.len()!=2 && tokens.len()!=3 { fail .Value }
+    let named = named_month(tokens[0])>0 || named_month(tokens[1])>0
+    if !named && !upper.contains("/") && !upper.contains("-") { fail .Value }
+    if tokens.len()==2 && !named && tokens[1].len()<=2 {
+        let y = std.num.parse_u64(tokens[1]) ?? 100
+        if y==0 || y>31 && y<100 {
+            let month = tokens[0]
+            let day = parse_calendar("$month/1/$y",today)?
+            return (day.to_f64(),"mmm-yy")
+        }
+    }
+    let day = parse_calendar(upper,today)?
+    let mask = if tokens.len()==2 { if tokens[1].len()==4 { "mmm-yy" } else { "d-mmm" } }
+        else if named { "d-mmm-yy" } else { "m/d/yyyy" }
+    (day.to_f64(),mask)
+}
+
+priv fn entry_literal(p: Page,k: u64,raw: str) -> Option<EntryStamp> {
+    if raw.is_empty() || raw.len()>128 || raw.starts_with("=") || raw.starts_with("'") || raw.contains("\n") || raw.contains("\r") { return .None }
+    let mask = p.formats.lookup(k) ?? ""
+    if mask=="@" { return .None }
+    let text = raw.trim()
+    if text.is_empty() { return .None }
+    // Avoid parsing ordinary labels and canonical small integers again.
+    if raw==text && text.len()<=15 && !text.starts_with("0") && std.text.is_ascii_digit(text.byte(0)) && (std.num.parse_u64(text) ?? std.u64.MAX)!=std.u64.MAX { return .None }
+    let kind = entry_format(mask)
+    let parsed = try entry_decimal(text)
+    if parsed.is_err() && text.contains("/") { parsed = try entry_fraction(text,kind) }
+    if parsed.is_err() && (text.contains("/") || text.contains("-") || text.contains(":") || text.contains(" ")) {
+        parsed = try entry_calendar(text,p.data.today)
+    }
+    let .Ok((value,format)) = parsed else { return .None }
+    let serial = if format.is_empty() { general_digits(value) } else { display(.Num(value)) }
+    if kind!=.Auto && (kind==.Fixed || format.starts_with("#,") || entry_format(format)==kind) { format = "" }
+    if serial==raw && format.is_empty() { return .None }
+    .Some(EntryStamp { text: raw.clone(),serial,mask: format,inferred: true })
+}

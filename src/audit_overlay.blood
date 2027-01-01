@@ -1,0 +1,120 @@
+namespace sheets
+
+// Work in viewport coordinates, then split the stroke into cell-local
+// paint rectangles. This keeps text fields, selection and grid hit targets
+// unchanged and follows the exact frozen and scrolled row/column geometry.
+priv struct AuditInk {
+    cells: Map<u64,Vec<ui.PaintRect>> = Map.new(),
+    marks: u64 = 0,
+}
+
+@derive(Copy)
+priv struct AuditAxis { lo: f32,hi: f32,visible: bool }
+
+priv fn audit_axis(edges: Vec<Edge>,start: f32,low: u64,high: u64) -> AuditAxis {
+    let left = start
+    let right = start
+    let found = false
+    for e in edges {
+        if e.index<low { left = e.end
+            right = left }
+        else if e.index<=high { right = e.end-1.0
+            found = true }
+        else { break }
+    }
+    AuditAxis { lo: left,hi: right,visible: found }
+}
+
+priv fn audit_slot(edges: Vec<Edge>,point: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = edges.len()
+    while lo<hi {
+        let mid = (lo+hi)/2
+        if edges[mid].end<=point { lo = mid+1 }
+        else { hi = mid }
+    }
+    lo
+}
+
+priv fn audit_mark(mut out: AuditInk,xs: Vec<Edge>,ys: Vec<Edge>,x: f32,y: f32,w: f32,h: f32,ink: ui.Color,radius: f32) {
+    let i = audit_slot(xs,x)
+    while i<xs.len() {
+        let left = if i==0 { 47.0 } else { xs[i-1].end }
+        if x+w<=left { break }
+        let j = audit_slot(ys,y)
+        while j<ys.len() {
+            let top = if j==0 { 27.0 } else { ys[j-1].end }
+            if y+h<=top { break }
+            if out.marks>=24000 { return }
+            let id = ys[j].index*16384+xs[i].index
+            let at = ui.Rect.new(x-left,y-top,w,h)
+            out.cells.push_entry(id,ui.PaintRect { at,fill: ink,radius })
+            out.marks += 1
+            j += 1
+        }
+        i += 1
+    }
+}
+
+// A horizontal or vertical trace is a single stroke. For diagonals,
+// rasterize along the shorter axis so shallow lines still look continuous.
+priv fn audit_stroke(mut out: AuditInk,xs: Vec<Edge>,ys: Vec<Edge>,x: f32,y: f32,dx: f32,dy: f32,ink: ui.Color) {
+    let n = std.num.min(1000u64,std.num.min(dx.abs(),dy.abs()).to_u64()+1)
+    let w = dx.abs()/n.to_f32()+1.6
+    let h = dy.abs()/n.to_f32()+1.6
+    for i in 0..n {
+        if out.marks>=24000 { return }
+        let t = (i.to_f32()+0.5)/n.to_f32()
+        audit_mark(mut out,xs,ys,x+t*dx-w/2.0,y+t*dy-h/2.0,w,h,ink,0.3)
+    }
+}
+
+priv fn audit_arrow(mut out: AuditInk,xs: Vec<Edge>,ys: Vec<Edge>,a: AuditLink,ink: ui.Color) {
+    let sx = audit_axis(xs,47.0,a.source.l,a.source.r)
+    let sy = audit_axis(ys,27.0,a.source.t,a.source.b)
+    let tx = audit_axis(xs,47.0,a.target%16384,a.target%16384)
+    let ty = audit_axis(ys,27.0,a.target/16384,a.target/16384)
+    let source = sx.visible && sy.visible
+    let target = tx.visible && ty.visible
+    if !source && !target { return }
+    if source && (a.source.l!=a.source.r || a.source.t!=a.source.b) {
+        audit_mark(mut out,xs,ys,sx.lo+1.0,sy.lo+1.0,sx.hi-sx.lo-2.0,1.5,ink,0.0)
+        audit_mark(mut out,xs,ys,sx.lo+1.0,sy.hi-2.5,sx.hi-sx.lo-2.0,1.5,ink,0.0)
+        audit_mark(mut out,xs,ys,sx.lo+1.0,sy.lo+1.0,1.5,sy.hi-sy.lo-2.0,ink,0.0)
+        audit_mark(mut out,xs,ys,sx.hi-2.5,sy.lo+1.0,1.5,sy.hi-sy.lo-2.0,ink,0.0)
+    }
+    let x = sx.lo+(sx.hi-sx.lo)*0.4
+    let y = (sy.lo+sy.hi)*0.5
+    let end = tx.lo+(tx.hi-tx.lo)*0.4
+    let bottom = (ty.lo+ty.hi)*0.5
+    let dx = end-x
+    let dy = bottom-y
+    if source { audit_mark(mut out,xs,ys,x-3.2,y-3.2,6.4,6.4,ink,3.2) }
+    let length = std.f64.sqrt((dx*dx+dy*dy).to_f64()).to_f32()
+    if length<1.0 { return }
+    audit_stroke(mut out,xs,ys,x,y,dx,dy,ink)
+    if !target { return }
+    let ux = dx/length
+    let uy = dy/length
+    for n in 0..9 {
+        let step = n.to_f32()
+        let half = step*0.43
+        audit_stroke(mut out,xs,ys,end-ux*step-uy*half,bottom-uy*step+ux*half,uy*half*2.0,-ux*half*2.0,ink)
+    }
+}
+
+priv fn audit_ink(p: Page,xs: Vec<Edge>,ys: Vec<Edge>) -> AuditInk {
+    let out = AuditInk {}
+    if p.audit.is_empty() || p.editing { return out }
+    let painted: Vec<AuditLink> = []
+    for level in p.audit {
+        for a in level.arrows {
+            if painted.contains(a) || concealed(p,a.target) { continue }
+            let bad = value_at(p,a.target) is .Error(_)
+            let ink = ui.Color.from_rgb(if bad { 0xc82828 } else { 0x1761dd },1.0)
+            audit_arrow(mut out,xs,ys,a,ink)
+            painted.push(a)
+        }
+    }
+    out
+}

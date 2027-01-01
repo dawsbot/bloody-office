@@ -1,0 +1,148 @@
+namespace sheets
+
+// Each suggestion replaces one token. Keep insertion and preview on the
+// same path so open parentheses and closing brackets are consumed once.
+priv struct CompletionList {
+    start: u64 = 0,
+    end: u64 = 0,
+    items: Vec<str> = [],
+    current: u64 = 0,
+}
+
+priv fn token_begin(s: str,at: u64) -> u64 {
+    let j = at
+    while j>0 && (function_char(s.byte(j-1)) || s.byte(j-1)==95 || s.byte(j-1)>=128) { j -= 1 }
+    j
+}
+
+priv fn field_completions(b: Book,raw: str,selected: ReferenceSpan) -> CompletionList {
+    let depth: u64 = 0
+    let quote: u8 = 0
+    let first: u64 = 0
+    let start: u64 = 0
+    for i in 0..selected.start {
+        let c = raw.byte(i)
+        if quote!=0 {
+            if c==quote { quote = 0 }
+            continue
+        }
+        if depth==0 && (c==34 || c==39) { quote = c
+            continue }
+        let next = structured_depth(raw,i,depth)
+        if next>depth {
+            if depth==0 { first = i }
+            start = i+1
+        }
+        if next<depth { start = selected.start+1 }
+        depth = next
+    }
+    let list = CompletionList {}
+    if depth==0 || depth>2 || start>selected.start { return list }
+    let table = std.text.upper(raw[token_begin(raw,first)..first])
+    let row = start<selected.start && raw.byte(start)==64
+    if row { start += 1 }
+    let partial = raw[start..selected.start]
+    let prefix = std.text.upper(field_decode(partial))
+    list.start = start
+    list.end = selected.end
+    let suffix = "]"
+    if depth==2 { suffix.push("]") }
+    // If the caret is inside a field, replace the remainder of that
+    // field too. An incomplete field must leave the rest of the call intact.
+    if list.end<raw.len() && raw.byte(list.end)!=93 {
+        let i = list.end
+        while i<raw.len() {
+            let level = structured_depth(raw,i,depth)
+            if level<depth { list.end = i
+                break }
+            if level>depth || raw.byte(i)==41 || raw.byte(i)==44 { break }
+            i += 1
+        }
+    }
+    // An existing delimiter may start a second field or range.
+    if list.end<raw.len() && raw.byte(list.end)==93 {
+        suffix = ""
+        list.end += 1
+        suffix.push("]")
+        if depth==2 && list.end<raw.len() && raw.byte(list.end)==93 {
+            list.end += 1
+            suffix.push("]")
+        }
+    }
+    for def in b.pages[0].data.tables {
+        let tab = def.area.t/1048576
+        if tab>=b.pages.len() || def.headers==0 { continue }
+        if table.is_empty() {
+            if tab!=b.tab || !contains_cell(local_area(def.area),b.pages[b.tab].selected) { continue }
+        } else if def.name!=table { continue }
+        if partial.starts_with("#") {
+            for item in ["#All","#Data","#Headers","#Totals","#This Row"] {
+                if std.text.upper(item).starts_with(prefix) { list.items.push("$item$suffix") }
+            }
+        } else {
+            for col in def.area.l..=def.area.r {
+                let name = shown(b.pages[tab],def.area.t%1048576*16384+col)
+                if name.is_empty() || !std.text.upper(name).starts_with(prefix) { continue }
+                let encoded = structured_column_title(name,row && depth==1)
+                list.items.push("$encoded$suffix")
+            }
+        }
+        break
+    }
+    list
+}
+
+priv fn formula_choices(b: Book,raw: str) -> CompletionList {
+    let p = b.pages[b.tab]
+    let selected = formula_selection(p,raw)
+    let list = CompletionList {}
+    if !raw.starts_with("=") || selected.start==0 { return list }
+    let prefix = raw[0..selected.start].clone()
+    let (outside,_,_) = draft_context(prefix)
+    if !outside {
+        if prefix.contains("[") { list = field_completions(b,raw,selected) }
+    } else {
+        let start = token_begin(prefix,prefix.len())
+        if start==prefix.len() || (start>0 && (prefix.byte(start-1)==33 || prefix.byte(start-1)==36)) { return list }
+        let part = std.text.upper(prefix[start..prefix.len()])
+        if (try address(part)).is_ok() { return list }
+        list.start = start
+        list.end = selected.end
+        while list.end<raw.len() && (function_char(raw.byte(list.end)) || raw.byte(list.end)==95 || raw.byte(list.end)>=128) { list.end += 1 }
+        let tip = formula_tip(prefix)
+        if !tip.is_empty() && !part.contains("_") { list.items.push("$tip(") }
+        for title in box_names(b) {
+            let name = std.text.upper(title)
+            if !name.starts_with(part) { continue }
+            let body = b.pages[0].data.names.get("${b.tab}:$name") ?? (b.pages[0].data.names.get(":$name") ?? "")
+            // An exact named range is already a complete operand, even
+            // when it shares a spelling with a financial function.
+            if name==part && !is_lambda(body) && list.end==selected.start {
+                return CompletionList {}
+            }
+            if is_lambda(body) { list.items.push("$title(") }
+            else if name!=part || list.end>selected.start { list.items.push(title.clone()) }
+        }
+        for name in function_names().split(" ") {
+            if name.starts_with(part) && name!=tip { list.items.push("$name(") }
+        }
+    }
+    if !list.items.is_empty() { list.current = p.cursor.suggestion%list.items.len() }
+    list
+}
+
+priv fn suggestion_key(mut b: Book,msg: Msg,mut cmds: ui.Cmds<Msg>) -> bool {
+    let tab = b.tab
+    let p = b.pages[tab]
+    if !p.editing || !can_edit(p,p.selected) || concealed(p,p.selected) { return false }
+    if msg is .Traverse { vertical,reverse } {
+        if vertical || reverse || !formula_shortcut(mut b,true) { return false }
+    } else if msg is .Up | .Down {
+        let choices = formula_choices(b,visible_input(p,p.selected))
+        let n = choices.items.len()
+        if n==0 { return false }
+        b.pages[tab].cursor.suggestion = (choices.current+if msg is .Up { n-1 } else { 1 })%n
+    } else { return false }
+    cmds.focus(input_key(b.pages[tab]))
+    true
+}
