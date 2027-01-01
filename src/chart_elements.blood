@@ -1,0 +1,170 @@
+namespace sheets
+
+priv struct ChartExtras {
+    axes: bool = false,
+    category: str = "",
+    value: str = "",
+    grid: bool = false,
+    labels: bool = false,
+    can_label: bool = false,
+    titles_changed: bool = false,
+    labels_changed: bool = false,
+    grid_changed: bool = false,
+}
+
+priv fn extras_changed(e: ChartExtras) -> bool { e.titles_changed || e.labels_changed || e.grid_changed }
+
+priv fn new_extras(mode: u64) -> ChartExtras {
+    let axes = mode!=2 && mode!=7
+    ChartExtras { axes,grid: axes,can_label: mode!=4 }
+}
+
+// For XY charts Excel calls both axes valAx. The horizontal axis plays
+// the category role. Do not guess which pair to edit in secondary plots.
+priv fn main_axis(text: str,value: bool) -> Element fails { Invalid } {
+    if elements(text,"axPos")?.len()!=2 { fail .File }
+    let numeric = elements(text,"valAx")?
+    if numeric.len()==1 {
+        if value { return numeric[0].clone() }
+        if (try element(text,"dateAx")) is .Ok(e) { return e.clone() }
+        return element(text,"catAx")?
+    }
+    if numeric.len()!=2 || !text.contains("scatterChart") { fail .File }
+    for axis in numeric {
+        let src = text[axis.tag.start..axis.end]
+        let pos = attr(element(src,"axPos")?.tag,src,"val")
+        if (pos=="l" || pos=="r")==value { return axis.clone() }
+    }
+    fail .File
+}
+
+priv fn axis_caption(text: str,axis: Element) -> str fails { Invalid } {
+    let source = text[axis.tag.start..axis.end]
+    let titles = elements(source,"title")?
+    if titles.is_empty() { return "" }
+    let title = titles[0]
+    let part = source[title.tag.start..title.end]
+    if part.contains("strRef") { fail .File }
+    let caption = ""
+    for t in elements(part,"t")? {
+        if t.tag.kind is .StartTag { caption.push(xml.decode(part[t.tag.end..t.close])) }
+    }
+    caption
+}
+
+priv fn label_group(text: str) -> Element fails { Invalid } {
+    let group: Option<Element> = .None
+    for kind in ["barChart","lineChart","areaChart","scatterChart","doughnutChart","pieChart"] {
+        if !text.contains(kind) { continue }
+        for node in elements(text,kind)? {
+            if group.is_some() { fail .File }
+            group = .Some(node.clone())
+        }
+    }
+    let .Some(block) = group else { fail .File }
+    let source = text[block.tag.start..block.end]
+    if elements(source,"ser")?.len()!=elements(text,"ser")?.len() { fail .File }
+    // Excel duplicates group labels in each series on save. Preserve
+    // mixed settings and per-point overrides rather than flattening them.
+    let values: Option<bool> = .None
+    for label in elements(source,"dLbls")? {
+        let body = source[label.tag.start..label.end]
+        if label.tag.kind is .EmptyTag { fail .File }
+        let enabled = false
+        if (try element(body,"showVal")) is .Ok(show) {
+            let flag = attr(show.tag,body,"val")
+            enabled = flag!="0" && flag!="false"
+        }
+        if values is .Some(prior) && enabled!=prior { fail .File }
+        values = .Some(enabled)
+    }
+    if !elements(source,"dLbl")?.is_empty() { fail .File }
+    block
+}
+
+priv fn chart_extras(text: str) -> ChartExtras {
+    let e = ChartExtras {}
+    if (try main_axis(text,false)) is .Ok(x) && (try main_axis(text,true)) is .Ok(y) &&
+        (try axis_caption(text,x)) is .Ok(cat) && (try axis_caption(text,y)) is .Ok(val) {
+        e.axes = true
+        e.category = cat.clone()
+        e.value = val.clone()
+        e.grid = text[y.tag.start..y.end].contains("majorGridlines")
+    }
+    if (try label_group(text)) is .Ok(block) {
+        e.can_label = true
+        let source = text[block.tag.start..block.end]
+        for show in elements(source,"showVal") ?? [] {
+            let flag = attr(show.tag,source,"val")
+            e.labels = flag!="0" && flag!="false"
+        }
+    }
+    e
+}
+
+priv fn patch_axis(text: str,e: ChartExtras,value: bool) -> str fails { Invalid } {
+    let axis = main_axis(text,value)?
+    let part = text[axis.tag.start..axis.end].clone()
+    let kind = if part.contains("catAx") { "catAx" } else if part.contains("dateAx") { "dateAx" } else { "valAx" }
+    if e.titles_changed {
+        let name = if value { e.value.clone() } else { e.category.clone() }
+        if axis_caption(text,axis)?!=name {
+            let tx = "<c:tx xmlns:c='$CHART_NS' xmlns:a='$RICH_NS'><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>${escaped_attr(name)}</a:t></a:r></a:p></c:rich></c:tx>"
+            let node = "<c:title xmlns:c='$CHART_NS'>$tx<c:overlay val='0'/></c:title>"
+            if (try element(part,"title")) is .Ok(prior) {
+                let block = part[prior.tag.start..prior.end].clone()
+                if name.is_empty() { part = replace_element(part,prior,"") }
+                else if (try element(block,"tx")) is .Ok(old) {
+                    part = replace_element(part,prior,replace_element(block,old,tx))
+                } else { part = replace_element(part,prior,node) }
+            } else if !name.is_empty() {
+                part = insert_xml(part,kind,["numFmt","majorTickMark","minorTickMark","tickLblPos","spPr","txPr","crossAx","extLst"],node)?
+            }
+        }
+    }
+    if value && e.grid_changed {
+        if (try element(part,"majorGridlines")) is .Ok(g) {
+            if !e.grid { part = replace_element(part,g,"") }
+        } else if e.grid {
+            let pos = element(part,"axPos")?
+            part = splice(part,pos.end,pos.end,"<c:majorGridlines xmlns:c='$CHART_NS'/>")
+        }
+    }
+    replace_element(text,axis,part)
+}
+
+priv fn patch_chart_extras(text: str,e: ChartExtras) -> str fails { Invalid } {
+    let out = text.clone()
+    if e.axes && (e.titles_changed || e.grid_changed) {
+        out = patch_axis(out,e,false)?
+        out = patch_axis(out,e,true)?
+    }
+    if e.can_label && e.labels_changed {
+        let group = label_group(out)?
+        let part = out[group.tag.start..group.end].clone()
+        let flag = if e.labels { "1" } else { "0" }
+        let show = "<c:showVal xmlns:c='$CHART_NS' val='$flag'/>"
+        let list = elements(part,"dLbls")?
+        if !list.is_empty() {
+            let updated = ""
+            let pos: u64 = 0
+            for labels in list {
+                updated.push(part[pos..labels.tag.start])
+                let body = part[labels.tag.start..labels.end].clone()
+                if (try element(body,"showVal")) is .Ok(tag) { body = set_text_attr(body,tag.tag,"val",flag) }
+                else { body = insert_xml(body,"dLbls",["showCatName","showSerName","showPercent","showBubbleSize","separator","showLeaderLines","leaderLines","extLst"],show)? }
+                updated.push(body)
+                pos = labels.end
+            }
+            updated.push(part[pos..part.len()])
+            part = move updated
+        } else if e.labels {
+            let list = elements(part,"ser")?
+            if list.is_empty() { fail .File }
+            let pos = list[list.len()-1].end
+            part = splice(part,pos,pos,"<c:dLbls xmlns:c='$CHART_NS'><c:showLegendKey val='0'/>$show<c:showCatName val='0'/><c:showSerName val='0'/><c:showPercent val='0'/><c:showBubbleSize val='0'/></c:dLbls>")
+        }
+        out = replace_element(out,group,part)
+    }
+    out
+}

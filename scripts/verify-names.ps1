@@ -28,7 +28,7 @@ try {
                 $orders.Range('A4').Value2=5.0
                 $excel.CalculateFull()
             }
-            $want=if ($state -eq 1) { @(24,30,24,10,4,7,'April sales',16,30,48,1,5050,1,820,94,300) } else { @(19,23.75,19,10,3,7,'April sales',16,23.75,38,1,5050,1,820,79,190) }
+            $want=if ($state -eq 1) { @(24,30,24,10,4,7,'April sales',16,30,48,1,5050,1,820,94,300,90,28,4,72,3) } else { @(19,23.75,19,10,3,7,'April sales',16,23.75,38,1,5050,1,820,79,190,71.25,28,4,57,3) }
             for ($i=0; $i -lt $want.Count; $i++) {
                 $cell=$summary.Cells.Item($i+1,1)
                 if ($cell.Value2 -ne $want[$i]) { throw "Expected $($want[$i]) in $($cell.Address()) got $($cell.Text) for $($cell.Formula2)" }

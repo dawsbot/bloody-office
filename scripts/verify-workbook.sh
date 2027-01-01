@@ -33,10 +33,12 @@ case ${1:-} in
     --comparisons) probe='Excel comparison filters round trip'; runner=verify-comparisons.ps1 ;;
     --feature-lines) probe='Excel structural layout round trip'; runner=verify-feature-lines.ps1 ;;
     --ranking) probe='Excel ranking filters round trip'; runner=verify-ranking.ps1 ;;
+    --merge-lines) probe='Excel merged lines round trip'; runner=verify-merge-lines.ps1 ;;
+    --elements) probe='Excel chart elements round trip'; runner=verify-elements.ps1 ;;
     --shared) probe='Excel shared formulas round trip'; runner=verify-shared.ps1 ;;
     --charts) probe='Excel chart edits round trip'; runner=verify-charts.ps1 ;;
     --date-groups) probe='Excel date groups round trip'; runner=verify-date-groups.ps1 ;;
-    *) echo "Usage: $0 [--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--names|--what-if|--print|--external-cache|--spans|--shared|--ranking|--feature-lines|--comparisons|--implicit|--filter-lines|--range-filter|--trim|--table-lines|--lines|--sort|--moves|--chart-groups]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--names|--what-if|--print|--external-cache|--spans|--shared|--elements|--merge-lines|--ranking|--feature-lines|--comparisons|--implicit|--filter-lines|--range-filter|--trim|--table-lines|--lines|--sort|--moves|--chart-groups]" >&2; exit 2 ;;
 esac
 SHEETS_PROBE_OUT="$work/input.xlsx" blood test -k "$probe"
 verify_excel_package() {
@@ -67,7 +69,7 @@ if result.returncode or not saved.exists():
 PY
 }
 verify_excel_package 0
-if [ "$runner" = verify-range-filter.ps1 ] || [ "$runner" = verify-table-lines.ps1 ] || [ "$runner" = verify-charts.ps1 ] || [ "$runner" = verify-shared.ps1 ]; then
+if [ "$runner" = verify-elements.ps1 ] || [ "$runner" = verify-range-filter.ps1 ] || [ "$runner" = verify-table-lines.ps1 ] || [ "$runner" = verify-charts.ps1 ] || [ "$runner" = verify-shared.ps1 ]; then
     SHEETS_PROBE_IN="$work/saved.xlsx" SHEETS_EDIT_OUT="$work/input.xlsx" blood test -k "$probe"
     verify_excel_package 1
     export SHEETS_EDITED=1

@@ -95,7 +95,14 @@ priv fn infix(s: str) -> (u64,u64) fails { Fault } {
 }
 
 priv fn expr(mut sh: Sheet, input: str, depth: u64, mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let base = sh.functions.len()
+    let keep = false
+    defer { if !keep && sh.functions.len()>base { release_functions(mut sh,base) } }
     let grid = eval_grid(mut sh,input,depth,mut env)?
+    if grid.function.is_some() {
+        keep = true
+        return grid
+    }
     if !grid.array_value && grid.items.len()==1 && grid.items[0] is .Error(e) { fail e }
     grid
 }
@@ -164,18 +171,21 @@ priv fn eval_grid(mut sh: Sheet, input: str, depth: u64, mut env: Vec<Binding>) 
     if s.ends_with(")") {
         let start = s.find("(") ?? 0
         let args = s[start+1..s.len()-1].trim()
-        if start == 0 { return expr(mut sh,args,depth+1,mut env)? }
-        let name = std.text.ascii_upper_str(s[0..start].trim()).replace("_XLFN.","").replace("_XLWS.","")
-        if name=="LAMBDA" {
+        if s.contains(")(") {
             let blocks = split_args(s,41)?
-            if blocks.len()==3 && blocks[2].is_empty() && blocks[1].starts_with("(") {
-                let f = lambda_definition("${blocks[0]})",env.len())?
-                return invoke_lambda(mut sh,f,split_args(blocks[1][1..blocks[1].len()],44)?,depth+1,mut env)?
+            if blocks.len()>2 && blocks[1].starts_with("(") && blocks[blocks.len()-1].is_empty() {
+                return chained_call(mut sh,blocks,depth,mut env)?
             }
         }
-        if lambda_index(env,name.replace("_XLPM.","")) is .Some(k) && !env[k].function.is_empty() {
-            let f = lambda_definition(env[k].function,k)?
-            return invoke_lambda(mut sh,f,split_args(args,44)?,depth+1,mut env)?
+        if start == 0 { return expr(mut sh,args,depth+1,mut env)? }
+        let name = std.text.ascii_upper_str(s[0..start].trim()).replace("_XLFN.","").replace("_XLWS.","")
+        if name=="LAMBDA" { return capture_function(mut sh,lambda_definition(s,env.len())?,env)? }
+        if lambda_index(env,name.replace("_XLPM.","")) is .Some(k) &&
+            (!env[k].function.is_empty() || env[k].data.function.is_some() || !" ${function_names()} ".contains(" $name ")) {
+            let parts = split_args(args,44)?
+            let f = if env[k].function.is_empty() { captured_function(sh,env[k].data,parts.len())? }
+                else { lambda_definition(env[k].function,k)? }
+            return invoke_lambda(mut sh,f,parts,depth+1,mut env)?
         }
         if formula_target(sh,name) is .Some(body) && is_lambda(body) {
             let f = named_closure(body)?
@@ -189,14 +199,17 @@ priv fn eval_grid(mut sh: Sheet, input: str, depth: u64, mut env: Vec<Binding>) 
     for j in 0..env.len() {
         let binding = env[env.len()-j-1]
         if binding.name == token {
-            if !binding.function.is_empty() { fail .Empty }
+            if !binding.function.is_empty() { return capture_function(mut sh,lambda_definition(binding.function,env.len()-j-1)?,env)? }
             charge(mut sh,binding.data.items.len())?
             return binding.data.clone()
         }
     }
     if token.ends_with("[#ENTITIES]") { return table_entities(mut sh,s,depth)? }
     if s.ends_with("]") { return read_area(mut sh,table_area(sh,s)?,depth)? }
-    if formula_target(sh,s) is .Some(target) { return named_result(mut sh,s,target,depth)? }
+    if formula_target(sh,s) is .Some(target) {
+        if is_lambda(target) { return capture_function(mut sh,named_closure(target)?,env)? }
+        return named_result(mut sh,s,target,depth)?
+    }
     let (base,reference) = resolve_reference(sh,s)?
     if !sh.tables.is_empty() {
         let title = std.text.upper(reference)
@@ -213,7 +226,14 @@ priv fn eval_grid(mut sh: Sheet, input: str, depth: u64, mut env: Vec<Binding>) 
         return read_area(mut sh,area,depth)?
     }
     if !token.contains(":") {
-        let id = base+address(token)?
+        let .Ok(index) = try address(token) else {
+            if !token.is_empty() && !token.contains(" ") && " ${function_names()} ".contains(" $token ") {
+                return capture_function(mut sh,Closure { parameters: [], body: "", scope: 0, builtin: token.clone() },env)?
+            }
+            if allowed_identifier(token) { fail .Name }
+            fail .Syntax
+        }
+        let id = base+index
         if sh.evaluating is .Some(owner) { sh.inputs.push_entry(owner,rect(id,id)) }
         let g = scalar(cell(mut sh,id,depth)?)
         g.from_range = true

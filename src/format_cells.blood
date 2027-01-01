@@ -1,0 +1,186 @@
+namespace sheets
+
+// A missing field means preserve that attribute on *each* selected cell.
+// In particular applying a font change never homogenizes mixed formats.
+priv struct FormatDraft {
+    panel: str = "Number",
+    mask: Option<str> = .None,
+    horizontal: u64 = 0,
+    vertical: u64 = 0,
+    wrap: Option<bool> = .None,
+    family: u64 = 0,
+    size: Option<str> = .None,
+    bold: Option<bool> = .None,
+    italic: Option<bool> = .None,
+    underline: Option<bool> = .None,
+    strike: Option<bool> = .None,
+    ink: Option<str> = .None,
+    paper: Option<str> = .None,
+    borders: Vec<str> = [],
+    locked: Option<bool> = .None,
+    hidden: Option<bool> = .None,
+    error: str = "",
+}
+
+priv fn format_problem(d: FormatDraft) -> str {
+    if d.mask is .Some(mask) && (mask.is_empty() || mask.len()>255 || (try number_text(1.0,mask)).is_err()) { return "Number format is unsupported. Choose a preset or enter a supported code." }
+    if d.size is .Some(size) && font_size_value(size).is_none() { return "Font size must be 1 to 409 in half-point increments." }
+    if d.ink is .Some(ink) && !ink.is_empty() && rule_rgb(ink).is_none() { return "Use #RRGGBB for the font color." }
+    if d.paper is .Some(paper) && !paper.is_empty() && rule_rgb(paper).is_none() { return "Use #RRGGBB for the fill color." }
+    ""
+}
+
+priv fn format_look(p: Page,k: u64,d: FormatDraft,areas: Vec<Rect>) -> CellLook {
+    let look = look_at(p,k)
+    if d.mask is .Some(mask) { look.mask = mask.clone()
+        look.change_mask = true }
+    if d.horizontal!=0 { look.alignment = d.horizontal
+        look.change_alignment = true }
+    if d.vertical!=0 {
+        look.lines.vertical = d.vertical
+        look.lines.set_vertical = true
+        look.change_alignment = true
+    }
+    if d.wrap is .Some(wrap) { look.lines.wrapped = wrap
+        look.lines.set_wrap = true
+        look.change_alignment = true }
+    if d.bold is .Some(on) { look.bold = on
+        look.change_bold = true }
+    if d.italic is .Some(on) { look.face.italic = on
+        look.face.set_italic = true }
+    if d.underline is .Some(on) { look.face.underline = on
+        look.face.set_underline = true }
+    if d.strike is .Some(on) { look.face.strike = on
+        look.face.set_strike = true }
+    if d.family!=0 { look.face.family = d.family
+        look.face.set_family = true }
+    if d.size is .Some(value) && font_size_value(value) is .Some(size) {
+        look.face.half_points = size
+        look.face.set_size = true
+    }
+    if d.ink is .Some(s) { look.face.ink = rule_rgb(s)
+        look.face.set_ink = true }
+    if d.paper is .Some(s) { look.face.paper = rule_rgb(s)
+        look.fill = look.face.paper.is_some()
+        look.change_fill = true }
+    for op in d.borders { look = border_look(look,op,areas,k,true) }
+    if d.locked.is_some() || d.hidden.is_some() {
+        let bits = permission_bits(p,k)
+        let unlocked: u64 = if d.locked ?? (bits%2==0) { 0 } else { 1 }
+        look.permission = .Some(unlocked+if d.hidden ?? (bits/2==1) { 2 } else { 0 })
+    }
+    look
+}
+
+priv fn format_apply(mut p: Page,d: FormatDraft) -> str {
+    let problem = format_problem(d)
+    if !problem.is_empty() { return problem }
+    if p.locked { return "Unprotect the worksheet to format cells." }
+    let areas = p.extra_ranges.clone()
+    areas.push(selection(p))
+    let count: u64 = 0
+    for area in areas {
+        count += (area.b-area.t+1)*(area.r-area.l+1)
+        if count>200000 || !d.borders.is_empty() && areas.len()*count>4000000 { return "Choose a smaller selection to format." }
+    }
+    // All validation precedes the first write. Repeated cells in multiple
+    // areas participate once, and every change uses the same undo batch.
+    let initial = p.undo.len()
+    let seen = std.Set.new()
+    for area in areas {
+        for row in area.t..=area.b {
+            for col in area.l..=area.r {
+                let k = row*16384+col
+                if !seen.insert(k) { continue }
+                let before = look_at(p,k)
+                let after = format_look(p,k,d,areas)
+                if before==after { continue }
+                if initial==p.undo.len() { p.batch += 1 }
+                let text = p.data.raw.get(k) ?? ""
+                assign_look(mut p,k,after)
+                let looks = LookChange { before,after }
+                p.undo.push(Edit { id: k,before: text.clone(),after: text,batch: p.batch,looks: .Some(move looks) })
+            }
+        }
+    }
+    if p.undo.len()!=initial {
+        p.redo.clear()
+        if needs_entity_formats(p) { recalc(mut p) }
+    }
+    ""
+}
+
+priv fn format_open(mut b: Book) {
+    b.context_menu = false
+    b.picker = ""
+    b.gesture = .None
+    b.painter = .None
+    b.ribbon_page = 0
+    if b.pages[b.tab].locked { b.clip_notice = true
+        b.info = "Unprotect the worksheet to format cells."
+        return }
+    b.format_dialog = .Some(FormatDraft {})
+    b.initial_focus = false
+}
+
+priv fn format_action(mut b: Book,op: str,value: str) {
+    let .Some(d) = std.mem.take(mut b.format_dialog) else { return }
+    if op=="cancel" { return }
+    let tab = b.tab
+    let k = b.pages[tab].selected
+    let bits = permission_bits(b.pages[tab],k)
+    let active = look_at(b.pages[tab],k)
+    d.error = ""
+    match op {
+        "ok" => {
+            let initial = b.pages[tab].undo.len()
+            d.error = format_apply(mut b.pages[tab],d)
+            if d.error.is_empty() {
+                if b.pages[tab].undo.len()!=initial {
+                    b.dirty = true
+                    b.info = "Formatted ${b.pages[tab].undo.len()-initial} cells"
+                    b.clip_notice = true
+                    if needs_entity_formats(b.pages[tab]) { recalc_links(mut b.pages,false) }
+                }
+                return
+            }
+        },
+        "tab" => d.panel = value.clone(),
+        "mask" => d.mask = .Some(value.clone()),
+        "horizontal" => d.horizontal = std.num.parse_u64(value) ?? 0,
+        "vertical" => d.vertical = std.num.parse_u64(value) ?? 0,
+        "wrap" => d.wrap = .Some(!(d.wrap ?? active.lines.wrapped)),
+        "family" => d.family = std.num.parse_u64(value) ?? 0,
+        "size" => d.size = .Some(value.clone()),
+        "bold" => d.bold = .Some(!(d.bold ?? active.bold)),
+        "italic" => d.italic = .Some(!(d.italic ?? active.face.italic)),
+        "underline" => d.underline = .Some(!(d.underline ?? active.face.underline)),
+        "strike" => d.strike = .Some(!(d.strike ?? active.face.strike)),
+        "ink" => d.ink = .Some(value.clone()),
+        "paper" => d.paper = .Some(value.clone()),
+        "border" => {
+            let keep: Vec<str> = []
+            if value!="borderNone" {
+                for existing in d.borders { if existing!=value { keep.push(existing.clone()) } }
+            }
+            keep.push(value.clone())
+            d.borders = move keep
+        },
+        "locked" => d.locked = .Some(!(d.locked ?? (bits%2==0))),
+        "hidden" => d.hidden = .Some(!(d.hidden ?? (bits/2==1))),
+        _ => {},
+    }
+    b.format_dialog = .Some(move d)
+}
+
+priv fn preview_format() -> Book {
+    let b = preview_fonts()
+    navigate(mut b,"E3:E6")
+    format_open(mut b)
+    format_action(mut b,"mask","$#,##0.00")
+    format_action(mut b,"bold","")
+    format_action(mut b,"vertical","2")
+    format_action(mut b,"ink","#075832")
+    format_action(mut b,"paper","#E2F0D9")
+    b
+}

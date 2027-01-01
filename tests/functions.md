@@ -1,6 +1,6 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. Sheets recognizes 533 entries. 533 appear in 26,985 native formula cases. Of these, 512 entries appear in 26,708 formulas in the Windows Excel comparison suite.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. Sheets recognizes 533 entries. 533 appear in 27,152 native formula cases. Of these, 512 entries appear in 26,875 formulas in the Windows Excel comparison suite.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.
 
@@ -102,8 +102,8 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `COSH` | Implemented | 52 | 52 |
 | `COT` | Implemented | 8 | 8 |
 | `COTH` | Implemented | 8 | 8 |
-| `COUNT` | Implemented | 118 | 118 |
-| `COUNTA` | Implemented | 84 | 84 |
+| `COUNT` | Implemented | 123 | 123 |
+| `COUNTA` | Implemented | 89 | 89 |
 | `COUNTBLANK` | Implemented | 147 | 147 |
 | `COUNTIF` | Implemented | 360 | 360 |
 | `COUNTIFS` | Implemented | 80 | 80 |
@@ -172,7 +172,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `ERF.PRECISE` | Implemented | 16 | 16 |
 | `ERFC` | Implemented | 16 | 16 |
 | `ERFC.PRECISE` | Implemented | 16 | 16 |
-| `ERROR.TYPE` | Implemented | 116 | 116 |
+| `ERROR.TYPE` | Implemented | 121 | 121 |
 | `EUROCONVERT` | Implemented | 50 | 0 |
 | `EVEN` | Implemented | 51 | 51 |
 | `EXACT` | Implemented | 29 | 29 |
@@ -237,8 +237,8 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `HYPERLINK` | Implemented | 108 | 108 |
 | `HYPGEOM.DIST` | Implemented | 44 | 44 |
 | `HYPGEOMDIST` | Implemented | 27 | 27 |
-| `IF` | Implemented | 1108 | 1108 |
-| `IFERROR` | Implemented | 1259 | 1257 |
+| `IF` | Implemented | 1127 | 1127 |
+| `IFERROR` | Implemented | 1265 | 1263 |
 | `IFNA` | Implemented | 107 | 107 |
 | `IFS` | Implemented | 272 | 272 |
 | `IMABS` | Implemented | 14 | 14 |
@@ -275,32 +275,32 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `INTRATE` | Implemented | 12 | 12 |
 | `IPMT` | Implemented | 24 | 24 |
 | `IRR` | Implemented | 12 | 12 |
-| `ISBLANK` | Implemented | 81 | 80 |
+| `ISBLANK` | Implemented | 86 | 85 |
 | `ISERR` | Implemented | 36 | 36 |
-| `ISERROR` | Implemented | 112 | 112 |
+| `ISERROR` | Implemented | 118 | 118 |
 | `ISEVEN` | Implemented | 42 | 42 |
 | `ISFORMULA` | Implemented | 61 | 61 |
-| `ISLOGICAL` | Implemented | 30 | 30 |
+| `ISLOGICAL` | Implemented | 35 | 35 |
 | `ISNA` | Implemented | 36 | 36 |
-| `ISNONTEXT` | Implemented | 35 | 35 |
-| `ISNUMBER` | Implemented | 120 | 119 |
+| `ISNONTEXT` | Implemented | 40 | 40 |
+| `ISNUMBER` | Implemented | 126 | 125 |
 | `ISO.CEILING` | Implemented | 24 | 24 |
 | `ISODD` | Implemented | 42 | 42 |
-| `ISOMITTED` | Implemented | 5 | 5 |
+| `ISOMITTED` | Implemented | 6 | 6 |
 | `ISOWEEKNUM` | Implemented | 11 | 11 |
 | `ISPMT` | Implemented | 4 | 4 |
-| `ISREF` | Implemented | 356 | 356 |
-| `ISTEXT` | Implemented | 82 | 81 |
+| `ISREF` | Implemented | 365 | 365 |
+| `ISTEXT` | Implemented | 87 | 86 |
 | `JIS` | Implemented | 6 | 6 |
 | `KURT` | Implemented | 6 | 6 |
-| `LAMBDA` | Implemented | 35 | 35 |
+| `LAMBDA` | Implemented | 145 | 145 |
 | `LARGE` | Implemented | 197 | 197 |
 | `LCM` | Implemented | 67 | 67 |
 | `LEFT` | Implemented | 230 | 230 |
 | `LEFTB` | Implemented | 11 | 11 |
 | `LEN` | Implemented | 22 | 22 |
 | `LENB` | Implemented | 10 | 10 |
-| `LET` | Implemented | 483 | 480 |
+| `LET` | Implemented | 533 | 530 |
 | `LINEST` | Implemented | 81 | 81 |
 | `LN` | Implemented | 52 | 52 |
 | `LOG` | Implemented | 64 | 64 |
@@ -313,7 +313,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `LOOKUP` | Implemented | 162 | 162 |
 | `LOWER` | Implemented | 195 | 195 |
 | `MAKEARRAY` | Implemented | 3 | 3 |
-| `MAP` | Implemented | 8 | 8 |
+| `MAP` | Implemented | 20 | 20 |
 | `MATCH` | Implemented | 502 | 502 |
 | `MAX` | Implemented | 263 | 263 |
 | `MAXA` | Implemented | 16 | 16 |
@@ -338,7 +338,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `MROUND` | Implemented | 28 | 28 |
 | `MULTINOMIAL` | Implemented | 65 | 65 |
 | `MUNIT` | Implemented | 107 | 107 |
-| `N` | Implemented | 97 | 97 |
+| `N` | Implemented | 102 | 102 |
 | `NA` | Implemented | 202 | 202 |
 | `NEGBINOM.DIST` | Implemented | 18 | 18 |
 | `NEGBINOMDIST` | Implemented | 10 | 10 |
@@ -353,7 +353,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `NORMINV` | Implemented | 12 | 12 |
 | `NORMSDIST` | Implemented | 10 | 10 |
 | `NORMSINV` | Implemented | 11 | 11 |
-| `NOT` | Implemented | 36 | 36 |
+| `NOT` | Implemented | 41 | 41 |
 | `NOW` | Implemented | 6 | 6 |
 | `NPER` | Implemented | 12 | 12 |
 | `NPV` | Implemented | 45 | 45 |
@@ -422,7 +422,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `ROUND` | Implemented | 1947 | 1947 |
 | `ROUNDDOWN` | Implemented | 183 | 183 |
 | `ROUNDUP` | Implemented | 125 | 125 |
-| `ROW` | Implemented | 162 | 162 |
+| `ROW` | Implemented | 163 | 163 |
 | `ROWS` | Implemented | 314 | 310 |
 | `RRI` | Implemented | 5 | 5 |
 | `RSQ` | Implemented | 8 | 8 |
@@ -460,7 +460,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `STOCKHISTORY` | Implemented | 16 | 0 |
 | `SUBSTITUTE` | Implemented | 27 | 27 |
 | `SUBTOTAL` | Implemented | 202 | 202 |
-| `SUM` | Implemented | 1387 | 1380 |
+| `SUM` | Implemented | 1400 | 1393 |
 | `SUMIF` | Implemented | 284 | 284 |
 | `SUMIFS` | Implemented | 86 | 86 |
 | `SUMPRODUCT` | Implemented | 247 | 247 |
@@ -504,7 +504,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `TRUE` | Implemented | 110 | 110 |
 | `TRUNC` | Implemented | 31 | 31 |
 | `TTEST` | Implemented | 26 | 26 |
-| `TYPE` | Implemented | 276 | 274 |
+| `TYPE` | Implemented | 285 | 283 |
 | `UNICHAR` | Implemented | 9 | 9 |
 | `UNICODE` | Implemented | 15 | 15 |
 | `UNIQUE` | Implemented | 105 | 105 |

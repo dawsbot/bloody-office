@@ -2,11 +2,13 @@ namespace sheets
 
 // Capture a prefix of the lexical environment when a LET binding is created.
 // Callers can shadow names without changing values visible to the function.
-priv struct Closure { parameters: Vec<str>, body: str, scope: u64, named: bool = false }
+priv struct Closure { parameters: Vec<str>, body: str, scope: u64, named: bool = false, captured: Option<u64> = .None, builtin: str = "" }
 
 priv fn is_lambda(text: str) -> bool {
     let key = std.text.ascii_upper_str(text)
-    (key.starts_with("LAMBDA(") || key.starts_with("_XLFN.LAMBDA(")) && key.ends_with(")")
+    if !(key.starts_with("LAMBDA(") || key.starts_with("_XLFN.LAMBDA(")) || !key.ends_with(")") { return false }
+    let .Ok(blocks) = try split_args(text,41) else { return false }
+    blocks.len()==2
 }
 
 priv fn lambda_definition(token: str,scope: u64) -> Closure fails { Fault } {
@@ -35,20 +37,19 @@ priv fn lambda_index(env: Vec<Binding>,key: str) -> Option<u64> {
     .None
 }
 
-priv fn lambda_target(sh: Sheet,token: str,arity: u64,env: Vec<Binding>) -> Closure fails { Fault } {
+priv fn lambda_target(mut sh: Sheet,token: str,arity: u64,depth: u64,mut env: Vec<Binding>) -> Closure fails { Fault } {
     if is_lambda(token) { return lambda_definition(token,env.len())? }
     let key = std.text.ascii_upper_str(token).replace("_XLPM.","").replace("_XLFN.","")
     if lambda_index(env,key) is .Some(k) {
-        if env[k].function.is_empty() { fail .Value }
+        if env[k].function.is_empty() { return captured_function(sh,env[k].data,arity)? }
         return lambda_definition(env[k].function,k)?
     }
     if formula_target(sh,key) is .Some(body) && is_lambda(body) { return named_closure(body)? }
-    // Modern Excel also accepts a built-in function in place of a lambda.
-    if !" ${function_names()} ".contains(" $key ") || key.contains(" ") || key.is_empty() { fail .Value }
-    let parameters: Vec<str> = []
-    for j in 0..arity { parameters.push("__ARG$j") }
-    let fields = std.text.join(parameters,",")
-    Closure { parameters, body: "$key($fields)", scope: env.len() }
+    if token.ends_with(")") {
+        let g = expr(mut sh,token,depth+1,mut env)?
+        return captured_function(sh,g,arity)?
+    }
+    builtin_function(key,arity)?
 }
 
 priv fn lambda_argument(mut sh: Sheet,source: str,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
@@ -63,7 +64,15 @@ priv fn lambda_argument(mut sh: Sheet,source: str,depth: u64,mut env: Vec<Bindin
 }
 
 priv fn lambda_apply(mut sh: Sheet,f: Closure,args: Vec<Grid>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
-    if args.len()!=f.parameters.len() || f.scope>env.len() { fail .Value }
+    if args.len()!=f.parameters.len() { fail .Value }
+    if f.captured is .Some(i) {
+        if i>=sh.functions.len() { fail .Value }
+        for b in sh.functions[i].scope { charge_binding(mut sh,b)? }
+        let scope = sh.functions[i].scope.clone()
+        let body = sh.functions[i].f.clone()
+        return lambda_apply(mut sh,body,args,depth,mut scope)?
+    }
+    if f.scope>env.len() { fail .Value }
     if depth>80 { fail .Limit }
     if f.named { return apply_named(mut sh,f,args,depth)? }
     if f.scope<env.len() {
@@ -96,9 +105,11 @@ priv fn invoke_lambda(mut sh: Sheet,f: Closure,parts: Vec<str>,depth: u64,mut en
 }
 
 priv fn lambda_scalar(mut sh: Sheet,f: Closure,args: Vec<Grid>,depth: u64,mut env: Vec<Binding>) -> Atom fails { Fault } {
+    let mark = sh.functions.len()
+    defer { if sh.functions.len()>mark { release_functions(mut sh,mark) } }
     match (try lambda_apply(mut sh,f,args,depth,mut env)) {
         .Ok(g) => {
-            if g.items.len()!=1 { fail .Empty }
+            if g.function.is_some() || g.items.len()!=1 { fail .Empty }
             g.items[0].clone()
         },
         .Err(e) => {
@@ -110,7 +121,7 @@ priv fn lambda_scalar(mut sh: Sheet,f: Closure,args: Vec<Grid>,depth: u64,mut en
 
 priv fn fold_grid(mut sh: Sheet,scan: bool,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
     if parts.len()!=3 { fail .Value }
-    let f = lambda_target(sh,parts[2],2,env)?
+    let f = lambda_target(mut sh,parts[2],2,depth,mut env)?
     if f.parameters.len()!=2 { fail .Value }
     let values = lambda_argument(mut sh,parts[1],depth,mut env)?
     if values.items.is_empty() { fail .Value }
@@ -135,7 +146,7 @@ priv fn lambda_arrays(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut env
     if name=="REDUCE" || name=="SCAN" { return fold_grid(mut sh,name=="SCAN",parts,depth,mut env)? }
     if parts.len()<2 || parts.len()>254 { fail .Value }
     let count = parts.len()-1
-    let f = lambda_target(sh,parts[count],count,env)?
+    let f = lambda_target(mut sh,parts[count],count,depth,mut env)?
     if count!=f.parameters.len() { fail .Value }
     let items: Vec<Atom> = []
     if name=="MAKEARRAY" {

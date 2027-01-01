@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[26,708 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. Use a space to intersect ranges, as in `=SUM(A1:B4 B2:C5)`. Parenthesized unions can include multiple areas, as in `=INDEX((A1:B4,D1:E4),2,1,2)`.
+**[26,875 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. Use a space to intersect ranges, as in `=SUM(A1:B4 B2:C5)`. Parenthesized unions can include multiple areas, as in `=INDEX((A1:B4,D1:E4),2,1,2)`.
 
 Use `=@C1:C5` for the cell in column C on the formula’s row. Some Excel files store implicit intersection without an explicit operator. Sheets recognizes direct multi-cell ranges, SEQUENCE and selected INDEX formulas in legacy cells. Ambiguous legacy expressions can still differ.
 
@@ -64,6 +64,7 @@ The [function inventory](tests/functions.md) lists the supported and missing fun
 - **Rename a sheet** from Home → Cells → Rename Sheet. Sheets updates direct formula references, defined names and supported table, PivotTable and chart sources. References built from text, for example with INDIRECT, need separate review.
 - **Hide a sheet** from Home → Cells → Hide & Unhide. Unhide Sheet lists ordinary hidden sheets. Excel’s VeryHidden sheets stay hidden.
 - **Home → Font** changes typeface, size, emphasis and colors. Use Ctrl+I, Ctrl+U or Ctrl+5 for italic, underline or strikethrough. Use Command on Mac. The preview supports Arial, Times New Roman and Courier New. Other imported fonts and theme colors may use a display fallback.
+- **Format Cells** opens with Ctrl+1 or Command+1. Preview changes across Number, Alignment, Font, Border, Fill and Protection. Only settings you change apply to the selected cells. Undo reverses the group. The editor uses the existing format codes and font choices.
 - **Wrap Text** from Home → Alignment and choose Top, Middle or Bottom. Row height estimates wrapped lines. Manual heights and merged cells keep their height. The grid draws up to 30 lines per cell.
 - **Switch sheets** with the arrows next to the tabs, Ctrl+Page Up or Ctrl+Page Down on Windows, or Option+Left or Option+Right on Mac. Shift+F11 or **+** adds a worksheet at the end.
 - **Pick a reference on another sheet** by typing `=SUM(`, switching tabs and dragging over cells or headers. Release to return to your formula, then type `)`. Escape cancels the pick.
@@ -134,7 +135,7 @@ For a **PivotTable**, select up to 13 columns with unique headers. Arrange row f
 
 For date grouping, put a date-formatted column first, followed by numeric measures. In Insert → PivotTable → Dates choose years, quarters, months or a combination before creating the report.
 
-For a **chart**, select labels and up to 12 numeric series, then choose **Insert → Charts**. Bar, column, line, area and scatter support multiple series. Pie and doughnut take one series. Scatter needs numeric X values. Combo needs two numeric series after the labels. Change a new single-series chart's type on its chart tab. Charts and pivots use fixed ranges of up to 10,000 data rows. The preview shows up to 12 points for the first four series. Use Insert → Charts → Chart Design to edit the title and legend on new or imported worksheet charts. Choose Next Chart to move between charts on the sheet. Edit linked titles in their source cells. For a single 2D bar or column group, choose Column, Bar, Clustered, Stacked or 100% Stacked. Mixed and 3D charts keep their original layout. For imported charts with worksheet references, use Select Data to change the labels and values of an existing series. Enter two equal-length rows or columns, up to 10,000 points each. The preview shows the selected series.
+For a **chart**, select labels and up to 12 numeric series, then choose **Insert → Charts**. Bar, column, line, area and scatter support multiple series. Pie and doughnut take one series. Scatter needs numeric X values. Combo needs two numeric series after the labels. Change a new single-series chart's type on its chart tab. Charts and pivots use fixed ranges of up to 10,000 data rows. The preview shows up to 12 points for the first four series. Use Insert → Charts → Chart Design to edit the title and legend on new or imported worksheet charts. Choose Next Chart to move between charts on the sheet. Add Chart Element lets you set axis titles and major gridlines on supported axis pairs and toggle value labels on single chart groups. The in-app preview summarizes axis names and leaves label placement to Excel. Linked axis titles and mixed or individual point labels are preserved. Edit linked titles in their source cells. For a single 2D bar or column group, choose Column, Bar, Clustered, Stacked or 100% Stacked. Mixed and 3D charts keep their original layout. For imported charts with worksheet references, use Select Data to change the labels and values of an existing series. Enter two equal-length rows or columns, up to 10,000 points each. The preview shows the selected series.
 
 For **Scenario Manager** under Data → What-If Analysis, select up to 32 numeric input cells. Enter a name and choose Add. Show restores the inputs, and Update records changed values. **Data Table** calculates one- and two-variable tables. Select the full rectangle including headings and formulas and enter the row and/or column input addresses. Use same-sheet numeric input cells with up to 4,096 results per table. Nested data tables and inputs dependent on dynamic spill children are unsupported.
 
@@ -152,7 +153,7 @@ The [function inventory](tests/functions.md) covers all 533 entries, including a
 
 `STOCKHISTORY` reads a workbook table named `StockPrices` with Symbol, Date, Close, Open, High, Low and Volume columns. Supply one row per symbol and trading date. For example, `=STOCKHISTORY("DEMO",DATE(2024,1,2),DATE(2024,1,8),1,1,0,2,3,4,1,5)` groups the data by week. Daily and monthly intervals are also supported. This uses [Microsoft's property order](https://support.microsoft.com/en-us/excel/functions/stockhistory-function) and requires local data. It does not retrieve prices from Microsoft.
 
-`LAMBDA` supports immediate invocation, local functions in `LET`, omitted arguments, `MAP`, `BYROW`, `BYCOL`, `SCAN`, `REDUCE` and `MAKEARRAY`. Named recursive functions support up to 256 calls along a chain of direct calls, scalar IF branches and simple arithmetic. Other nested expressions can hit depth or calculation limits earlier. `NOW` and random functions use a calculation snapshot. `INFO` reports the Sheets version and a subset of workbook properties.
+`LAMBDA` supports immediate invocation, local functions in `LET`, omitted arguments, `MAP`, `BYROW`, `BYCOL`, `SCAN`, `REDUCE` and `MAKEARRAY`. Functions can be passed as arguments or returned from other functions. Up to 4,096 temporary function slots are available per expression. Named recursive functions support up to 256 calls along a chain of direct calls, scalar IF branches and simple arithmetic. Other nested expressions can hit depth or calculation limits earlier. `NOW` and random functions use a calculation snapshot. `INFO` reports the Sheets version and a subset of workbook properties.
 
 Set `SHEETS_LANGUAGE=ja-JP` for Japanese width conversion with `ASC`, `DBCS` and `JIS`. `FORMATNUMBER` keeps numeric values and supplies a preferred display format when cells use General. Explicit cell formats take precedence.
 
@@ -184,6 +185,10 @@ In implementation order. Each box covers the full item.
 - [x] Highlight the current formula argument, select and resize headers, and summarize selected values.
 - [x] Add Find, Replace, Go To, AutoSum, directional fill and numeric series.
 - [x] Sort records with multiple keys, ordered ties and one Undo.
+- [x] Format cells in a six-tab editor with a preview and grouped Undo.
+- [x] Adjust merges and inherit neighboring styles during row and column edits.
+- [x] Add chart axis titles, value gridlines and group value labels.
+- [x] Pass functions as arguments, return closures and retain lexical bindings.
 - [x] Add bounded recursive named LAMBDA calls, reference intersections and unions.
 - [x] Filter by numeric comparisons, wildcard text, rank and percentage.
 - [x] Retarget supported validation rules, conditional formats, print settings and frozen panes on row and column changes.
@@ -270,7 +275,7 @@ In implementation order. Each box covers the full item.
 
 ### Check against desktop Excel
 
-Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 26,708 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 26,875 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 

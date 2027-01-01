@@ -1,0 +1,118 @@
+namespace sheets
+
+// Function results carry an index into a temporary evaluation stack. A
+// capture can refer only to existing slots, including other functions, so
+// passing a function to itself cannot create an ownership cycle.
+priv struct CapturedFunction { f: Closure, scope: Vec<Binding> }
+
+priv fn release_functions(mut sh: Sheet,base: u64) {
+    while sh.functions.len()>base {
+        if (try sh.functions.pop()).is_err() { break }
+    }
+}
+
+priv fn charge_binding(mut sh: Sheet,b: Binding) fails { Fault } {
+    charge(mut sh,1+b.data.items.len()+b.function.len()/16)?
+    for a in b.data.items {
+        if a is .Text(t) { charge(mut sh,t.len()/16)? }
+        if a is .Entity { fields, .. } { charge_fields(mut sh,fields,0)? }
+    }
+    for k in b.data.metadata.keys_view() {
+        if b.data.metadata.lookup(k) is .Some(fields) { charge_fields(mut sh,fields,0)? }
+    }
+}
+
+priv fn capture_function(mut sh: Sheet,f: Closure,env: Vec<Binding>) -> Grid fails { Fault } {
+    if f.scope>env.len() { fail .Value }
+    if sh.functions.len()>=4096 { fail .Limit }
+    let g = scalar(.Error(.Value))
+    g.function = .Some(sh.functions.len())
+    let scope: Vec<Binding> = []
+    charge(mut sh,1+f.body.len()/16)?
+    for i in 0..f.scope {
+        charge_binding(mut sh,env[i])?
+        scope.push(env[i].clone())
+    }
+    sh.functions.push(CapturedFunction { f: f.clone(), scope })
+    g
+}
+
+priv fn captured_function(sh: Sheet,g: Grid,arity: u64) -> Closure fails { Fault } {
+    let .Some(i) = g.function else {
+        if g.items.len()==1 && g.items[0] is .Error(e) { fail e }
+        fail .Value
+    }
+    if i>=sh.functions.len() { fail .Value }
+    let f = sh.functions[i].f.clone()
+    if !f.builtin.is_empty() { return builtin_function(f.builtin,arity)? }
+    if !f.named { f.captured = .Some(i) }
+    f
+}
+
+priv fn builtin_function(key: str,arity: u64) -> Closure fails { Fault } {
+    if key.is_empty() || key.contains(" ") || !" ${function_names()} ".contains(" $key ") { fail .Value }
+    let (least,most) = math_arity(key)
+    if most>0 && (arity<least || arity>most) { fail .Empty }
+    let parameters: Vec<str> = []
+    for j in 0..arity { parameters.push("__ARG$j") }
+    let fields = std.text.join(parameters,",")
+    Closure { parameters, body: "$key($fields)", scope: 0 }
+}
+
+priv fn chained_call(mut sh: Sheet,blocks: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let first = "${blocks[0]})"
+    if blocks.len()==3 && is_lambda(first) {
+        let f = lambda_definition(first,env.len())?
+        return invoke_lambda(mut sh,f,split_args(blocks[1][1..blocks[1].len()],44)?,depth+1,mut env)?
+    }
+    let result = expr(mut sh,first,depth+1,mut env)?
+    for i in 1..blocks.len()-1 {
+        if !blocks[i].starts_with("(") { fail .Syntax }
+        let parts = split_args(blocks[i][1..blocks[i].len()],44)?
+        let f = captured_function(sh,result,parts.len())?
+        result = invoke_lambda(mut sh,f,parts,depth+1,mut env)?
+    }
+    result
+}
+
+test "Function values compatibility" {
+    provide { std.sys.Host } { check_cases("tests/function_values.tsv",167)? }
+}
+
+test "Closures expire on success and failure, including nested cell reads" {
+    let sh = blank()
+    sh.names.insert(":SCALEFN","LAMBDA(n,LAMBDA(x,n*x))")
+    sh.names.insert(":APPLYFN","LAMBDA(fn,x,fn(x))")
+    sh.raw.insert(0,"=LET(f,ScaleFn(3),f(6))")
+    sh.raw.insert(1,"=LET(f,ScaleFn(2),ApplyFn(f,A1))")
+    sh.raw.insert(2,"=LET(f,ScaleFn(5),f(1/0))")
+    sh.raw.insert(3,"=ScaleFn(4)")
+    sh.raw.insert(4,"=LET(f,ScaleFn(3),SUM(MAP({1,2,3},f)))")
+    sh.raw.insert(5,"=LET(big,SEQUENCE(100),fn,LAMBDA(x,SUM(big)+x),ApplyFn(fn,1))")
+    sh.fuel = 2000000
+    assert result(mut sh,1)=="36"
+    assert sh.functions.is_empty()
+    assert result(mut sh,2)=="#DIV/0!"
+    assert sh.functions.is_empty()
+    assert result(mut sh,3)=="#CALC!"
+    assert sh.functions.is_empty()
+    assert result(mut sh,4)=="18"
+    assert sh.functions.is_empty()
+    sh.fuel = 150
+    assert result(mut sh,5)=="#LIMIT!"
+    assert sh.functions.is_empty()
+}
+
+test "Higher order formulas match desktop XLSX markers" {
+    let raw = ["LET(f,ABS,f(-3))","LAMBDA(fn,fn(2))(ABS)","TYPE(ABS)","LET(f,LAMBDA(x,x*2),f)(4)",
+        "LET(adder,LAMBDA(x,LAMBDA(y,x+y)),add5,adder(5),add5(6))","SUM(SUM:SUM)+SUM!A1+SUM[Cost]+LOG10"]
+    let xml = ["_xlfn.LET(_xlpm.f,_xleta.ABS,_xlpm.f(-3))","_xlfn.LAMBDA(_xlpm.fn,_xlpm.fn(2))(_xleta.ABS)","TYPE(_xleta.ABS)",
+        "_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2),_xlpm.f)(4)",
+        "_xlfn.LET(_xlpm.adder,_xlfn.LAMBDA(_xlpm.x,_xlfn.LAMBDA(_xlpm.y,_xlpm.x+_xlpm.y)),_xlpm.add5,_xlpm.adder(5),_xlpm.add5(6))",
+        "SUM(SUM:SUM)+SUM!A1+SUM[Cost]+LOG10"]
+    for i in 0..raw.len() {
+        assert workbook_formula(raw[i],true)==xml[i]
+        assert workbook_formula(xml[i],false)==raw[i]
+        assert workbook_formula(xml[i],true)==xml[i]
+    }
+}
