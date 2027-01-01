@@ -1,0 +1,120 @@
+namespace sheets
+
+// The language of Excel's formula engine controls width conversion. Accept
+// both BCP 47 language tags and POSIX locales such as ja_JP.UTF-8.
+priv fn japanese_language(language: str) -> bool {
+    let code = std.text.ascii_lower_str(language.trim())
+    code=="ja" || code.starts_with("ja-") || code.starts_with("ja_") || code.starts_with("ja.")
+}
+
+priv fn japanese_setting() -> bool needs { std.sys.Env } {
+    for key in ["SHEETS_LANGUAGE","LC_ALL","LC_CTYPE","LANG"] {
+        if std.sys.Env.var(key) is .Some(s) && !s.is_empty() { return japanese_language(s) }
+    }
+    false
+}
+
+// Parallel, three-byte UTF-8 strings for U+FF61 through U+FF9F and
+// precomposed voiced and semi-voiced kana. Avoid normalizing unrelated
+// compatibility forms, especially circled numbers and ideographs.
+priv const KANA_FULL: str = "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン゛゜"
+priv const KANA_BASE: str = "ウカキクケコサシスセソタチツテトハヒフヘホワヲ"
+priv const KANA_VOICED: str = "ヴガギグゲゴザジズゼゾダヂヅデドバビブベボヷヺ"
+priv const KANA_H: str = "ハヒフヘホ"
+priv const KANA_P: str = "パピプペポ"
+
+priv fn narrow_kana(letter: str) -> str {
+    let .Ok(at) = try KANA_FULL.find(letter) else { return letter.clone() }
+    std.text.from_scalar(65377u32+(at/3).to_u32())
+}
+
+priv fn japanese_width(text: str,wide: bool) -> str fails { Fault } {
+    let out = ""
+    let at: u64 = 0
+    while at<text.len() {
+        let ch = std.text.decode_char(text,at)
+        let c = ch.c
+        at += ch.len
+        if wide {
+            if c==32 { out.push("　") }
+            else if c>=33 && c<=126 { out.push(std.text.from_scalar(c+65248)) }
+            else if c>=65377 && c<=65439 {
+                let i = (c-65377).to_u64()*3
+                let letter = KANA_FULL[i..i+3]
+                if at<text.len() {
+                    let next = std.text.decode_char(text,at)
+                    if next.c==65438 && (try KANA_BASE.find(letter)) is .Ok(k) {
+                        out.push(KANA_VOICED[k..k+3])
+                        at += next.len
+                        continue
+                    }
+                    if next.c==65439 && (try KANA_H.find(letter)) is .Ok(k) {
+                        out.push(KANA_P[k..k+3])
+                        at += next.len
+                        continue
+                    }
+                }
+                out.push(letter)
+            } else { out.push(std.text.from_scalar(c)) }
+        } else if c==12288 { out.push(" ") }
+        else if c>=65281 && c<=65374 { out.push(std.text.from_scalar(c-65248)) }
+        else if c>=12289 && c<=12543 {
+            let letter = std.text.from_scalar(c)
+            if (try KANA_VOICED.find(letter)) is .Ok(k) {
+                out.push(narrow_kana(KANA_BASE[k..k+3].clone()))
+                out.push("ﾞ")
+            } else if (try KANA_P.find(letter)) is .Ok(k) {
+                out.push(narrow_kana(KANA_H[k..k+3].clone()))
+                out.push("ﾟ")
+            } else { out.push(narrow_kana(letter)) }
+        } else { out.push(std.text.from_scalar(c)) }
+    }
+    if std.text.char_count(out)>32767 { fail .Value }
+    out
+}
+
+priv fn width_values(mut sh: Sheet,name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()!=1 { fail .Syntax }
+    if name=="JIS" && !sh.japanese { fail .Name }
+    let items: Vec<Atom> = []
+    for value in args[0].items {
+        if value is .Error(e) {
+            items.push(.Error(e))
+            continue
+        }
+        let text = as_text(value)
+        charge(mut sh,text.len())?
+        if !sh.japanese { items.push(.Text(text.clone())) }
+        else {
+            match (try japanese_width(text,name!="ASC")) {
+                .Ok(out) => items.push(.Text(out.clone())),
+                .Err(e) => items.push(.Error(e)),
+            }
+        }
+    }
+    Grid { width: args[0].width, items }
+}
+
+priv fn check_japanese_width() -> bool {
+    let p = page("Japanese")
+    p.data.japanese = true
+    put(mut p,0,"=ASC(\"　ＡＢＣ１２３！カタカナガパヴ東京\")")
+    put(mut p,1,"=DBCS(A1)")
+    put(mut p,2,"=JIS(\"ｴｸｾﾙ\")")
+    put(mut p,3,"=ASC(\"エクセル\")")
+    put(mut p,4,"=DBCS({\"abc\",\"ﾊﾞﾋﾟ\"})")
+    recalc(mut p)
+    shown(p,0)==" ABC123!ｶﾀｶﾅｶﾞﾊﾟｳﾞ東京" && shown(p,1)=="　ＡＢＣ１２３！カタカナガパヴ東京" &&
+        shown(p,2)=="エクセル" && shown(p,3)=="ｴｸｾﾙ" && shown(p,4)=="ａｂｃ" && shown(p,5)=="バピ"
+}
+
+test "Japanese width conversion, kana combinations and untouched symbols" {
+    assert japanese_language("ja_JP.UTF-8") && japanese_language("JA-jp") && !japanese_language("en-US")
+    assert check_japanese_width()
+    let original = "$KANA_FULL$KANA_VOICED$KANA_P①℃📌ひらがな"
+    assert japanese_width(japanese_width(original,false)?,true)?==original
+}
+
+test "US Excel width compatibility" {
+    provide { std.sys.Host } { check_cases("tests/width.tsv",29)? }
+}

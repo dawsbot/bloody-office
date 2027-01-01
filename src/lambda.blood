@@ -1,0 +1,198 @@
+namespace sheets
+
+// Capture a prefix of the lexical environment when a LET binding is created.
+// Callers can shadow names without changing values visible to the function.
+priv struct Closure { parameters: Vec<str>, body: str, scope: u64 }
+
+priv fn is_lambda(text: str) -> bool {
+    let key = std.text.ascii_upper_str(text)
+    (key.starts_with("LAMBDA(") || key.starts_with("_XLFN.LAMBDA(")) && key.ends_with(")")
+}
+
+priv fn lambda_definition(token: str,scope: u64) -> Closure fails { Fault } {
+    let start = token.find("(") ?? 0
+    let parts = split_args(token[start+1..token.len()-1],44)?
+    if parts.is_empty() || parts.len()>254 || parts[parts.len()-1].is_empty() { fail .Value }
+    let parameters: Vec<str> = []
+    for i in 0..parts.len()-1 {
+        let key = std.text.ascii_upper_str(parts[i]).replace("_XLPM.","")
+        if key.is_empty() || (try address(key)).is_ok() || std.text.is_ascii_digit(key.byte(0)) { fail .Value }
+        for j in 0..key.len() {
+            let c = key.byte(j)
+            if !reference_char(c) || c==36 || c==46 { fail .Value }
+        }
+        for param in parameters { if key==param { fail .Value } }
+        parameters.push(key)
+    }
+    Closure { parameters, body: parts[parts.len()-1].clone(), scope }
+}
+
+priv fn lambda_index(env: Vec<Binding>,key: str) -> Option<u64> {
+    for offset in 0..env.len() {
+        let k = env.len()-offset-1
+        if env[k].name==key { return .Some(k) }
+    }
+    .None
+}
+
+priv fn lambda_target(token: str,arity: u64,env: Vec<Binding>) -> Closure fails { Fault } {
+    if is_lambda(token) { return lambda_definition(token,env.len())? }
+    let key = std.text.ascii_upper_str(token).replace("_XLPM.","").replace("_XLFN.","")
+    if lambda_index(env,key) is .Some(k) {
+        if env[k].function.is_empty() { fail .Value }
+        return lambda_definition(env[k].function,k)?
+    }
+    // Modern Excel also accepts a built-in function in place of a lambda.
+    if !" ${function_names()} ".contains(" $key ") || key.contains(" ") || key.is_empty() { fail .Value }
+    let parameters: Vec<str> = []
+    for j in 0..arity { parameters.push("__ARG$j") }
+    let fields = std.text.join(parameters,",")
+    Closure { parameters, body: "$key($fields)", scope: env.len() }
+}
+
+priv fn lambda_argument(mut sh: Sheet,source: str,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    if source.is_empty() { return Grid { width: 1, items: [] } }
+    match (try expr(mut sh,source,depth,mut env)) {
+        .Ok(g) => g.clone(),
+        .Err(e) => {
+            if e is .Limit | .Cycle { fail e }
+            scalar(.Error(e))
+        },
+    }
+}
+
+priv fn lambda_apply(mut sh: Sheet,f: Closure,args: Vec<Grid>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    if args.len()!=f.parameters.len() || f.scope>env.len() { fail .Value }
+    if depth>80 { fail .Limit }
+    if f.scope<env.len() {
+        let captured: Vec<Binding> = []
+        for i in 0..f.scope {
+            charge(mut sh,env[i].data.items.len()+1)?
+            captured.push(env[i].clone())
+        }
+        return lambda_apply(mut sh,f,args,depth,mut captured)?
+    }
+    let base = env.len()
+    defer {
+        while env.len()>base {
+            if (try env.pop()) is .Err(_) { break }
+        }
+    }
+    for i in 0..args.len() {
+        let omitted = args[i].items.is_empty()
+        let data = if omitted { scalar(.Num(0.0)) } else { args[i].clone() }
+        env.push(Binding { name: f.parameters[i].clone(), data, omitted })
+    }
+    expr(mut sh,f.body,depth+1,mut env)?
+}
+
+priv fn invoke_lambda(mut sh: Sheet,f: Closure,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let args: Vec<Grid> = []
+    if f.parameters.len()!=parts.len() { fail .Value }
+    for part in parts { args.push(lambda_argument(mut sh,part,depth,mut env)?) }
+    lambda_apply(mut sh,f,args,depth,mut env)?
+}
+
+priv fn lambda_scalar(mut sh: Sheet,f: Closure,args: Vec<Grid>,depth: u64,mut env: Vec<Binding>) -> Atom fails { Fault } {
+    match (try lambda_apply(mut sh,f,args,depth,mut env)) {
+        .Ok(g) => {
+            if g.items.len()!=1 { fail .Empty }
+            g.items[0].clone()
+        },
+        .Err(e) => {
+            if e is .Limit | .Cycle { fail e }
+            .Error(e)
+        },
+    }
+}
+
+priv fn fold_grid(mut sh: Sheet,scan: bool,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    if parts.len()!=3 { fail .Value }
+    let f = lambda_target(parts[2],2,env)?
+    if f.parameters.len()!=2 { fail .Value }
+    let values = lambda_argument(mut sh,parts[1],depth,mut env)?
+    if values.items.is_empty() { fail .Value }
+    let items: Vec<Atom> = []
+    let skip = parts[0].is_empty()
+    let result = if skip { scalar(values.items[0].clone()) } else { lambda_argument(mut sh,parts[0],depth,mut env)? }
+    if skip && scan { items.push(values.items[0].clone()) }
+    for i in 0..values.items.len() {
+        if skip && i==0 { continue }
+        charge(mut sh,result.items.len())?
+        let args: Vec<Grid> = [result.clone(),scalar(values.items[i].clone())]
+        if scan {
+            let a = lambda_scalar(mut sh,f,args,depth,mut env)?
+            items.push(a.clone())
+            result = scalar(a)
+        } else { result = lambda_apply(mut sh,f,args,depth,mut env)? }
+    }
+    if scan { Grid { width: values.width, items } } else { result }
+}
+
+priv fn lambda_arrays(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    if name=="REDUCE" || name=="SCAN" { return fold_grid(mut sh,name=="SCAN",parts,depth,mut env)? }
+    if parts.len()<2 || parts.len()>254 { fail .Value }
+    let count = parts.len()-1
+    let f = lambda_target(parts[count],count,env)?
+    if count!=f.parameters.len() { fail .Value }
+    let items: Vec<Atom> = []
+    if name=="MAKEARRAY" {
+        if count!=2 { fail .Value }
+        let rows = numeric(expr(mut sh,parts[0],depth,mut env)?)?
+        let cols = numeric(expr(mut sh,parts[1],depth,mut env)?)?
+        if rows<1.0 || cols<1.0 || rows>1048576.0 || cols>16384.0 { fail .Value }
+        let width = cols.to_u64()
+        reshape_charge(mut sh,width,rows.to_u64())?
+        for y in 0..rows.to_u64() {
+            for x in 0..width {
+                let args: Vec<Grid> = [scalar(.Num((y+1).to_f64())),scalar(.Num((x+1).to_f64()))]
+                items.push(lambda_scalar(mut sh,f,args,depth,mut env)?)
+            }
+        }
+        return Grid { width, items }
+    }
+    let input = lambda_argument(mut sh,parts[0],depth,mut env)?
+    if input.items.is_empty() { fail .Value }
+    let width = input.width
+    let height = input.items.len()/width
+    if name=="MAP" {
+        let grids: Vec<Grid> = [input.clone()]
+        for j in 1..count {
+            let g = lambda_argument(mut sh,parts[j],depth,mut env)?
+            if g.items.is_empty() || g.items.len()==1 && input.items.len()!=1 { fail .Value }
+            width = std.num.max(width,g.width)
+            height = std.num.max(height,g.items.len()/g.width)
+            grids.push(move g)
+        }
+        reshape_charge(mut sh,width,height)?
+        for y in 0..height {
+            for x in 0..width {
+                let args: Vec<Grid> = []
+                for g in grids {
+                    let k = y*g.width+x
+                    if x>=g.width || k>=g.items.len() { args.push(scalar(.Error(.Missing))) }
+                    else { args.push(scalar(g.items[k].clone())) }
+                }
+                items.push(lambda_scalar(mut sh,f,args,depth,mut env)?)
+            }
+        }
+        return Grid { width, items }
+    }
+    if count!=1 { fail .Value }
+    let row = name=="BYROW"
+    let n = if row { height } else { width }
+    let length = if row { width } else { height }
+    charge(mut sh,input.items.len())?
+    for i in 0..n {
+        let slice: Vec<Atom> = []
+        for j in 0..length {
+            let k = if row { i*width+j } else { j*width+i }
+            slice.push(input.items[k].clone())
+        }
+        let args: Vec<Grid> = [Grid { width: if row { width } else { 1 }, items: slice }]
+        items.push(lambda_scalar(mut sh,f,args,depth,mut env)?)
+    }
+    Grid { width: if row { 1 } else { width }, items }
+}
+
+test "lambda compatibility" { provide { std.sys.Host } { check_cases("tests/lambda.tsv",37)? } }

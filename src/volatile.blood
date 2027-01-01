@@ -1,0 +1,170 @@
+namespace sheets
+
+priv const SHEETS_VERSION: str = "0.2.53"
+
+// Choose one local timestamp at the host boundary. The evaluator and its
+// spill retries can then run without clock or entropy dependencies.
+priv fn calculation_clock() -> (f64,f64,u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let local = std.time.local(now) ?? std.time.utc(now)
+    let day = (std.time.days_from_civil(local.date)+25569).to_f64()
+    let t = local.time
+    let seconds = t.hour.to_f64()*3600.0+t.minute.to_f64()*60.0+t.second.to_f64()+t.nano.to_f64()/1e9
+    (day,seconds/86400.0,now.ns.to_u64())
+}
+
+// Include volatile cells in workbook recalculation on unrelated edits,
+// even when a sheet otherwise contains only local references.
+priv fn needs_workbook(formula: str) -> bool {
+    if formula.contains("!") { return true }
+    let s = std.text.ascii_upper_str(formula)
+    s.contains("SHEET") || s.contains("INFO(") || s.contains("NOW(") ||
+        s.contains("RAND(") || s.contains("RANDBETWEEN(") || s.contains("RANDARRAY(")
+}
+
+priv fn snapshot_clock(mut pages: Vec<Page>) needs { std.sys.Clock } {
+    let (day,fraction,seed) = calculation_clock()
+    let refresh = false
+    for i in 0..pages.len() {
+        let fresh = pages[i].data.today==0.0
+        if fresh { pages[i].data.random_seed = std.rand.splitmix_word(seed,i) }
+        if pages[i].data.today!=day && !refresh {
+            for k in pages[i].formulas.items_view() {
+                let raw = std.text.ascii_upper_str(pages[i].data.raw.get(k) ?? "")
+                if raw.contains("TODAY(") || raw.contains("NOW(") || fresh && raw.contains("RAND") {
+                    refresh = true
+                    break
+                }
+            }
+        }
+        pages[i].data.today = day
+        pages[i].data.day_fraction = fraction
+    }
+    if refresh {
+        for i in 0..pages.len() { recalc(mut pages[i]) }
+        recalc_links(mut pages,false)
+    }
+}
+
+priv fn workbook_info(sh: Sheet,args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()!=1 { fail .Syntax }
+    let key = std.text.ascii_lower_str(display(one(args[0])?))
+    match key {
+        "system" => scalar(.Text(if std.os.macos() { "mac" } else if std.os.windows() { "pcdos" } else { "linux" })),
+        "release" => scalar(.Text(SHEETS_VERSION)),
+        "recalc" => scalar(.Text("Automatic")),
+        "numfile" => scalar(.Num(std.num.max(sh.sources.len(),1).to_f64())),
+        "memavail" | "memused" | "totmem" => fail .Missing,
+        _ => fail .Value,
+    }
+}
+
+// Derive one stream per invocation. Nested references save and restore the
+// caller's invocation count so dependency order cannot change its draws.
+priv fn random_grid(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let between = name=="RANDBETWEEN"
+    if name=="RAND" && !parts.is_empty() || between && parts.len()!=2 || parts.len()>5 { fail .Syntax }
+    let args: Vec<Grid> = []
+    for part in parts {
+        if part.is_empty() && !between { args.push(Grid { width: 1, items: [] }) }
+        else { args.push(expr(mut sh,part,depth,mut env)?) }
+    }
+    let rows = if between { 1.0 } else { reshape_option(args,0,1.0)? }
+    let cols = if between { 1.0 } else { reshape_option(args,1,1.0)? }
+    if rows<0.0 || cols<0.0 || rows>=1048577.0 || cols>=16385.0 { fail .Value }
+    let height = rows.to_u64()
+    let width = cols.to_u64()
+    reshape_charge(mut sh,width,height)?
+    let lo = reshape_option(args,if between { 0 } else { 2 },0.0)?
+    let hi = reshape_option(args,if between { 1 } else { 3 },1.0)?
+    let whole = between || reshape_option(args,4,0.0)?!=0.0
+    if lo>hi { if between { fail .Num }
+        fail .Value }
+    if whole {
+        lo = std.f64.ceil(lo)
+        hi = std.f64.floor(hi)
+        if hi<lo {
+            if !between { fail .Value }
+            hi = lo
+        }
+        if lo< -9007199254740991.0 || hi>9007199254740991.0 { fail .Num }
+    }
+    let seed = std.rand.splitmix_word(sh.random_seed,sh.evaluating ?? 0)
+    let rng = std.rand.seeded(std.rand.splitmix_word(seed,sh.random_calls))
+    sh.random_calls += 1
+    let items: Vec<Atom> = []
+    for _ in 0..width*height {
+        let n = if whole { rng.range_i64(lo.to_i64(),hi.to_i64()+1).to_f64() } else { rng.range_f64(lo,hi) }
+        items.push(.Num(n))
+    }
+    Grid { width, items }
+}
+
+priv fn check_volatile() -> bool {
+    let a = page("First")
+    a.data.today = 45658.0
+    a.data.day_fraction = 0.25
+    a.data.random_seed = 42
+    put(mut a,0,"=C2")
+    put(mut a,1,"=RANDARRAY(2,2)")
+    put(mut a,3,"=RAND()")
+    put(mut a,4,"=RAND()")
+    put(mut a,5,"=RAND()=RAND()")
+    put(mut a,6,"=NOW()")
+    put(mut a,7,"=INFO(\"release\")")
+    put(mut a,8,"=INFO(\"system\")")
+    put(mut a,9,"=RANDBETWEEN(1,1)")
+    recalc(mut a)
+    if shown(a,0)!=shown(a,16386) || !(value_at(a,16386) is .Num(_)) || shown(a,1)==shown(a,2) { return false }
+    if shown(a,3)==shown(a,4) || shown(a,5)!="FALSE" || shown(a,6)!="45658.25" { return false }
+    if shown(a,7)!=SHEETS_VERSION || shown(a,8).is_empty() || shown(a,9)!="1" { return false }
+    let before = shown(a,3)
+    recalc(mut a)
+    if shown(a,3)==before || shown(a,0)!=shown(a,16386) { return false }
+    let local = page("Local")
+    put(mut local,0,"=RAND()")
+    recalc(mut local)
+    let first = shown(local,0)
+    local.selected = 1
+    edit(mut local,"12")
+    if shown(local,0)==first { return false }
+    let b = page("Second")
+    put(mut b,0,"=INFO(\"numfile\")")
+    put(mut b,1,"=First!D1")
+    put(mut b,3,"=RAND()")
+    put(mut b,4,"=NOW()")
+    recalc(mut b)
+    let pages: Vec<Page> = [a,b]
+    recalc_links(mut pages,false)
+    if shown(pages[1],0)!="2" || shown(pages[1],1)!=shown(pages[0],3) || shown(pages[1],3)==shown(pages[0],3) { return false }
+    if shown(pages[1],4)!="45658.25" { return false }
+    let prior = shown(pages[0],3)
+    pages[1].selected = 9
+    edit(mut pages[1],"12")
+    recalc_links(mut pages,false)
+    shown(pages[0],3)!=prior && shown(pages[1],1)==shown(pages[0],3)
+}
+
+test "volatile formulas draw independently and replay spill retries" {
+    assert check_volatile()
+    assert workbook_formula("RANDARRAY(2,3)",true)=="_xlfn.RANDARRAY(2,3)"
+}
+
+test "volatile formula compatibility" {
+    provide { std.sys.Host } { check_cases("tests/volatile.tsv",46)? }
+}
+
+test "a loaded workbook receives one civil timestamp before evaluating its volatile cells" {
+    provide { std.sys.Host } {
+        let pages: Vec<Page> = [page("Data")]
+        put(mut pages[0],0,"=NOW()")
+        put(mut pages[0],1,"=TODAY()")
+        put(mut pages[0],2,"=NOW()")
+        recalc(mut pages[0])
+        snapshot_clock(mut pages)
+        let assert .Num(now) = value_at(pages[0],0)
+        assert now>0.0
+        assert value_at(pages[0],1)==.Num(std.f64.floor(now))
+        assert value_at(pages[0],2)==.Num(now)
+    }
+}

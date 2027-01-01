@@ -1,7 +1,6 @@
 namespace sheets
 
-@derive(Copy)
-priv struct FormulaScope { depth: u64, arg: u64 = 0, bindings: u64 }
+priv struct FormulaScope { depth: u64, arg: u64 = 0, bindings: u64, kind: str }
 priv struct FormulaName { key: str, depth: u64, visible: u64 }
 
 // Future function markers belong to XLSX formula tokens, never quoted
@@ -86,17 +85,22 @@ priv fn workbook_formula(text: str, writing: bool) -> str {
                 continue
             }
         }
-        if i>=text.len() || text.byte(i)!=40 {
-            if scopes.is_empty() || i<text.len() && (text.byte(i)==33 || text.byte(i)==91) { continue }
+        let calling = i<text.len() && text.byte(i)==40
+        if !calling || !variables.is_empty() {
+            if !calling && (scopes.is_empty() || i<text.len() && (text.byte(i)==33 || text.byte(i)==91)) { continue }
             let top = scopes.len()-1
             let scoped = token.starts_with("_XLPM.")
             let key = if scoped { token[6..token.len()].clone() } else { token.clone() }
             let next = i
             while next<text.len() && text.byte(next)==32 { next += 1 }
-            let declared = scopes[top].depth==depth && scopes[top].arg%2==0 && next<text.len() && text.byte(next)==44
+            let kind = scopes[top].kind
+            let arg = scopes[top].arg
+            let direct = scopes[top].depth==depth
+            let declared = direct && (kind=="LAMBDA" || kind=="LET" && arg%2==0) &&
+                next<text.len() && text.byte(next)==44
             let local = declared
             if declared {
-                variables.push(FormulaName { key: key.clone(), depth, visible: scopes[top].arg+2 })
+                variables.push(FormulaName { key: key.clone(), depth, visible: arg+if kind=="LET" { 2 } else { 1 } })
             } else if start==0 || text.byte(start-1)!=33 {
                 for variable in variables {
                     if variable.key!=key { continue }
@@ -112,7 +116,20 @@ priv fn workbook_formula(text: str, writing: bool) -> str {
                 if writing { out.push("_xlpm.") }
                 last = if scoped { start+6 } else { start }
             }
-            continue
+            if local { continue }
+            if !calling {
+                let reducer = kind=="ALL" || (kind=="GROUPBY" || kind=="REDUCE" || kind=="SCAN" || kind=="MAKEARRAY") && arg==2 ||
+                    kind=="PIVOTBY" && arg==3 || (kind=="BYCOL" || kind=="BYROW") && arg==1 ||
+                    kind=="MAP" && arg>0 && next<text.len() && text.byte(next)==41
+                let eta = token.starts_with("_XLETA.")
+                let target = if eta { token[7..token.len()].clone() } else { token.clone() }
+                if direct && reducer && eta!=writing && " ${function_names()} ".contains(" $target ") {
+                    out.push(text[last..start])
+                    if writing { out.push("_xleta.") }
+                    last = if eta { start+7 } else { start }
+                }
+                continue
+            }
         }
         let name = token.replace("_XLFN._XLWS.","").replace("_XLFN.","")
         let prefix = match name {
@@ -143,13 +160,23 @@ priv fn workbook_formula(text: str, writing: bool) -> str {
             "GROUPBY" | "PIVOTBY" |
             "FILTERXML" |
             "ISFORMULA" | "FORMULATEXT" | "SHEET" | "SHEETS" |
+            "LAMBDA" | "ISOMITTED" | "MAP" | "BYCOL" | "BYROW" | "SCAN" | "REDUCE" | "MAKEARRAY" |
+            "FORMATNUMBER" | "RANDARRAY" |
             "TEXTJOIN" | "XLOOKUP" | "XMATCH" | "MAXIFS" | "MINIFS" | "IFS" | "SWITCH" |
             "TAKE" | "DROP" | "CHOOSECOLS" | "CHOOSEROWS" | "IFNA" | "CONCAT" | "SEQUENCE" | "UNIQUE" | "LET" => "_xlfn.",
             _ => "",
         }
         if prefix.is_empty() { continue }
         if token!=name && token!="${std.text.upper(prefix)}$name" { continue }
-        if name=="LET" { scopes.push(FormulaScope { depth: depth+1, bindings: variables.len() }) }
+        if name=="LET" || name=="LAMBDA" || name=="BYCOL" || name=="BYROW" || name=="REDUCE" ||
+            name=="SCAN" || name=="MAKEARRAY" || name=="GROUPBY" || name=="PIVOTBY" || name=="MAP" {
+            scopes.push(FormulaScope { depth: depth+1, bindings: variables.len(), kind: name.clone() })
+        } else if (name=="HSTACK" || name=="VSTACK") && !scopes.is_empty() {
+            let parent = scopes[scopes.len()-1]
+            if parent.depth==depth && (parent.kind=="GROUPBY" && parent.arg==2 || parent.kind=="PIVOTBY" && parent.arg==3) {
+                scopes.push(FormulaScope { depth: depth+1, bindings: variables.len(), kind: "ALL" })
+            }
+        }
         if !writing && token==name { continue }
         out.push(text[last..start])
         if writing { out.push(prefix) }
@@ -176,4 +203,51 @@ test "LET variables are scoped across nested declarations and literal names" {
     assert workbook_formula(encoded,false)==raw
     assert workbook_formula(encoded,true)==encoded
     assert workbook_formula("LET(foo,foo+1,foo)",true)=="_xlfn.LET(_xlpm.foo,foo+1,_xlpm.foo)"
+}
+
+test "Excel lambda parameter and reducer markers survive XLSX round trips" {
+    let x0 = workbook_formula("MAP({1,2},LAMBDA(x,x+1))",true)
+    assert x0=="_xlfn.MAP({1,2},_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1))"
+    assert workbook_formula(x0,false)=="MAP({1,2},LAMBDA(x,x+1))"
+    assert workbook_formula(x0,true)==x0
+    let x1 = workbook_formula("LET(f,LAMBDA(val,val*2),f(5))",true)
+    assert x1=="_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.val,_xlpm.val*2),_xlpm.f(5))"
+    assert workbook_formula(x1,false)=="LET(f,LAMBDA(val,val*2),f(5))"
+    assert workbook_formula(x1,true)==x1
+    let x2 = workbook_formula("LAMBDA(x,y,x+y)(1,2)",true)
+    assert x2=="_xlfn.LAMBDA(_xlpm.x,_xlpm.y,_xlpm.x+_xlpm.y)(1,2)"
+    assert workbook_formula(x2,false)=="LAMBDA(x,y,x+y)(1,2)"
+    assert workbook_formula(x2,true)==x2
+    let x3 = workbook_formula("BYCOL({1,2;3,4},SUM)",true)
+    assert x3=="_xlfn.BYCOL({1,2;3,4},_xleta.SUM)"
+    assert workbook_formula(x3,false)=="BYCOL({1,2;3,4},SUM)"
+    assert workbook_formula(x3,true)==x3
+    let x4 = workbook_formula("GROUPBY({1;2;2},{10;20;30},SUM,0,0)",true)
+    assert x4=="_xlfn.GROUPBY({1;2;2},{10;20;30},_xleta.SUM,0,0)"
+    assert workbook_formula(x4,false)=="GROUPBY({1;2;2},{10;20;30},SUM,0,0)"
+    assert workbook_formula(x4,true)==x4
+    let x5 = workbook_formula("REDUCE(0,{1,2,3},SUM)",true)
+    assert x5=="_xlfn.REDUCE(0,{1,2,3},_xleta.SUM)"
+    assert workbook_formula(x5,false)=="REDUCE(0,{1,2,3},SUM)"
+    assert workbook_formula(x5,true)==x5
+    let x6 = workbook_formula("SCAN(0,{1;2;3},LAMBDA(a,b,a+b))",true)
+    assert x6=="_xlfn.SCAN(0,{1;2;3},_xlfn.LAMBDA(_xlpm.a,_xlpm.b,_xlpm.a+_xlpm.b))"
+    assert workbook_formula(x6,false)=="SCAN(0,{1;2;3},LAMBDA(a,b,a+b))"
+    assert workbook_formula(x6,true)==x6
+    let x7 = workbook_formula("LET(myFn,LAMBDA(x,x*2),MAP({1,2,3},myFn))",true)
+    assert x7=="_xlfn.LET(_xlpm.myFn,_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2),_xlfn.MAP({1,2,3},_xlpm.myFn))"
+    assert workbook_formula(x7,false)=="LET(myFn,LAMBDA(x,x*2),MAP({1,2,3},myFn))"
+    assert workbook_formula(x7,true)==x7
+    let x8 = workbook_formula("MAKEARRAY(2,2,LAMBDA(i,j,i*j))",true)
+    assert x8=="_xlfn.MAKEARRAY(2,2,_xlfn.LAMBDA(_xlpm.i,_xlpm.j,_xlpm.i*_xlpm.j))"
+    assert workbook_formula(x8,false)=="MAKEARRAY(2,2,LAMBDA(i,j,i*j))"
+    assert workbook_formula(x8,true)==x8
+    let x9 = workbook_formula("LET(x,2,LAMBDA(y,y*x)(5))",true)
+    assert x9=="_xlfn.LET(_xlpm.x,2,_xlfn.LAMBDA(_xlpm.y,_xlpm.y*_xlpm.x)(5))"
+    assert workbook_formula(x9,false)=="LET(x,2,LAMBDA(y,y*x)(5))"
+    assert workbook_formula(x9,true)==x9
+    let x10 = workbook_formula("ISOMITTED(3)",true)
+    assert x10=="_xlfn.ISOMITTED(3)"
+    assert workbook_formula(x10,false)=="ISOMITTED(3)"
+    assert workbook_formula(x10,true)==x10
 }

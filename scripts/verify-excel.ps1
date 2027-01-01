@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 if (!$fixtures) {
     $fixtures = [ordered]@{}
     foreach ($name in (Get-Content -LiteralPath (Join-Path $PSScriptRoot "../tests/formulas.txt") -Encoding UTF8)) {
+        if ((Get-Content -LiteralPath (Join-Path $PSScriptRoot "../tests/native-only.txt") -Encoding UTF8) -contains $name) { continue }
         $fixtures[$name] = Get-Content -LiteralPath (Join-Path $PSScriptRoot "../tests/$name.tsv") -Encoding UTF8
     }
 }

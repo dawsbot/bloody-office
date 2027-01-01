@@ -21,6 +21,14 @@ try {
         Write-Output "Opened $([IO.Path]::GetFileName($file))"
         if ($book.RepairMode -or $book.Worksheets.Count -ne 9) { throw "Workbook failed integrity check. Repair $($book.RepairMode), sheets $($book.Worksheets.Count)" }
         $data = $book.Worksheets.Item(1)
+        $lambdaResults = @(10,3,4,6,1,6,2,4,6,1,2,1,10)
+        for ($j = 0; $j -lt $lambdaResults.Count; $j++) {
+            $lambdaCell = $data.Cells.Item(1,75+$j)
+            if ($lambdaCell.Value2 -ne $lambdaResults[$j]) { throw "Lambda check $j failed. $($lambdaCell.Formula2) got $($lambdaCell.Text)" }
+        }
+        if ($data.Cells.Item(3,79).Value2 -ne 6 -or $data.Cells.Item(2,85).Value2 -ne 4 -or
+            $data.Cells.Item(2,87).Value2 -ne 50) { throw 'Lambda or grouping spill mismatch' }
+        Write-Output 'Verified lambda calls, LET scope, array helpers and grouped totals'
         $pivotValues = @(37,20,17)
         for ($j = 0; $j -lt $pivotValues.Count; $j++) {
             $lookup = $data.Cells.Item(1,72+$j)
