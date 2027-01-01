@@ -1,0 +1,204 @@
+namespace sheets
+
+priv struct RuleEditor {
+    primary: str = "",
+    secondary: str = "",
+    index: u64 = 0,
+}
+
+priv fn rule_rgb(s: str) -> Option<u32> {
+    let text = if s.starts_with("#") { s[1..s.len()] } else { s }
+    if text.len()!=6 { return .None }
+    let .Ok(bytes) = try std.enc.hex_decode_vec(text) else { return .None }
+    .Some(bytes[0].to_u32()*65536+bytes[1].to_u32()*256+bytes[2].to_u32())
+}
+
+priv fn rule_hex(rgb: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for m in [1048576u32,65536,4096,256,16,1] {
+        let i = ((rgb/m)%16).to_u64()
+        out.push(digits[i..i+1])
+    }
+    out
+}
+
+priv fn rule_blend(low: u32, high: u32, ratio: f64) -> u32 {
+    let result: u32 = 0
+    for m in [65536u32,256,1] {
+        let mix = ((low/m)%256).to_f64()*(1.0-ratio)+((high/m)%256).to_f64()*ratio
+        result += (mix+0.5).to_u32()*m
+    }
+    result
+}
+
+priv fn rule_primary(rule: Rule) -> u32 {
+    rule.paint ?? (if rule.op=="dataBar" { 0x609fe9 } else if rule.op=="colorScale" { 0xffd5d5 } else { 0xffc7ce })
+}
+
+priv fn rule_test(op: str) -> bool {
+    op!="iconSet" && op!="colorScale" && op!="dataBar"
+}
+
+priv fn set_rule_colors(mut b: Book,mut rule: Rule) -> bool {
+    rule.paint = .None
+    rule.high = .None
+    let ed = b.rule_editor
+    if rule.op!="iconSet" && !ed.primary.is_empty() {
+        rule.paint = rule_rgb(ed.primary)
+        if rule.paint.is_none() { b.info = "Enter a fill color as #RRGGBB"
+            return false }
+    }
+    if rule.op=="colorScale" && !ed.secondary.is_empty() {
+        rule.high = rule_rgb(ed.secondary)
+        if rule.high.is_none() { b.info = "Enter a high color as #RRGGBB"
+            return false }
+    }
+    true
+}
+
+priv fn add_rule(mut b: Book, item: Rule) -> bool {
+    let i = b.tab
+    let rule = item.clone()
+    if !set_rule_colors(mut b,mut rule) { return false }
+    if b.pages[i].rule_priority>=2147483647 { b.info = "Invalid rule priorities"
+        return false }
+    let before = rule_state(b.pages[i])
+    b.pages[i].rule_priority += 1
+    rule.priority = b.pages[i].rule_priority
+    b.rule_editor.index = b.pages[i].rules.len()
+    b.pages[i].rules.push(move rule)
+    b.pages[i].rules_changed = true
+    save_rule_change(mut b.pages[i],move before)
+    true
+}
+
+priv fn move_rule(mut p: Page, i: u64, up: bool) -> bool {
+    if i>=p.rules.len() || up && i==0 || !up && i+1==p.rules.len() { return false }
+    let j = if up { i-1 } else { i+1 }
+    let a = p.rules[i].clone()
+    let b = p.rules[j].clone()
+    if a.priority==b.priority || a.priority==0 || b.priority==0 { return false }
+    a.priority = p.rules[j].priority
+    b.priority = p.rules[i].priority
+    a.changed = true
+    b.changed = true
+    p.rules[i] = move b
+    p.rules[j] = move a
+    p.rules_changed = true
+    true
+}
+
+priv fn toggle_rule_stop(mut p: Page, i: u64) -> bool {
+    if i>=p.rules.len() || !rule_test(p.rules[i].op) { return false }
+    p.rules[i].stop = !p.rules[i].stop
+    p.rules[i].changed = true
+    p.rules_changed = true
+    true
+}
+
+priv fn xml_rule_rgb(s: str) -> Option<u32> {
+    if s.len()==8 && (s.starts_with("FF") || s.starts_with("00")) { return rule_rgb(s[2..8]) }
+    rule_rgb(s)
+}
+
+priv fn rule_colors(z: zip.Archive) -> Map<u64,u32> fails { Invalid } {
+    let colors: Map<u64,u32> = Map.new()
+    let styles = xml_part(z,style_path(z)?)?
+    let dxfs = records(styles,"dxfs","dxf")?
+    for i in 0..dxfs.len() {
+        let node = dxfs[i]
+        for name in ["bgColor","fgColor"] {
+            let .Ok(c) = try element(node,name) else { continue }
+            if xml_rule_rgb(attr(c.tag,node,"rgb")) is .Some(rgb) {
+                colors.insert(i,rgb)
+                break
+            }
+        }
+    }
+    colors
+}
+
+priv fn patch_rule_order(source: str, p: Page, styles: Map<u64,u64>) -> str fails { Invalid } {
+    let changes: Map<u64,u64> = Map.new()
+    for i in 0..p.rules.len() {
+        let rule = p.rules[i]
+        if rule.changed && !rule.fresh { changes.insert(rule.source_id,i) }
+    }
+    if changes.len()==0 { return source.clone() }
+    let text = source.clone()
+    let rules = elements(source,"cfRule")?
+    for i in 0..rules.len() {
+        let id = rules.len()-i
+        let .Some(idx) = changes.lookup(id) else { continue }
+        let rule = p.rules[idx]
+        let e = rules[id-1]
+        let node = source[e.tag.start..e.end].clone()
+        node = set_attr(node,element(node,"cfRule")?.tag,"priority",rule.priority)
+        if rule_test(rule.op) {
+            node = set_attr(node,element(node,"cfRule")?.tag,"stopIfTrue",if rule.stop { 1 } else { 0 })
+        }
+        if rule.recolored {
+            if rule_test(rule.op) {
+                let .Some(dxf) = styles.lookup(id) else { fail .File }
+                node = set_attr(node,element(node,"cfRule")?.tag,"dxfId",dxf)
+            } else {
+                let colors = elements(node,"color")?
+                for j in 0..colors.len() {
+                    let k = colors.len()-1-j
+                    let rgb = if k==0 { rule_primary(rule) } else { rule.high ?? 0x8bdbb0 }
+                    node = set_text_attr(node,colors[k].tag,"rgb","FF${rule_hex(rgb)}")
+                }
+            }
+        }
+        text = replace_element(text,e,node)
+    }
+    text
+}
+
+test "custom rule colors, priority and Stop If True round trip after two edits" {
+    let b = Book { pages: [delimited("2,4,6",false)?] }
+    b.pages[0].anchor = .Some(2)
+    b.rule_editor.primary = "xyz"
+    assert !decorate(mut b,"greaterThan")
+    assert b.pages[0].rules.is_empty()
+    b.rule_editor.primary = "#000000"
+    assert decorate(mut b,"greaterThan")
+    b.rule_editor.primary = "12aBcD"
+    b.threshold = "=A1>2"
+    assert decorate(mut b,"expression")
+    b.rule_editor.primary = "#345678"
+    assert decorate(mut b,"dataBar")
+    let bytes = workbook_bytes(b)?
+    let c = Book { pages: unpack(bytes)?, original_xlsx: bytes }
+    assert c.pages[0].rules.len()==3
+    let v = visible_rules(c.pages[0],[0],[0,1,2])
+    assert v.get(1)?.painted && v.get(1)?.tint==0 && v.get(1)?.bar_color==0x345678
+    assert move_rule(mut c.pages[0],1,true)
+    assert !move_rule(mut c.pages[0],0,true)
+    assert toggle_rule_stop(mut c.pages[0],0)
+    assert !toggle_rule_stop(mut c.pages[0],2)
+    let saved = unpack(workbook_bytes(c)?)?
+    assert saved[0].rules[0].op=="expression" && saved[0].rules[0].stop
+    let marks = visible_rules(saved[0],[0],[0,1,2])
+    assert marks.get(0)?.tint==0 && marks.get(0)?.bar>0.0
+    assert marks.get(1)?.tint==0x12abcd && marks.get(1)?.bar==0.0
+}
+
+test "custom scale interpolation and unsupported XML stay intact" {
+    let b = Book { pages: [delimited("2,4,6",false)?] }
+    b.pages[0].anchor = .Some(2)
+    b.rule_editor.primary = "#00FFFF"
+    b.rule_editor.secondary = "FF0000"
+    assert decorate(mut b,"colorScale")
+    let p = unpack(workbook_bytes(b)?)?
+    let marks = visible_rules(p[0],[0],[0,1,2])
+    assert marks.get(0)?.tint==0x00ffff && marks.get(1)?.tint==0x808080 && marks.get(2)?.tint==0xff0000
+    let xml = "<conditionalFormatting sqref='B2'><cfRule type='cellIs' operator='equal' priority='7' dxfId='3'><formula>3</formula></cfRule><cfRule type='expression' priority='9'><formula>A1</formula></cfRule></conditionalFormatting>"
+    let imported = page("Rules")
+    read_features(mut imported,xml)?
+    assert imported.rule_priority==9 && imported.rules.len()==1
+    assert toggle_rule_stop(mut imported,0)
+    let patched = patch_rule_order(xml,imported,Map.new())?
+    assert patched.contains("dxfId='3'") && patched.contains("<cfRule type='expression' priority='9'><formula>A1</formula></cfRule>")
+}

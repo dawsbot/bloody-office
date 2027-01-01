@@ -1,0 +1,156 @@
+namespace sheets
+
+// Collect occupied offsets across every input, in row order. Compressing
+// each range separately would shift values past blanks in the other ranges.
+// Return the number of positions empty in all ranges for COUNTIFS.
+priv fn criteria_ranges(mut sh: Sheet,mut args: Vec<Grid>,areas: Vec<Rect>,slots: Vec<u64>,depth: u64) -> u64 fails { Fault } {
+    let offsets = std.Set.new()
+    let first = areas[0]
+    for area in areas {
+        if area.r-area.l!=first.r-first.l || area.b-area.t!=first.b-first.t { fail .Value }
+        let start = area.t*16384+area.l
+        for id in total_ids(mut sh,area)? { let _ = offsets.insert(id-start) }
+    }
+    let ordered = offsets.items_view().to_vec()
+    ordered.sort()
+    charge(mut sh,ordered.len()*areas.len())?
+    for j in 0..areas.len() {
+        let start = areas[j].t*16384+areas[j].l
+        let items: Vec<Atom> = []
+        for offset in ordered {
+            match (try cell(mut sh,start+offset,depth)) {
+                .Ok(value) => items.push(value.clone()),
+                .Err(e) => {
+                    if e is .Limit | .Cycle { fail e }
+                    items.push(.Error(e))
+                },
+            }
+        }
+        args[slots[j]] = Grid { width: 1,items,from_range: true }
+    }
+    (first.r-first.l+1)*(first.b-first.t+1)-ordered.len()
+}
+
+priv fn criteria_call(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let single = name=="SUMIF" || name=="AVERAGEIF"
+    let count = name=="COUNTIF" || name=="COUNTIFS"
+    let first: u64 = if count || single { 0 } else { 1 }
+    if name=="COUNTBLANK" {
+        if parts.len()!=1 { fail .Syntax }
+    } else if single {
+        if parts.len()!=2 && parts.len()!=3 { fail .Syntax }
+    } else if name=="COUNTIF" && parts.len()!=2 || parts.len()<first+2 || (parts.len()-first)%2!=0 { fail .Syntax }
+    let args: Vec<Grid> = []
+    let areas: Vec<Rect> = []
+    let slots: Vec<u64> = []
+    let width: u64 = 1
+    let height: u64 = 1
+    let direct = true
+    for j in 0..parts.len() {
+        if j>first && (j-first)%2==1 {
+            let g = branch_grid(mut sh,parts[j],depth,mut env)?
+            width = std.num.max(width,g.width)
+            height = std.num.max(height,g.items.len()/g.width)
+            args.push(move g)
+            continue
+        }
+        match (try endpoint_area(mut sh,parts[j],depth,mut env)) {
+            .Ok(area) => {
+                areas.push(area)
+                slots.push(j)
+                args.push(scalar(.Blank))
+            },
+            .Err(e) => {
+                if !(e is .Value) { fail e }
+                direct = false
+                args.push(expr(mut sh,parts[j],depth,mut env)?)
+            },
+        }
+    }
+    // SUMIF and AVERAGEIF use the upper left target cell as an anchor.
+    // Their plural counterparts require matching dimensions.
+    if single && areas.len()==2 {
+        let right = areas[1].l+(areas[0].r-areas[0].l)
+        let bottom = areas[1].t+(areas[0].b-areas[0].t)
+        if right>=16384 || bottom/1048576!=areas[1].t/1048576 { return numeric_fault_grid(mut sh,width,height,.Ref)? }
+        areas[1].r = right
+        areas[1].b = bottom
+    }
+    let empty: u64 = 0
+    if direct {
+        match (try criteria_ranges(mut sh,mut args,areas,slots,depth)) {
+            .Ok(n) => empty = n,
+            .Err(e) => return numeric_fault_grid(mut sh,width,height,e)?,
+        }
+    } else {
+        for i in 0..slots.len() { args[slots[i]] = read_area(mut sh,areas[i],depth)? }
+    }
+    if name=="COUNTBLANK" {
+        for a in args[0].items { if a is .Blank || a==.Text("") { empty += 1 } }
+        return scalar(.Num(empty.to_f64()))
+    }
+    if width*height==1 { return scalar(.Num(conditional(mut sh,name,args,0,0,empty)?)) }
+    reshape_charge(mut sh,width,height)?
+    charge(mut sh,width*height*args.len()*(args[0].items.len()+1))?
+    let items: Vec<Atom> = []
+    for y in 0..height {
+        for x in 0..width {
+            match (try conditional(mut sh,name,args,x,y,empty)) {
+                .Ok(n) => items.push(.Num(n)),
+                .Err(e) => {
+                    if e is .Limit | .Cycle | .Syntax { fail e }
+                    items.push(.Error(e))
+                },
+            }
+        }
+    }
+    Grid { width,items,array_value: true }
+}
+
+test "Criteria array compatibility" {
+    provide { std.sys.Host } { check_cases("tests/criteria_arrays.tsv",127)? }
+}
+
+test "Whole column criteria preserve empty positions and edit dependencies" {
+    let p = page("Sparse")
+    put(mut p,0,"East")
+    put(mut p,16385,"15")
+    put(mut p,32768,"West")
+    put(mut p,32769,"25")
+    put(mut p,3,"=SUMIF(A:A,{\"East\",\"West\",\"\"},B1)")
+    put(mut p,6,"=COUNTIFS(A:A,\"\",B:B,\"\")")
+    recalc(mut p)
+    assert shown(p,3)=="0" && shown(p,4)=="25" && shown(p,5)=="15"
+    assert shown(p,6)=="1048573"
+    p.selected = 1048575*16384+1
+    edit(mut p,"17")
+    assert shown(p,5)=="32" && shown(p,6)=="1048572"
+    p.selected = 1048575*16384
+    edit(mut p,"East")
+    assert shown(p,3)=="17" && shown(p,5)=="15"
+    let q = page("Report")
+    put(mut q,0,"=SUMIFS(Sparse!B:B,Sparse!A:A,{\"East\";\"West\"})")
+    recalc(mut q)
+    let pages: Vec<Page> = [p,q]
+    recalc_links(mut pages,false)
+    assert shown(pages[1],0)=="17" && shown(pages[1],16384)=="25"
+}
+
+test "Criteria keep matched errors local and bound repeated range scans" {
+    let p = page("Sparse")
+    put(mut p,0,"East")
+    put(mut p,1,"=NA()")
+    put(mut p,16384,"West")
+    put(mut p,16385,"15")
+    put(mut p,2,"=SUMIF(A:A,{\"West\",\"East\"},B:B)")
+    put(mut p,4,"=COUNTIF(B:B,NA())")
+    put(mut p,5,"=COUNTIF(F:F,\"East\")")
+    recalc(mut p)
+    assert shown(p,2)=="15" && shown(p,3)=="#N/A"
+    assert shown(p,4)=="1" && shown(p,5)=="#CYCLE!"
+    let sh = blank()
+    sh.fuel = 1000
+    let env: Vec<Binding> = []
+    let r = try criteria_call(mut sh,"COUNTIFS",["A1:A40","SEQUENCE(20)","B1:B40","SEQUENCE(1,20)"],0,mut env)
+    assert r is .Err(.Limit)
+}

@@ -1,6 +1,6 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. Sheets recognizes 533 entries. 533 appear in 16,603 native formula cases. Of these, 512 entries appear in 16,326 formulas in the Windows Excel comparison suite.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. Sheets recognizes 533 entries. 533 appear in 16,730 native formula cases. Of these, 512 entries appear in 16,453 formulas in the Windows Excel comparison suite.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.
 
@@ -31,7 +31,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `AND` | Implemented | 187 | 187 |
 | `ARABIC` | Implemented | 27 | 27 |
 | `AREAS` | Implemented | 28 | 28 |
-| `ARRAYTOTEXT` | Implemented | 2246 | 2246 |
+| `ARRAYTOTEXT` | Implemented | 2373 | 2373 |
 | `ASC` | Implemented | 11 | 11 |
 | `ASIN` | Implemented | 53 | 53 |
 | `ASINH` | Implemented | 8 | 8 |
@@ -41,8 +41,8 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `AVEDEV` | Implemented | 4 | 4 |
 | `AVERAGE` | Implemented | 214 | 214 |
 | `AVERAGEA` | Implemented | 6 | 6 |
-| `AVERAGEIF` | Implemented | 3 | 3 |
-| `AVERAGEIFS` | Implemented | 1 | 1 |
+| `AVERAGEIF` | Implemented | 11 | 11 |
+| `AVERAGEIFS` | Implemented | 11 | 11 |
 | `BAHTTEXT` | Implemented | 4 | 4 |
 | `BASE` | Implemented | 20 | 20 |
 | `BESSELI` | Implemented | 20 | 20 |
@@ -104,9 +104,9 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `COTH` | Implemented | 8 | 8 |
 | `COUNT` | Implemented | 19 | 19 |
 | `COUNTA` | Implemented | 16 | 16 |
-| `COUNTBLANK` | Implemented | 12 | 12 |
-| `COUNTIF` | Implemented | 196 | 196 |
-| `COUNTIFS` | Implemented | 16 | 16 |
+| `COUNTBLANK` | Implemented | 17 | 17 |
+| `COUNTIF` | Implemented | 237 | 237 |
+| `COUNTIFS` | Implemented | 30 | 30 |
 | `COUPDAYBS` | Implemented | 24 | 24 |
 | `COUPDAYS` | Implemented | 24 | 24 |
 | `COUPDAYSNC` | Implemented | 24 | 24 |
@@ -237,8 +237,8 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `HYPERLINK` | Implemented | 10 | 10 |
 | `HYPGEOM.DIST` | Implemented | 44 | 44 |
 | `HYPGEOMDIST` | Implemented | 27 | 27 |
-| `IF` | Implemented | 755 | 755 |
-| `IFERROR` | Implemented | 631 | 629 |
+| `IF` | Implemented | 763 | 763 |
+| `IFERROR` | Implemented | 725 | 723 |
 | `IFNA` | Implemented | 100 | 100 |
 | `IFS` | Implemented | 259 | 259 |
 | `IMABS` | Implemented | 10 | 10 |
@@ -268,7 +268,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `IMSUM` | Implemented | 12 | 12 |
 | `IMTAN` | Implemented | 15 | 15 |
 | `INDEX` | Implemented | 953 | 945 |
-| `INDIRECT` | Implemented | 232 | 232 |
+| `INDIRECT` | Implemented | 235 | 235 |
 | `INFO` | Implemented | 10 | 10 |
 | `INT` | Implemented | 195 | 195 |
 | `INTERCEPT` | Implemented | 7 | 7 |
@@ -317,7 +317,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `MATCH` | Implemented | 31 | 31 |
 | `MAX` | Implemented | 206 | 206 |
 | `MAXA` | Implemented | 6 | 6 |
-| `MAXIFS` | Implemented | 1 | 1 |
+| `MAXIFS` | Implemented | 11 | 11 |
 | `MDETERM` | Implemented | 9 | 9 |
 | `MDURATION` | Implemented | 12 | 12 |
 | `MEDIAN` | Implemented | 196 | 196 |
@@ -325,7 +325,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `MIDB` | Implemented | 2 | 2 |
 | `MIN` | Implemented | 205 | 205 |
 | `MINA` | Implemented | 6 | 6 |
-| `MINIFS` | Implemented | 1 | 1 |
+| `MINIFS` | Implemented | 11 | 11 |
 | `MINUTE` | Implemented | 77 | 77 |
 | `MINVERSE` | Implemented | 32 | 32 |
 | `MIRR` | Implemented | 5 | 5 |
@@ -339,7 +339,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `MULTINOMIAL` | Implemented | 6 | 6 |
 | `MUNIT` | Implemented | 35 | 35 |
 | `N` | Implemented | 5 | 5 |
-| `NA` | Implemented | 121 | 121 |
+| `NA` | Implemented | 130 | 130 |
 | `NEGBINOM.DIST` | Implemented | 18 | 18 |
 | `NEGBINOMDIST` | Implemented | 10 | 10 |
 | `NETWORKDAYS` | Implemented | 6 | 6 |
@@ -419,7 +419,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `RIGHT` | Implemented | 236 | 236 |
 | `RIGHTB` | Implemented | 11 | 11 |
 | `ROMAN` | Implemented | 27 | 27 |
-| `ROUND` | Implemented | 552 | 552 |
+| `ROUND` | Implemented | 646 | 646 |
 | `ROUNDDOWN` | Implemented | 183 | 183 |
 | `ROUNDUP` | Implemented | 125 | 125 |
 | `ROW` | Implemented | 5 | 5 |
@@ -460,9 +460,9 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `STOCKHISTORY` | Implemented | 16 | 0 |
 | `SUBSTITUTE` | Implemented | 27 | 27 |
 | `SUBTOTAL` | Implemented | 23 | 23 |
-| `SUM` | Implemented | 1001 | 994 |
-| `SUMIF` | Implemented | 195 | 195 |
-| `SUMIFS` | Implemented | 25 | 25 |
+| `SUM` | Implemented | 1002 | 995 |
+| `SUMIF` | Implemented | 208 | 208 |
+| `SUMIFS` | Implemented | 41 | 41 |
 | `SUMPRODUCT` | Implemented | 24 | 24 |
 | `SUMSQ` | Implemented | 196 | 196 |
 | `SUMX2MY2` | Implemented | 3 | 3 |

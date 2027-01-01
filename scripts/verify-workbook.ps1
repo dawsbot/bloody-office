@@ -168,11 +168,38 @@ try {
                 throw "Validation $j failed. $($probe.Validation.Formula1), value $($probe.Text)"
             }
         }
+        $quantity = $metrics.Range('G2').Validation
+        if (!$quantity.ShowInput -or $quantity.InputTitle -ne 'Quantity' -or $quantity.InputMessage -ne 'Enter 1 to 10 units' -or
+            $quantity.ErrorTitle -ne 'Invalid quantity' -or $quantity.ErrorMessage -ne 'Use a whole number' -or
+            $quantity.AlertStyle -ne 1 -or $metrics.Range('H2').Validation.AlertStyle -ne 2 -or
+            $metrics.Range('I2').Validation.AlertStyle -ne 3) { throw 'Validation prompt or error style lost' }
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($quantity)
         Write-Output 'Verified seven validation types, including custom rules and range-backed lists'
         $types = @(3,4,6,2)
         for ($i=0;$i -lt 4;$i++) {
             if ($metrics.Cells.Item(2,$i+1).FormatConditions.Item(1).Type -ne $types[$i]) { throw "Format $i" }
         }
+        # Excel exposes RGB as a little-endian OLE color.
+        $overlap = $metrics.Range('N2').FormatConditions
+        if ($overlap.Count -ne 2) { throw 'Overlapping conditional rules lost' }
+        $first = $overlap.Item(1)
+        $last = $overlap.Item(2)
+        if ($first.Priority -gt $last.Priority) { $first,$last = $last,$first }
+        if ($first.Priority -ne 5 -or $last.Priority -ne 6 -or !$first.StopIfTrue -or $last.StopIfTrue) {
+            throw "Rule priorities or Stop If True mismatch $($first.Priority), $($last.Priority)"
+        }
+        if ($metrics.Range('N2').DisplayFormat.Interior.Color -ne 0x61ADFF -or
+            $metrics.Range('N3').DisplayFormat.Interior.Color -ne 0x86D037 -or
+            $metrics.Range('Q3').DisplayFormat.Interior.Color -ne 0xF3B2DF) {
+            throw 'Conditional comparison or formula RGB mismatch'
+        }
+        $bar = $metrics.Range('O2').FormatConditions.Item(1)
+        $scale = $metrics.Range('P2').FormatConditions.Item(1)
+        if ($bar.BarColor.Color -ne 0x996633 -or $scale.ColorScaleCriteria.Item(1).FormatColor.Color -ne 0x563412 -or
+            $scale.ColorScaleCriteria.Item(2).FormatColor.Color -ne 0xEFCDAB) {
+            throw 'Data bar or color scale RGB mismatch'
+        }
+        Write-Output 'Verified overlapping fills, priority, Stop If True, formula, bar and two-color scale'
         $multi = $book.Worksheets.Item(5).PivotTables(1)
         if (!$multi.RefreshTable()) { throw 'Multi-value pivot refresh' }
         $fields = $multi.DataFields()

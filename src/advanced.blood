@@ -6,6 +6,14 @@ priv struct Rule {
     threshold: f64 = 0.0,
     formula: str = "",
     fresh: bool = true,
+    paint: Option<u32> = .None,
+    high: Option<u32> = .None,
+    priority: u64 = 0,
+    stop: bool = false,
+    changed: bool = false,
+    recolored: bool = false,
+    source_id: u64 = 0,
+    dxf: Option<u64> = .None,
 }
 
 priv fn contains_cell(r: Rect, id: u64) -> bool {
@@ -17,12 +25,16 @@ priv fn merge_at(p: Page, id: u64) -> Option<Rect> {
     .None
 }
 
+priv fn rule_meets(rule: Rule, n: f64) -> bool {
+    rule.op=="greaterThan" && n>rule.threshold || rule.op=="lessThan" && n<rule.threshold ||
+        rule.op=="equal" && n==rule.threshold
+}
+
 priv fn passes_rule(p: Page, id: u64) -> bool {
     for rule in p.rules {
         if !contains_cell(rule.area,id) { continue }
         let .Num(n) = value_at(p,id) else { continue }
-        if rule.op=="greaterThan" && n>rule.threshold || rule.op=="lessThan" && n<rule.threshold ||
-            rule.op=="equal" && n==rule.threshold { return true }
+        if rule_meets(rule,n) { return true }
     }
     false
 }
@@ -50,13 +62,16 @@ priv fn decorate(mut b: Book, op: str) -> bool {
         return merge_selection(mut b,op)
     }
     if op=="clearRules" {
+        let before = rule_state(b.pages[i])
         let keep: Vec<Rule> = []
         for rule in b.pages[i].rules {
             if !intersects(rule.area,r) { keep.push(rule.clone()) }
             else if !rule.fresh { let _ = b.pages[i].removed_rules.insert(area_text(rule.area)) }
         }
+        if keep.len()==b.pages[i].rules.len() { return false }
         b.pages[i].rules = move keep
         b.pages[i].rules_changed = true
+        save_rule_change(mut b.pages[i],move before)
         return true
     }
     if op=="expression" || op=="colorScale" || op=="dataBar" || op=="iconSet" {
@@ -66,17 +81,13 @@ priv fn decorate(mut b: Book, op: str) -> bool {
                 return false }
             formula = b.threshold[1..b.threshold.len()].clone()
         }
-        b.pages[i].rules.push(Rule { area: r, op: op.clone(), formula })
-        b.pages[i].rules_changed = true
-        return true
+        return add_rule(mut b,Rule { area: r, op: op.clone(), formula })
     }
     if op=="greaterThan" || op=="lessThan" || op=="equal" {
         let .Ok(n) = try std.num.parse_f64(b.threshold) else { b.info = "Enter a numeric threshold"
             return false }
         if !n.is_finite() { return false }
-        b.pages[i].rules.push(Rule { area: r, op: op.clone(), threshold: n })
-        b.pages[i].rules_changed = true
-        return true
+        return add_rule(mut b,Rule { area: r, op: op.clone(), threshold: n })
     }
     if !format_range(mut b.pages[i],.Decorate { op: op.clone() }) {
         b.info = "Cannot format this selection"
@@ -124,33 +135,36 @@ priv fn advanced_flags(z: zip.Archive) -> Vec<u64> fails { Invalid } {
 
 priv fn visual_xml(rule: Rule, priority: u64, dxf: u64) -> str {
     let op = rule.op
+    let rgb = rule_hex(rule_primary(rule))
+    let high = rule_hex(rule.high ?? 0x8bdbb0)
+    let stop = if rule.stop { " stopIfTrue='1'" } else { "" }
     let content = match op {
-        "colorScale" => "<colorScale><cfvo type='min'/><cfvo type='max'/><color rgb='FFFFD5D5'/><color rgb='FF8BDBB0'/></colorScale>",
-        "dataBar" => "<dataBar><cfvo type='min'/><cfvo type='max'/><color rgb='FF609FE9'/></dataBar>",
+        "colorScale" => "<colorScale><cfvo type='min'/><cfvo type='max'/><color rgb='FF$rgb'/><color rgb='FF$high'/></colorScale>",
+        "dataBar" => "<dataBar><cfvo type='min'/><cfvo type='max'/><color rgb='FF$rgb'/></dataBar>",
         "iconSet" => "<iconSet iconSet='3Arrows'><cfvo type='percent' val='0'/><cfvo type='percent' val='33'/><cfvo type='percent' val='67'/></iconSet>",
         _ => "",
     }
-    let body = if op=="expression" { "<cfRule type='expression' dxfId='$dxf' priority='$priority'><formula>${escaped_attr(workbook_formula(rule.formula,true))}</formula></cfRule>" }
-        else if content.is_empty() { "<cfRule type='cellIs' dxfId='$dxf' priority='$priority' operator='$op'><formula>${rule.threshold}</formula></cfRule>" }
+    let body = if op=="expression" { "<cfRule type='expression' dxfId='$dxf' priority='$priority'$stop><formula>${escaped_attr(workbook_formula(rule.formula,true))}</formula></cfRule>" }
+        else if content.is_empty() { "<cfRule type='cellIs' dxfId='$dxf' priority='$priority'$stop operator='$op'><formula>${rule.threshold}</formula></cfRule>" }
         else { "<cfRule type='$op' priority='$priority'>$content</cfRule>" }
     "<conditionalFormatting sqref='${area_text(rule.area)}'>$body</conditionalFormatting>"
 }
 
 @derive(Copy)
-priv struct Visual { tint: u32 = 0, bar: f32 = 0.0, icon: u64 = 0 }
+priv struct Visual { tint: u32 = 0, painted: bool = false, stopped: bool = false, bar_color: u32 = 0x609fe9, bar: f32 = 0.0, icon: u64 = 0 }
 
 priv fn visible_rules(p: Page, rows: Vec<u64>, cols: Vec<u64>) -> Map<u64,Visual> {
     let result: Map<u64,Visual> = Map.new()
     for rule in p.rules {
         let op = rule.op
-        if op!="expression" && op!="colorScale" && op!="dataBar" && op!="iconSet" { continue }
+        let paint = rule_primary(rule)
         let low: f64 = 0.0
         let high: f64 = 0.0
         let first = true
         let sh = blank()
         if op=="expression" { sh = p.data.clone()
             sh.fuel = 2000000 }
-        else {
+        else if !rule_test(op) {
             for k in p.data.raw.keys_view() {
                 if !contains_cell(rule.area,k) { continue }
                 let .Num(n) = value_at(p,k) else { continue }
@@ -164,17 +178,30 @@ priv fn visible_rules(p: Page, rows: Vec<u64>, cols: Vec<u64>) -> Map<u64,Visual
                 let k = y*16384+x
                 if !contains_cell(rule.area,k) { continue }
                 let v = result.get(k) ?? Visual {}
+                if v.stopped { continue }
                 if op=="expression" {
                     let s = translate_formula("=${rule.formula}",rule.area.t*16384+rule.area.l,k)
                     let env: Vec<Binding> = []
                     let .Ok(g) = try expr(mut sh,s[1..s.len()],0,mut env) else { continue }
-                    if (numeric(g) ?? 0.0)!=0.0 { v.tint = 0xffc7ce }
+                    if (numeric(g) ?? 0.0)==0.0 { continue }
+                } else if rule_test(op) {
+                    let .Num(n) = value_at(p,k) else { continue }
+                    if !rule_meets(rule,n) { continue }
                 } else {
                     let .Num(n) = value_at(p,k) else { continue }
                     let ratio = if high>low { std.num.clamp((n-low)/(high-low),0.0,1.0) } else { 1.0 }
-                    if op=="dataBar" { v.bar = 0.1+0.8*ratio.to_f32() }
-                    if op=="iconSet" { v.icon = if ratio<0.33 { 1 } else if ratio<0.67 { 2 } else { 3 } }
-                    if op=="colorScale" { v.tint = 0xffd5d5-(116.0*ratio).to_u32()*65536+(6.0*ratio).to_u32()*256-(37.0*ratio).to_u32() }
+                    if op=="dataBar" && v.bar==0.0 { v.bar_color = paint
+                        v.bar = 0.1+0.8*ratio.to_f32() }
+                    if op=="iconSet" && v.icon==0 { v.icon = if ratio<0.33 { 1 } else if ratio<0.67 { 2 } else { 3 } }
+                    if op=="colorScale" && !v.painted {
+                        v.tint = rule_blend(paint,rule.high ?? 0x8bdbb0,ratio)
+                        v.painted = true
+                    }
+                }
+                if rule_test(op) {
+                    if !v.painted { v.tint = paint
+                        v.painted = true }
+                    v.stopped = rule.stop
                 }
                 result.insert(k,v)
             }

@@ -11,7 +11,20 @@ priv fn simple_area(ref: str) -> Rect fails { Invalid } {
 priv fn supported_rule(text: str, area: Rect) -> Rule fails { Invalid } {
     let tag = element(text,"cfRule")?.tag
     let kind = attr(tag,text,"type")
-    if kind=="iconSet" && text.contains("3Arrows") || kind=="colorScale" && text.contains("FFFFD5D5") || kind=="dataBar" && text.contains("FF609FE9") {
+    if kind=="colorScale" || kind=="dataBar" {
+        let limits = elements(text,"cfvo")?
+        if limits.len()!=2 || attr(limits[0].tag,text,"type")!="min" || attr(limits[1].tag,text,"type")!="max" { fail .File }
+        let colors = elements(text,"color")?
+        if colors.len()!=(if kind=="dataBar" { 1 } else { 2 }) { fail .File }
+        let .Some(rgb) = xml_rule_rgb(attr(colors[0].tag,text,"rgb")) else { fail .File }
+        let high: Option<u32> = .None
+        if colors.len()==2 {
+            high = xml_rule_rgb(attr(colors[1].tag,text,"rgb"))
+            if high.is_none() { fail .File }
+        }
+        return Rule { area, op: kind, paint: .Some(rgb), high, fresh: false }
+    }
+    if kind=="iconSet" && text.contains("3Arrows") {
         return Rule { area, op: kind, fresh: false }
     }
     if kind=="expression" && !attr(tag,text,"dxfId").is_empty() {
@@ -42,13 +55,29 @@ priv fn read_features(mut p: Page, text: str) fails { Invalid } {
         for e in elements(text,"mergeCell")? { p.merges.push(simple_area(attr(e.tag,text,"ref"))?) }
     }
     if !text.contains("<conditionalFormatting") { return }
+    let positions: Map<u64,u64> = Map.new()
+    let all = elements(text,"cfRule")?
+    for i in 0..all.len() {
+        positions.insert(all[i].tag.start,i+1)
+        let priority = std.num.parse_u64(attr(all[i].tag,text,"priority")) ?? 0
+        p.rule_priority = std.num.max(p.rule_priority,priority)
+    }
     for block in elements(text,"conditionalFormatting")? {
         let .Ok(area) = try simple_area(attr(block.tag,text,"sqref")) else { continue }
         let node = text[block.tag.start..block.end].clone()
         for e in elements(node,"cfRule")? {
-            if (try supported_rule(node[e.tag.start..e.end],area)) is .Ok(rule) { p.rules.push(move rule) }
+            if (try supported_rule(node[e.tag.start..e.end],area)) is .Ok(rule) {
+                rule.source_id = positions.get(block.tag.start+e.tag.start) ?? 0
+                rule.priority = std.num.parse_u64(attr(e.tag,node,"priority")) ?? 0
+                let dxf: Option<u64> = try std.num.parse_u64(attr(e.tag,node,"dxfId"))
+                rule.dxf = dxf
+                let stop = attr(e.tag,node,"stopIfTrue")
+                rule.stop = stop=="1" || stop=="true"
+                p.rules.push(move rule)
+            }
         }
     }
+    p.rules.sort_by { a,b => if a.priority<b.priority { .Less } else if a.priority>b.priority { .Greater } else { .Equal } }
 }
 
 priv fn freeze_xml(source: str, id: u64) -> str fails { Invalid } {
@@ -80,10 +109,20 @@ priv fn freeze_xml(source: str, id: u64) -> str fails { Invalid } {
     replace_element(source,e,view)
 }
 
-priv fn highlight_style(mut z: zip.Archive) -> u64 fails { Invalid } {
+priv fn highlight_style(mut z: zip.Archive, rgb: u32, original: Option<u64>) -> u64 fails { Invalid } {
     let path = style_path(z)?
     let styles = xml_part(z,path)?
-    let node = "<dxf><fill><patternFill><bgColor rgb='FFFFC7CE'/></patternFill></fill></dxf>"
+    let fill = "<fill><patternFill><bgColor rgb='FF${rule_hex(rgb)}'/></patternFill></fill>"
+    let node = "<dxf>$fill</dxf>"
+    // A differential style may be shared by other rules. Clone it and
+    // replace only the fill to retain borders, fonts and number formats.
+    if original is .Some(index) {
+        let dxfs = records(styles,"dxfs","dxf")?
+        if index>=dxfs.len() { fail .File }
+        let existing = dxfs[index]
+        if (try element(existing,"fill")) is .Ok(e) { node = replace_element(existing,e,fill) }
+        else { node = insert_xml(existing,"dxf",["alignment","border","protection","extLst"],fill)? }
+    }
     let id: u64 = 0
     if elements(styles,"dxfs")?.is_empty() {
         styles = insert_xml(styles,"styleSheet",["tableStyles","colors","extLst"],"<dxfs count='1'>$node</dxfs>")?
@@ -115,7 +154,7 @@ priv fn clear_rule_xml(source: str, p: Page) -> str fails { Invalid } {
 }
 
 priv fn save_features(mut z: zip.Archive, pages: Vec<Page>, paths: Vec<str>) fails { Invalid } {
-    let dxf: Option<u64> = .None
+    let palette: Map<u32,u64> = Map.new()
     for i in 0..pages.len() {
         let p = pages[i]
         if !p.lock_changed && !p.lists_changed && !p.freeze_changed && !p.merge_changed && !p.rules_changed { continue }
@@ -123,15 +162,22 @@ priv fn save_features(mut z: zip.Archive, pages: Vec<Page>, paths: Vec<str>) fai
         if p.freeze_changed { text = freeze_xml(text,p.frozen)? }
         let after: Vec<str> = ["dataValidations","hyperlinks","printOptions","pageMargins","pageSetup","headerFooter","rowBreaks","colBreaks","customProperties","cellWatches","ignoredErrors","smartTags","drawing","legacyDrawing","legacyDrawingHF","picture","oleObjects","controls","webPublishItems","tableParts","extLst"]
         if p.rules_changed {
+            let styles: Map<u64,u64> = Map.new()
+            for rule in p.rules {
+                if !rule.fresh && rule.recolored && rule_test(rule.op) {
+                    styles.insert(rule.source_id,highlight_style(mut z,rule_primary(rule),rule.dxf)?)
+                }
+            }
+            text = patch_rule_order(text,p,styles)?
             if p.removed_rules.len()>0 { text = clear_rule_xml(text,p)? }
-            let priority: u64 = 0
-            for e in elements(text,"cfRule")? { priority = std.num.max(priority,std.num.parse_u64(attr(e.tag,text,"priority")) ?? 0) }
             let extra = ""
             for rule in p.rules {
                 if !rule.fresh { continue }
-                if dxf.is_none() { dxf = .Some(highlight_style(mut z)?) }
-                priority += 1
-                extra.push(visual_xml(rule,priority,dxf ?? 0))
+                let rgb = rule_primary(rule)
+                if rule_test(rule.op) && !palette.contains(rgb) {
+                    palette.insert(rgb,highlight_style(mut z,rgb,.None)?)
+                }
+                extra.push(visual_xml(rule,rule.priority,palette.get(rgb) ?? 0))
             }
             if !extra.is_empty() { text = insert_xml(text,"worksheet",after,extra)? }
         }

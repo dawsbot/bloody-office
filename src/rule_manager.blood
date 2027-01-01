@@ -1,0 +1,207 @@
+namespace sheets
+
+priv struct RuleState {
+    rules: Vec<Rule>,
+    removed: std.Set<str>,
+    priority: u64,
+    changed: bool,
+}
+
+priv fn rule_state(p: Page) -> RuleState {
+    RuleState { rules: p.rules.clone(),removed: p.removed_rules.clone(),priority: p.rule_priority,changed: p.rules_changed }
+}
+
+priv fn restore_rules(mut p: Page, state: RuleState) {
+    p.rules = state.rules.clone()
+    p.removed_rules = state.removed.clone()
+    p.rule_priority = state.priority
+    p.rules_changed = state.changed
+}
+
+priv fn save_rule_change(mut p: Page,move before: RuleState) {
+    let selected = p.selected
+    let after = rule_state(p)
+    record_layout(mut p,selected,.RuleChange { before: move before,after: move after })
+}
+
+priv fn current_rule(b: Book) -> u64 {
+    let n = b.pages[b.tab].rules.len()
+    if n==0 { 0 } else { std.num.min(n-1,b.rule_editor.index) }
+}
+
+priv fn rule_label(rule: Rule) -> str {
+    let label = match rule.op {
+        "greaterThan" => "> ${rule.threshold}",
+        "lessThan" => "< ${rule.threshold}",
+        "equal" => "= ${rule.threshold}",
+        "expression" => "=${rule.formula}",
+        "iconSet" => "Icons",
+        "dataBar" => "Data bars",
+        _ => "Color scale",
+    }
+    let paint = if rule.op=="iconSet" { "" } else { " #${rule_hex(rule_primary(rule))}" }
+    "#${rule.priority}  ${area_text(rule.area)}  $label$paint"
+}
+
+priv fn rule_preset(name: str) -> str {
+    match name {
+        "ruleRed" => "#FFC7CE",
+        "ruleGreen" => "#C6EFCE",
+        "ruleYellow" => "#FFEB9C",
+        "ruleBlue" => "#BDD7EE",
+        _ => "",
+    }
+}
+
+priv fn manage_rule(mut b: Book, name: str) {
+    if name=="ruleDefault" || !rule_preset(name).is_empty() {
+        b.rule_editor.primary = rule_preset(name)
+        b.rule_editor.secondary = ""
+        b.info = "Use on a new rule or choose Apply Colors in Manage Rules"
+        return
+    }
+    let tab = b.tab
+    let n = b.pages[tab].rules.len()
+    if n==0 { return }
+    let i = current_rule(b)
+    if name=="rulePrevious" || name=="ruleNext" {
+        b.rule_editor.index = (i+(if name=="rulePrevious" { n-1 } else { 1 }))%n
+    } else {
+        if b.pages[tab].locked { b.info = "Protected sheet"
+            return }
+        let before = rule_state(b.pages[tab])
+        if name=="rulePaint" {
+            let rule = b.pages[tab].rules[i].clone()
+            if rule.op=="iconSet" || !set_rule_colors(mut b,mut rule) { return }
+            rule.changed = true
+            rule.recolored = true
+            b.pages[tab].rules[i] = move rule
+            b.pages[tab].rules_changed = true
+        } else if name=="ruleStop" {
+            if !toggle_rule_stop(mut b.pages[tab],i) { return }
+        } else {
+            let up = name=="ruleUp"
+            if name!="ruleDown" && !up { return }
+            if !move_rule(mut b.pages[tab],i,up) { b.info = "Cannot move this rule further"
+                return }
+            b.rule_editor.index = if up { i-1 } else { i+1 }
+        }
+        save_rule_change(mut b.pages[tab],move before)
+        b.dirty = true
+    }
+    b.info = rule_label(b.pages[tab].rules[current_rule(b)])
+}
+
+priv fn rule_tools(b: Book,mut v: ui.View<Msg>,mut commands: RibbonStrip,tool: ui.Style,normal: ui.StyleId,marked: ui.StyleId,input: ui.StyleId) {
+    if b.ribbon=="Rule Colors" {
+        v.field("rulePrimary","Fill or low #RRGGBB",b.rule_editor.primary,ui.FieldSpec { style: input,h: .Fixed(30.0) }) { move text => .Setting { key: "rulePrimary",text } }
+        v.field("ruleHigh","High #RRGGBB",b.rule_editor.secondary,ui.FieldSpec { style: input,h: .Fixed(30.0) }) { move text => .Setting { key: "ruleHigh",text } }
+        for label in ["Red","Yellow","Green","Blue"] {
+            let name = "rule$label"
+            let rgb = rule_rgb(rule_preset(name)) ?? 0xffffff
+            let style = v.style(ui.Style { bg: color(rgb),border: color(0x107c41),border_w: if rule_rgb(b.rule_editor.primary)==.Some(rgb) { 2.0 } else { 0.0 },..tool })
+            ribbon_button(mut commands,name,label,style,.ViewOption { name: name.clone() })
+        }
+        ribbon_button(mut commands,"ruleDefault","Default",normal,.ViewOption { name: "ruleDefault" })
+        if !b.pages[b.tab].rules.is_empty() {
+            ribbon_button(mut commands,"ruleManager","Manage Rules",normal,.Ribbon { name: "Manage Rules" })
+        }
+        return
+    }
+    let p = b.pages[b.tab]
+    if p.rules.is_empty() { v.text("none","No editable rules on this sheet",normal)
+        return }
+    let i = current_rule(b)
+    let rule = p.rules[i]
+    let paint = if rule.op=="iconSet" { 0xffffffu32 } else { rule_primary(rule) }
+    let light = (paint/65536)*299+(paint/256%256)*587+(paint%256)*114
+    let style = v.style(ui.Style { clip_children: true,font: ui.Font { size_pt: 12.0 },bg: color(paint),hover_bg: color(paint),color: color(if light<130000 { 0xffffff } else { 0x131313 }),..tool })
+    v.text_box("ruleDetails",rule_label(rule),.Fixed(ribbon_reserved(b,v.width())-5.0),.Fixed(30.0),style)
+    ribbon_button(mut commands,"rulePrevious","Previous",normal,.ViewOption { name: "rulePrevious" })
+    ribbon_button(mut commands,"ruleNext","Next",normal,.ViewOption { name: "ruleNext" })
+    if i>0 { ribbon_button(mut commands,"ruleUp","Move Up",normal,.ViewOption { name: "ruleUp" }) }
+    if i+1<p.rules.len() { ribbon_button(mut commands,"ruleDown","Move Down",normal,.ViewOption { name: "ruleDown" }) }
+    if rule.op!="iconSet" {
+        ribbon_button(mut commands,"ruleColors","Colors",normal,.Ribbon { name: "Rule Colors" })
+        let reset = b.rule_editor.primary.is_empty() && b.rule_editor.secondary.is_empty()
+        ribbon_button(mut commands,"rulePaint",if reset { "Reset Colors" } else { "Apply Colors" },normal,.ViewOption { name: "rulePaint" })
+    }
+    if rule_test(rule.op) {
+        ribbon_button(mut commands,"ruleStop",if rule.stop { "✓ Stop If True" } else { "Stop If True" },if rule.stop { marked } else { normal },.ViewOption { name: "ruleStop" })
+    }
+}
+
+test "Manage Rules and Colors use real ribbon clicks with protected-sheet and undo checks" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [page("Sheet1")],ribbon: "Rules" }
+            put(mut b.pages[0],0,"7")
+            let scene = ui.Scene.new<Msg>(1180.0,760.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let tools = ui.key("root").child("tools")
+            for key in ["ruleColors","ruleGreen","back","gt","ruleColors","ruleBlue","back","gt","ruleManager","ruleUp","ruleStop"] {
+                let events = menu_click(scene,tools.child(key),1180.0)
+                assert !events.is_empty()
+                for ev in events {
+                    scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                            move cmds })
+                    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                }
+            }
+            assert b.pages[0].rules.len()==2
+            assert b.pages[0].rules[0].stop && b.pages[0].rules[0].paint==.Some(0xbdd7ee)
+            b.pages[0].locked = true
+            manage_rule(mut b,"ruleDown")
+            assert b.pages[0].rules[0].stop
+            b.pages[0].locked = false
+            assert replay(mut b.pages[0],true) && !b.pages[0].rules[0].stop
+            assert replay(mut b.pages[0],true) && b.pages[0].rules[0].paint==.Some(0xc6efce)
+            assert replay(mut b.pages[0],false) && b.pages[0].rules[0].paint==.Some(0xbdd7ee)
+            assert decorate(mut b,"clearRules") && b.pages[0].rules.is_empty()
+            assert replay(mut b.pages[0],true) && b.pages[0].rules.len()==2
+            assert shown(b.pages[0],0)=="7"
+        }
+    }
+}
+
+test "Conditional format controls fit compact ribbon pages" {
+    let b = Book { pages: [page("Sheet1")] }
+    assert decorate(mut b,"greaterThan")
+    assert decorate(mut b,"lessThan")
+    for name in ["Rule Colors","Manage Rules"] {
+        b.ribbon = name.clone()
+        let scene = ui.Scene.new<Msg>(480.0,740.0)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        for i in 0..6 {
+            b.ribbon_page = i
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            assert ribbon_fits(scene,480.0)
+        }
+    }
+}
+
+test "Recolor shared differential styles and imported bars and scales independently" {
+    let b = Book { pages: [delimited("1,2",false)?] }
+    b.pages[0].anchor = .Some(1)
+    for op in ["greaterThan","equal","dataBar","colorScale"] { assert decorate(mut b,op) }
+    let bytes = workbook_bytes(b)?
+    let c = Book { pages: unpack(bytes)?,original_xlsx: bytes }
+    assert c.pages[0].rules[0].dxf==c.pages[0].rules[1].dxf
+    c.rule_editor.primary = "#090807"
+    c.rule_editor.secondary = "#060504"
+    for idx in [0u64,2,3] {
+        c.rule_editor.index = idx
+        manage_rule(mut c,"rulePaint")
+    }
+    let saved = unpack(workbook_bytes(c)?)?
+    assert saved[0].rules[0].dxf!=saved[0].rules[1].dxf
+    assert saved[0].rules[0].paint==.Some(0x090807)
+    assert saved[0].rules[1].paint==.Some(0xffc7ce)
+    assert saved[0].rules[2].paint==.Some(0x090807)
+    assert saved[0].rules[3].paint==.Some(0x090807) && saved[0].rules[3].high==.Some(0x060504)
+    assert replay(mut c.pages[0],true) && c.pages[0].rules[3].paint==.Some(0xffd5d5)
+}

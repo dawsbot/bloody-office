@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[16,326 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
+**[16,453 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
 
 - **Edit** with F2. Type `=SU` and click the SUM suggestion. The current argument turns bold green as you move the caret through a formula, including inside nested functions. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. References in the formula bar have colored underlines that match their grid outlines. Select part of a formula or place the caret where an operand belongs to pick a replacement cell, range, row or column, including on another sheet. The remaining formula stays in place. F4 cycles the reference at the caret or both ends of a range through absolute and mixed references. It also toggles anchors on whole rows, columns and spill references.
 - **Enter data** with Tab to move across the selected cells or Enter to move down. Hold Shift to reverse direction. Escape cancels the draft. Press Ctrl+Enter on Windows or Command+Enter on Mac to fill all selected cells and adjust relative references. Undo reverses the fill in one step.
@@ -93,9 +93,11 @@ Use **Formulas → Show Formulas** to switch between expressions and results. **
 | Home → Alignment | Toggle thin borders and align text. **Merge & Center** or **Merge Cells** keeps the upper-left value. **Merge Across** joins each row separately and keeps its first value, up to 10,000 rows. Sheets rejects a merge that would discard other values. **Unmerge Cells** separates all merged ranges touching the selection. Each operation supports Undo. |
 | View | Select B2 and choose **Freeze panes** to keep row 1 and column A visible. A2 freezes just row 1. B1 freezes just column A. Choose **Unfreeze** to reset. |
 | Home → Conditional Formatting | Choose **Color scale**, **Data bars** or **Icons**, enter a numeric threshold for `>`, `<` or `=`, or enter a formula like `=$B2>15` and click **Formula**. **Clear rules** removes whole supported rules intersecting the selection. |
-| Data → Data Validation | Use **Allow** to choose a list, whole number, decimal, date, time, text length or custom formula. Enter the criteria and choose **Apply**. A list can contain `Open,Closed` or refer to a range. Select the same range to edit or clear the rule. **Review → Protect Sheet** applies a sheet-wide edit lock without a password. It does not encrypt the file. |
+| Data → Data Validation | Use **Allow** to choose a list, whole number, decimal, date, time, text length or custom formula. Enter the criteria and choose **Apply**. A list can contain `Open,Closed` or refer to a range. Use **Input Message** for selection prompts and **Error Alert** for the alert style, title and message. Select the same range to edit or clear the rule. **Review → Protect Sheet** applies a sheet-wide edit lock without a password. It does not encrypt the file. |
 | Home → Cells | Resize the active column or row, or delete it. XLSX saves the dimensions. |
 | Insert | Add a row above or a column to the left. Structural edits adjust ordinary references on that sheet. References from other sheets, named ranges, tables and anchored objects can need manual updates. |
+
+In **Home → Conditional Formatting**, choose **Colors** to use a preset or enter a custom `#RRGGBB` value. For an existing rule, open **Manage Rules**, choose the rule, pick colors and use **Apply Colors**. Move rules up or down to change priority. **Stop If True** skips later rules when a comparison or formula matches. Theme and indexed colors may display differently from Excel.
 
 For an **Excel table**, include one row of unique text headers and at least one data row. Type or paste values immediately below the table to extend it, or add a header immediately to its right to include another column. Editing a header updates structured references, including column ranges and escaped names. Combine selectors such as `Orders[[#Headers],[#Data],[Sales]]` or use `[@Sales]` for the current row. Sheets writes the full `#This Row` selector to XLSX. Horizontal fill shifts relative column references. Copy and paste keeps the field names. Use **Calculated column** on a formula to fill an otherwise empty column. **Totals row** adds filtered sums, **Table style** switches between two styles, and **Filter ▾ → Select Multiple** lets you combine displayed values and blanks in a column. Choose **Apply** to filter or **Close** to discard pending choices. Selected values save to XLSX. Complex imported filters are preserved and changes to them are session-only. Tables with totals rows or hidden headers cannot be resized here.
 
@@ -156,7 +158,8 @@ In implementation order. Each box covers the full item.
 - [x] Navigate selected ranges, cancel pending edits and fill a selection with Ctrl+Enter or Command+Enter.
 - [x] Apply seven types of data validation and check them in desktop Excel.
 - [x] Index scalar dependencies across worksheets and compare incremental results with a full recalculation.
-- [ ] Add custom conditional palettes, rule priority editing, individual cell permissions and general Solver constraints.
+- [x] Set RGB fills, bars and two-color scales, reorder conditional rules and apply Stop If True.
+- [ ] Add individual cell permissions and general Solver constraints.
 - [x] [Inspect and parse VBA source](docs/VBA.md) from the Developer tab or the command line.
 - [ ] Execute VBA and support the Excel object model.
 - [ ] Support Power Query.
@@ -188,7 +191,7 @@ In implementation order. Each box covers the full item.
 
 ### Check against desktop Excel
 
-Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 16,326 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 16,453 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 
