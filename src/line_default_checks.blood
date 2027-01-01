@@ -1,0 +1,95 @@
+namespace sheets
+
+priv fn default_line_changes(mut b: Book,row: bool) {
+    for i in [0u64,3,5] {
+        b.pages[b.tab].selected = if row { i*16384 } else { i }
+        if row { grid_tool(mut b,if i==5 { .RemoveRow } else { .InsertRow }) }
+        else { grid_tool(mut b,if i==5 { .RemoveCol } else { .InsertCol }) }
+    }
+}
+
+priv fn default_line_result(p: Page,row: bool,edited: bool) -> bool {
+    for i in 0..8 {
+        let k = if row { i*16384+16000 } else { 1048575*16384+i }
+        let open = if edited { i==2 || i==3 || i==6 } else { i==1 || i==5 }
+        if permission_bits(p,k)!=(if open { 3 } else { 0 }) { return false }
+    }
+    let line: u64 = if edited { 2 } else { 1 }
+    let id = if row { line*16384+1 } else { 9*16384+line }
+    let step: u64 = if row { 16384 } else { 1 }
+    let other: u64 = if row { 1 } else { 16384 }
+    if permission_bits(p,id)!=0 || permission_bits(p,id+other)!=3 || shown(p,id)!="17" || shown(p,id+other)!="12" { return false }
+    !edited || (permission_bits(p,id+step)==0 && permission_bits(p,id+step+other)==3 && shown(p,id+step).is_empty())
+}
+
+priv fn default_line_book() -> Book fails { Invalid } {
+    let .Ok(z) = try zip.Archive.from_bytes(pack([page("Rows"),page("Columns")])?) else { fail .File }
+    let styles = read_styles(default_styles())?
+    styles.new_xfs.push(apply_protection(styles.xfs[0],3)?)
+    store_part(mut z,"xl/styles.xml",style_xml(styles)?)?
+    let rows = "<worksheet><sheetData><row r='2' s='4' customFormat='1'><c r='B2' s='0'><v>17</v></c><c r='C2' s='4'><v>12</v></c></row><row r='3' s='2' customFormat='1'/><row r='4' s='2' customFormat='1'/><row r='6' s='4' customFormat='1'/></sheetData></worksheet>"
+    let cols = "<worksheet><cols><col min='2' max='2' width='9.14' style='4'/><col min='3' max='4' width='9.14' style='2'/><col min='6' max='6' width='9.14' style='4'/></cols><sheetData><row r='10'><c r='B10' s='0'><v>17</v></c></row><row r='11'><c r='B11' s='4'><v>12</v></c></row></sheetData></worksheet>"
+    store_part(mut z,"xl/worksheets/sheet1.xml",rows)?
+    store_part(mut z,"xl/worksheets/sheet2.xml",cols)?
+    let bytes = z.to_bytes()
+    Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+}
+
+priv fn check_line_defaults() -> bool {
+    let .Ok(b) = try default_line_book() else { return false }
+    for i in 0..2 {
+        b.tab = i
+        let row = i==0
+        if !default_line_result(b.pages[i],row,false) { return false }
+        default_line_changes(mut b,row)
+        if !default_line_result(b.pages[i],row,true) { return false }
+        for j in 0..3 { if !replay(mut b.pages[i],true) { return false } }
+        if !default_line_result(b.pages[i],row,false) { return false }
+        for j in 0..3 { if !replay(mut b.pages[i],false) { return false } }
+        if !default_line_result(b.pages[i],row,true) { return false }
+    }
+    let .Ok(bytes) = try workbook_bytes(b) else { return false }
+    let .Ok(saved) = try unpack(bytes) else { return false }
+    default_line_result(saved[0],true,true) && default_line_result(saved[1],false,true)
+}
+
+test "Excel line defaults round trip" {
+    assert check_line_defaults()
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,pack([page("Reference")])?)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) {
+            let bytes = std.sys.Fs.read(path)?
+            let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+            let edited = std.sys.Env.var("SHEETS_EDITED").is_some()
+            assert b.pages.len()==5
+            for i in 0..4 {
+                b.tab = i
+                let row = b.pages[i].name.starts_with("Rows")
+                let native = b.pages[i].name.ends_with("True")
+                assert default_line_result(b.pages[i],row,native || edited)
+                if !edited && !native { default_line_changes(mut b,row) }
+                assert default_line_result(b.pages[i],row,true)
+            }
+            if !edited {
+                let next = workbook_bytes(b)?
+                let saved = unpack(next)?
+                for i in 0..4 { assert default_line_result(saved[i],saved[i].name.starts_with("Rows"),true) }
+                if std.sys.Env.var("SHEETS_EDIT_OUT") is .Some(target) { std.sys.Fs.write_atomic(target,next)? }
+            }
+        }
+    }
+}
+
+test "Default style shifts stop at protected sheets and preserve exceptions at intersections" {
+    let b = default_line_book()?
+    b.pages[0].locked = true
+    table_line_case(mut b,"insertRow",1)
+    assert b.pages[0].undo.is_empty() && default_line_result(b.pages[0],true,false)
+    b.pages[0].locked = false
+    b.pages[0].permissions.columns.insert(1,4)
+    table_line_case(mut b,"insertRow",1)
+    assert permission_bits(b.pages[0],32769)==0
+    assert permission_bits(b.pages[0],16385)==3
+    assert permission_bits(b.pages[0],49153)==0
+    assert permission_bits(b.pages[0],81921)==3
+}

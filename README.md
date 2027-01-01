@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[26,875 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. Use a space to intersect ranges, as in `=SUM(A1:B4 B2:C5)`. Parenthesized unions can include multiple areas, as in `=INDEX((A1:B4,D1:E4),2,1,2)`.
+**[28,308 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. Use a space to intersect ranges, as in `=SUM(A1:B4 B2:C5)`. Parenthesized unions can include multiple areas, as in `=INDEX((A1:B4,D1:E4),2,1,2)`.
 
 Use `=@C1:C5` for the cell in column C on the formula’s row. Some Excel files store implicit intersection without an explicit operator. Sheets recognizes direct multi-cell ranges, SEQUENCE and selected INDEX formulas in legacy cells. Ambiguous legacy expressions can still differ.
 
@@ -64,6 +64,8 @@ The [function inventory](tests/functions.md) lists the supported and missing fun
 - **Rename a sheet** from Home → Cells → Rename Sheet. Sheets updates direct formula references, defined names and supported table, PivotTable and chart sources. References built from text, for example with INDIRECT, need separate review.
 - **Hide a sheet** from Home → Cells → Hide & Unhide. Unhide Sheet lists ordinary hidden sheets. Excel’s VeryHidden sheets stay hidden.
 - **Home → Font** changes typeface, size, emphasis and colors. Use Ctrl+I, Ctrl+U or Ctrl+5 for italic, underline or strikethrough. Use Command on Mac. The preview supports Arial, Times New Roman and Courier New. Other imported fonts and theme colors may use a display fallback.
+- **Current region** selects connected records with Ctrl+Shift+8 or Command+Shift+8. Press Ctrl or Command with the apostrophe key to draft the formula above. Add Shift to use its calculated value.
+- **Static timestamps** use Control+semicolon for dates on both platforms. For time use Command+semicolon on Mac or Ctrl+Shift+semicolon on Windows. Confirm the entry to store a numeric date or time.
 - **Format Cells** opens with Ctrl+1 or Command+1. Preview changes across Number, Alignment, Font, Border, Fill and Protection. Only settings you change apply to the selected cells. Undo reverses the group. The editor uses the existing format codes and font choices.
 - **Wrap Text** from Home → Alignment and choose Top, Middle or Bottom. Row height estimates wrapped lines. Manual heights and merged cells keep their height. The grid draws up to 30 lines per cell.
 - **Switch sheets** with the arrows next to the tabs, Ctrl+Page Up or Ctrl+Page Down on Windows, or Option+Left or Option+Right on Mac. Shift+F11 or **+** adds a worksheet at the end.
@@ -135,7 +137,7 @@ For a **PivotTable**, select up to 13 columns with unique headers. Arrange row f
 
 For date grouping, put a date-formatted column first, followed by numeric measures. In Insert → PivotTable → Dates choose years, quarters, months or a combination before creating the report.
 
-For a **chart**, select labels and up to 12 numeric series, then choose **Insert → Charts**. Bar, column, line, area and scatter support multiple series. Pie and doughnut take one series. Scatter needs numeric X values. Combo needs two numeric series after the labels. Change a new single-series chart's type on its chart tab. Charts and pivots use fixed ranges of up to 10,000 data rows. The preview shows up to 12 points for the first four series. Use Insert → Charts → Chart Design to edit the title and legend on new or imported worksheet charts. Choose Next Chart to move between charts on the sheet. Add Chart Element lets you set axis titles and major gridlines on supported axis pairs and toggle value labels on single chart groups. The in-app preview summarizes axis names and leaves label placement to Excel. Linked axis titles and mixed or individual point labels are preserved. Edit linked titles in their source cells. For a single 2D bar or column group, choose Column, Bar, Clustered, Stacked or 100% Stacked. Mixed and 3D charts keep their original layout. For imported charts with worksheet references, use Select Data to change the labels and values of an existing series. Enter two equal-length rows or columns, up to 10,000 points each. The preview shows the selected series.
+For a **chart**, select labels and up to 12 numeric series, then choose **Insert → Charts**. Bar, column, line, area and scatter support multiple series. Pie and doughnut take one series. Scatter needs numeric X values. Combo needs two numeric series after the labels. Change a new single-series chart's type on its chart tab. Charts and pivots use fixed ranges of up to 10,000 data rows. The preview shows up to 12 points for the first four series. Use Insert → Charts → Chart Design to edit the title and legend on new or imported worksheet charts. Choose Next Chart to move between charts on the sheet. Add Chart Element lets you set axis titles and major gridlines on supported axis pairs and toggle value labels on single chart groups. The in-app preview summarizes axis names and leaves label placement to Excel. Linked axis titles and mixed or individual point labels are preserved. Edit linked titles in their source cells. For a single 2D bar or column group, choose Column, Bar, Clustered, Stacked or 100% Stacked. Mixed and 3D charts keep their original layout. For imported charts with worksheet references, use Select Data to change the labels and values of an existing series. Enter two equal-length rows or columns, up to 10,000 points each. The preview shows the selected series. For a single supported bar, column, area, line or scatter group, enter a name and two ranges and choose Add. Move Up, Move Down and Remove change the selected series. Linked names stay tied to their source cells.
 
 For **Scenario Manager** under Data → What-If Analysis, select up to 32 numeric input cells. Enter a name and choose Add. Show restores the inputs, and Update records changed values. **Data Table** calculates one- and two-variable tables. Select the full rectangle including headings and formulas and enter the row and/or column input addresses. Use same-sheet numeric input cells with up to 4,096 results per table. Nested data tables and inputs dependent on dynamic spill children are unsupported.
 
@@ -185,6 +187,9 @@ In implementation order. Each box covers the full item.
 - [x] Highlight the current formula argument, select and resize headers, and summarize selected values.
 - [x] Add Find, Replace, Go To, AutoSum, directional fill and numeric series.
 - [x] Sort records with multiple keys, ordered ties and one Undo.
+- [x] Save whole-row and whole-column style defaults and cell-level exceptions.
+- [x] Add and reorder series in supported 2D worksheet charts.
+- [x] Extend array-valued LAMBDA helpers, spill handling and scalar versus array type checks.
 - [x] Format cells in a six-tab editor with a preview and grouped Undo.
 - [x] Adjust merges and inherit neighboring styles during row and column edits.
 - [x] Add chart axis titles, value gridlines and group value labels.
@@ -275,7 +280,7 @@ In implementation order. Each box covers the full item.
 
 ### Check against desktop Excel
 
-Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 26,875 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 28,308 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 

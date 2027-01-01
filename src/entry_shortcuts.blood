@@ -1,0 +1,128 @@
+namespace sheets
+
+// A timestamp is a static number. Display a readable draft while typing,
+// convert to the serial on commit only if the draft is still unchanged.
+priv struct EntryStamp { text: str,serial: str,mask: str }
+
+priv fn entry_stamp(day: f64,fraction: f64,time: bool) -> EntryStamp {
+    let value = if time { std.f64.floor(fraction*86400.0)/86400.0 } else { day }
+    let mask = if time { "h:mm AM/PM" } else { "m/d/yy" }
+    let serial = general_digits(value)
+    let text = number_text(value,if time { "h:mm:ss AM/PM" } else { "mm/dd/yyyy" }) ?? serial.clone()
+    EntryStamp { text,serial,mask }
+}
+
+priv fn stamp_look(p: Page,id: u64,stamp: Option<EntryStamp>) -> Option<LookChange> {
+    if p.locked { return .None }
+    let .Some(s) = stamp else { return .None }
+    let before = look_at(p,id)
+    if !before.mask.is_empty() && before.mask!="General" { return .None }
+    let after = CellLook { mask: s.mask.clone(),change_mask: true,..before.clone() }
+    .Some(LookChange { before,after })
+}
+
+priv fn draft_stamp(item: CellEntry,raw: str) -> Option<EntryStamp> {
+    if item.stamp is .Some(stamp) && stamp.text==raw { return .Some(stamp.clone()) }
+    .None
+}
+
+priv fn quick_entry(mut b: Book,op: str,mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let tab = b.tab
+    if b.pages[tab].entry.is_some() || b.pages[tab].editing { return }
+    let id = b.pages[tab].selected
+    if op=="region" {
+        let .Some(r) = current_region(b.pages[tab],id) else {
+            b.info = "Select a smaller data region"
+            b.clip_notice = true
+            return
+        }
+        b.pages[tab].walk = .Some(r)
+        b.pages[tab].anchor = .Some(r.t*16384+r.l)
+        b.pages[tab].extra_ranges.clear()
+        cmds.focus(ui.key("root").child("grid"))
+        return
+    }
+    if op=="date" || op=="time" {
+        let s = entry_stamp(b.pages[tab].data.today,b.pages[tab].data.day_fraction,op=="time")
+        on(mut b,.Start { text: s.text.clone() },mut cmds)
+        if std.mem.take(mut b.pages[tab].entry) is .Some(item) {
+            b.pages[tab].entry = .Some(CellEntry { stamp: .Some(move s),..item })
+        }
+        return
+    }
+    if id<16384 { return }
+    let above = id-16384
+    if !occupied(b.pages[tab],above) { return }
+    let formula = op=="formula" && b.pages[tab].formulas.contains(above)
+    if formula && concealed(b.pages[tab],above) {
+        b.info = "Protected formula"
+        b.clip_notice = true
+        return
+    }
+    let text = if formula { visible_input(b.pages[tab],above) } else if value_at(b.pages[tab],above) is .Num(n) { general_digits(n) } else { shown(b.pages[tab],above) }
+    if !formula && text.starts_with("=") {
+        b.info = "Cannot insert a text value as a formula"
+        b.clip_notice = true
+        return
+    }
+    if !text.is_empty() { on(mut b,.Start { text },mut cmds) }
+}
+
+priv fn quick_entry_keys(mut v: ui.View<Msg>) {
+    let mod = ui.Mods { cmd: true }
+    let shifted = ui.Mods { cmd: true,shift: true }
+    v.key(.Char(';'),mod,.QuickEntry { op: if std.os.macos() { "time" } else { "date" } })
+    v.key(.Char(';'),shifted,.QuickEntry { op: "time" })
+    v.key(.Char(':'),shifted,.QuickEntry { op: "time" })
+    if std.os.macos() { v.key(.Char(';'),ui.Mods { ctrl: true },.QuickEntry { op: "date" }) }
+    v.key(.Char(39),mod,.QuickEntry { op: "formula" })
+    v.key(.Char(39),shifted,.QuickEntry { op: "value" })
+    v.key(.Char('"'),shifted,.QuickEntry { op: "value" })
+    v.key(.Char('8'),shifted,.QuickEntry { op: "region" })
+    v.key(.Char('*'),shifted,.QuickEntry { op: "region" })
+}
+
+// Scan only the new perimeter after growing the rectangle. A blank
+// inside the block is a valid starting point. Bound sparse diagonal cases.
+priv fn current_region(p: Page,id: u64) -> Option<Rect> {
+    let r = rect(id,id)
+    let visited = r
+    loop {
+        let old = r
+        let left = old.l-std.num.min(old.l,1)
+        let right = std.num.min(old.r+1,16383)
+        let top = old.t-std.num.min(old.t,1)
+        let bottom = std.num.min(old.b+1,1048575)
+        if (right-left+1)*(bottom-top+1)>4000000 { return .None }
+        if top<visited.t || bottom>visited.b {
+            for x in left..=right {
+                if top<visited.t && occupied(p,top*16384+x) {
+                    r.t = top
+                    r.l = std.num.min(x,r.l)
+                    r.r = std.num.max(x,r.r)
+                }
+                if bottom>visited.b && occupied(p,bottom*16384+x) {
+                    r.b = bottom
+                    r.l = std.num.min(x,r.l)
+                    r.r = std.num.max(x,r.r)
+                }
+            }
+        }
+        if left<visited.l || right>visited.r {
+            for y in visited.t..=visited.b {
+                if left<visited.l && occupied(p,y*16384+left) {
+                    r.l = left
+                    r.t = std.num.min(y,r.t)
+                    r.b = std.num.max(y,r.b)
+                }
+                if right>visited.r && occupied(p,y*16384+right) {
+                    r.r = right
+                    r.t = std.num.min(y,r.t)
+                    r.b = std.num.max(y,r.b)
+                }
+            }
+        }
+        if r==old { return .Some(r) }
+        visited = Rect { l: left,r: right,t: top,b: bottom }
+    }
+}

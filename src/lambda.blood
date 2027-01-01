@@ -104,19 +104,53 @@ priv fn invoke_lambda(mut sh: Sheet,f: Closure,parts: Vec<str>,depth: u64,mut en
     lambda_apply(mut sh,f,args,depth,mut env)?
 }
 
-priv fn lambda_scalar(mut sh: Sheet,f: Closure,args: Vec<Grid>,depth: u64,mut env: Vec<Binding>) -> Atom fails { Fault } {
-    let mark = sh.functions.len()
-    defer { if sh.functions.len()>mark { release_functions(mut sh,mark) } }
+priv fn lambda_item(mut sh: Sheet,f: Closure,args: Vec<Grid>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
     match (try lambda_apply(mut sh,f,args,depth,mut env)) {
         .Ok(g) => {
-            if g.function.is_some() || g.items.len()!=1 { fail .Empty }
-            g.items[0].clone()
+            if g.items.len()!=1 { fail .Empty }
+            entity_cell(g,0)
         },
         .Err(e) => {
             if e is .Limit | .Cycle { fail e }
-            .Error(e)
+            scalar(.Error(e))
         },
     }
+}
+
+priv fn dimension_value(a: Atom,limit: u64) -> u64 fails { Fault } {
+    let n = number(a)?
+    if n<1.0 || n>limit.to_f64() || n!=std.f64.trunc(n) { fail .Value }
+    n.to_u64()
+}
+
+priv fn make_element(mut sh: Sheet,f: Closure,row: u64,col: u64,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let args: Vec<Grid> = [scalar(.Num(row.to_f64())),scalar(.Num(col.to_f64()))]
+    lambda_item(mut sh,f,args,depth,mut env)?
+}
+
+priv fn make_grid(mut sh: Sheet,f: Closure,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let rows = if parts[0].is_empty() { scalar(.Num(1.0)) } else { branch_grid(mut sh,parts[0],depth,mut env)? }
+    let cols = if parts[1].is_empty() { scalar(.Num(1.0)) } else { branch_grid(mut sh,parts[1],depth,mut env)? }
+    // With array dimensions Excel broadcasts the dimension checks and
+    // retains only the first result of each requested array.
+    let lift = index_vector(rows) || index_vector(cols)
+    let width = if lift { std.num.max(rows.width,cols.width) } else { dimension_value(cols.items[0],16384)? }
+    let height = if lift { std.num.max(rows.items.len()/rows.width,cols.items.len()/cols.width) } else { dimension_value(rows.items[0],1048576)? }
+    reshape_charge(mut sh,width,height)?
+    let out = Grid { width,items: [],array_value: true }
+    for y in 0..height {
+        for x in 0..width {
+            if lift {
+                if (try dimension_value(broadcast_item(rows,x,y),1048576)) is .Err(e) { out.items.push(.Error(e))
+                    continue }
+                if (try dimension_value(broadcast_item(cols,x,y),16384)) is .Err(e) { out.items.push(.Error(e))
+                    continue }
+            }
+            let item = make_element(mut sh,f,if lift { 1 } else { y+1 },if lift { 1 } else { x+1 },depth,mut env)?
+            append_entity_cell(mut out,item)
+        }
+    }
+    out
 }
 
 priv fn fold_grid(mut sh: Sheet,scan: bool,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
@@ -125,21 +159,20 @@ priv fn fold_grid(mut sh: Sheet,scan: bool,parts: Vec<str>,depth: u64,mut env: V
     if f.parameters.len()!=2 { fail .Value }
     let values = lambda_argument(mut sh,parts[1],depth,mut env)?
     if values.items.is_empty() { fail .Value }
-    let items: Vec<Atom> = []
+    let out = Grid { width: values.width,items: [],array_value: true }
     let skip = parts[0].is_empty()
-    let result = if skip { scalar(values.items[0].clone()) } else { lambda_argument(mut sh,parts[0],depth,mut env)? }
-    if skip && scan { items.push(values.items[0].clone()) }
+    let result = if skip { if scan { entity_cell(values,0) } else { lambda_member(values,0) } } else { lambda_argument(mut sh,parts[0],depth,mut env)? }
+    if skip && scan { append_entity_cell(mut out,result) }
     for i in 0..values.items.len() {
         if skip && i==0 { continue }
         charge(mut sh,result.items.len())?
-        let args: Vec<Grid> = [result.clone(),scalar(values.items[i].clone())]
+        let args: Vec<Grid> = [result.clone(),lambda_member(values,i)]
         if scan {
-            let a = lambda_scalar(mut sh,f,args,depth,mut env)?
-            items.push(a.clone())
-            result = scalar(a)
+            result = lambda_item(mut sh,f,args,depth,mut env)?
+            append_entity_cell(mut out,result)
         } else { result = lambda_apply(mut sh,f,args,depth,mut env)? }
     }
-    if scan { Grid { width: values.width, items } } else { result }
+    if scan { out } else { result }
 }
 
 priv fn lambda_arrays(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
@@ -148,21 +181,9 @@ priv fn lambda_arrays(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut env
     let count = parts.len()-1
     let f = lambda_target(mut sh,parts[count],count,depth,mut env)?
     if count!=f.parameters.len() { fail .Value }
-    let items: Vec<Atom> = []
     if name=="MAKEARRAY" {
         if count!=2 { fail .Value }
-        let rows = numeric(expr(mut sh,parts[0],depth,mut env)?)?
-        let cols = numeric(expr(mut sh,parts[1],depth,mut env)?)?
-        if rows<1.0 || cols<1.0 || rows>1048576.0 || cols>16384.0 { fail .Value }
-        let width = cols.to_u64()
-        reshape_charge(mut sh,width,rows.to_u64())?
-        for y in 0..rows.to_u64() {
-            for x in 0..width {
-                let args: Vec<Grid> = [scalar(.Num((y+1).to_f64())),scalar(.Num((x+1).to_f64()))]
-                items.push(lambda_scalar(mut sh,f,args,depth,mut env)?)
-            }
-        }
-        return Grid { width, items }
+        return make_grid(mut sh,f,parts,depth,mut env)?
     }
     let input = lambda_argument(mut sh,parts[0],depth,mut env)?
     if input.items.is_empty() { fail .Value }
@@ -172,40 +193,69 @@ priv fn lambda_arrays(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut env
         let grids: Vec<Grid> = [input.clone()]
         for j in 1..count {
             let g = lambda_argument(mut sh,parts[j],depth,mut env)?
-            if g.items.is_empty() || g.items.len()==1 && input.items.len()!=1 { fail .Value }
+            if g.items.is_empty() || !g.array_value && g.items.len()==1 && g.origin.is_none() { fail .Value }
             width = std.num.max(width,g.width)
             height = std.num.max(height,g.items.len()/g.width)
             grids.push(move g)
         }
         reshape_charge(mut sh,width,height)?
+        charge(mut sh,width*height*grids.len())?
+        let out = Grid { width,items: [],array_value: true }
         for y in 0..height {
             for x in 0..width {
                 let args: Vec<Grid> = []
                 for g in grids {
                     let k = y*g.width+x
-                    if x>=g.width || k>=g.items.len() { args.push(scalar(.Error(.Missing))) }
-                    else { args.push(scalar(g.items[k].clone())) }
+                    if x>=g.width || k>=g.items.len() { break }
+                    args.push(lambda_member(g,k))
                 }
-                items.push(lambda_scalar(mut sh,f,args,depth,mut env)?)
+                // Excel pads missing positions outside the callback, so
+                // IFERROR inside the callback cannot intercept this #N/A.
+                if args.len()<grids.len() { out.items.push(.Error(.Missing)) }
+                else { append_entity_cell(mut out,lambda_item(mut sh,f,args,depth,mut env)?) }
             }
         }
-        return Grid { width, items }
+        return out
     }
     if count!=1 { fail .Value }
     let row = name=="BYROW"
     let n = if row { height } else { width }
     let length = if row { width } else { height }
     charge(mut sh,input.items.len())?
+    let out = Grid { width: if row { 1 } else { width },items: [],array_value: true }
     for i in 0..n {
-        let slice: Vec<Atom> = []
-        for j in 0..length {
-            let k = if row { i*width+j } else { j*width+i }
-            slice.push(input.items[k].clone())
-        }
-        let args: Vec<Grid> = [Grid { width: if row { width } else { 1 }, items: slice }]
-        items.push(lambda_scalar(mut sh,f,args,depth,mut env)?)
+        let args: Vec<Grid> = [lambda_slice(input,row,i,length)]
+        append_entity_cell(mut out,lambda_item(mut sh,f,args,depth,mut env)?)
     }
-    Grid { width: if row { 1 } else { width }, items }
+    out
+}
+
+// Use the source's reference coordinates when Excel passes a cell or slice
+// by reference. Computed arrays have positions but no worksheet address.
+priv fn lambda_member(g: Grid,k: u64) -> Grid {
+    let item = entity_cell(g,k)
+    if g.origin is .Some(area) {
+        let x = area.l+k%g.width
+        let y = area.t+k/g.width
+        item.origin = .Some(Rect { l:x,r:x,t:y,b:y })
+        item.from_range = true
+    }
+    item
+}
+
+priv fn lambda_slice(g: Grid,row: bool,i: u64,length: u64) -> Grid {
+    let result = Grid { width: if row { g.width } else { 1 }, items: [],array_value:g.origin.is_none() }
+    for j in 0..length {
+        let k = if row { i*g.width+j } else { j*g.width+i }
+        append_entity_cell(mut result,entity_cell(g,k))
+    }
+    if g.origin is .Some(area) {
+        let slice = if row { Rect { l:area.l,r:area.r,t:area.t+i,b:area.t+i } }
+            else { Rect { l:area.l+i,r:area.l+i,t:area.t,b:area.b } }
+        result.origin = .Some(slice)
+        result.from_range = true
+    }
+    result
 }
 
 test "lambda compatibility" { provide { std.sys.Host } { check_cases("tests/lambda.tsv",37)? } }

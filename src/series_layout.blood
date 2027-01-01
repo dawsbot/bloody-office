@@ -1,0 +1,129 @@
+namespace sheets
+
+// Restrict structural changes to one conventional 2D group. Keep the
+// original index for reading styles and other series-specific settings.
+priv fn can_reorder_series(text: str) -> bool {
+    if text.contains("legendEntry") || text.contains("filteredSeries") || text.contains("filteredBarSeries") || text.contains("pivotSource") { return false }
+    let .Ok(block) = try label_group(text) else { return false }
+    let piece = text[block.tag.start..block.end]
+    if piece.contains("pieChart") || piece.contains("doughnutChart") { return false }
+    let nodes = elements(piece,"ser") ?? []
+    if nodes.is_empty() || nodes.len()>255 { return false }
+    for i in 0..nodes.len() {
+        let body = piece[nodes[i].tag.start..nodes[i].end]
+        for key in ["idx","order"] {
+            let .Ok(field) = try element(body,key) else { return false }
+            if attr(field.tag,body,"val")!="$i" { return false }
+        }
+    }
+    true
+}
+
+priv fn series_name(part: str) -> str {
+    let .Ok(title) = try element(part,"tx") else { return "" }
+    let src = part[title.tag.start..title.end]
+    let .Ok(name) = try element(src,"v") else { return "" }
+    if name.tag.kind is .EmptyTag { return "" }
+    xml.decode(src[name.tag.end..name.close])
+}
+
+priv fn series_template(trace: ChartSeries) -> str {
+    let x = if trace.scatter { "xVal" } else { "cat" }
+    let y = if trace.scatter { "yVal" } else { "val" }
+    let kind = if trace.numeric_x { "numRef" } else { "strRef" }
+    let opts = if trace.scatter { "<c:spPr><a:ln><a:noFill/></a:ln></c:spPr><c:marker><c:symbol val='circle'/><c:size val='5'/></c:marker>" } else { "" }
+    "<c:ser xmlns:c='$CHART_NS' xmlns:a='$RICH_NS'><c:idx val='0'/><c:order val='0'/><c:tx><c:v>${escaped_attr(trace.name)}</c:v></c:tx>$opts<c:$x><c:$kind><c:f></c:f></c:$kind></c:$x><c:$y><c:numRef><c:f></c:f></c:numRef></c:$y></c:ser>"
+}
+
+priv fn write_series_trace(source: str,trace: ChartSeries,pages: Vec<Page>) -> str fails { Invalid } {
+    let part = source.clone()
+    if trace.name_changed {
+        let title = "<c:tx xmlns:c='$CHART_NS'><c:v>${escaped_attr(trace.name)}</c:v></c:tx>"
+        if (try element(part,"tx")) is .Ok(old) {
+            if part[old.tag.start..old.end].contains("strRef") { fail .File }
+            part = replace_element(part,old,title)
+        } else {
+            let order = element(part,"order")?
+            part = splice(part,order.end,order.end,title)
+        }
+    }
+    if trace.changed {
+        let x = chart_vector(pages,pages.len(),trace.categories)?
+        let y = chart_vector(pages,pages.len(),trace.values)?
+        if x.count!=y.count { fail .File }
+        part = series_axis(part,if trace.scatter { "xVal" } else { "cat" },trace.categories,x,pages,trace.numeric_x)?
+        part = series_axis(part,if trace.scatter { "yVal" } else { "val" },trace.values,y,pages,true)?
+    }
+    part
+}
+
+priv fn store_series_layout(source: str,chart: ChartDetails,pages: Vec<Page>) -> str fails { Invalid } {
+    if !chart.reorder || chart.series.is_empty() || chart.series.len()>255 { fail .File }
+    let nodes = elements(source,"ser")?
+    if nodes.is_empty() { fail .File }
+    let out = std.bytes.Bytes.new()
+    for i in 0..chart.series.len() {
+        let trace = chart.series[i]
+        let part = if trace.origin==std.u64.MAX { series_template(trace) }
+            else if trace.origin<nodes.len() {
+                let node = nodes[trace.origin]
+                source[node.tag.start..node.end].clone()
+            } else { fail .File }
+        for key in ["idx","order"] {
+            part = set_attr(part,element(part,key)?.tag,"val",i)
+        }
+        out.push_str(write_series_trace(part,trace,pages)?)
+        if out.len()>16777216 { fail .File }
+    }
+    let .Ok(data) = try out.to_str() else { fail .File }
+    splice(source,nodes[0].tag.start,nodes[nodes.len()-1].end,data)
+}
+
+priv fn arrange_series(mut b: Book,op: str) {
+    let n = b.chart_index
+    let p = b.pages[b.tab]
+    if p.locked || n>=p.charts.len() { b.info = "Chart unavailable"
+        return }
+    let current = p.charts[n]
+    let i = b.series_index
+    let count = current.series.len()
+    if !current.reorder || i>=count { return }
+    let after = current.clone()
+    let index = i
+    if op=="chartAddSeries" {
+        if count>=255 { b.info = "Maximum 255 series"
+            return }
+        let .Ok(x) = try chart_vector(b.pages,b.tab,b.series_x) else { b.info = "Choose a labels row or column"
+            return }
+        let .Ok(y) = try chart_vector(b.pages,b.tab,b.series_y) else { b.info = "Choose a values row or column"
+            return }
+        if x.count!=y.count { b.info = "Use equal-length ranges"
+            return }
+        let name = if b.series_name.is_empty() || b.series_name==current.series[i].name { "Series ${count+1}" } else { b.series_name.clone() }
+        if std.text.char_count(name)>255 { b.info = "Shorten the series name"
+            return }
+        let trace = current.series[i]
+        after.series.push(ChartSeries { name,scatter: trace.scatter,numeric_x: trace.numeric_x,changed: true,
+            categories: definition_target(b.pages[x.tab].name,x.area),values: definition_target(b.pages[y.tab].name,y.area) })
+        index = count
+    } else if op=="chartDeleteSeries" {
+        if count<=1 { b.info = "Keep at least one series"
+            return }
+        if (try after.series.remove(i)) is .Err(_) { return }
+        index = std.num.min(i,count-2)
+    } else {
+        if op=="chartUpSeries" && i>0 { index = i-1 }
+        if op=="chartDownSeries" && i+1<count { index = i+1 }
+        if index==i { return }
+        after.series[index] = current.series[i].clone()
+        after.series[i] = current.series[index].clone()
+    }
+    after.series_changed = true
+    after.arranged = true
+    let id = p.selected
+    let before = current.clone()
+    b.pages[b.tab].charts[n] = after.clone()
+    record_layout(mut b.pages[b.tab],id,.ChartChange { n,before,after })
+    b.dirty = true
+    choose_series(mut b,index)
+}
