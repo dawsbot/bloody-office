@@ -9,14 +9,43 @@ The viewer is read-only. Opening it never invokes a macro, executes a declared l
 Open a macro-enabled workbook (.xlsm or .xltm) with File → Open. Sheets opens the grid and reads the VBA project, but runs nothing. With the default Trust Center setting a yellow bar reads **SECURITY WARNING Macros have been disabled.** Choose **Enable Content** to allow macros in this workbook until you close it or open another.
 
 - **Developer → Macros**, **Alt+F8** on Windows or **Option+F8** on Mac, lists the public Sub procedures without parameters in standard modules (Macros in: This Workbook). Private procedures, Functions, procedures with parameters, class, form and document modules, and modules marked `Option Private Module` are left out. A name that appears in two modules is shown as `Module.Name`.
-- **Run** runs the selected macro. If content is not yet enabled, a security notice asks first; **Enable Macros and Run** enables content for the session. **Edit** opens the Visual Basic viewer at the procedure. **Step Into** and **Delete** are unavailable. **Cancel** or Escape closes the dialog. Up and Down choose a macro and Enter runs it.
+- **Run** runs the selected macro. If content is not yet enabled, a security notice asks first; **Enable Macros and Run** enables content for the session. **Step Into** starts the macro in break mode (see [Debug macros](#debug-macros)). **Edit** opens the Visual Basic viewer at the procedure. **Delete** is unavailable. **Cancel** or Escape closes the dialog. Up and Down choose a macro and Enter runs it.
 - In Visual Basic, **Run Macro** or **F5** runs the Sub that contains the cursor. It works only for the open workbook's project, not for a file opened for inspection.
 - A run-time error opens a **Run-time error 'N':** dialog with the description and line. Only **End** is available; Continue, Debug and Help are disabled.
-- Runs are synchronous. MsgBox and InputBox do not wait for an answer: MsgBox returns its default button (OK, or Yes for Yes/No prompts) and InputBox returns its default text. After the run, each MsgBox prompt is shown in order, then any error.
-- A run stops after 5,000,000 statements with run-time error 18 and a note to check for an endless loop. Esc and Ctrl+Break cannot interrupt a run. Call depth is limited to 512.
+- A macro runs in slices of 50,000 statements: the first when it starts, then one per timer tick, so the window stays responsive. A macro still running after its first slice shows a **Running macro** dialog. **Esc**, **Ctrl+Break** (Command+. on Mac) or **Stop** interrupts it with run-time error 18, as in Excel. The sheet shows the macro's changes when it pauses or finishes.
+- MsgBox and InputBox wait for an answer. The macro pauses and Sheets shows the prompt with the buttons the style asks for (OK, OK/Cancel, Yes/No, Yes/No/Cancel, Abort/Retry/Ignore, Retry/Cancel). Enter picks the default button, including vbDefaultButton2 and 3. Escape or closing answers Cancel when the box has one, or OK when OK is the only button. InputBox starts with its default text; Cancel returns an empty string. One limit remains: a MsgBox or InputBox inside a Function that is called in the middle of a larger expression (`x = Ask() + 1`) does not wait. It returns the default button or text, and its prompt is listed after the run. A call that is the whole statement or the whole right side of an assignment (`Ask`, `x = Ask()`) does wait.
+- A run stops after 5,000,000 statements with run-time error 18 and a note to check for an endless loop. Call depth is limited to 512.
 - Cell changes from a macro apply to the workbook, mark it unsaved and undo as one step on each sheet they changed. Formatting changes are not part of that undo step. Changes made before a run-time error are kept, as in Excel.
 - A macro-enabled workbook is saved as .xlsm with its VBA project. Sheets does not write changes back into the project.
-- Workbook_Open, Auto_Open and other event procedures never run when a workbook opens, and enabling content does not run them either.
+
+### Events
+
+Event procedures never run when a workbook opens, and never while content is disabled. After you enable content:
+
+- **Workbook_Open** in the workbook's document module runs, then an **Auto_Open** macro if there is one. The document module is the one named by the workbook's `codeName` (ThisWorkbook by default). A macro you chose from the security notice runs after them.
+- **Worksheet_Change(Target)** in a sheet's document module runs after you change cells on that sheet, by typing or another edit that records an undo step. Target covers the changed cells. Undo does not fire it. Changes made by a macro do not fire it either, so a handler that writes cells cannot call itself again.
+- **Worksheet_SelectionChange(Target)** runs when the selection moves on the same sheet. Switching sheets does not fire it.
+- **Workbook_BeforeSave(SaveAsUI, Cancel)** runs before Save, Save As and Save a Copy. SaveAsUI is True for Save As. Setting Cancel to True, or a run-time error in the handler, skips the save.
+
+Events never start while another macro is running, in break mode or waiting for a dialog. A macro that sets `Application.EnableEvents = False` turns them off until a later macro turns them on again. That needs the Excel object model's Application object; until it is connected, events stay on. Target is a Range from the object model, or Nothing without it. Sheet modules are matched to sheets by `codeName`, or as Sheet1, Sheet2, … in tab order when the file has none. Each event starts a fresh run, so module-level variables do not keep their values between events.
+
+### Debug macros
+
+Visual Basic is also the debugger for the open workbook's project.
+
+| Key | Action |
+|---|---|
+| F9, or a click on the line number | Toggle a breakpoint on the cursor line or the clicked line |
+| F8 | Step Into. When no macro runs, starts the Sub at the cursor in break mode |
+| Shift+F8 | Step Over |
+| Ctrl+Shift+F8 (Command+Shift+F8) | Step Out |
+| Ctrl+F8 (Command+F8) | Run to Cursor. When no macro runs, starts the Sub at the cursor |
+| F5 | Continue, or run the Sub at the cursor |
+| Esc, Command+. | Stop: reset the paused macro without running more code |
+
+Click a code line to place the cursor. In break mode the line about to run is yellow with an arrow, and breakpoints are dark red. Under the code, **Locals** lists the current procedure's parameters, function result and variables with their values and types, **Watches** evaluates expressions you add in the current procedure after every step, and **Call Stack** lists the running procedures, innermost first. Breakpoints and watches last until the workbook closes. While a macro is paused, Back to Sheet is refused; continue or stop it first.
+
+The debugger steps through Sub calls and through Function calls that are a whole assignment (`x = Total(a)`). A Function or Property called in the middle of a larger expression (`x = Total(a) + 1`), Class_Initialize, Class_Terminate and default members run to completion inside their statement. Their breakpoints do not stop, Step Into goes over them and their locals are not shown. A watch that calls a procedure runs it. Sheets has no Set Next Statement, no editing during break mode and no Debug button on the run-time error dialog.
 
 ### Immediate Window
 
@@ -28,9 +57,9 @@ In Visual Basic choose **Immediate**, or press **Ctrl+Shift+G** on Windows or **
 
 | Setting | Effect |
 |---|---|
-| Disable all macros with notification (default) | Shows the message bar. Running a macro needs Enable Content or the security notice. |
+| Disable all macros with notification (default) | Shows the message bar. Running a macro needs Enable Content or the security notice. Enabling runs Workbook_Open and Auto_Open. |
 | Disable all macros without notification | No bar. Macros and project code in the Immediate Window cannot run. |
-| Enable macros for this session only after prompt | Asks when a workbook with macros opens. Nothing runs until you choose a macro. |
+| Enable macros for this session only after prompt | Asks when a workbook with macros opens. Enable Macros runs Workbook_Open and Auto_Open; otherwise nothing runs until you choose a macro. |
 
 Four separate checkboxes, all off by default, let macros read and write files, start processes with Shell, use the network and call native libraries through Declare. Enabling content never turns them on. While one is off, a macro that tries it stops with run-time error 70, **Permission denied**, and names the blocked capability. The interpreter does not perform these operations yet. Allowing file access changes the error to 75 (Path/File access error), Shell to 5 and Declare calls to 453. The interpreter has no network operations, so that setting is reserved. Settings are saved with the other preferences on this computer. **Restore Defaults** in Options also resets them.
 
