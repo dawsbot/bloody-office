@@ -1,0 +1,261 @@
+namespace sheets
+
+// Home → Cells → Move or Copy… and Tab Color. The copy keeps values,
+// formulas, cell formats, sizes, merges, hidden lines, conditional formats,
+// validation and print settings. Charts, PivotTables, notes and links stay
+// with the original sheet.
+
+priv fn copy_name(pages: Vec<Page>,name: str) -> str {
+    let used = std.Set.new()
+    for p in pages { let _ = used.insert(std.text.upper(p.name)) }
+    let base = name.clone()
+    if (try base.find(" (")) is .Ok(at) && base.ends_with(")") && (std.num.parse_u64(base[at+2..base.len()-1]) ?? 0)>0 { base = base[0..at].clone() }
+    let n: u64 = 2
+    loop {
+        let candidate = "$base ($n)"
+        if candidate.len()<=31 && !used.contains(std.text.upper(candidate)) { return candidate }
+        if candidate.len()>31 { base = base[0..base.floor_char_boundary(base.len()-1)].clone() }
+        else { n += 1 }
+    }
+}
+
+// A worksheet copy with its own edit flags, so a later save writes every
+// cell style, size and rule into a new worksheet part.
+priv fn copied_page(src: Page,name: str) -> Page {
+    let p = src.clone()
+    let blank = page("")
+    swap_book_state(mut p,mut blank)
+    p.name = name.clone()
+    p.worksheet_path = ""
+    p.structure_locked = false
+    p.state = .Visible
+    p.state_changed = false
+    p.undo.clear()
+    p.redo.clear()
+    p.charts.clear()
+    p.deleted_charts = Map.new()
+    p.report = .None
+    p.slicer = false
+    p.notes = CellNotes {}
+    p.hyperlinks = LinkState {}
+    p.watches = Watches {}
+    p.shared = SharedFormulas {}
+    p.shadowed = std.Set.new()
+    p.lock_imported = false
+    p.lock_changed = p.locked
+    p.changed_cells = std.Set.new()
+    for k in p.data.raw.keys_view() { let _ = p.changed_cells.insert(k) }
+    p.bold_edits = p.bold.clone()
+    p.fill_edits = p.fill.clone()
+    p.font_edits = std.Set.new()
+    for k in p.fonts.keys_view() { let _ = p.font_edits.insert(k) }
+    p.align_edits = std.Set.new()
+    for k in p.alignments.keys_view() { let _ = p.align_edits.insert(k) }
+    for k in p.lines.keys_view() { let _ = p.align_edits.insert(k) }
+    p.border_edits = std.Set.new()
+    for k in p.edges.keys_view() { let _ = p.border_edits.insert(k) }
+    for k in p.bordered.items_view() { let _ = p.border_edits.insert(k) }
+    p.format_edits = std.Set.new()
+    for k in p.formats.keys_view() { let _ = p.format_edits.insert(k) }
+    p.moved_styles = std.Set.new()
+    for k in p.style_ids.keys_view() { let _ = p.moved_styles.insert(k) }
+    p.resized_cols = std.Set.new()
+    for k in p.widths.keys_view() { let _ = p.resized_cols.insert(k) }
+    p.resized_rows = std.Set.new()
+    for k in p.heights.keys_view() { let _ = p.resized_rows.insert(k) }
+    p.column_edits = p.hidden_cols.clone()
+    p.visibility_edits = p.data.manual_hidden.clone()
+    p.merge_changed = !p.merges.is_empty()
+    p.freeze_changed = p.frozen!=0
+    p.lists_changed = !p.lists.is_empty()
+    p.opaque_rules.clear()
+    p.removed_rules = std.Set.new()
+    for i in 0..p.rules.len() {
+        p.rules[i].fresh = true
+        p.rules[i].dxf = .None
+        p.rules[i].original_area = .None
+    }
+    p.rules_changed = !p.rules.is_empty()
+    for key in ["orientation","paper","lines","headings","margins"] { let _ = p.setup.changes.insert(key.clone()) }
+    if !p.setup.areas.is_empty() { let _ = p.setup.changes.insert("area") }
+    if p.setup.rows.is_some() || p.setup.columns.is_some() { let _ = p.setup.changes.insert("repeat") }
+    p.tab_color_changed = p.tab_color.is_some()
+    p
+}
+
+// Move (or copy) the active sheet so it lands before `before`, or at the
+// end when `before` is the sheet count.
+priv fn move_or_copy(mut b: Book,before: u64,copy: bool) {
+    if before>b.pages.len() { return }
+    if block_structure(mut b) { return }
+    let from = b.tab
+    if copy {
+        let name = copy_name(b.pages,b.pages[from].name)
+        let next = copied_page(b.pages[from],name)
+        recalc(mut next)
+        b.pages.push(move next)
+        b.tab = b.pages.len()-1
+        recalc_links(mut b.pages,false)
+        b.dirty = true
+        b.info = "Copied sheet to ${b.pages[b.tab].name}"
+        if before<b.pages.len()-1 { let _ = move_worksheet(mut b,before) }
+    } else {
+        let to = if before>from { before-1 } else { before }
+        if to==from { b.info = "Sheet is already there"
+            return }
+        let _ = move_worksheet(mut b,to)
+    }
+    b.ribbon = "Home"
+    b.ribbon_page = 0
+}
+
+priv fn move_copy_buttons(b: Book,mut strip: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId,accent: ui.StyleId) {
+    ribbon_button(mut strip,"copyToggle","Create a copy",if b.copy_sheet { marked } else { normal },.Run { op: "sheet:copyToggle" })
+    for i in 0..b.pages.len() {
+        if !(b.pages[i].state is .Visible) { continue }
+        ribbon_button(mut strip,"before$i","Before ${b.pages[i].name}",if i==b.tab { normal } else { accent },.Run { op: "sheet:before:$i" })
+    }
+    ribbon_button(mut strip,"toEnd","(move to end)",normal,.Run { op: "sheet:before:${b.pages.len()}" })
+    ribbon_button(mut strip,"cancelMove","Cancel",normal,.Ribbon { name: "Cells" })
+}
+
+priv fn tab_color_buttons(b: Book,mut v: ui.View<Msg>,mut strip: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId,tool: ui.Style) {
+    let current = b.pages[b.tab].tab_color
+    ribbon_button(mut strip,"tabNone","No Color",if current.is_none() { marked } else { normal },.Run { op: "tabColor:none" })
+    let labels = ["Red","Orange","Yellow","Green","Blue","Navy","Purple","Gray","Black","Pink","Mint","Sky"]
+    let colors = [0xc00000u32,0xffc000,0xffff00,0x00b050,0x0070c0,0x002060,0x7030a0,0xa5a5a5,0x000000,0xffc7ce,0xc6efce,0xddebf7]
+    for i in 0..labels.len() {
+        let rgb = colors[i]
+        let light = (rgb/65536)*299+(rgb/256%256)*587+(rgb%256)*114
+        let fg = if light<130000 { 0xffffffu32 } else { 0x101010 }
+        let style = v.style(ui.Style { bg: color(rgb),hover_bg: color(rgb),color: color(fg),border: color(fg),border_w: if current==.Some(rgb) { 2.0 } else { 0.0 },..tool })
+        ribbon_button(mut strip,"tab${labels[i]}",labels[i],style,.Run { op: "tabColor:${rule_hex(rgb)}" })
+    }
+}
+
+priv fn sheet_command(mut b: Book,op: str) -> bool {
+    if op=="sheet:copyToggle" { b.copy_sheet = !b.copy_sheet
+        return true }
+    if op.starts_with("sheet:before:") {
+        let before = std.num.parse_u64(op[13..op.len()]) ?? std.u64.MAX
+        move_or_copy(mut b,before,b.copy_sheet)
+        b.copy_sheet = false
+        return true
+    }
+    if op.starts_with("tabColor:") {
+        let value = op[9..op.len()]
+        let rgb: Option<u32> = if value=="none" { .None } else { rule_rgb("#$value") }
+        if value!="none" && rgb.is_none() { return true }
+        if b.pages[0].structure_locked { b.info = "The workbook structure is protected"
+            return true }
+        let i = b.tab
+        if b.pages[i].tab_color!=rgb {
+            b.pages[i].tab_color = rgb
+            b.pages[i].tab_color_changed = true
+            b.dirty = true
+        }
+        return true
+    }
+    false
+}
+
+priv fn read_tab_color(mut p: Page,frame: str) {
+    let .Ok(found) = try elements(frame,"tabColor") else { return }
+    if found.len()!=1 { return }
+    let argb = attr(found[0].tag,frame,"rgb")
+    if argb.len()==8 { p.tab_color = rule_rgb("#${argb[2..8]}") }
+    else if argb.len()==6 { p.tab_color = rule_rgb("#$argb") }
+}
+
+// <sheetPr> comes first in a worksheet and <tabColor> first inside it.
+priv fn patch_tab_color(text: str,rgb: Option<u32>) -> str fails { Invalid } {
+    let node = if rgb is .Some(c) { "<tabColor rgb=\"FF${rule_hex(c)}\"/>" } else { "" }
+    let props = elements(text,"sheetPr")?
+    if props.len()>1 { fail .File }
+    if props.is_empty() {
+        if node.is_empty() { return text.clone() }
+        return insert_xml(text,"worksheet",["dimension","sheetViews","sheetFormatPr","cols","sheetData"],"<sheetPr>$node</sheetPr>")?
+    }
+    let old = elements(text,"tabColor")?
+    if old.len()>1 { fail .File }
+    if old.len()==1 { return splice(text,old[0].tag.start,old[0].end,node) }
+    if node.is_empty() { return text.clone() }
+    let e = props[0]
+    if e.tag.kind is .EmptyTag { return splice(text,e.close,e.end,">$node</sheetPr>") }
+    splice(text,e.tag.end,e.tag.end,node)
+}
+
+priv fn save_tab_colors(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
+    for i in 0..pages.len() {
+        if !pages[i].tab_color_changed { continue }
+        let text = xml_part(z,paths[i])?
+        store_part(mut z,paths[i],patch_tab_color(text,pages[i].tab_color)?)?
+    }
+}
+
+test "Tab colors round-trip through sheetPr and keep its other settings" {
+    let text = "<worksheet><sheetPr codeName='Sheet1'><outlinePr summaryBelow='0'/></sheetPr><sheetData/></worksheet>"
+    let .Ok(red) = try patch_tab_color(text,.Some(0xc00000)) else { assert false
+        return }
+    assert red.contains("<sheetPr codeName='Sheet1'><tabColor rgb=\"FFC00000\"/><outlinePr")
+    let p = page("Tab")
+    read_tab_color(mut p,red)
+    assert p.tab_color==.Some(0xc00000)
+    let .Ok(plain) = try patch_tab_color(red,.None) else { assert false
+        return }
+    assert !plain.contains("tabColor") && plain.contains("codeName='Sheet1'")
+    let .Ok(fresh) = try patch_tab_color("<worksheet><sheetData/></worksheet>",.Some(0x0070c0)) else { assert false
+        return }
+    assert fresh.starts_with("<worksheet><sheetPr><tabColor rgb=\"FF0070C0\"/></sheetPr><sheetData/>")
+}
+
+test "Copy a sheet before another, with formats, sizes and a unique name" {
+    let b = Book { pages: [sample(),page("Notes")] }
+    let _ = change_size(mut b.pages[0],true,0,160.0)
+    b.pages[0].tab_color = .Some(0x00b050)
+    b.copy_sheet = true
+    assert sheet_command(mut b,"sheet:before:1")
+    assert b.pages.len()==3 && b.pages[1].name=="Budget (2)" && b.tab==1 && b.pages[2].name=="Notes"
+    let copy = b.pages[1]
+    assert shown(copy,5*16384+1)=="4810" && copy.bold.contains(0) && axis_size(copy,true,0)==160.0
+    assert copy.tab_color==.Some(0x00b050) && copy.worksheet_path.is_empty() && !b.copy_sheet
+    assert copy_name(b.pages,"Budget (2)")=="Budget (3)"
+    let .Ok(data) = try pack(b.pages) else { assert false
+        return }
+    let .Ok(saved) = try unpack(data) else { assert false
+        return }
+    assert saved.len()==3 && saved[1].name=="Budget (2)" && shown(saved[1],5*16384+3)=="565"
+    assert saved[1].tab_color==.Some(0x00b050) && saved[1].bold.contains(0) && (axis_size(saved[1],true,0)-160.0).abs()<0.01
+    // Move without copying: Notes before Budget.
+    b.tab = 2
+    assert sheet_command(mut b,"sheet:before:0")
+    assert b.pages[0].name=="Notes" && b.pages.len()==3
+    assert sheet_command(mut b,"tabColor:none")
+    assert b.pages[0].tab_color.is_none()
+}
+
+// A colored tab fills with its color; the active one keeps a light face
+// with a thick border in the tab color, as Excel underlines it.
+priv fn tab_paint(mut v: ui.View<Msg>,rgb: u32,active: bool,btn: ui.Style) -> ui.StyleId {
+    if active { return v.style(ui.Style { clip_children: true,bg: color(0xffffff),color: color(0x075832),border: color(rgb),border_w: 3.0,..btn }) }
+    let light = (rgb/65536)*299+(rgb/256%256)*587+(rgb%256)*114
+    v.style(ui.Style { clip_children: true,bg: color(rgb),hover_bg: color(rgb),color: color(if light<130000 { 0xffffff } else { 0x101010 }),..btn })
+}
+
+test "Copy an imported sheet into its original package" {
+    let source = Book { pages: [sample()] }
+    let _ = source.pages[0].bold.insert(16385)
+    let .Ok(data) = try pack(source.pages) else { assert false
+        return }
+    let .Ok(pages) = try unpack(data) else { assert false
+        return }
+    let b = Book { pages: move pages,original_xlsx: data.clone() }
+    assert sheet_command(mut b,"sheet:copyToggle") && sheet_command(mut b,"sheet:before:1")
+    assert sheet_command(mut b,"tabColor:7030A0")
+    let .Ok(patched) = try patch_workbook(b) else { assert false
+        return }
+    let .Ok(saved) = try unpack(patched) else { assert false
+        return }
+    assert saved.len()==2 && saved[1].name=="Budget (2)" && shown(saved[1],16387)=="320"
+    assert saved[1].bold.contains(16385) && saved[1].tab_color==.Some(0x7030a0) && saved[0].tab_color.is_none()
+}

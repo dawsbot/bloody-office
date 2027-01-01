@@ -1,0 +1,231 @@
+namespace sheets
+
+// Data → Sort & Filter → Advanced. Criteria ranges use the same rules as
+// DSUM and DCOUNT: a header row, terms in one row ANDed, rows ORed.
+
+priv struct AdvancedFilter {
+    list: str = "",
+    criteria: str = "",
+    copy_to: str = "",
+    copy: bool = false,
+    unique: bool = false,
+}
+
+// A range on the active sheet, such as A1:C20, $E$1:$F$2 or Sheet1!E1:F2.
+priv fn local_rect(p: Page,input: str) -> Option<Rect> {
+    let whole = input.trim().replace("$","")
+    let i = whole.find("!") ?? std.u64.MAX
+    if i!=std.u64.MAX {
+        let sheet = whole[0..i].clone()
+        if std.text.upper(sheet).replace("'","")!=std.text.upper(p.name) { return .None }
+    }
+    let text = std.text.ascii_upper_str(if i==std.u64.MAX { whole.clone() } else { whole[i+1..whole.len()].clone() })
+    let parts = text.split(":")
+    if parts.is_empty() || parts.len()>2 { return .None }
+    let .Ok(first) = try address(parts[0]) else { return .None }
+    let .Ok(last) = try address(parts[parts.len()-1]) else { return .None }
+    .Some(rect(first,last))
+}
+
+priv fn area_grid(p: Page,r: Rect) -> Grid {
+    let items: Vec<Atom> = []
+    for y in r.t..=r.b {
+        for x in r.l..=r.r { items.push(value_at(p,y*16384+x)) }
+    }
+    Grid { width: r.r-r.l+1,items }
+}
+
+// Rows of the list, below its header, that meet the criteria.
+priv fn advanced_matches(p: Page,list: Rect,criteria: Rect,unique: bool) -> Vec<u64> fails { Invalid } {
+    if list.b<=list.t || criteria.b<=criteria.t || (list.b-list.t+1)*(list.r-list.l+1)>2000000 { fail .File }
+    let data = area_grid(p,list)
+    let headers: Map<str,u64> = Map.new()
+    for x in 0..data.width {
+        let key = std.text.upper(as_text(data.items[x]))
+        if !key.is_empty() && !headers.contains(key) { headers.insert(key,x) }
+    }
+    let sh = p.data.clone()
+    sh.fuel = 20000000
+    sh.evaluating = .Some(criteria.t*16384+criteria.l)
+    let .Ok(groups) = try database_groups(sh,area_text(criteria),area_grid(p,criteria),headers) else { fail .File }
+    let seen = std.Set.new()
+    let rows: Vec<u64> = []
+    for row in 1..list.b-list.t+1 {
+        let .Ok(hit) = try database_match(mut sh,data,row,groups,0) else { fail .File }
+        if !hit { continue }
+        if unique {
+            let key = ""
+            for x in 0..data.width { key.push("${as_text(data.items[row*data.width+x])}\u{1}") }
+            if !seen.insert(key) { continue }
+        }
+        rows.push(list.t+row)
+    }
+    rows
+}
+
+priv fn visibility_entry(mut p: Page,hide: bool,move indices: Vec<u64>,batch: u64) {
+    if indices.is_empty() { return }
+    for y in indices {
+        if hide { let _ = p.data.manual_hidden.insert(y) } else { let _ = p.data.manual_hidden.remove(y) }
+        let _ = p.visibility_edits.insert(y)
+    }
+    let change = LayoutChange.Visibility { col: false,hide,indices,after: p.selected,anchor: p.anchor,extras: p.extra_ranges.clone() }
+    p.undo.push(Edit { id: p.selected,before: "",after: "",batch,layout: boxed_layout(move change) })
+}
+
+// Show the whole list, then hide the rows that do not match.
+priv fn filter_rows(mut p: Page,list: Rect,keep: Vec<u64>) -> u64 {
+    p.batch += 1
+    let batch = p.batch
+    let kept = std.Set.new()
+    for y in keep { let _ = kept.insert(y) }
+    let show: Vec<u64> = []
+    let hide: Vec<u64> = []
+    for y in list.t+1..=list.b {
+        let hidden = p.data.manual_hidden.contains(y)
+        if kept.contains(y) && hidden { show.push(y) }
+        if !kept.contains(y) && !hidden { hide.push(y) }
+    }
+    let count = hide.len()+show.len()
+    visibility_entry(mut p,false,move show,batch)
+    visibility_entry(mut p,true,move hide,batch)
+    if count>0 {
+        p.redo.clear()
+        p.refresh_cache = true
+        if row_hidden(p,p.selected/16384) && visible_neighbor(p,p.selected/16384) is .Some(y) { p.selected = y*16384+p.selected%16384 }
+        p.anchor = .None
+    }
+    count
+}
+
+priv fn copy_rows(mut p: Page,list: Rect,rows: Vec<u64>,dest: u64) -> bool {
+    let top = dest/16384
+    let left = dest%16384
+    let width = list.r-list.l+1
+    if left+width>16384 || top+rows.len()>=1048576 { return false }
+    let target = Rect { t: top,b: top+rows.len(),l: left,r: left+width-1 }
+    if intersects(target,list) { return false }
+    p.batch += 1
+    let all: Vec<u64> = [list.t]
+    for y in rows { all.push(y) }
+    for i in 0..all.len() {
+        for x in 0..width {
+            let k = all[i]*16384+list.l+x
+            let raw = p.data.raw.get(k) ?? ""
+            let text = if raw.starts_with("=") { as_text(value_at(p,k)) } else { raw }
+            record_edit(mut p,(top+i)*16384+left+x,text)
+        }
+    }
+    p.redo.clear()
+    true
+}
+
+priv fn apply_advanced(mut b: Book) -> str {
+    let tab = b.tab
+    if b.pages[tab].locked { return "Protected sheet" }
+    let s = b.advanced_filter.clone()
+    let .Some(list) = local_rect(b.pages[tab],s.list) else { return "Enter a list range such as A1:D20" }
+    let .Some(criteria) = local_rect(b.pages[tab],s.criteria) else { return "Enter a criteria range such as F1:G2" }
+    if intersects(list,criteria) { return "Keep the criteria range outside the list" }
+    let .Ok(rows) = try advanced_matches(b.pages[tab],list,criteria,s.unique) else { return "Check the criteria range: it needs a header row and conditions" }
+    if s.copy {
+        let target = std.text.ascii_upper_str(s.copy_to.trim().replace("$",""))
+        let .Some(dest) = local_rect(b.pages[tab],target) else { return "Enter a Copy to cell such as H1" }
+        if !copy_rows(mut b.pages[tab],list,rows,dest.t*16384+dest.l) { return "The copy would overlap the list or leave the sheet" }
+    } else { let _ = filter_rows(mut b.pages[tab],list,rows) }
+    recalc(mut b.pages[tab])
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    if s.copy { "Copied ${rows.len()} matching rows" } else { "${rows.len()} of ${list.b-list.t} records found" }
+}
+
+priv fn advanced_command(mut b: Book,op: str) -> bool {
+    if !op.starts_with("adv:") { return false }
+    let tab = b.tab
+    if op=="adv:open" {
+        let p = b.pages[tab]
+        let found = current_region(p,p.selected) ?? selection(p)
+        b.advanced_filter.list = area_text(found)
+        b.ribbon = "Advanced Filter"
+        b.ribbon_page = 0
+    } else if op=="adv:copy" { b.advanced_filter.copy = !b.advanced_filter.copy }
+    else if op=="adv:unique" { b.advanced_filter.unique = !b.advanced_filter.unique }
+    else if op=="adv:apply" {
+        b.info = apply_advanced(mut b)
+        b.clip_notice = true
+    } else if op=="adv:clear" {
+        let .Some(list) = local_rect(b.pages[tab],b.advanced_filter.list) else { return true }
+        let all: Vec<u64> = []
+        for y in list.t+1..=list.b { all.push(y) }
+        if filter_rows(mut b.pages[tab],list,all)>0 {
+            recalc(mut b.pages[tab])
+            recalc_links(mut b.pages,false)
+            b.dirty = true
+        }
+        b.info = "Showing all records"
+    }
+    true
+}
+
+priv fn advanced_setting(mut b: Book,key: str,text: str) -> bool {
+    if key=="advList" { b.advanced_filter.list = text.clone() }
+    else if key=="advCriteria" { b.advanced_filter.criteria = text.clone() }
+    else if key=="advCopy" { b.advanced_filter.copy_to = text.clone() }
+    else { return false }
+    true
+}
+
+priv fn advanced_buttons(b: Book,mut v: ui.View<Msg>,mut strip: RibbonStrip,input: ui.StyleId,normal: ui.StyleId,marked: ui.StyleId,accent: ui.StyleId) {
+    let s = b.advanced_filter
+    v.field("advList","List range",s.list,ui.FieldSpec { style: input,h: .Fixed(30.0) }) { move text => .Setting { key: "advList",text } }
+    v.field("advCriteria","Criteria range",s.criteria,ui.FieldSpec { style: input,h: .Fixed(30.0) }) { move text => .Setting { key: "advCriteria",text } }
+    if s.copy { v.field("advCopy","Copy to",s.copy_to,ui.FieldSpec { style: input,h: .Fixed(30.0) }) { move text => .Setting { key: "advCopy",text } } }
+    ribbon_button(mut strip,"advApply","OK",accent,.Run { op: "adv:apply" })
+    ribbon_button(mut strip,"advCopyMode",if s.copy { "Copy to another location" } else { "Filter the list, in-place" },marked,.Run { op: "adv:copy" })
+    ribbon_button(mut strip,"advUnique",if s.unique { "✓ Unique records only" } else { "Unique records only" },if s.unique { marked } else { normal },.Run { op: "adv:unique" })
+    ribbon_button(mut strip,"advClear","Clear",normal,.Run { op: "adv:clear" })
+    ribbon_button(mut strip,"advCancel","Cancel",normal,.Ribbon { name: "Data" })
+}
+
+priv fn advanced_sample() -> Book {
+    let p = page("Orders")
+    let rows: Vec<Vec<str>> = [["Region","Item","Units"],["East","Pens","12"],["West","Pads","30"],["East","Pads","4"],["West","Pads","30"],["North","Pens","9"]]
+    for y in 0..rows.len() {
+        for x in 0..3 { put(mut p,y*16384+x,rows[y][x]) }
+    }
+    put(mut p,5,"Region")
+    put(mut p,6,"Units")
+    put(mut p,16389,"East")
+    put(mut p,32774,">20")
+    p.selected = 16384
+    recalc(mut p)
+    Book { pages: [p] }
+}
+
+test "Advanced Filter hides non-matching rows in place, ORs criteria rows and undoes" {
+    let b = advanced_sample()
+    assert advanced_command(mut b,"adv:open") && b.advanced_filter.list=="A1:C6" && b.ribbon=="Advanced Filter"
+    assert advanced_setting(mut b,"advCriteria","$$F$$1:$$G$$3")
+    assert advanced_command(mut b,"adv:apply") && b.info=="4 of 5 records found"
+    let hidden = b.pages[0].data.manual_hidden
+    assert hidden.len()==1 && hidden.contains(5)
+    assert advanced_command(mut b,"adv:clear") && b.pages[0].data.manual_hidden.is_empty()
+    assert replay(mut b.pages[0],true) && b.pages[0].data.manual_hidden.contains(5)
+    assert replay(mut b.pages[0],true) && b.pages[0].data.manual_hidden.is_empty()
+    assert local_rect(b.pages[0],"orders!a1:b2")==.Some(rect(0,16385)) && local_rect(b.pages[0],"Other!A1").is_none()
+}
+
+test "Advanced Filter copies unique matching records to another location" {
+    let b = advanced_sample()
+    assert advanced_command(mut b,"adv:open") && advanced_command(mut b,"adv:copy") && advanced_command(mut b,"adv:unique")
+    put(mut b.pages[0],5,"Item")
+    put(mut b.pages[0],6,"")
+    put(mut b.pages[0],16389,"Pads")
+    put(mut b.pages[0],32774,"")
+    assert advanced_setting(mut b,"advCriteria","F1:F2") && advanced_setting(mut b,"advCopy","A10")
+    assert advanced_command(mut b,"adv:apply") && b.info=="Copied 2 matching rows"
+    let p = b.pages[0]
+    assert shown(p,9*16384)=="Region" && shown(p,10*16384)=="West" && shown(p,11*16384)=="East" && shown(p,12*16384)==""
+    assert p.data.manual_hidden.is_empty()
+    assert replay(mut b.pages[0],true) && shown(b.pages[0],9*16384)==""
+}

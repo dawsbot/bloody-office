@@ -1,0 +1,276 @@
+namespace sheets
+
+// Data → Outline → Subtotal. Rows are inserted with the ordinary Insert
+// Row path, so references, tables and outlines shift as they do by hand,
+// and the whole command is merged into one undo step.
+
+priv struct SubtotalDraft {
+    area: Rect = rect(0,0),
+    by: u64 = 0,
+    func: u64 = 0,
+    columns: std.Set<u64> = std.Set.new(),
+    replace: bool = true,
+}
+
+priv fn subtotal_names() -> Vec<str> { ["Sum","Count","Average","Max","Min","Product","Count Numbers","StdDev","Var"] }
+
+priv fn subtotal_code(index: u64) -> u64 {
+    let codes: Vec<u64> = [9,3,1,4,5,6,2,7,10]
+    codes[std.num.min(index,codes.len()-1)]
+}
+
+priv fn subtotal_label(index: u64) -> str {
+    if index==0 { "Total" } else { subtotal_names()[std.num.min(index,8)].clone() }
+}
+
+priv fn subtotal_row(p: Page,area: Rect,y: u64) -> bool {
+    for x in area.l..=area.r {
+        let raw = p.data.raw.get(y*16384+x) ?? ""
+        if std.text.upper(raw).starts_with("=SUBTOTAL(") { return true }
+    }
+    false
+}
+
+priv fn header_name(p: Page,area: Rect,x: u64) -> str {
+    let text = formatted(p,area.t*16384+x).replace("\n"," ")
+    if text.is_empty() { "Column ${column(x)}" } else { text }
+}
+
+priv fn open_subtotal(mut b: Book) {
+    let p = b.pages[b.tab]
+    let found = current_region(p,p.selected) ?? selection(p)
+    if found.b<=found.t || found.r-found.l>=256 {
+        b.info = "Select a list with a header row"
+        return
+    }
+    let columns = std.Set.new()
+    let _ = columns.insert(found.r)
+    b.subtotal = SubtotalDraft { area: found,by: found.l,columns }
+    b.ribbon = "Subtotal"
+    b.ribbon_page = 0
+}
+
+priv fn line_at(mut b: Book,row: u64,remove: bool) -> bool {
+    let tab = b.tab
+    b.pages[tab].selected = row*16384
+    b.pages[tab].anchor = .None
+    b.pages[tab].extra_ranges.clear()
+    b.info = ""
+    grid_tool(mut b,if remove { .RemoveRow } else { .InsertRow })
+    b.info.is_empty()
+}
+
+// Remove subtotal rows bottom-up and drop the outline over the list.
+priv fn strip_subtotals(mut b: Book,area: Rect) -> Option<Rect> {
+    let r = area
+    let y = r.b
+    while y>r.t {
+        if subtotal_row(b.pages[b.tab],r,y) {
+            if !line_at(mut b,y,true) { return .None }
+            r.b -= 1
+        }
+        y -= 1
+    }
+    let tab = b.tab
+    let before = b.pages[tab].rows_outline.clone()
+    let after = before.clone()
+    let changed = false
+    for k in r.t..=r.b+1 {
+        let level = after.levels.remove(k).is_some()
+        if after.collapsed.remove(k) || level {
+            let _ = after.edits.insert(k)
+            changed = true
+        }
+    }
+    if changed {
+        let selected = b.pages[tab].selected
+        record_layout(mut b.pages[tab],selected,.OutlineChange { row: true,before,after: after.clone(),old_hidden: .None,new_hidden: .None })
+        outline_assign(mut b.pages[tab],true,after,.None)
+    }
+    .Some(r)
+}
+
+priv fn bold_entry(mut p: Page,id: u64,text: str) {
+    let look = look_at(p,id)
+    look.bold = true
+    look.change_bold = true
+    move_cell(mut p,id,text,look)
+    // Later inserts shift only cells known to hold formulas.
+    if text.starts_with("=") { let _ = p.formulas.insert(id) }
+}
+
+// Give every entry made since `start` the first batch, so one Undo
+// reverts the command. Entries shared with other sheets keep their own.
+priv fn merge_batches(mut p: Page,start: u64,batch: u64) {
+    for j in start..p.undo.len() {
+        if p.undo[j].move_id==0 { p.undo[j].batch = batch }
+    }
+}
+
+priv fn write_totals(mut p: Page,row: u64,d: SubtotalDraft,title: str,code: u64,first: u64,end: u64) {
+    bold_entry(mut p,row*16384+d.by,title)
+    for x in d.columns.items_view() {
+        if x==d.by { continue }
+        let col = column(x)
+        bold_entry(mut p,row*16384+x,"=SUBTOTAL($code,$col$first:$col$end)")
+    }
+}
+
+// Detail rows sit at level 2 under each subtotal row at level 1.
+priv fn outline_totals(mut p: Page,selected: u64,starts: Vec<u64>,ends: Vec<u64>) {
+    let before = p.rows_outline.clone()
+    let after = before.clone()
+    let shift: u64 = 0
+    for g in 0..starts.len() {
+        for y in starts[g]+shift..=ends[g]+shift {
+            after.levels.insert(y,2)
+            let _ = after.edits.insert(y)
+        }
+        shift += 1
+        after.levels.insert(ends[g]+shift,1)
+        let _ = after.edits.insert(ends[g]+shift)
+    }
+    record_layout(mut p,selected,.OutlineChange { row: true,before,after: after.clone(),old_hidden: .None,new_hidden: .None })
+    outline_assign(mut p,true,after,.None)
+}
+
+priv fn apply_subtotals(mut b: Book) -> str {
+    let tab = b.tab
+    if b.pages[tab].locked { return "Protected sheet" }
+    let d = b.subtotal.clone()
+    if d.columns.is_empty() { return "Choose at least one column to total" }
+    let start = b.pages[tab].undo.len()
+    let batch = b.pages[tab].batch+1
+    let selected = b.pages[tab].selected
+    let area = d.area
+    if d.replace {
+        let .Some(r) = strip_subtotals(mut b,area) else { return b.info.clone() }
+        area = r
+    }
+    if area.b<=area.t { return "The list has no data rows" }
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let keys: Vec<str> = []
+    for y in area.t+1..=area.b {
+        let key = formatted(b.pages[tab],y*16384+d.by)
+        if keys.is_empty() || key!=keys[keys.len()-1] {
+            if !keys.is_empty() { ends.push(y-1) }
+            starts.push(y)
+            keys.push(key)
+        }
+    }
+    ends.push(area.b)
+    if keys.len()>500 { return "Sort the list first: more than 500 groups" }
+    let code = subtotal_code(d.func)
+    let name = subtotal_label(d.func)
+    let n = keys.len()
+    for step in 0..n {
+        let g = n-1-step
+        let row = ends[g]+1
+        if !line_at(mut b,row,false) { return b.info.clone() }
+        write_totals(mut b.pages[tab],row,d,"${keys[g]} $name",code,starts[g]+1,ends[g]+1)
+    }
+    let last = area.b+n
+    if !line_at(mut b,last+1,false) { return b.info.clone() }
+    write_totals(mut b.pages[tab],last+1,d,"Grand $name",code,area.t+2,last+1)
+    outline_totals(mut b.pages[tab],selected,starts,ends)
+    merge_batches(mut b.pages[tab],start,batch)
+    b.pages[tab].selected = selected
+    b.pages[tab].anchor = .None
+    recalc(mut b.pages[tab])
+    recalc_links(mut b.pages,false)
+    b.subtotal.area = Rect { b: last+1,..area }
+    b.dirty = true
+    "Added $n subtotals"
+}
+
+priv fn remove_all_subtotals(mut b: Book) -> str {
+    let tab = b.tab
+    if b.pages[tab].locked { return "Protected sheet" }
+    let start = b.pages[tab].undo.len()
+    let batch = b.pages[tab].batch+1
+    let selected = b.pages[tab].selected
+    let .Some(r) = strip_subtotals(mut b,b.subtotal.area) else { return b.info.clone() }
+    merge_batches(mut b.pages[tab],start,batch)
+    b.pages[tab].selected = std.num.min(selected/16384,r.b)*16384+selected%16384
+    b.subtotal.area = r
+    b.dirty = true
+    "Subtotals removed"
+}
+
+priv fn subtotal_command(mut b: Book,op: str) -> bool {
+    if !op.starts_with("sub:") { return false }
+    let area = b.subtotal.area
+    if op=="sub:open" { open_subtotal(mut b) }
+    else if op=="sub:by" { b.subtotal.by = if b.subtotal.by>=area.r { area.l } else { b.subtotal.by+1 } }
+    else if op=="sub:func" { b.subtotal.func = (b.subtotal.func+1)%subtotal_names().len() }
+    else if op=="sub:replace" { b.subtotal.replace = !b.subtotal.replace }
+    else if op.starts_with("sub:col:") {
+        let x = std.num.parse_u64(op[8..op.len()]) ?? 0
+        if x>=area.l && x<=area.r && !b.subtotal.columns.remove(x) { let _ = b.subtotal.columns.insert(x) }
+    } else if op=="sub:apply" || op=="sub:remove" {
+        let message = if op=="sub:apply" { apply_subtotals(mut b) } else { remove_all_subtotals(mut b) }
+        b.info = message
+        b.clip_notice = true
+        b.ribbon = "Data"
+        b.ribbon_page = 0
+    }
+    true
+}
+
+priv fn subtotal_buttons(b: Book,mut strip: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId,accent: ui.StyleId) {
+    let d = b.subtotal
+    let p = b.pages[b.tab]
+    ribbon_button(mut strip,"subApply","OK",accent,.Run { op: "sub:apply" })
+    ribbon_button(mut strip,"subCancel","Cancel",normal,.Ribbon { name: "Data" })
+    ribbon_button(mut strip,"subBy","At each change in: ${header_name(p,d.area,d.by)}",marked,.Run { op: "sub:by" })
+    ribbon_button(mut strip,"subFunc","Use function: ${subtotal_names()[d.func]}",marked,.Run { op: "sub:func" })
+    for x in d.area.l..=std.num.min(d.area.r,d.area.l+39) {
+        let on = d.columns.contains(x)
+        let title = header_name(p,d.area,x)
+        ribbon_button(mut strip,"subCol$x",if on { "✓ $title" } else { title },if on { marked } else { normal },.Run { op: "sub:col:$x" })
+    }
+    ribbon_button(mut strip,"subReplace",if d.replace { "✓ Replace current subtotals" } else { "Replace current subtotals" },if d.replace { marked } else { normal },.Run { op: "sub:replace" })
+    ribbon_button(mut strip,"subRemove","Remove All",normal,.Run { op: "sub:remove" })
+}
+
+priv fn subtotal_sample() -> Book {
+    let p = page("Sales")
+    let rows: Vec<Vec<str>> = [["Region","Rep","Amount"],["East","Ann","10"],["East","Bo","20"],["West","Cy","5"],["West","Di","7"],["West","Ed","8"]]
+    for y in 0..rows.len() {
+        for x in 0..3 { put(mut p,y*16384+x,rows[y][x]) }
+    }
+    put(mut p,4,"=SUM(C2:C6)")
+    p.selected = 16385
+    Book { pages: [p] }
+}
+
+test "Subtotal inserts group totals, a grand total and an outline in one undo step" {
+    let b = subtotal_sample()
+    assert subtotal_command(mut b,"sub:open") && b.ribbon=="Subtotal" && b.subtotal.area==rect(0,5*16384+2)
+    assert subtotal_command(mut b,"sub:apply")
+    let p = b.pages[0]
+    assert shown(p,3*16384)=="East Total" && shown(p,3*16384+2)=="30"
+    assert p.data.raw.get(3*16384+2)?=="=SUBTOTAL(9,C2:C3)"
+    assert shown(p,7*16384)=="West Total" && shown(p,7*16384+2)=="20"
+    assert p.data.raw.get(7*16384+2)?=="=SUBTOTAL(9,C5:C7)"
+    assert shown(p,8*16384)=="Grand Total" && shown(p,8*16384+2)=="50" && p.bold.contains(8*16384)
+    assert p.data.raw.get(4)?=="=SUM(C2:C7)"
+    assert p.rows_outline.levels.lookup(1)==.Some(2) && p.rows_outline.levels.lookup(3)==.Some(1) && p.rows_outline.levels.lookup(8).is_none()
+    assert replay(mut b.pages[0],true)
+    assert shown(b.pages[0],3*16384)=="West" && shown(b.pages[0],6*16384)=="" && b.pages[0].rows_outline.levels.is_empty()
+    assert b.pages[0].data.raw.get(4)?=="=SUM(C2:C6)"
+}
+
+test "Subtotal replaces earlier subtotals and Remove All restores the list" {
+    let b = subtotal_sample()
+    assert subtotal_command(mut b,"sub:open") && subtotal_command(mut b,"sub:apply")
+    b.pages[0].selected = 16385
+    assert subtotal_command(mut b,"sub:open") && subtotal_command(mut b,"sub:func") && subtotal_command(mut b,"sub:apply")
+    let p = b.pages[0]
+    assert shown(p,3*16384)=="East Count" && shown(p,3*16384+2)=="2" && shown(p,8*16384+2)=="5"
+    assert shown(p,9*16384)==""
+    assert subtotal_command(mut b,"sub:remove")
+    assert shown(b.pages[0],5*16384+2)=="8" && shown(b.pages[0],6*16384)=="" && b.pages[0].rows_outline.levels.is_empty()
+    assert b.pages[0].data.raw.get(4)?=="=SUM(C2:C6)"
+}

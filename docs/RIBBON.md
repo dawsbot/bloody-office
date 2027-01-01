@@ -21,20 +21,22 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 71 | 18 | 48 |
-| Windows shortcuts | 123 | 4 | 21 |
-| Mac shortcuts | 86 | 9 | 9 |
+| Ribbon commands (below) | 85 | 20 | 35 |
+| Windows shortcuts | 131 | 3 | 14 |
+| Mac shortcuts | 93 | 8 | 5 |
 
-This change added 27 Windows shortcuts and 27 Mac shortcuts. F4 used to only
-toggle references and now also repeats the last action. It also added the
-Insert Cells and Delete Cells choices, row and column selection, and Home's
-two-letter key tips. Before the change the counts were:
+This change added AutoFit, Insert Function and the Function Library,
+Calculation Options with Calculate Sheet, Move or Copy Sheet and Tab Color,
+page breaks with Page Break Preview and Scale to Fit, Subtotal, Advanced
+Filter, indent and orientation, and the Cell Styles gallery. It also added
+Ctrl+F1, F8, Shift+F8, End mode and the Mac font size shortcuts. Some rows
+were split, so the totals differ. Before the change the counts were:
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands | 70 | 17 | 50 |
-| Windows shortcuts | 96 | 4 | 48 |
-| Mac shortcuts | 59 | 9 | 36 |
+| Ribbon commands | 71 | 18 | 48 |
+| Windows shortcuts | 123 | 4 | 21 |
+| Mac shortcuts | 86 | 9 | 9 |
 
 ## File (Backstage)
 
@@ -58,14 +60,14 @@ two-letter key tips. Before the change the counts were:
 | Clipboard | Cut, Copy | yes | |
 | Clipboard | Format Painter | yes | |
 | Font | Font family and size | yes | |
-| Font | Increase and decrease font size | missing | |
+| Font | Increase and decrease font size | yes | A+ and A- under **Font**; Command+Shift+> and < on the Mac |
 | Font | Bold, Italic, Underline, Strikethrough | yes | |
 | Font | Borders | yes | |
 | Font | Fill Color, Font Color | yes | |
 | Alignment | Top, Middle, Bottom | yes | |
 | Alignment | Left, Center, Right | yes | |
-| Alignment | Orientation | missing | |
-| Alignment | Increase and decrease indent | missing | |
+| Alignment | Orientation | partial | All five angles save as textRotation; vertical, up and down text draw stacked, angled text draws level |
+| Alignment | Increase and decrease indent | yes | Levels 0 to 15, saved as the alignment indent |
 | Alignment | Wrap Text | yes | |
 | Alignment | Merge & Center, Merge Across, Merge Cells, Unmerge | yes | |
 | Number | Number format list | yes | |
@@ -74,15 +76,15 @@ two-letter key tips. Before the change the counts were:
 | Number | More Number Formats (Format Cells) | yes | |
 | Styles | Conditional Formatting | yes | Color scales, data bars, icons, top/bottom, duplicates, formulas, Manage Rules |
 | Styles | Format as Table | partial | Table styles from **Insert → Table** |
-| Styles | Cell Styles | missing | |
+| Styles | Cell Styles | partial | 16 built-in styles (Good, Bad, Neutral, headings, Input, Output, Note and more) applied as direct formatting and saved in cellStyles; no custom or modified styles |
 | Cells | Insert Cells (shift right or down, entire row or column) | yes | New. Moves the block with Cut and Paste, so formulas follow the cells |
 | Cells | Delete Cells (shift left or up, entire row or column) | partial | New. References to deleted cells are not changed to #REF! |
 | Cells | Insert or delete sheet rows and columns | yes | |
 | Cells | Row Height, Column Width | partial | Taller, Shorter, Wider, Narrower steps and header drag |
-| Cells | AutoFit Row Height and Column Width | missing | |
+| Cells | AutoFit Row Height and Column Width | yes | Under **Cells**, or double-click a header border. Widths use the grid's font metrics |
 | Cells | Hide & Unhide rows, columns, sheets | yes | |
 | Cells | Rename Sheet, Move Sheet | yes | |
-| Cells | Copy Sheet, Tab Color | missing | |
+| Cells | Move or Copy Sheet, Tab Color | yes | New. **Cells → Move or Copy…** places the sheet before any tab, with **Create a copy**. Copies keep cells, formats, sizes, merges, rules and validation; charts, PivotTables, notes and links stay on the original. Tab colors save in XLSX |
 | Cells | Protect Sheet, Lock Cell | yes | |
 | Cells | Format Cells | yes | |
 | Editing | AutoSum (Sum, Average, Count, Max, Min) | yes | |
@@ -122,10 +124,10 @@ two-letter key tips. Before the change the counts were:
 | Themes | Themes, Colors, Fonts, Effects | missing | |
 | Page Setup | Margins, Orientation, Size | yes | In the Print pane |
 | Page Setup | Print Area | yes | |
-| Page Setup | Breaks | missing | |
+| Page Setup | Breaks | yes | Insert, Remove and Reset All; saved as rowBreaks and colBreaks, and shifted by row and column inserts |
 | Page Setup | Background | missing | |
 | Page Setup | Print Titles | yes | |
-| Scale to Fit | Width, Height, Scale | missing | |
+| Scale to Fit | Width, Height, Scale | yes | Saved as pageSetup scale, fitToWidth and fitToHeight with fitToPage |
 | Sheet Options | Gridlines and Headings (view and print) | partial | Print gridlines and view gridlines; no headings toggle |
 | Arrange | Bring Forward, Send Backward, Align, Group, Rotate | missing | |
 
@@ -133,9 +135,9 @@ two-letter key tips. Before the change the counts were:
 
 | Group | Command | Status | Notes |
 |---|---|---|---|
-| Function Library | Insert Function | missing | Completion suggestions and argument hints work |
+| Function Library | Insert Function | yes | New. Shift+F3, **fx** or **Formulas → fx Insert Function**: search names and descriptions, pick a category, read the argument hint, insert the call. Remembers the last ten |
 | Function Library | AutoSum | yes | |
-| Function Library | Recently Used, Financial, Logical, Text, Date & Time, Lookup, Math, More | missing | Function picker menus |
+| Function Library | Recently Used, Financial, Logical, Text, Date & Time, Lookup, Math, More | yes | New. **Formulas → Function Library** opens Insert Function at that category |
 | Defined Names | Name Manager, Define Name | yes | Workbook and sheet scope |
 | Defined Names | Use in Formula | partial | Names appear in completion |
 | Defined Names | Create from Selection | missing | |
@@ -145,8 +147,8 @@ two-letter key tips. Before the change the counts were:
 | Formula Auditing | Evaluate Formula | yes | |
 | Formula Auditing | Watch Window | yes | |
 | Calculation | Calculate Now | yes | |
-| Calculation | Calculate Sheet | partial | Recalculates all sheets |
-| Calculation | Calculation Options (Automatic, Manual) | missing | |
+| Calculation | Calculate Sheet | yes | Shift+F9. Formulas that read other sheets update with it |
+| Calculation | Calculation Options (Automatic, Automatic Except for Data Tables, Manual) | yes | New. Saved as calcPr in XLSX. In Manual, entered formulas calculate and others wait; the status bar shows **Calculate** |
 
 ## Data
 
@@ -159,7 +161,7 @@ two-letter key tips. Before the change the counts were:
 | Data Types | Stocks, Geography | partial | Saved entity values and fields |
 | Sort & Filter | Sort A to Z, Sort Z to A, Sort | yes | |
 | Sort & Filter | Filter, Clear, Reapply | yes | |
-| Sort & Filter | Advanced Filter | missing | |
+| Sort & Filter | Advanced Filter | yes | In place or copied to another location, with unique records; criteria follow DSUM rules |
 | Data Tools | Text to Columns | yes | |
 | Data Tools | Flash Fill | yes | |
 | Data Tools | Remove Duplicates | yes | |
@@ -169,7 +171,7 @@ two-letter key tips. Before the change the counts were:
 | Forecast | What-If Analysis (Scenario Manager, Goal Seek, Data Table) | yes | |
 | Forecast | Forecast Sheet | missing | FORECAST.ETS functions work |
 | Outline | Group, Ungroup | yes | |
-| Outline | Subtotal | missing | SUBTOTAL function works |
+| Outline | Subtotal | yes | Inserts SUBTOTAL rows and a grand total, builds the outline; Replace and Remove All |
 | Analyze | Solver | partial | Linear, integer and bounded nonlinear models |
 
 ## Review
@@ -192,7 +194,8 @@ two-letter key tips. Before the change the counts were:
 |---|---|---|---|
 | Sheet View | Keep, Exit, New, Options | missing | |
 | Workbook Views | Normal | yes | |
-| Workbook Views | Page Break Preview, Page Layout, Custom Views | missing | |
+| Workbook Views | Page Break Preview | partial | Shows manual and estimated automatic breaks and grays cells outside the print area; not saved with the sheet view |
+| Workbook Views | Page Layout, Custom Views | missing | |
 | Show | Gridlines | yes | |
 | Show | Formula Bar, Headings, Ruler | partial | Formula bar expands and collapses; it cannot be hidden |
 | Zoom | Zoom In, Zoom Out, 100% | yes | |
@@ -222,3 +225,5 @@ two-letter key tips. Before the change the counts were:
 | Row and column header menus | yes | |
 | Sheet tab menu (Insert, Delete, Rename, Move, Hide, Tab Color) | partial | Rename, move and hide are on **Home → Cells** |
 | Quick Access Toolbar | yes | Customizable pins with key tips 1–9 |
+| Collapse the Ribbon | yes | New. Ctrl+F1 (Command+Option+R on the Mac). A tab click shows its commands until the next cell click |
+| Status bar modes (Extend Selection, Add to Selection, End Mode) | yes | New. F8, Shift+F8 and End, then an arrow. Escape or the same key ends the mode |
