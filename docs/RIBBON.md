@@ -21,7 +21,7 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 75 | 18 | 46 |
+| Ribbon commands (below) | 76 | 18 | 45 |
 | Windows shortcuts | 129 | 4 | 15 |
 | Mac shortcuts | 91 | 9 | 6 |
 
@@ -82,7 +82,7 @@ two-letter key tips. Before the change the counts were:
 | Cells | AutoFit Row Height and Column Width | yes | Under **Cells**, or double-click a header border. Widths use the grid's font metrics |
 | Cells | Hide & Unhide rows, columns, sheets | yes | |
 | Cells | Rename Sheet, Move Sheet | yes | |
-| Cells | Copy Sheet, Tab Color | missing | |
+| Cells | Move or Copy Sheet, Tab Color | yes | New. **Cells → Move or Copy…** places the sheet before any tab, with **Create a copy**. Copies keep cells, formats, sizes, merges, rules and validation; charts, PivotTables, notes and links stay on the original. Tab colors save in XLSX |
 | Cells | Protect Sheet, Lock Cell | yes | |
 | Cells | Format Cells | yes | |
 | Editing | AutoSum (Sum, Average, Count, Max, Min) | yes | |
