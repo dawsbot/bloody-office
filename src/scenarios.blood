@@ -1,0 +1,209 @@
+namespace sheets
+
+priv struct Scenario {
+    name: str,
+    ids: Vec<u64> = [],
+    values: Vec<str> = [],
+    original: str = "",
+    opaque: bool = false,
+}
+priv struct Scenarios {
+    entries: Vec<Scenario> = [],
+    active: str = "",
+    changed: bool = false,
+}
+
+priv fn scenario_names(p: Page) -> Vec<str> {
+    let names: Vec<str> = []
+    if p.locked { return names }
+    for s in p.scenarios.entries { if !s.opaque { names.push(s.name.clone()) } }
+    names
+}
+
+priv fn scenario_index(p: Page,title: str) -> Option<u64> {
+    let key = std.text.upper(title)
+    for i in 0..p.scenarios.entries.len() {
+        if key==std.text.upper(p.scenarios.entries[i].name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn capture_scenario(p: Page,title: str,existing: Option<u64>) -> Scenario fails { Invalid } {
+    let item = Scenario { name: title.clone() }
+    if existing is .Some(i) {
+        item = p.scenarios.entries[i].clone()
+        item.values.clear()
+    } else {
+        let areas = p.extra_ranges.clone()
+        areas.push(selection(p))
+        for r in areas {
+            if (r.r-r.l+1)*(r.b-r.t+1)>32 { fail .File }
+            for y in r.t..=r.b {
+                for x in r.l..=r.r {
+                    let k = y*16384+x
+                    if !item.ids.contains(k) { item.ids.push(k) }
+                }
+            }
+            if item.ids.len()>32 { fail .File }
+        }
+    }
+    for id in item.ids {
+        if p.formulas.contains(id) || p.data.spills.contains(id) || merge_at(p,id).is_some() { fail .File }
+        let value = solver_number(p,id)?
+        item.values.push(display(.Num(value)))
+    }
+    item
+}
+
+priv fn show_scenario(mut b: Book,s: Scenario) -> bool {
+    let tab = b.tab
+    if b.pages[tab].locked || s.opaque || s.ids.is_empty() || s.ids.len()!=s.values.len() { return false }
+    let changes: Vec<Edit> = []
+    for j in 0..s.ids.len() {
+        let id = s.ids[j]
+        if b.pages[tab].formulas.contains(id) || b.pages[tab].data.spills.contains(id) || merge_at(b.pages[tab],id).is_some() {
+            b.info = "A changing cell now contains a formula, spill or merged cell"
+            return false
+        }
+        changes.push(Edit { id,before: b.pages[tab].data.raw.get(id) ?? "",after: s.values[j].clone() })
+    }
+    let validation = validate_changes(b,tab,changes)
+    if !validation.error.is_empty() { b.info = validation.error
+        return false }
+    b.pages[tab].batch += 1
+    for change in changes { record_edit(mut b.pages[tab],change.id,change.after) }
+    b.pages[tab].redo.clear()
+    recalc(mut b.pages[tab])
+    recalc_links(mut b.pages,false)
+    b.info = if validation.notice.is_empty() { "Showing ${s.name}" } else { validation.notice }
+    true
+}
+
+priv fn scenario_command(mut b: Book,op: str) {
+    let tab = b.tab
+    if b.pages[tab].locked { b.info = "Protected sheet"
+        return }
+    let title = b.scenario_name.trim()
+    if title.is_empty() || std.utf16.utf8_to_utf16(title).len()>32 {
+        b.info = "Use a scenario name of 1 to 32 characters"
+        return
+    }
+    for j in 0..title.len() {
+        if title.byte(j)<32 { b.info = "Remove control characters from the name"
+            return }
+    }
+    let existing = scenario_index(b.pages[tab],title)
+    if op=="scenario:add" {
+        if existing.is_some() { b.info = "That scenario exists. Use Update to replace its values"
+            return }
+        let .Ok(item) = try capture_scenario(b.pages[tab],title,.None) else {
+            b.info = "Select up to 32 numeric input cells"
+            return
+        }
+        b.pages[tab].scenarios.entries.push(move item)
+        b.pages[tab].scenarios.active = title.clone()
+        b.info = "Added $title"
+    } else {
+        let .Some(i) = existing else { b.info = "Choose a saved scenario"
+            return }
+        let item = b.pages[tab].scenarios.entries[i].clone()
+        if item.opaque { b.info = "Manage this scenario in Excel"
+            return }
+        if op=="scenario:show" {
+            if !show_scenario(mut b,item) { return }
+            b.pages[tab].scenarios.active = item.name.clone()
+        } else if op=="scenario:update" {
+            let .Ok(updated) = try capture_scenario(b.pages[tab],title,existing) else {
+                b.info = "All changing cells must still be numeric inputs"
+                return
+            }
+            b.pages[tab].scenarios.entries[i] = updated
+            b.pages[tab].scenarios.active = item.name.clone()
+            b.info = "Updated $title"
+        } else if op=="scenario:delete" {
+            let remaining: Vec<Scenario> = []
+            for j in 0..b.pages[tab].scenarios.entries.len() {
+                if j!=i { remaining.push(b.pages[tab].scenarios.entries[j].clone()) }
+            }
+            b.pages[tab].scenarios.entries = move remaining
+            if b.pages[tab].scenarios.active==item.name { b.pages[tab].scenarios.active = "" }
+            b.info = "Deleted $title"
+            b.scenario_name = ""
+        } else { return }
+    }
+    b.pages[tab].scenarios.changed = true
+    b.dirty = true
+}
+
+priv fn read_scenarios(mut p: Page,text: str) fails { Invalid } {
+    if !text.contains("scenarios") { return }
+    let roots = elements(text,"scenarios")?
+    if roots.len()!=1 { return }
+    let active = std.num.parse_u64(attr(roots[0].tag,text,"show")) ?? std.u64.MAX
+    for e in elements(text,"scenario")? {
+        let node = text[e.tag.start..e.end].clone()
+        let item = Scenario { name: attr(e.tag,text,"name"),original: node.clone() }
+        let cells = elements(node,"inputCells")?
+        if cells.is_empty() || cells.len()>32 || item.name.is_empty() || scenario_index(p,item.name).is_some() { item.opaque = true }
+        for c in cells {
+            if item.opaque { break }
+            let ref = attr(c.tag,node,"r")
+            let value = attr(c.tag,node,"val")
+            let .Ok(k) = try solver_cell(ref) else { item.opaque = true
+                break }
+            let .Ok(v) = try std.num.parse_f64(value) else { item.opaque = true
+                break }
+            if !v.is_finite() || item.ids.contains(k) || c.tag.attr_qualified(node,"deleted").is_some() {
+                item.opaque = true
+                break
+            }
+            item.ids.push(k)
+            item.values.push(display(.Num(v)))
+        }
+        if active==p.scenarios.entries.len() { p.scenarios.active = item.name.clone() }
+        p.scenarios.entries.push(move item)
+    }
+}
+
+priv fn scenario_xml(s: Scenario) -> str fails { Invalid } {
+    if !s.original.is_empty() {
+        if s.opaque { return s.original.clone() }
+        let cells = elements(s.original,"inputCells")?
+        let updated = s.original.clone()
+        if cells.len()!=s.values.len() { fail .File }
+        for i in 0..cells.len() {
+            let j = cells.len()-1-i
+            let .Some(a) = cells[j].tag.attr_qualified(s.original,"val") else { fail .File }
+            if (std.num.parse_f64(a.value(s.original)) ?? 0.0)!=(std.num.parse_f64(s.values[j]) ?? 0.0) {
+                updated = splice(updated,a.value_start,a.value_end,s.values[j])
+            }
+        }
+        return updated
+    }
+    let xml = "<scenario name=\"${escaped_attr(s.name)}\" locked='1' count='${s.ids.len()}'>"
+    for j in 0..s.ids.len() { xml.push("<inputCells r='${label(s.ids[j])}' val='${s.values[j]}'/>") }
+    xml.push("</scenario>")
+    xml
+}
+
+priv fn write_scenarios(text: str,p: Page) -> str fails { Invalid } {
+    let roots = elements(text,"scenarios")?
+    if roots.len()>1 { fail .File }
+    let node = ""
+    if !p.scenarios.entries.is_empty() {
+        let index = scenario_index(p,p.scenarios.active) ?? 0
+        let body = ""
+        for item in p.scenarios.entries { body.push(scenario_xml(item)?) }
+        if !roots.is_empty() && !(roots[0].tag.kind is .EmptyTag) {
+            let old = roots[0]
+            let patched = splice(text,old.tag.end,old.close,body)
+            patched = set_attr(patched,element(patched,"scenarios")?.tag,"current",index)
+            return set_attr(patched,element(patched,"scenarios")?.tag,"show",index)
+        }
+        node = "<scenarios current='$index' show='$index'>$body</scenarios>"
+    }
+    if !roots.is_empty() { return replace_element(text,roots[0],node) }
+    if node.is_empty() { return text.clone() }
+    let following: Vec<str> = ["autoFilter","sortState","dataConsolidate","customSheetViews","mergeCells","phoneticPr","conditionalFormatting","dataValidations","hyperlinks","printOptions","pageMargins","pageSetup","headerFooter","rowBreaks","colBreaks","customProperties","cellWatches","ignoredErrors","smartTags","drawing","legacyDrawing","legacyDrawingHF","picture","oleObjects","controls","webPublishItems","tableParts","extLst"]
+    insert_xml(text,"worksheet",following,node)?
+}

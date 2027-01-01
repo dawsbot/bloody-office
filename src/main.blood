@@ -9,6 +9,7 @@ priv struct Page {
     opening_tab: u64 = 0,
     state: SheetState = .Visible,
     state_changed: bool = false,
+    scenarios: Scenarios = Scenarios {},
     lists: Vec<Validation> = [],
     lists_changed: bool = false,
     removed_validations: std.Set<u64> = std.Set.new(),
@@ -115,7 +116,11 @@ priv struct Book {
     lower: str = "-1000",
     upper: str = "1000",
     goal: str = "0",
+    table_row: str = "",
+    table_col: str = "",
+    scenario_name: str = "",
     constraints: str = "",
+    nonlinear: bool = false,
     gesture: Option<Gesture> = .None,
     picker: str = "",
     choice_index: u64 = 0,
@@ -139,6 +144,7 @@ priv struct Book {
     stage: u64 = 0,
     file_menu: bool = false,
     question: Option<SaveQuestion> = .None,
+    print_options: PrintOptions = PrintOptions {},
     recent: RecentBooks = RecentBooks {},
     pane: FilePane = .Home,
     file_path: str = "",
@@ -165,6 +171,7 @@ priv enum Msg {
     Extend { key: ui.KeyIn, edge: bool }, Jump { key: ui.KeyIn },
     ToggleBar, BarJump { id: u64, at: u64 }, LineEdit { op: str }, InCell, Painter, GridReady, Tick, All, Copy, Cut, Paste, PasteValues, PasteFormats, PasteFormulas, TransposeValues, SkipBlanks, Collapse, Start { text: str },
     RequestQuit, QuestionPath { text: str }, AnswerSave { answer: Answer },
+    PrintOption { name: str }, PrintConfigured,
     Recent { op: str,index: u64 }, FileMenu, Print, PrintRange, SaveAs, NewBook, NewExample, CloseBook, Pane { pane: FilePane },
 }
 
@@ -374,6 +381,12 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         return }
     if msg is .Pick { value } {
         let k = b.pages[tab].selected
+        if b.picker=="scenarios" {
+            b.scenario_name = value.clone()
+            b.picker = ""
+            b.info = "Choose Show to apply the saved values"
+            return
+        }
         if b.picker=="unhideSheet" { set_sheet_state(mut b,value)
             return }
         if b.picker=="pivotDates" { pick_date_group(mut b,value) }
@@ -421,6 +434,9 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             "prompt" => b.validation.prompt = text.clone(),
             "errorTitle" => b.validation.title = text.clone(),
             "errorMessage" => b.validation.message = text.clone(),
+            "tableRow" => b.table_row = text.clone(),
+            "tableCol" => b.table_col = text.clone(),
+            "scenarioName" => b.scenario_name = text.clone(),
             "constraints" => b.constraints = text.clone(),
             "variables" => b.variables = text.clone(),
             "lower" => b.lower = text.clone(),
@@ -431,8 +447,17 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
     }
     if msg is .Ribbon { name } && name=="Chart Design" { select_design(mut b,0) }
     if b.ribbon=="Chart Design" && msg is .Tab { .. } | .Add | .Demo | .Open { b.ribbon = "Home" }
+    if msg is .Ribbon { name } && name=="Data Table" {
+        b.info = "Select the table including the headers. Enter row or column input cells"
+        cmds.focus(ui.key("root").child("tools").child("tableRow"))
+    }
+    if msg is .Ribbon { name } && name=="Scenarios" {
+        b.scenario_name = b.pages[tab].scenarios.active.clone()
+        b.info = "Select changing cells, enter a name and choose Add"
+        cmds.focus(ui.key("root").child("tools").child("scenarioName"))
+    }
     if msg is .Ribbon { name } && name=="Constraints" {
-        b.info = "Use linear rules such as C1<=10, A1:B1>=0, D1=E1"
+        b.info = "Try C1<=10, A1:B1=int, D1=bin or E1=F1"
         cmds.focus(ui.key("root").child("tools").child("limitsBox"))
     }
     if msg is .Ribbon { name } && name=="Tools" { validation_open(mut b) }
@@ -469,12 +494,18 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         b.info = "Cut canceled"
         return
     }
+    if msg is .PrintOption { name } { print_option(mut b.print_options,name)
+        return }
     if msg is .Recent { op,index } {
         recent_command(mut b,op,index,mut cmds)
         return
     }
     if msg is .FileMenu | .Pane { .. } { reload_recent(mut b.recent) }
     if route_ribbon(mut b,msg) { return }
+    if (msg is .Start | .Type | .Cycle | .Complete) && what_if_anchor(b.pages[tab],b.pages[tab].selected) {
+        b.info = "Select the entire data table result area to clear it"
+        return
+    }
     if protection_blocks(b.pages[tab],msg) {
         b.info = "Protected sheet"
         return
@@ -489,6 +520,14 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
                 b.info = if b.pages[tab].slicer { "Slicer enabled" } else { "Slicer removed" }
             } else { b.info = "Select a new PivotTable first" }
         }
+        else if op=="solverMethod" {
+            b.nonlinear = !b.nonlinear
+            b.info = if b.nonlinear { "Nonlinear local search uses continuous inputs only" } else { "Linear constraints with optional integer or binary inputs" }
+        }
+        else if op=="dataTable" {
+            if (try create_what_if(mut b)).is_err() { return }
+        }
+        else if op.starts_with("scenario:") { scenario_command(mut b,op) }
         else if op=="list" { set_list(mut b) }
         else if op=="ignoreBlank" { b.validation.blank = !b.validation.blank }
         else if op=="clearValidation" { apply_validation(mut b,true) }
@@ -533,7 +572,7 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         if msg is .Up | .Down | .Next | .Prev | .Jump { .. } | .Extend { .. } | .Choose { .. } | .Locate { b.pages[tab].scroll_row = .None
             b.pages[tab].wheel = 0.0 }
         let style = msg is .Decorate { op } && (op.starts_with("font") || line_command(op) || precision_command(op) || op=="lockCell" || op=="hideFormula" || op.starts_with("border") || op=="resetStyle" || op=="left" || op=="center" || op=="right")
-        if !style && !(msg is .Type | .Start | .Focus | .Format { .. } | .Mask { .. } | .Bold | .Fill | .Clear | .Copy | .Cut | .Paste | .PasteValues | .PasteFormats | .PasteFormulas | .TransposeValues | .SkipBlanks) { b.pages[tab].extra_ranges.clear() }
+        if !style && !(msg is .Print | .PrintRange | .PrintConfigured | .Type | .Start | .Focus | .Format { .. } | .Mask { .. } | .Bold | .Fill | .Clear | .Copy | .Cut | .Paste | .PasteValues | .PasteFormats | .PasteFormulas | .TransposeValues | .SkipBlanks) { b.pages[tab].extra_ranges.clear() }
     }
     if msg is .Threshold { text } { b.threshold = text.clone()
         return }
@@ -571,7 +610,10 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         return
     }
     match msg {
-        .Print | .PrintRange => preview(mut b, msg is .PrintRange)
+        .Print | .PrintRange | .PrintConfigured => {
+            let scope = if msg is .PrintConfigured { b.print_options.scope } else if msg is .PrintRange { PrintScope.Selection } else { PrintScope.Sheet }
+            preview(mut b,scope)
+        }
         .Tab { i } => b.tab = i
         .Add | .Demo => {
             if block_structure(mut b) { return }
@@ -636,6 +678,14 @@ pub fn main() -> u8 {
                 if path=="--verify-formulas" { return verify_formulas() }
                 if path=="--verify-ribbon" { return release_checks() }
                 if path=="--preview-fonts" { b = preview_fonts() }
+                else if path=="--preview-print" {
+                    b = design_example()
+                    b.tab = 0
+                    b.file_menu = true
+                    b.pane = .Print
+                    b.print_options.scope = .Workbook
+                    b.dirty = false
+                }
                 else if path=="--preview-recent" { b = preview_recent() }
                 else if path=="--preview-chart" {
                     b = design_example()

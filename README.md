@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[19,643 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
+**[20,522 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
 
 - **Edit** with F2. Type `=SU` and click the SUM suggestion. The current argument turns bold green as you move the caret through a formula, including inside nested functions. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. References in the formula bar have colored underlines that match their grid outlines. Select part of a formula or place the caret where an operand belongs to pick a replacement cell, range, row or column, including on another sheet. The remaining formula stays in place. F4 cycles the reference at the caret or both ends of a range through absolute and mixed references. It also toggles anchors on whole rows, columns and spill references.
 - **Enter data** with Tab to move across the selected cells or Enter to move down. Hold Shift to reverse direction. Escape cancels the draft. Press Ctrl+Enter on Windows or Command+Enter on Mac to fill all selected cells and adjust relative references. Undo reverses the fill in one step.
@@ -68,7 +68,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 - **Replace** from Home → Find → Replace, or Ctrl+H on Windows. Find Next checks cell contents on the active sheet. Turn on Formulas to include formula expressions. Replace edits the selected cell. Replace All edits the sheet in one undo step. Enter an empty replacement to remove matching text. Edit table headers separately.
 - **Paste Special** is on Home and the right-click toolbar. Use Ctrl+Alt+V on Windows or Command+Option+V on Mac. Choose Values, Formats, Formulas, Transpose Values or Skip Blanks. Within a workbook, ordinary paste includes cell formatting. Formats leaves cell contents alone. Formulas copies formulas and constants while keeping destination formats. Undo reverses all cells in a paste together. Ctrl+Shift+V or Command+Shift+V pastes values directly. Values uses calculated results copied in Sheets and rejects external formula text beginning with `=`. Copy a rectangle or aligned areas like `A1:A5,C1:C5`. Gaps close in worksheet order. Relative references move from each original source cell. Paste into a cell or multiple non-overlapping selections sized in whole multiples of the source. For irregular selections, paste within the workbook keeps gaps untouched. Other applications receive gaps as empty fields. Cut waits for a valid ordinary paste, including on another tab. Press Esc to cancel. Undo from a participating sheet reverses the move and its formula updates together. If a newer edit blocks the move, undo that edit first. The selection and its gaps must fit within 200,000 cells.
 - **File** lives in the macOS menu bar. On Windows and Linux, click the **File** tab or press Alt+F. Press Escape to return to the grid.
-- **Print** with ⌘P or Ctrl+P. Choose **Print Selection** for just the highlighted cells. The final preview opens in your browser.
+- **Print** with ⌘P or Ctrl+P. Choose **Print Selection** for the highlighted cells or **Entire Workbook** for visible worksheets. Disjoint areas start on separate pages. Page Layout sets paper size, margins, orientation, headings and gridlines for the session. The final preview and pagination run in your browser.
 - **Save** as XLSX to keep formulas and sheets. Choose **Save a Copy** under File → Save As on Windows or directly in File on Mac to write an XLSX without switching workbooks or clearing unsaved changes. CSV and TSV export the active sheet’s values.
 
 ### ⚠️ Keep your originals
@@ -121,7 +121,9 @@ For date grouping, put a date-formatted column first, followed by numeric measur
 
 For a **chart**, select labels and a numeric series, then choose **Insert → Charts**. Scatter needs numeric X values. Combo needs two numeric series after the labels. Change a new single-series chart's type on its chart tab. Charts and pivots use fixed ranges of up to 10,000 data rows. The preview shows up to 12 points. Use Insert → Charts → Chart Design to edit the title and legend on new or imported worksheet charts. Choose Next Chart to move between charts on the sheet. Edit linked titles in their source cells.
 
-For **Goal Seek**, select a formula cell, open **Data → What-If Analysis**, enter the address of one numeric input, set lower and upper bounds and enter a target. A failed search leaves the inputs untouched. **Minimize** and **Maximize** accept up to eight comma-separated input cells with shared bounds. Choose **Constraints** for bounded linear optimization. Enter up to 32 linear comparisons after expanding ranges, for example `D1:E1<=F1:G1, A1:B1>=0`. Inputs are continuous. The solver checks sample points for linearity and validates the final result. With no constraints the local search can miss a global optimum.
+For **Scenario Manager** under Data → What-If Analysis, select up to 32 numeric input cells. Enter a name and choose Add. Show restores the inputs, and Update records changed values. **Data Table** calculates one- and two-variable tables. Select the full rectangle including headings and formulas and enter the row and/or column input addresses. Use same-sheet numeric input cells with up to 4,096 results per table. Nested data tables and inputs dependent on dynamic spill children are unsupported.
+
+For **Goal Seek**, select a formula cell, open **Data → What-If Analysis**, enter the address of one numeric input, set lower and upper bounds and enter a target. A failed search leaves the inputs untouched. **Minimize** and **Maximize** accept up to eight comma-separated input cells with shared bounds. Choose **Constraints** for bounded linear optimization. Enter up to 32 linear comparisons after expanding ranges, for example `D1:E1<=F1:G1, A1:B1>=0`. For integer or binary inputs add rules such as `A1=integer, B1=binary`. The search stops at 1,024 branch nodes without applying a partial solution. The solver checks sample points for linearity and validates the final result. For continuous nonlinear rules switch Linear to Nonlinear in Constraints. The 96-iteration local search can miss a global optimum. Unconstrained optimization is also local.
 
 The [function inventory](tests/functions.md) covers all 533 entries, including aliases and dot methods. Coverage includes partial implementations. See [external data and registered math](docs/EXTERNAL_DATA.md) for the HTTPS cache, image support, live TSV feeds and restricted calls. [Offline language tools](docs/OFFLINE_LANGUAGE.md) use language profiles and a workbook translation table.
 
@@ -187,7 +189,10 @@ In implementation order. Each box covers the full item.
 - [x] Skip hidden and filtered cells during keyboard navigation and selection.
 - [x] Add duplicate, unique, top, bottom and average conditional formats.
 - [x] Add bounded linear Solver constraints with independent HiGHS reference models.
-- [ ] Add integer, binary and nonlinear Solver constraints.
+- [x] Solve bounded integer and binary linear models.
+- [x] Manage scenarios and recalculate one- and two-variable data tables in Excel workbooks.
+- [x] Preview print selections and visible worksheets with page settings.
+- [x] Add a bounded local search for continuous nonlinear constraints.
 - [x] Evaluate named formulas and named LAMBDA functions, including dynamic OFFSET and INDEX ranges.
 - [x] Add pinned recent workbooks, Quick Access commands and a prompt before replacing unsaved work.
 - [x] [Inspect and parse VBA source](docs/VBA.md) from the Developer tab or the command line.
@@ -221,7 +226,7 @@ In implementation order. Each box covers the full item.
 
 ### Check against desktop Excel
 
-Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 19,643 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 20,522 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 

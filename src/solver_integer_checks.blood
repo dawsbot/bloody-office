@@ -1,0 +1,96 @@
+namespace sheets
+
+// Compare mixed models to SciPy 1.18.1 milp, with negated costs,
+// mip_rel_gap=0, primal and integer tolerances 1e-9, presolve disabled.
+// Random(314159). The original bounds are [-3,7] and
+// [0,1] for binary cells. Normalize each row as in a workbook probe.
+test "Mixed integer solver offline comparison with HiGHS" {
+    provide { std.sys.Host } {
+        let input = std.sys.Fs.read_text("tests/solver-integer-models.txt")?
+        let count: u64 = 0
+        for line in input.lines() {
+            if line.is_empty() { continue }
+            count += 1
+            let fields = line.split("|")
+            let kinds: Vec<str> = []
+            for kind in fields[1].split(",") { kinds.push(if kind=="cont" { "" } else { kind.clone() }) }
+            let fit = SolverFit { rows: [],cost: [] }
+            for v in fields[2].split(",") { fit.cost.push(std.num.parse_f64(v)?*10.0) }
+            for j in 3..fields.len() {
+                let vals = fields[j].split(",")
+                let row = SolverRow { coefficients: [],rhs: std.num.parse_f64(vals[0])? }
+                for k in 1..vals.len() {
+                    let a = std.num.parse_f64(vals[k])?
+                    row.coefficients.push(10.0*a)
+                    row.rhs += 3.0*a
+                }
+                fit.rows.push(move row)
+            }
+            let result = try solver_integer(fit,kinds,-3.0,7.0,1024)
+            if result.is_err() { std.sys.Stdio.eprintln("Model $count failed") }
+            let .Ok(output) = result else { fail Invalid.File }
+            if fields[0]=="infeasible" { assert output.is_none()
+                continue }
+            let .Some(x) = output else {
+                std.sys.Stdio.eprintln("Failed to solve feasible model $count")
+                fail Invalid.File
+            }
+            let actual = 0.0
+            for k in 0..kinds.len() {
+                assert x[k]>= -3.0 && x[k]<=7.0
+                if !kinds[k].is_empty() { assert x[k]==std.f64.round(x[k]) }
+                if kinds[k]=="bin" { assert x[k]==0.0 || x[k]==1.0 }
+                actual += x[k]*fit.cost[k]/10.0
+            }
+            let expected = std.num.parse_f64(fields[0])?
+            if (actual-expected).abs()>1e-7 { std.sys.Stdio.eprintln("$count $actual $expected") }
+            assert (actual-expected).abs()<=1e-7
+            for r in fit.rows {
+                let total = 0.0
+                for j in 0..kinds.len() { total += r.coefficients[j]*(x[j]+3.0)/10.0 }
+                assert total<=r.rhs+1e-7
+            }
+        }
+        assert count==64
+    }
+}
+
+priv fn check_integer_solver() -> bool {
+    let b = solver_fixture()
+    b.constraints = "A1:B1=int, E1<=9.5, B1<=4"
+    if (try optimize(mut b,"max")).is_err() || shown(b.pages[0],2)!="15" { return false }
+    b.constraints = "A1:B1=binary, D1<=1.5"
+    if (try optimize(mut b,"max")).is_err() || shown(b.pages[0],2)!="3" { return false }
+    b.constraints = "A1=bin, B1=integer, D1=2.5"
+    (try optimize(mut b,"max")).is_err() && shown(b.pages[0],2)=="3"
+}
+
+test "Integer and binary Solver domains apply only to changing cells" {
+    assert check_integer_solver()
+    let b = solver_fixture()
+    b.constraints = "C1=bin"
+    assert (try optimize(mut b,"max")).is_err()
+    b.constraints = "A1:B1=int"
+    b.pages[0].selected = 7
+    assert (try optimize(mut b,"min")).is_err()
+    assert !b.dirty && b.pages[0].undo.is_empty()
+}
+
+test "Mixed Solver handles negative and fractional variable bounds" {
+    let b = solver_fixture()
+    b.lower = "-4.5"
+    b.upper = "5.4"
+    b.constraints = "A1=int, B1>=-2.25"
+    optimize(mut b,"min")?
+    assert shown(b.pages[0],0)=="-4"
+    assert (solver_number(b.pages[0],1)?+2.25).abs()<1e-7
+    b.lower = "0.1"
+    b.upper = "0.9"
+    b.constraints = "A1=bin"
+    assert (try optimize(mut b,"min")).is_err()
+}
+
+test "Integer Solver aborts instead of returning an incomplete branch search" {
+    let fit = SolverFit { cost: [1.0],rows: [SolverRow { coefficients: [1.0],rhs: 0.5 }] }
+    assert (try solver_integer(fit,["bin"],0.0,1.0,1)).is_err()
+}

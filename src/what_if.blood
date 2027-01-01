@@ -10,6 +10,7 @@ priv fn read_controls(mut p: Page, text: str) fails { Invalid } {
                 e.tag.attr_qualified(text,"algorithmName").is_some() || !p.locked
         }
     }
+    read_scenarios(mut p,text)?
     read_validations(mut p,text)?
 }
 
@@ -24,6 +25,7 @@ priv fn write_controls(source: str, p: Page) -> str fails { Invalid } {
         for e in elements(text,"sheetCalcPr")? { at = e.end }
         text = splice(text,at,at,"<sheetProtection sheet='1' objects='1' scenarios='1'/>")
     }
+    if p.scenarios.changed { text = write_scenarios(text,p)? }
     if !p.lists_changed { return text }
     write_validations(text,p)?
 }
@@ -74,7 +76,7 @@ priv fn optimize(mut b: Book, mode: str) fails { Invalid } {
         if !v.is_finite() || ids.len()!=1 || !b.constraints.trim().is_empty() { fail .File }
         target = v
     }
-    b.info = "Use up to 32 linear rules such as C1<=10, A1:B1>=0, D1=E1"
+    b.info = "Use up to 32 comparisons such as C1<=10, A1:B1>=0, D1=E1"
     let limits = solver_limits(b.constraints)?
     let pages = b.pages.clone()
     if !limits.is_empty() {
@@ -87,11 +89,30 @@ priv fn optimize(mut b: Book, mode: str) fails { Invalid } {
                 }
             }
         }
+        b.info = "Integer and binary rules must refer to changing cells"
+        let kinds = solver_domains(ids,limits)?
         let model = SolverModel { tab,objective: goal,ids: ids.clone(),lower: lo,upper: hi,limits: limits.clone(),maximize: mode=="max" }
-        b.info = "Constraints must be linear and numeric across the bounds"
-        let fit = solver_rows(mut pages,model)?
-        b.info = "No feasible result found. Check bounds, constraints and objective formulas"
-        values = solver_search(mut pages,model,fit,values)?
+        if b.nonlinear {
+            if !kinds.is_empty() { b.info = "Use Linear mode for integer or binary inputs"
+                fail .File }
+            b.info = "Local search did not find a feasible result. Try different starting values"
+            values = solver_nonlinear(mut pages,model,values)?
+        } else {
+            b.info = "Constraints must be linear and numeric across the bounds"
+            let fit = solver_rows(mut pages,model)?
+            b.info = "No feasible result found. Check bounds, constraints and objective formulas"
+            if kinds.is_empty() { values = solver_search(mut pages,model,fit,values)? }
+            else {
+                if fit.cost.is_empty() { b.info = "Integer and binary models need a linear objective"
+                    fail .File }
+                b.info = "Integer search reached its limit or encountered numerical instability"
+                let .Some(solution) = solver_integer(fit,kinds,lo,hi,1024)? else {
+                    b.info = "No feasible integer solution within the bounds"
+                    fail .File
+                }
+                values = solution
+            }
+        }
     } else {
         b.info = if mode=="goal" { "Could not reach the target within the bounds" } else { "The objective must evaluate to a number" }
         values = solver_unconstrained(mut pages,tab,ids,values,goal,target,mode,lo,hi)?
@@ -116,7 +137,8 @@ priv fn optimize(mut b: Book, mode: str) fails { Invalid } {
     for residual in solver_residuals(result[tab],limits)? { if residual>1e-7 { fail .File } }
     b.pages = result
     b.dirty = true
-    b.info = if validation.notice.is_empty() { "Result  ${shown(b.pages[tab],goal)}" } else { validation.notice }
+    let caption = if mode!="goal" && b.nonlinear { "Local result" } else { "Result" }
+    b.info = if validation.notice.is_empty() { "$caption  ${shown(b.pages[tab],goal)}" } else { validation.notice }
 }
 
 priv fn solver_unconstrained(mut pages: Vec<Page>,tab: u64,ids: Vec<u64>,initial: Vec<f64>,goal: u64,target: f64,mode: str,lo: f64,hi: f64) -> Vec<f64> fails { Invalid } {

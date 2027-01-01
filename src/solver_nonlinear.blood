@@ -1,0 +1,130 @@
+namespace sheets
+
+priv struct SolverPoint {
+    x: Vec<f64>,
+    value: f64,
+    residuals: Vec<f64>,
+}
+
+priv fn solver_point(mut pages: Vec<Page>,model: SolverModel,x: Vec<f64>) -> SolverPoint fails { Invalid } {
+    let residuals = solver_probe(mut pages,model,x)?
+    let value = solver_number(pages[model.tab],model.objective)?
+    SolverPoint { x: x.clone(),value: if model.maximize { value } else { -value },residuals }
+}
+
+priv fn solver_violation(p: SolverPoint) -> f64 {
+    let v = 0.0
+    for residual in p.residuals { v = std.num.max(v,residual) }
+    v
+}
+
+priv fn solver_neighbor(mut pages: Vec<Page>,model: SolverModel,p: SolverPoint,x: Vec<f64>) -> SolverPoint {
+    if x==p.x { return p.clone() }
+    solver_point(mut pages,model,x) ?? p.clone()
+}
+
+// Rebuild the local model in unit coordinates using centered differences,
+// falling back to one-sided slopes at bounds or a formula's domain edge.
+priv fn solver_slopes(mut pages: Vec<Page>,model: SolverModel,p: SolverPoint,radius: f64) -> SolverFit fails { Invalid } {
+    let n = p.x.len()
+    let cost = solver_fill(n,0.0)
+    let rows: Vec<SolverRow> = []
+    for r in p.residuals { rows.push(SolverRow { coefficients: [],rhs: -r }) }
+    let step = std.num.clamp(0.1*radius,1e-8,1e-5)
+    for j in 0..n {
+        let test_at = p.x.clone()
+        test_at[j] = std.num.max(0.0,p.x[j]-step)
+        let left = solver_neighbor(mut pages,model,p,test_at)
+        test_at[j] = std.num.min(1.0,p.x[j]+step)
+        let right = solver_neighbor(mut pages,model,p,test_at)
+        let span = right.x[j]-left.x[j]
+        if span<=0.0 { fail .File }
+        cost[j] = (right.value-left.value)/span
+        if !cost[j].is_finite() { fail .File }
+        for i in 0..rows.len() {
+            let slope = (right.residuals[i]-left.residuals[i])/span
+            if !slope.is_finite() { fail .File }
+            rows[i].coefficients.push(slope)
+        }
+    }
+    SolverFit { cost,rows }
+}
+
+priv fn solver_scale(coeff: Vec<f64>) -> f64 {
+    let out = 1e-12
+    for x in coeff { out = std.num.max(out,x.abs()) }
+    out
+}
+
+priv fn solver_penalty(p: SolverPoint,fit: SolverFit) -> f64 {
+    let worst = 0.0
+    for j in 0..fit.rows.len() {
+        worst = std.num.max(worst,p.residuals[j]/solver_scale(fit.rows[j].coefficients))
+    }
+    worst
+}
+
+// Each local LP stays inside the current trust region. If the tangent
+// constraints have no common point there, instead minimize a shared slack.
+priv fn solver_direction(p: SolverPoint,fit: SolverFit,radius: f64) -> Vec<f64> fails { Invalid } {
+    let n = p.x.len()
+    let bounds = SolverBox { lo: [],hi: [] }
+    for x in p.x {
+        bounds.lo.push(std.num.max(-x,-radius))
+        bounds.hi.push(std.num.min(1.0-x,radius))
+    }
+    if solver_node(fit,bounds,0.0,1.0)? is .Some(step) { return step }
+    let restore = fit.clone()
+    let slack = solver_penalty(p,fit)
+    if slack<=0.0 || !slack.is_finite() { fail .File }
+    for j in 0..n { restore.cost[j] = 0.0 }
+    restore.cost.push(-1.0)
+    bounds.lo.push(0.0)
+    bounds.hi.push(slack)
+    for j in 0..fit.rows.len() {
+        restore.rows[j].coefficients.push(-solver_scale(fit.rows[j].coefficients))
+    }
+    let .Some(step) = solver_node(restore,bounds,0.0,1.0)? else { fail .File }
+    step[0..n].to_vec()
+}
+
+priv fn solver_nonlinear(mut pages: Vec<Page>,model: SolverModel,initial: Vec<f64>) -> Vec<f64> fails { Invalid } {
+    let n = model.ids.len()
+    let start = solver_fill(n,0.0)
+    for j in 0..n { start[j] = (initial[j]-model.lower)/(model.upper-model.lower) }
+    let best: Option<SolverPoint> = .None
+    let limit: u64 = 96
+    // Retry from an interior point only if the starting point was undefined
+    // or failed to reach a feasible neighborhood. Never commit a trial.
+    for pass in 0..2 {
+        if pass==1 {
+            if best.is_some() { break }
+            for j in 0..n { start[j] = 0.4+0.2*(j+1).to_f64()/(n+1).to_f64() }
+        }
+        let .Ok(p) = try solver_point(mut pages,model,start) else { continue }
+        if solver_violation(p)<=1e-8 { best = .Some(p.clone()) }
+        let radius: f64 = 0.25
+        while limit>0 && radius>=1e-10 {
+            limit -= 1
+            let .Ok(fit) = try solver_slopes(mut pages,model,p,radius) else { break }
+            let .Ok(step) = try solver_direction(p,fit,radius) else { radius *= 0.5
+                continue }
+            let x = p.x.clone()
+            for j in 0..n { x[j] = std.num.clamp(x[j]+step[j],0.0,1.0) }
+            if x==p.x { break }
+            let .Ok(trial) = try solver_point(mut pages,model,x) else { radius *= 0.25
+                continue }
+            let gain = (trial.value-p.value)/solver_scale(fit.cost)
+            let improvement = solver_penalty(p,fit)-solver_penalty(trial,fit)
+            if solver_violation(trial)<=1e-8 && !(best is .Some(candidate) && candidate.value>=trial.value) {
+                best = .Some(trial.clone())
+            }
+            if gain+10.0*improvement>0.0 || (solver_violation(p)>1e-8 && solver_violation(trial)<0.5*solver_violation(p)) {
+                p = trial
+                radius = std.num.min(0.5,radius*1.25)
+            } else { radius *= 0.4 }
+        }
+    }
+    let .Some(feasible) = best else { fail .File }
+    solver_values(model,feasible.x)
+}

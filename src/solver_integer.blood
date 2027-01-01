@@ -1,0 +1,109 @@
+namespace sheets
+
+// Branch bounds in workbook units. Each relaxation rescales its own box to
+// [0,1], so a binary cell still has full width beside a large continuous one.
+priv struct SolverBox { lo: Vec<f64>,hi: Vec<f64> }
+
+priv fn solver_domains(ids: Vec<u64>,limits: Vec<SolverLimit>) -> Vec<str> fails { Invalid } {
+    let kinds: Vec<str> = []
+    for id in ids { kinds.push("") }
+    let discrete = false
+    for rule in limits {
+        if rule.relation!="int" && rule.relation!="bin" { continue }
+        let j = for i in 0..ids.len() {
+            if ids[i]==rule.left { break i }
+        } else { fail .File }
+        if kinds[j].is_empty() || rule.relation=="bin" { kinds[j] = rule.relation.clone() }
+        discrete = true
+    }
+    if discrete { kinds } else { [] }
+}
+
+priv fn solver_node(fit: SolverFit,box: SolverBox,lower: f64,span: f64) -> Option<Vec<f64>> fails { Invalid } {
+    let n = fit.cost.len()
+    let cost = solver_fill(n,0.0)
+    let shift = solver_fill(n,0.0)
+    let scale = solver_fill(n,0.0)
+    for j in 0..n {
+        shift[j] = (box.lo[j]-lower)/span
+        scale[j] = (box.hi[j]-box.lo[j])/span
+        cost[j] = fit.cost[j]*scale[j]
+    }
+    let rows: Vec<SolverRow> = []
+    for r in fit.rows {
+        let rhs = r.rhs
+        let coeff = solver_fill(n,0.0)
+        let fixed = true
+        for j in 0..n {
+            rhs -= r.coefficients[j]*shift[j]
+            coeff[j] = r.coefficients[j]*scale[j]
+            if coeff[j]!=0.0 { fixed = false }
+        }
+        if !rhs.is_finite() { fail .File }
+        if fixed {
+            if rhs< -1e-9 { return .None }
+            continue
+        }
+        rows.push(SolverRow { coefficients: coeff,rhs })
+    }
+    let .Some(x) = solver_relaxation(rows,cost)? else { return .None }
+    for j in 0..n { x[j] = box.lo[j]+x[j]*(box.hi[j]-box.lo[j]) }
+    .Some(x)
+}
+
+// Depth-first branch and bound. A solver failure or the node budget aborts
+// the search without returning a possibly suboptimal incumbent.
+priv fn solver_integer(fit: SolverFit,kinds: Vec<str>,lower: f64,upper: f64,budget: u64) -> Option<Vec<f64>> fails { Invalid } {
+    let n = kinds.len()
+    if n==0 || n>8 || fit.cost.len()!=n || lower>=upper { fail .File }
+    let root = SolverBox { lo: solver_fill(n,lower),hi: solver_fill(n,upper) }
+    for j in 0..n {
+        if kinds[j].is_empty() { continue }
+        if kinds[j]=="bin" {
+            root.lo[j] = std.num.max(0.0,lower)
+            root.hi[j] = std.num.min(1.0,upper)
+        }
+        root.lo[j] = std.f64.ceil(root.lo[j])
+        root.hi[j] = std.f64.floor(root.hi[j])
+        if root.hi[j]<root.lo[j] { return .None }
+    }
+    let stack: Vec<SolverBox> = [root]
+    let best: Option<Vec<f64>> = .None
+    let value = 0.0
+    let span = upper-lower
+    for visit in 0..budget {
+        let .Ok(box) = try stack.pop() else { return best }
+        let .Some(x) = solver_node(fit,box,lower,span)? else { continue }
+        let bound = 0.0
+        let fraction = 1e-7
+        let split = n
+        for j in 0..n {
+            bound += fit.cost[j]*((x[j]-lower)/span)
+            if kinds[j].is_empty() { continue }
+            let part = (std.f64.round(x[j])-x[j]).abs()
+            if part>fraction { split = j
+                fraction = part }
+        }
+        if !bound.is_finite() { fail .File }
+        if best.is_some() && bound<=value { continue }
+        if split==n {
+            value = 0.0
+            for j in 0..n {
+                if !kinds[j].is_empty() { x[j] = std.f64.round(x[j]) }
+                value += fit.cost[j]*((x[j]-lower)/span)
+            }
+            best = .Some(move x)
+            continue
+        }
+        let down = box.clone()
+        let up = box
+        down.hi[split] = std.f64.floor(x[split])
+        up.lo[split] = down.hi[split]+1.0
+        if fit.cost[split]>0.0 { stack.push(move down)
+            stack.push(move up) }
+        else { stack.push(move up)
+            stack.push(move down) }
+    }
+    if !stack.is_empty() { fail .File }
+    best
+}

@@ -13,7 +13,8 @@ parser.add_argument('--mac', type=Path, default=root/'dist/Sheets.app/Contents/M
 args = parser.parse_args()
 cases = [(root/'tests/vba/Invoice.bas', 0), (root/'tests/vba/Incomplete.bas', 1),
          (root/'build/Inspection.xlsm', 0), (root/'tests/vba/Entry.frm', 0),
-         (root/'tests/vba/Receipt.cls', 0), (root/'tests/vba/Records.bas', 0)]
+         (root/'tests/vba/Receipt.cls', 0), (root/'tests/vba/Records.bas', 0),
+         (root/'tests/vba/Platforms.bas', 0)]
 script = [r'''& {
 $ErrorActionPreference = 'Stop'
 $dir = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
@@ -33,9 +34,9 @@ for i, (path, expected) in enumerate(cases):
     modules = json.loads(result.stdout)
     names = [m['statements'][index]['name'] for m in modules for index in m['procedures']]
     errors = [d['line'] for m in modules for d in m['lex']['diagnostics']]
-    if names != [['Total', 'Demo'], ['Broken', 'Later'], ['Answer', 'Show'], ['Field_Change'], ['Amount', 'Amount'], ['InspectRecords', 'InspectLayout']][i] or sorted(errors) != [[], [4, 5], [], [], [], []][i]:
+    if names != [['Total', 'Demo'], ['Broken', 'Later'], ['Answer', 'Show'], ['Field_Change'], ['Amount', 'Amount'], ['InspectRecords', 'InspectLayout'], ['PlatformName']][i] or sorted(errors) != [[], [4, 5], [], [], [], [], []][i]:
         raise RuntimeError(f'Unexpected parse {names}, diagnostics on lines {errors}')
-    if [m['class_module'] for m in modules] != [[False], [False], [False, True], [True], [True], [False]][i]:
+    if [m['class_module'] for m in modules] != [[False], [False], [False, True], [True], [True], [False], [False]][i]:
         raise RuntimeError(f'Wrong module type in {path.name}')
     for m in modules:
         if len(m['project']['links']) != len(m['bindings']['references']):
@@ -49,6 +50,14 @@ for i, (path, expected) in enumerate(cases):
                    if ref['name'] == 'Answer' and link['status'] == 'Project']
         if targets != [(0, 0)]:
             raise RuntimeError(f'Wrong definition for Answer() in Sheet1: {targets}')
+    if path.name == "Platforms.bas":
+        blocks = [s for s in modules[0]["statements"] if s["kind"] == "Directive"]
+        if [s["name"] for s in blocks] != ["#CONST", "#IF", "#ELSEIF", "#ELSE", "#END"]:
+            raise RuntimeError("Missing conditional compilation statements")
+        if blocks[0]["compiler_constant"] != "DebugBuild" or len(blocks[1]["expressions"][0]["nodes"]) != 3:
+            raise RuntimeError("Missing compiler directive syntax")
+        if blocks[2]["directive_head"] != blocks[4]["mate"] or blocks[3]["directive_head"] != blocks[4]["mate"]:
+            raise RuntimeError("Incorrect conditional compilation branch links")
     if path.name == "Records.bas":
         statements = modules[0]["statements"]
         ops = [s["kind"] for s in statements if s["file_syntax"] is not None]

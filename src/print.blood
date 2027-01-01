@@ -1,38 +1,87 @@
 namespace sheets
 
-priv fn printable(p: Page, area: Rect) -> std.bytes.Bytes {
+priv fn print_header(landscape: bool,options: PrintOptions) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str("<!doctype html><html><meta charset=utf-8><title>Print preview | Sheets</title><style>")
-    out.push_str("body{font:14px system-ui;color:#232433;background:#f5f5f8;margin:0}nav{position:sticky;top:0;background:white;border-bottom:1px solid #ccc;padding:14px 24px}button{padding:10px 18px;margin-right:18px;border:0;border-radius:6px;background:#9b183c;color:white;font-weight:bold;cursor:pointer}main{background:white;padding:4%;margin:24px auto;width:86%;max-width:1040px;overflow:auto}table{width:100%;border-collapse:collapse;table-layout:fixed}td{padding:5px;border:1px solid #ccc;white-space:pre-wrap;overflow-wrap:anywhere;height:1em}tr{break-inside:avoid}.n{text-align:right}.b{font-weight:bold}.h{background:#ffedcb}h2{margin:0 0 1em}")
-    if area.r-area.l >= 6 { out.push_str("@page{size:landscape}") }
-    out.push_str("@media print{nav{display:none}body,main{background:white;width:auto;max-width:none;padding:0;margin:0;overflow:visible;font-size:10pt;print-color-adjust:exact}}</style>")
-    out.push_str("<nav><button onclick='window.print()'>Print or save PDF</button> ${label(area.t*16384+area.l)} : ${label(area.b*16384+area.r)}</nav><main><h2>")
-    xml.escape_text(mut out, p.name)
-    out.push_str("</h2><table>")
-    for y in area.t..=area.b {
-        if row_hidden(p,y) { continue }
-        out.push_str("<tr>")
-        for x in area.l..=area.r {
-            if p.hidden_cols.contains(x) { continue }
+    out.push_str("body{font:14px system-ui;color:#232433;background:#f5f5f8;margin:0}nav{position:sticky;top:0;background:white;border-bottom:1px solid #ccc;padding:14px 24px}button{padding:10px 18px;margin-right:18px;border:0;border-radius:6px;background:#107c41;color:white;font-weight:bold;cursor:pointer}main{background:white;padding:4%;margin:24px auto;width:86%;max-width:1040px;overflow:auto}table{width:100%;border-collapse:collapse;table-layout:fixed}td{padding:5px;border:1px solid #ccc;white-space:pre-wrap;overflow-wrap:anywhere;height:1em;vertical-align:bottom}tr{break-inside:avoid}.b{font-weight:bold}h2{margin:0 0 1em}")
+    out.push_str(print_page_css(options,landscape))
+    out.push_str("@media print{nav{display:none}main+main{break-before:page}body,main{background:white;width:auto;max-width:none;padding:0;margin:0;overflow:visible;font-size:10pt;print-color-adjust:exact}}</style>")
+    out.push_str("<nav><button onclick='window.print()'>Print or save PDF</button></nav>")
+    out
+}
+
+priv fn print_content(mut out: std.bytes.Bytes,p: Page,area: Rect,options: PrintOptions) {
+    let cols: Vec<u64> = []
+    let rows: Vec<u64> = []
+    let width: f32 = 0.0
+    for x in area.l..=area.r {
+        if !p.hidden_cols.contains(x) {
+            cols.push(x)
+            width += axis_size(p,true,x)
+        }
+    }
+    for y in area.t..=area.b { if !row_hidden(p,y) { rows.push(y) } }
+    let effects = visible_rules(p,rows,cols)
+    let spans = print_merges(p,area)
+    out.push_str("<main><h2>")
+    xml.escape_text(mut out,p.name)
+    out.push_str("</h2><table><colgroup>")
+    if options.headings { out.push_str("<col style='width:4em'>") }
+    for x in cols {
+        let pct = axis_size(p,true,x)*100.0/std.num.max(width,1.0)
+        out.push_str("<col style='width:$pct%'>")
+    }
+    out.push_str("</colgroup>")
+    if options.headings {
+        out.push_str("<thead><tr><th></th>")
+        for x in cols {
+            let cell = label(x)
+            out.push_str("<th>${cell[0..cell.len()-1]}</th>")
+        }
+        out.push_str("</tr></thead>")
+    }
+    for y in rows {
+        let h = axis_size(p,false,y)
+        out.push_str("<tr style='height:${h}px'>")
+        if options.headings { out.push_str("<th>${y+1}</th>") }
+        for x in cols {
             let k = y*16384+x
-            let s = formatted(p,k)
-            out.push_str("<td class='")
-            if p.bold.contains(k) { out.push_str("b ") }
-            if p.fill.contains(k) { out.push_str("h ") }
-            if (try std.num.parse_f64(s)).is_ok() { out.push_str("n") }
-            out.push_str("'>")
-            xml.escape_text(mut out, s)
+            let span = spans.get(k) ?? 16385
+            if span==0 { continue }
+            let effect = effects.get(k) ?? Visual {}
+            out.push_str("<td")
+            if span>16385 { out.push_str(" rowspan='${span/16384}' colspan='${span%16384}'") }
+            if p.bold.contains(k) { out.push_str(" class='b'") }
+            let css = print_style(p,k,effect)
+            if !css.is_empty() { out.push_str(" style='$css'") }
+            out.push_str(">")
+            if effect.icon>0 { out.push_str(if effect.icon==1 { "↓ " } else if effect.icon==2 { "→ " } else { "↑ " }) }
+            xml.escape_text(mut out,formatted(p,k))
             out.push_str("</td>")
         }
         out.push_str("</tr>")
     }
-    out.push_str("</table></main></html>")
+    out.push_str("</table></main>")
+}
+
+priv fn print_document(b: Book,areas: Vec<PrintArea>) -> std.bytes.Bytes {
+    let wide = for piece in areas { if piece.area.r-piece.area.l>=6 { break true } } else { false }
+    let out = print_header(wide,b.print_options)
+    for piece in areas { print_content(mut out,b.pages[piece.tab],piece.area,b.print_options) }
+    out.push_str("</html>")
     out
 }
 
-priv fn preview(mut b: Book, only_range: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
-    let area = if only_range { selection(b.pages[b.tab]) } else { rect(0,last(b.pages[b.tab])) }
-    if (area.r-area.l+1)*(area.b-area.t+1) > 200000 || area.r-area.l >= 64 {
+priv fn printable(p: Page,area: Rect) -> std.bytes.Bytes {
+    let out = print_header(area.r-area.l>=6,PrintOptions {})
+    print_content(mut out,p,area,PrintOptions {})
+    out.push_str("</html>")
+    out
+}
+
+priv fn preview(mut b: Book,scope: PrintScope) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let areas = print_areas(b,scope)
+    if !printable_areas(areas) {
         b.info = "Select a smaller print range"
         return
     }
@@ -43,7 +92,7 @@ priv fn preview(mut b: Book, only_range: bool) needs { std.sys.Fs, std.sys.Env, 
         if (try std.sys.Fs.make_dir_all(dir)).is_err() { return }
         b.preview_path = std.path.join(dir,"Preview-$n.html")
     }
-    let html = printable(b.pages[b.tab], area)
+    let html = print_document(b,areas)
     if (try std.sys.Fs.write_atomic(b.preview_path,html.view_of())).is_err() { return }
     let argv: Vec<str> = if std.os.macos() {
         ["/usr/bin/open",b.preview_path.clone()]

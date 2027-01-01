@@ -1,0 +1,156 @@
+namespace sheets
+
+@derive(Copy)
+priv struct PrintArea { tab: u64,area: Rect }
+
+priv fn print_used(p: Page) -> Rect {
+    let used = rect(0,last(p))
+    for m in p.merges {
+        used.r = std.num.max(used.r,m.r)
+        used.b = std.num.max(used.b,m.b)
+    }
+    used
+}
+
+priv fn print_selection(r: Rect,used: Rect) -> Rect {
+    let area = r
+    if area.t==0 && area.b==1048575 { area.b = used.b }
+    if area.l==0 && area.r==16383 { area.r = used.r }
+    area
+}
+
+priv fn print_areas(b: Book,scope: PrintScope) -> Vec<PrintArea> {
+    if scope==.Workbook {
+        let pages: Vec<PrintArea> = []
+        for tab in 0..b.pages.len() {
+            if !(b.pages[tab].state is .Visible) { continue }
+            pages.push(PrintArea { tab,area: print_used(b.pages[tab]) })
+        }
+        return pages
+    }
+    let p = b.pages[b.tab]
+    let used = print_used(p)
+    if scope==.Sheet { return [PrintArea { tab: b.tab,area: used }] }
+    let result: Vec<PrintArea> = []
+    for r in p.extra_ranges { result.push(PrintArea { tab: b.tab,area: print_selection(r,used) }) }
+    result.push(PrintArea { tab: b.tab,area: print_selection(selection(p),used) })
+    result
+}
+
+priv fn printable_areas(areas: Vec<PrintArea>) -> bool {
+    if areas.is_empty() || areas.len()>256 { return false }
+    let cells: u64 = 0
+    for piece in areas {
+        let area = piece.area
+        cells += (area.r-area.l+1)*(area.b-area.t+1)
+        if cells>200000 || area.r-area.l>=64 { return false }
+    }
+    true
+}
+
+// Do not substitute the value of a hidden or unselected merge anchor.
+priv fn print_merges(p: Page,area: Rect) -> Map<u64,u64> {
+    let spans: Map<u64,u64> = Map.new()
+    let budget: u64 = 200000
+    for m in p.merges {
+        if m.l<area.l || m.t<area.t || m.l>area.r || m.t>area.b { continue }
+        if row_hidden(p,m.t) || p.hidden_cols.contains(m.l) { continue }
+        let anchor = m.t*16384+m.l
+        let rows: u64 = 0
+        let cols: u64 = 0
+        for y in m.t..=std.num.min(m.b,area.b) {
+            if row_hidden(p,y) { continue }
+            rows += 1
+            for x in m.l..=std.num.min(m.r,area.r) {
+                if budget==0 { return spans }
+                budget -= 1
+                if p.hidden_cols.contains(x) { continue }
+                if y==m.t { cols += 1 }
+                if x!=m.l || y!=m.t { spans.insert(y*16384+x,0) }
+            }
+        }
+        spans.insert(anchor,rows*16384+cols)
+    }
+    spans
+}
+
+priv fn print_style(p: Page,k: u64,effect: Visual) -> str {
+    let face = p.fonts.get(k) ?? CellFont {}
+    let lines = p.lines.get(k) ?? CellLines {}
+    let css = ""
+    if face.family!=0 { css.push("font-family:${family_name(face.family)};") }
+    if face.half_points!=22 {
+        let size = if face.half_points%2==0 { "${face.half_points/2}" } else { "${face.half_points/2}.5" }
+        css.push("font-size:${size}pt;")
+    }
+    if face.italic { css.push("font-style:italic;") }
+    if face.strike || face.underline {
+        css.push("text-decoration:")
+        if face.strike { css.push("line-through ") }
+        if face.underline { css.push("underline") }
+        css.push(";")
+    }
+    if face.ink is .Some(ink) { css.push("color:#${rule_hex(ink)};") }
+    if effect.painted || p.fill.contains(k) {
+        let paper = if effect.painted { effect.tint } else { face.paper ?? 0xffedcb }
+        css.push("background-color:#${rule_hex(paper)};")
+    }
+    if effect.bar>0.0 {
+        let pct = (effect.bar*100.0).to_u64()
+        css.push("background-image:linear-gradient(to right,#${rule_hex(effect.bar_color)} $pct%,transparent $pct%);")
+    }
+    if lines.vertical==1 { css.push("vertical-align:top;") }
+    else if lines.vertical==2 { css.push("vertical-align:middle;") }
+    let alignment = p.alignments.get(k) ?? 0
+    if alignment==2 { css.push("text-align:center;") }
+    else if alignment==3 || alignment==0 && (try std.num.parse_f64(shown(p,k))).is_ok() { css.push("text-align:right;") }
+    if p.edges.lookup(k) is .Some(edges) {
+        let code = edges.visible
+        for side in ["left","right","top","bottom"] {
+            let weight = code%5
+            code /= 5
+            if weight>0 {
+                let stroke = if weight==4 { "3px double" } else { "${weight}px solid" }
+                css.push("border-$side:$stroke #465466;")
+            }
+        }
+    }
+    css
+}
+
+test "Print Selection preserves disjoint areas and trims whole columns to used rows" {
+    let b = Book { pages: [page("Private <data>")] }
+    put(mut b.pages[0],0,"alpha")
+    put(mut b.pages[0],1,"not selected")
+    put(mut b.pages[0],16386,"omega")
+    b.pages[0].extra_ranges.push(rect(0,1048575*16384))
+    b.pages[0].selected = 16386
+    let areas = print_areas(b,.Selection)
+    assert areas.len()==2 && areas[0].area==rect(0,16384) && printable_areas(areas)
+    let html = print_document(b,areas).to_str() ?? ""
+    assert html.contains("alpha") && html.contains("omega") && !html.contains("not selected")
+    assert html.contains("</main><main>") && html.contains("Private &lt;data&gt;")
+    assert !printable_areas([PrintArea { tab: 0,area: rect(0,16400000000) }])
+}
+
+test "Printed formatting includes alignment, colors, merges, font and borders while excluding hidden rows and columns" {
+    let p = page("Print")
+    put(mut p,0,"visible")
+    put(mut p,3,"hidden column")
+    put(mut p,32768,"hidden row")
+    let _ = p.hidden_cols.insert(3)
+    let _ = p.data.manual_hidden.insert(2)
+    let _ = p.fill.insert(0)
+    p.merges.push(rect(0,16386))
+    p.alignments.insert(0,2)
+    p.lines.insert(0,CellLines { vertical: 1 })
+    p.fonts.insert(0,CellFont { family: 2,half_points: 25,ink: .Some(0x123456),paper: .Some(0xabcdef),italic: true,underline: true })
+    p.edges.insert(0,CellEdges { visible: 4 })
+    let html = printable(p,rect(0,32771)).to_str() ?? ""
+    for part in ["rowspan='2' colspan='3'","Times New Roman","12.5pt","font-style:italic","underline","color:#123456","background-color:#ABCDEF","text-align:center","vertical-align:top","border-left:3px double","visible"] {
+        assert html.contains(part)
+    }
+    assert !html.contains("hidden column") && !html.contains("hidden row")
+    let _ = p.data.manual_hidden.insert(0)
+    assert !(printable(p,rect(0,32771)).to_str() ?? "").contains(">visible</td>")
+}

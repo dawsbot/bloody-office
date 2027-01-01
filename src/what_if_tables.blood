@@ -1,0 +1,227 @@
+namespace sheets
+
+// The TABLE formula has no editable expression in Excel. Its anchor's
+// dataTable record supplies the result rectangle and input references.
+@derive(Copy)
+priv struct WhatIfTable {
+    area: Rect,
+    row: Option<u64> = .None,
+    col: Option<u64> = .None,
+}
+
+priv fn what_if_formula(t: WhatIfTable) -> str {
+    let row = if t.row is .Some(k) { label(k) } else { "" }
+    let col = if t.col is .Some(k) { label(k) } else { "" }
+    "=TABLE($row,$col)"
+}
+
+priv fn what_if_xml(t: WhatIfTable) -> str {
+    let both = t.row.is_some() && t.col.is_some()
+    let first = t.row ?? (t.col ?? 0)
+    let second = if both { " r2='${label(t.col ?? 0)}'" } else { "" }
+    let horizontal: u64 = if t.row.is_some() { 1 } else { 0 }
+    "<f t='dataTable' ref='${area_text(t.area)}' dt2D='${if both { 1u64 } else { 0 }}' dtr='$horizontal' r1='${label(first)}'$second ca='1'/>"
+}
+
+priv fn what_if_valid(t: WhatIfTable) -> bool {
+    let a = t.area
+    if a.t==0 || a.l==0 || (a.r-a.l+1)*(a.b-a.t+1)>4096 || t.row==t.col { return false }
+    let selection = Rect { t: a.t-1,l: a.l-1,r: a.r,b: a.b }
+    if t.row is .Some(id) && contains_cell(selection,id) { return false }
+    if t.col is .Some(id) && contains_cell(selection,id) { return false }
+    true
+}
+
+priv fn what_if_record(tag: xml.Token,buf: [u8],id: u64) -> Option<WhatIfTable> {
+    let .Ok(area) = try simple_area(attr(tag,buf,"ref")) else { return .None }
+    if area.t*16384+area.l!=id { return .None }
+    for key in ["del1","del2"] {
+        let value = attr(tag,buf,key)
+        if value=="1" || value=="true" { return .None }
+    }
+    let .Ok(first) = try solver_cell(attr(tag,buf,"r1")) else { return .None }
+    let t = WhatIfTable { area }
+    let both = attr(tag,buf,"dt2D")
+    let horizontal = attr(tag,buf,"dtr")
+    if both=="1" || both=="true" {
+        let .Ok(second) = try solver_cell(attr(tag,buf,"r2")) else { return .None }
+        t.row = .Some(first)
+        t.col = .Some(second)
+    } else if horizontal=="1" || horizontal=="true" { t.row = .Some(first) }
+    else { t.col = .Some(first) }
+    if what_if_valid(t) { .Some(t) } else { .None }
+}
+
+// Remove cached child values only for recognized data tables. Malformed
+// records with actual formulas inside the rectangle remain opaque.
+priv fn detach_what_if(mut p: Page) {
+    let budget: u64 = 100000
+    for id in p.data.what_if.keys_view().to_vec() {
+        let .Some(t) = p.data.what_if.lookup(id) else { continue }
+        let a = t.area
+        let count = (a.b-a.t+1)*(a.r-a.l+1)
+        if count>budget { let _ = p.data.what_if.remove(id)
+            continue }
+        budget -= count
+        let safe = true
+        for y in a.t..=a.b {
+            for x in a.l..=a.r {
+                let k = y*16384+x
+                if (p.data.raw.get(k) ?? "").starts_with("=") || (k!=id && p.data.what_if.contains(k)) || p.imported_children.contains(k) { safe = false }
+            }
+        }
+        if !safe { let _ = p.data.what_if.remove(id)
+            continue }
+        for y in a.t..=a.b {
+            for x in a.l..=a.r {
+                let k = y*16384+x
+                if k!=id && p.data.raw.remove(k).is_some() { p.imported_children.insert(k,id) }
+            }
+        }
+        p.data.raw.insert(id,what_if_formula(t))
+    }
+}
+
+priv fn what_if_change(mut trial: Sheet,base: u64,id: u64,move value: Atom) {
+    let text = display(value)
+    if trial.sources.is_empty() { trial.raw.insert(id,text) }
+    else { trial.sources[base/TAB_SIZE].insert(id,text) }
+    trial.cache.insert(base+id,move value)
+}
+
+// Copy the calculation context once per table, including workbook names,
+// linked sheets and formats. Clear calculated values between substitutions.
+priv fn what_if_grid(mut sh: Sheet,id: u64,t: WhatIfTable,depth: u64) -> Grid fails { Fault } {
+    if sh.in_what_if || depth>80 { fail .Cycle }
+    let base = id/TAB_SIZE*TAB_SIZE
+    let a = t.area
+    let h = a.b-a.t+1
+    let w = a.r-a.l+1
+    let size = sh.raw.len()+sh.cache.len()+sh.previous.len()
+    for source in sh.sources { size += source.len() }
+    charge(mut sh,size+w*h*10)?
+    let across: Vec<Atom> = []
+    let down: Vec<Atom> = []
+    if t.row.is_some() {
+        for x in a.l..=a.r { across.push(cell(mut sh,base+(a.t-1)*16384+x,depth+1)?) }
+    }
+    if t.col.is_some() {
+        for y in a.t..=a.b { down.push(cell(mut sh,base+y*16384+a.l-1,depth+1)?) }
+    }
+    let trial = sh.clone()
+    trial.in_what_if = true
+    trial.active.clear()
+    trial.previous.clear()
+    trial.saved_values.clear()
+    let items: Vec<Atom> = []
+    defer { sh.fuel = trial.fuel
+        sh.exhausted = trial.exhausted }
+    for y in 0..h {
+        for x in 0..w {
+            trial.cache.clear()
+            trial.inputs.clear()
+            trial.shapes.clear()
+            trial.spills.clear()
+            trial.metadata.clear()
+            trial.icons.clear()
+            trial.preferred.clear()
+            trial.cubes.clear()
+            trial.cube_refs.clear()
+            if t.row is .Some(k) { what_if_change(mut trial,base,k,across[x].clone()) }
+            if t.col is .Some(k) { what_if_change(mut trial,base,k,down[y].clone()) }
+            let row = if t.col.is_some() { a.t-1 } else { a.t+y }
+            let col = if t.row.is_some() { a.l-1 } else { a.l+x }
+            let value: Atom = match (try cell(mut trial,base+row*16384+col,depth+1)) {
+                .Ok(.Blank) => .Num(0.0),
+                .Ok(v) => v,
+                .Err(.Limit) => fail .Limit,
+                .Err(e) => .Error(e),
+            }
+            items.push(move value)
+        }
+    }
+    Grid { width: w,items }
+}
+
+priv fn what_if_input(p: Page,text: str) -> Option<u64> fails { Invalid } {
+    if text.trim().is_empty() { return .None }
+    let k = solver_cell(std.text.upper(text.trim()))?
+    if p.formulas.contains(k) || p.data.spills.contains(k) || merge_at(p,k).is_some() { fail .File }
+    if !(value_at(p,k) is .Num(_) | .Blank) { fail .File }
+    .Some(k)
+}
+
+priv fn create_what_if(mut b: Book) fails { Invalid } {
+    let i = b.tab
+    let r = selection(b.pages[i])
+    b.info = "Select headers, formulas and empty results on an unprotected sheet"
+    if b.pages[i].locked || r.b==r.t || r.r==r.l || !b.pages[i].extra_ranges.is_empty() { fail .File }
+    let a = Rect { l: r.l+1,t: r.t+1,b: r.b,r: r.r }
+    b.info = "Use one or two distinct input cells outside the table and up to 4096 results"
+    let t = WhatIfTable { area: a,row: what_if_input(b.pages[i],b.table_row)?,col: what_if_input(b.pages[i],b.table_col)? }
+    if !what_if_valid(t) { fail .File }
+    b.info = "Place formulas in the top left, first row or first column"
+    for y in r.t..=r.b {
+        for x in r.l..=r.r {
+            let k = y*16384+x
+            let header = (if t.col.is_some() { y==r.t } else { y!=r.t }) &&
+                (if t.row.is_some() { x==r.l } else { x!=r.l })
+            if header && !b.pages[i].formulas.contains(k) { fail .File }
+            if x>r.l && y>r.t && (b.pages[i].data.raw.contains(k) || b.pages[i].data.spills.contains(k) || merge_at(b.pages[i],k).is_some()) {
+                b.info = "Clear existing contents or merged cells from the result area"
+                fail .File
+            }
+        }
+    }
+    let id = a.t*16384+a.l
+    let formula = what_if_formula(t)
+    let error = validate_entry(b,i,id,formula)
+    if !error.is_empty() { b.info = error
+        fail .File }
+    let pages = b.pages.clone()
+    let old = pages[i].data.what_if.lookup(id)
+    let change = LayoutChange.WhatIf { id,old,table: t }
+    pages[i].data.what_if.insert(id,t)
+    pages[i].batch += 1
+    let batch = pages[i].batch
+    pages[i].undo.push(Edit { id,before: "",after: formula.clone(),batch,layout: .Some(move change) })
+    put(mut pages[i],id,formula)
+    pages[i].redo.clear()
+    recalc(mut pages[i])
+    recalc_links(mut pages,false)
+    if !pages[i].data.cache.contains(id) { b.info = "Could not calculate the data table"
+        fail .File }
+    b.pages = move pages
+    b.dirty = true
+    b.info = "Calculated ${area_text(a)}"
+}
+
+priv fn what_if_anchor(p: Page,id: u64) -> bool {
+    p.data.what_if.lookup(id) is .Some(t) && (p.data.raw.get(id) ?? "")==what_if_formula(t)
+}
+
+priv fn what_if_intersects(p: Page,r: Rect,clearing: bool) -> bool {
+    for k in p.data.what_if.keys_view() {
+        let .Some(t) = p.data.what_if.lookup(k) else { continue }
+        let a = t.area
+        if !what_if_anchor(p,k) || !intersects(a,r) { continue }
+        if !clearing || r.l>a.l || r.r<a.r || r.t>a.t || r.b<a.b { return true }
+    }
+    false
+}
+
+priv fn moves_what_if(p: Page,row: bool,at: u64) -> bool {
+    for k in p.data.what_if.keys_view() {
+        let .Some(t) = p.data.what_if.lookup(k) else { continue }
+        if !what_if_anchor(p,k) { continue }
+        if (if row { t.area.b } else { t.area.r })>=at { return true }
+        for input in [t.row,t.col] {
+            if input is .Some(id) && (if row { id/16384 } else { id%16384 })>=at { return true }
+        }
+    }
+    for s in p.scenarios.entries {
+        if s.opaque { return true }
+        for id in s.ids { if (if row { id/16384 } else { id%16384 })>=at { return true } }
+    }
+    false
+}
