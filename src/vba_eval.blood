@@ -50,8 +50,11 @@ priv fn vba_auto_new(prog: VbaProgram,mut rt: VbaRuntime,p: VbaPlace) fails { Vb
 
 priv fn vba_read(rt: VbaRuntime,p: VbaPlace) -> VbaValue {
     let v = vba_slot_get(rt,p)
-    let decl = vba_slot_decl(rt,p)
-    v.boxed = decl.is_empty() || decl=="VARIANT"
+    v.boxed = match p {
+        .Stack(i) => rt.stack[i].decl.is_empty() || rt.stack[i].decl=="VARIANT",
+        .Heap(i) => rt.heap[i].decl.is_empty() || rt.heap[i].decl=="VARIANT",
+        .Element { array, index: _ } => rt.arrays[array].decl.is_empty() || rt.arrays[array].decl=="VARIANT",
+    }
     v
 }
 
@@ -79,6 +82,10 @@ priv fn vba_element(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,array: V
     let h = array.i.to_u64()
     let subs = vba_subscripts(prog,mut rt,mut f,args)?
     let index = vba_array_index(rt.arrays[h],subs)?
+    if rt.arrays[h].decl.starts_with("RECORD:") && rt.arrays[h].items[index].i==0 {
+        let rec = vba_new_record(prog,mut rt,rt.arrays[h].decl.clone())?
+        rt.arrays[h].items[index] = rec
+    }
     .Element { array: h, index }
 }
 
@@ -124,10 +131,20 @@ priv fn vba_place_of(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaE
         }
         return .Some(p)
     }
+    // A member of a user-defined Type value is a variable of its own.
+    if n.kind==.Member && n.children.len()==2 && n.text=="." {
+        let .Some(op) = vba_place_of(prog,mut rt,mut f,e,n.children[0])? else { return .None }
+        vba_auto_new(prog,mut rt,op)?
+        let ov = vba_slot_get(rt,op)
+        if !vba_is_record(rt,ov) { return .None }
+        let .Some(slot) = rt.objects[ov.i.to_u64()].fields.lookup(vba_key_of(e.nodes[n.children[1]].text)) else { return .None }
+        return .Some(.Heap(slot))
+    }
     if n.kind==.Call && n.text=="()" && n.children.len()>1 {
         let callee = e.nodes[n.children[0]]
-        // Nested arrays: v(0)(1) indexes the element array in place.
-        if callee.kind==.Call {
+        // Nested arrays: v(0)(1) indexes the element array in place, and
+        // rec.Values(1) the array member of a record.
+        if callee.kind==.Call || callee.kind==.Member {
             let .Some(inner) = vba_place_of(prog,mut rt,mut f,e,n.children[0])? else { return .None }
             let v = vba_slot_get(rt,inner)
             if v.tag!=.Array { return .None }
@@ -137,6 +154,7 @@ priv fn vba_place_of(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaE
         if callee.kind!=.Name { return .None }
         let .Some(p) = vba_scope_find(rt,f,vba_key_of(callee.text)) else { return .None }
         if f.result==.Some(p) { return .None }
+        vba_auto_new(prog,mut rt,p)?
         let v = vba_slot_get(rt,p)
         if v.tag!=.Array { return .None }
         let args = vba_eval_args(prog,mut rt,mut f,e,id)?
@@ -399,10 +417,31 @@ priv fn vba_call_named(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,key: 
     fail VbaError { number: 35, description: vba_error_text(35), fatal: true }
 }
 
+// A fresh value of a user-defined Type, with each member declared.
+priv fn vba_new_record(prog: VbaProgram,mut rt: VbaRuntime,decl: str) -> VbaValue fails { VbaError } {
+    let .Some((m,id)) = prog.types.lookup(decl[7..decl.len()]) else { fail vba_compile_error("User-defined type not defined") }
+    let obj = vba_new_object(mut rt,VbaObject { class: decl.clone(), module: m })?
+    let h = obj.i.to_u64()
+    let mod = prog.modules[m]
+    let f = VbaFrame { module: m, proc: 0 }
+    for k in id+1..mod.statements.len() {
+        let member = mod.statements[k]
+        if member.parent!=.Some(id) { break }
+        if member.kind!="Member" { continue }
+        for v in member.variables {
+            let place = vba_declare(prog,mut rt,mut f,member,v,true)?
+            let .Heap(slot) = place else { continue }
+            rt.objects[h].fields.insert(vba_key_of(v.name),slot)
+        }
+    }
+    obj
+}
+
 // Create an object for New or CreateObject. Only in-process classes are
 // available; external ActiveX servers need explicit authorization.
 priv fn vba_create(prog: VbaProgram,mut rt: VbaRuntime,class: str) -> VbaValue fails { VbaError } {
     let key = vba_key_of(class)
+    if key.starts_with("RECORD:") { return vba_new_record(prog,mut rt,key)? }
     if prog.module_index.lookup(key) is .Some(m) {
         if prog.modules[m].class_module {
             let obj = vba_new_object(mut rt,VbaObject { class: "CLASS", module: m })?
