@@ -1,0 +1,77 @@
+namespace sheets
+
+priv fn filter_line_block(p: Page,ctx: LineShift) -> str {
+    let row = ctx.row
+    let at = ctx.at
+    let remove = ctx.remove
+    if p.opaque_range { return "Cannot move an unsupported worksheet filter" }
+    let .Some(def) = p.range_filter else { return "" }
+    let end = if row { def.area.b } else { def.area.r }
+    if at>end { return "" }
+    if def.fixed_layout { return "Cannot move a worksheet filter with additional settings" }
+    if !remove && end+ctx.count>line_edge(ctx) { return "No room to move the worksheet filter" }
+    if !remove && row && at>def.area.t && def.area.b-def.area.t+ctx.count>200000 { return "Worksheet filter exceeds 200,000 rows" }
+    ""
+}
+
+priv fn filter_lost(f: ColumnFilter,ctx: LineShift) -> bool {
+    line_deleted(ctx,if ctx.row { f.top } else { f.col })
+}
+
+priv fn move_filter_rule(f: ColumnFilter,ctx: LineShift) -> ColumnFilter {
+    let next = f.clone()
+    if !ctx.row { next.col = shifted_table_col(f.col,ctx) }
+    else if ctx.at<=f.bottom {
+        if line_span(f.top,f.bottom,ctx,false) is .Some((low,high)) {
+            next.top = low
+            next.bottom = high
+        }
+    }
+    next
+}
+
+priv fn move_filter_area(p: Page,mut after: LineFilters,ctx: LineShift) -> bool {
+    let .Some(old) = p.range_filter else { return false }
+    if ctx.at>(if ctx.row { old.area.b } else { old.area.r }) { return false }
+    after.range_changed = true
+    after.range = .None
+    if ctx.row && line_deleted(ctx,old.area.t) { return true }
+    let .Some(area) = line_rect(old.area,ctx,false) else { return true }
+    let next = old.clone()
+    next.area = area
+    next.criteria.clear()
+    for f in p.filters {
+        if f.top!=old.area.t || f.col<old.area.l || f.col>old.area.r || filter_lost(f,ctx) { continue }
+        next.criteria.push(move_filter_rule(f,ctx))
+    }
+    after.range = .Some(move next)
+    true
+}
+
+// A filter can be changed independently of cell history. Do not undo
+// an older structural operation over newly applied criteria.
+priv fn filter_history_matches(p: Page,stack: Vec<Edit>,undo: bool) -> bool {
+    if stack.is_empty() { return true }
+    let n = stack.len()
+    let batch = stack[n-1].batch
+    if batch==0 { return true }
+    while n>0 && stack[n-1].batch==batch {
+        n -= 1
+        if stack[n].layout is .Some(.LineFilters { before,after }) {
+            let state = if undo { after } else { before }
+            if state.range is .Some(expected) {
+                let .Some(current) = p.range_filter else { return false }
+                if !table_matches(current,expected) { return false }
+            } else if p.range_filter.is_some() { return false }
+            if state.rules.len()!=p.filters.len() || p.saved_filtered.len()!=state.saved.len() { return false }
+            for y in p.saved_filtered.items_view() { if !state.saved.contains(y) { return false } }
+            for i in 0..state.rules.len() {
+                let a = state.rules[i]
+                let b = p.filters[i]
+                if a.top!=b.top || a.bottom!=b.bottom || a.col!=b.col || a.values!=b.values || !same_tests(a,b) { return false }
+            }
+            break
+        }
+    }
+    true
+}

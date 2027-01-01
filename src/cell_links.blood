@@ -1,0 +1,164 @@
+namespace sheets
+
+@derive(Eq)
+priv struct CellLink { target: str,tip: str = "" }
+
+priv struct LinkState {
+    cells: Map<u64,CellLink> = Map.new(),
+    edits: std.Set<u64> = std.Set.new(),
+    reserved: Vec<Rect> = [],
+    opaque: bool = false,
+}
+
+priv struct LinkDraft { target: str = "",tip: str = "",label: str = "" }
+
+priv fn link_web(text: str) -> bool {
+    if text.len()<=8 || text.len()>2048 || !text.starts_with("https://") || text.contains("\\") { return false }
+    for ch in text.chars() { if ch<=32 || ch==127 { return false } }
+    let host = text[8..text.len()].clone().split("/")[0].split("?")[0].split("#")[0]
+    if host.is_empty() || host.contains("@") || host.starts_with(":") { return false }
+    (try ui.desktop.validate_open_url(text)).is_ok()
+}
+
+priv fn link_for(p: Page,k: u64) -> Option<CellLink> {
+    if p.hyperlinks.cells.lookup(k) is .Some(link) { return .Some(link.clone()) }
+    let raw = p.data.raw.get(k) ?? ""
+    if raw.len()<15 || !std.text.upper(raw).starts_with("=HYPERLINK(") || !raw.ends_with(")") { return .None }
+    let .Ok(args) = try split_args(raw[11..raw.len()-1].clone(),44) else { return .None }
+    if args.is_empty() || args.len()>2 { return .None }
+    let text = args[0].trim()
+    if text.len()<3 || !text.starts_with("\"") || !text.ends_with("\"") || text[1..text.len()-1].contains("\"") { return .None }
+    .Some(CellLink { target: text[1..text.len()-1].clone() })
+}
+
+priv fn link_draft(mut b: Book) {
+    let p = b.pages[b.tab]
+    let draft = LinkDraft {}
+    if link_for(p,p.selected) is .Some(link) {
+        draft.target = link.target.clone()
+        draft.tip = link.tip.clone()
+    }
+    b.link = move draft
+}
+
+priv fn put_link(mut p: Page,k: u64,next: Option<CellLink>) {
+    if next is .Some(link) { p.hyperlinks.cells.insert(k,link.clone()) }
+    else { let _ = p.hyperlinks.cells.remove(k) }
+    let _ = p.hyperlinks.edits.insert(k)
+}
+
+priv fn link_reserved(p: Page,k: u64) -> bool {
+    if p.hyperlinks.opaque { return true }
+    for r in p.hyperlinks.reserved { if contains_cell(r,k) { return true } }
+    false
+}
+
+priv fn save_link(mut b: Book,remove: bool) {
+    let i = b.tab
+    let p = b.pages[i]
+    let k = p.selected
+    if p.locked || link_reserved(p,k) || p.data.spills.contains(k) || p.report.is_some() {
+        b.info = "Choose an editable worksheet cell"
+        return
+    }
+    let before = p.hyperlinks.cells.lookup(k).clone()
+    let after: Option<CellLink> = .None
+    let old = p.data.raw.get(k) ?? ""
+    let text = old.clone()
+    if before.is_none() && link_for(p,k).is_some() {
+        b.info = "Edit the HYPERLINK formula in the formula bar"
+        return
+    }
+    if !remove {
+        let dest = b.link.target.trim().clone()
+        if dest.starts_with("#") {
+            if dest.len()<2 || (try destination(b,dest[1..dest.len()].clone())).is_err() {
+                b.info = "Enter # followed by a cell, range or name"
+                return
+            }
+        } else if !link_web(dest) {
+            b.info = "Use an HTTPS address or an internal reference such as #Sheet1!A1"
+            return
+        }
+        if std.text.char_count(b.link.tip)>255 || dest.len()>2048 { b.info = "Shorten the link or ScreenTip"
+            return }
+        after = .Some(CellLink { target: dest.clone(),tip: b.link.tip.clone() })
+        if old.is_empty() {
+            text = if b.link.label.is_empty() { dest.clone() } else { b.link.label.clone() }
+            if text.starts_with("=") || std.text.char_count(text)>32767 || !validate_entry(b,i,k,text).is_empty() || !validation_notice(b,i,k,text).is_empty() {
+                b.info = "Enter a valid text label"
+                return
+            }
+        }
+    }
+    if before==after { return }
+    let change = LayoutChange.Link { id: k,before: before.clone(),after: after.clone() }
+    b.pages[i].undo.push(Edit { id: k,before: old.clone(),after: text.clone(),layout: .Some(move change) })
+    b.pages[i].redo.clear()
+    put_link(mut b.pages[i],k,after)
+    if text!=old {
+        put(mut b.pages[i],k,text)
+        recalc(mut b.pages[i])
+        recalc_links(mut b.pages,false)
+    }
+    b.dirty = true
+    b.ribbon = "Insert"
+    b.ribbon_page = 0
+    b.info = if remove { "Link removed" } else { "Link saved" }
+}
+
+priv fn follow_link(mut b: Book) needs { ui.desktop.Host } {
+    let p = b.pages[b.tab]
+    let .Some(link) = link_for(p,p.selected) else { return }
+    if b.link.target!=link.target { b.info = "Apply your changes before opening this link"
+        return }
+    let target = link.target.clone()
+    if target.starts_with("#") && target.len()>1 {
+        let address = target[1..target.len()].clone()
+        let .Ok((tab,_)) = try destination(b,address) else { b.info = "Link destination not found"
+            return }
+        if !(b.pages[tab].state is .Visible) { b.info = "Unhide the destination worksheet first"
+            return }
+        b.ribbon = "Home"
+        b.ribbon_page = 0
+        navigate(mut b,address)
+        return
+    }
+    if !link_web(target) { b.info = "Only HTTPS links and workbook destinations can be opened"
+        return }
+    if (try ui.desktop.open_url(target)).is_err() { b.info = "Unable to open the address" }
+}
+
+priv fn rename_link(item: CellLink,change: SheetRename) -> CellLink {
+    if !item.target.starts_with("#") { return item.clone() }
+    let next = rename_qualifiers(item.target[1..item.target.len()].clone(),change)
+    CellLink { target: "#$next",tip: item.tip.clone() }
+}
+
+// Excel moves the anchor but leaves the SubAddress string unchanged.
+// Build a sparse delta before writing, so adjacent links never overwrite
+// their neighbors and the edit replays with the cell move.
+priv fn shift_link_anchors(p: Page,ctx: LineShift,mut edits: Vec<Edit>) fails { Invalid } {
+    if p.hyperlinks.opaque { fail .File }
+    for r in p.hyperlinks.reserved { if (if ctx.row { r.b } else { r.r })>=ctx.at { fail .File } }
+    let changed = std.Set.new()
+    let output: Map<u64,CellLink> = Map.new()
+    for id in p.hyperlinks.cells.keys_view() {
+        let pos = if ctx.row { id/16384 } else { id%16384 }
+        if pos<ctx.at { continue }
+        let item = p.hyperlinks.cells.get(id) ?? CellLink { target: "" }
+        if !item.target.starts_with("#") && !link_web(item.target) { fail .File }
+        let _ = changed.insert(id)
+        if line_deleted(ctx,pos) { continue }
+        if !ctx.remove && pos+ctx.count>line_edge(ctx) { fail .File }
+        let distance = ctx.count*(if ctx.row { 16384 } else { 1 })
+        let dest = if ctx.remove { id-distance } else { id+distance }
+        let _ = changed.insert(dest)
+        output.insert(dest,item.clone())
+    }
+    for id in changed.items_view() {
+        let before = p.hyperlinks.cells.lookup(id)
+        let after = output.lookup(id)
+        if before!=after { edits.push(Edit { id,before: "",after: "",layout: .Some(.Link { id,before,after }) }) }
+    }
+}

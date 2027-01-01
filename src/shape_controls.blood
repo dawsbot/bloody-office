@@ -1,0 +1,132 @@
+namespace sheets
+
+test "Transform control compatibility" {
+    provide { std.sys.Host } { check_cases("tests/shape_options.tsv",1239)? }
+}
+
+// A control grid requests one result per coordinate. Reference sources keep
+// each selected rectangle available for later ROW, SUMIF and related calls.
+// Value transforms expose only the leading cell of each requested result.
+priv fn control_shape(name: str,args: Vec<Grid>) -> (u64,u64) {
+    let width: u64 = 0
+    let height: u64 = 0
+    for i in 1..args.len() {
+        if name=="EXPAND" && i==3 { break }
+        if args[i].items.is_empty() || !index_vector(args[i]) { continue }
+        width = std.num.max(width,args[i].width)
+        height = std.num.max(height,args[i].items.len()/args[i].width)
+    }
+    (width,height)
+}
+
+priv fn projection_bounds(mut sh: Sheet,name: str,area: Rect,args: Vec<Grid>,depth: u64) -> Rect fails { Fault } {
+    if name=="TRIMRANGE" {
+        let (rows,cols) = trim_arguments(args)?
+        return trimmed_area(mut sh,area,rows,cols,depth)?
+    }
+    sliced_bounds(name,area,args)?
+}
+
+priv fn projection_reference(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Option<Grid> fails { Fault } {
+    if parts.is_empty() || parts.len()>3 || parts.len()==1 && name!="TRIMRANGE" { fail .Syntax }
+    let source = try endpoint_area(mut sh,parts[0],depth+1,mut env)
+    let .Ok(area) = source else {
+        if source is .Err(e) && e is .Limit | .Cycle { fail e }
+        return .None
+    }
+    let args = shape_options(mut sh,parts,depth,mut env)?
+    if lifted_shape(mut sh,name,args,.Some(area),depth)? is .Some(grid) { return .Some(grid.clone()) }
+    let origin = projection_bounds(mut sh,name,area,args,depth)?
+    .Some(Grid { width:1,items: [],origin:.Some(origin) })
+}
+
+priv fn shape_head(mut sh: Sheet,name: str,args: Vec<Grid>,area: Option<Rect>,depth: u64,used: bool) -> Grid fails { Fault } {
+    if name=="UNIQUE" {
+        // UNIQUE evaluates the first valid control pair and leaves the
+        // remaining valid slots blank. Invalid controls still report errors.
+        let _ = array_option(args,1)?
+        let _ = array_option(args,2)?
+        if used { return scalar(.Blank) }
+        if area is .Some(r) { return sparse_unique(mut sh,r,args,depth)? }
+        charge(mut sh,args[0].items.len())?
+        return unique_records(args[0],args)?
+    }
+    if name=="TOROW" || name=="TOCOL" {
+        if area is .Some(r) { return sparse_flatten(mut sh,name=="TOROW",r,args,depth)? }
+        return flatten_array(mut sh,name=="TOROW",args)?
+    }
+    if area is .Some(r) {
+        let a = projection_bounds(mut sh,name,r,args,depth)?
+        return Grid { width: 1,items: [],origin: .Some(a) }
+    }
+    let data = args[0]
+    let height = data.items.len()/data.width
+    if name=="TRIMRANGE" { return trim_array(mut sh,args)? }
+    if name=="TAKE" || name=="DROP" {
+        let slice = sliced_bounds(name,Rect { l:0,t:0,r:data.width-1,b:height-1 },args)?
+        return entity_cell(data,slice.t*data.width+slice.l)
+    }
+    if name=="EXPAND" {
+        let rows = std.f64.trunc(reshape_option(args,1,height.to_f64())?)
+        let cols = std.f64.trunc(reshape_option(args,2,data.width.to_f64())?)
+        if rows<height.to_f64() || cols<data.width.to_f64() { fail .Value }
+        if rows>1048576.0 || cols>16384.0 { fail .Num }
+    } else {
+        if data.width!=1 && height!=1 { fail .Value }
+        if numeric(args[1])?<1.0 { fail .Num }
+    }
+    entity_cell(data,0)
+}
+
+priv fn lifted_shape(mut sh: Sheet,name: str,args: Vec<Grid>,area: Option<Rect>,depth: u64) -> Option<Grid> fails { Fault } {
+    let (width,height) = control_shape(name,args)
+    if width==0 { return .None }
+    if args.len()>3 && (name!="EXPAND" || args.len()>4) { fail .Syntax }
+    reshape_charge(mut sh,width,height)?
+    charge(mut sh,width*height*args.len())?
+    let controls: Vec<Grid> = [args[0].clone()]
+    for i in 1..args.len() { controls.push(scalar(.Blank)) }
+    let out = Grid { width,items: [],array_value: true }
+    let used = false
+    for k in 0..width*height {
+        for i in 1..args.len() {
+            if args[i].items.is_empty() { controls[i].items.clear() }
+            else { controls[i].items[0] = broadcast_item(args[i],k%width,k/width) }
+        }
+        match (try shape_head(mut sh,name,controls,area,depth,used)) {
+            .Ok(head) => {
+                used = true
+                if head.origin is .Some(r) {
+                    out.references.insert(k,r)
+                    out.items.push(.Error(.Value))
+                } else { append_array_item(mut out,head,0) }
+            },
+            .Err(e) => {
+                if e is .Cycle | .Limit { fail e }
+                out.items.push(.Error(e))
+            },
+        }
+    }
+    .Some(out)
+}
+
+test "Array controls preserve full-column dependencies and bounded evaluation" {
+    let p = page("Selections")
+    put(mut p,0,"3")
+    put(mut p,16384,"9")
+    put(mut p,1,"=SUM(TAKE(A:A,{1,-1}))")
+    put(mut p,2,"=ARRAYTOTEXT(ROW(TAKE(A:A,{-1;2})),1)")
+    put(mut p,3,"=ARRAYTOTEXT(SUMIF(TAKE(A:A,{1;2}),\">0\"),1)")
+    put(mut p,4,"=ARRAYTOTEXT(SUMIF(DROP(A:A,{1048575;-1048575}),\">0\"),1)")
+    put(mut p,5,"=ARRAYTOTEXT(SUMIF(TRIMRANGE(A:A,{2;3}),\">0\"),1)")
+    recalc(mut p)
+    assert shown(p,1)=="3" && shown(p,2)=="{1048576;1}" && shown(p,3)=="{3;12}"
+    assert shown(p,4)=="{0;3}" && shown(p,5)=="{12;12}"
+    p.selected = 1048575*16384
+    edit(mut p,"4")
+    assert shown(p,1)=="7" && shown(p,4)=="{4;3}" && shown(p,5)=="{16;16}"
+    let sh = blank()
+    sh.fuel=80
+    sh.raw.insert(6,"=SUM(TAKE(A:A,SEQUENCE(50)))")
+    assert result(mut sh,6)=="#LIMIT!"
+}

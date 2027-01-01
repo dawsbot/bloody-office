@@ -1,0 +1,67 @@
+namespace sheets
+
+priv fn note_probe() -> Vec<u8> fails { Invalid } {
+    let b = Book { pages: [page("Notes"),page("Review")] }
+    put(mut b.pages[0],0,"Budget")
+    put(mut b.pages[0],1,"=6*7")
+    recalc(mut b.pages[0])
+    let _ = note_change(mut b.pages[0],0,.Some(CellNote { author: "Sara",text: "Draft" }))
+    let _ = note_change(mut b.pages[0],1,.Some(CellNote { author: "Lee",text: "Remove" }))
+    let _ = note_change(mut b.pages[1],2,.Some(CellNote { author: "Ana",text: "Follow up" }))
+    let bytes = workbook_bytes(b)?
+    let copy = Book { pages: unpack(bytes)?,original_xlsx: bytes }
+    let _ = note_change(mut copy.pages[0],0,.Some(CellNote { author: "Morgan",text: "North & South\nCheck < 10" }))
+    let _ = note_change(mut copy.pages[0],1,.None)
+    let _ = note_change(mut copy.pages[0],16385,.Some(CellNote { author: "Sara",text: "Blank cell note" }))
+    workbook_bytes(copy)?
+}
+
+test "Excel notes round trip" {
+    let bytes = note_probe()?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+    }
+    let pages = unpack(bytes)?
+    assert pages.len()==2 && !pages[0].notes.blocked && !pages[1].notes.blocked
+    assert pages[0].notes.items.len()==2 && !pages[0].notes.items.contains(1)
+    assert pages[0].notes.items.get(0)?.author=="Morgan"
+    assert pages[0].notes.items.get(0)?.text.replace("\r","")=="North & South\nCheck < 10"
+    assert pages[0].notes.items.get(16385)?==CellNote { author: "Sara",text: "Blank cell note" }
+    assert pages[1].notes.items.get(2)?==CellNote { author: "Ana",text: "Follow up" }
+    assert shown(pages[0],0)=="Budget" && shown(pages[0],1)=="42"
+    assert !occupied(pages[0],16385)
+    let next = Book { pages,original_xlsx: bytes }
+    assert note_change(mut next.pages[0],0,.Some(CellNote { author: "Lee",text: "After Excel" })).is_empty()
+    let again = unpack(workbook_bytes(next)?)?
+    assert again[0].notes.items.get(0)?.text=="After Excel"
+}
+
+test "Cell notes preserve controls, custom metadata and rich text on unrelated changes" {
+    let z = zip.Archive.from_bytes_with(note_probe()?,xlsx_limits())?
+    let path = "xl/worksheets/sheet1.xml"
+    let parts = note_parts(z,path,xml_part(z,path)?)?
+    let shape = "<v:shape id='_x0000_s1027'><x:ClientData ObjectType='Button'><x:Row>0</x:Row><x:Column>0</x:Column></x:ClientData></v:shape>"
+    let drawing = append_xml(xml_part(z,parts.vml)?,"xml",shape)?
+    store_part(mut z,parts.vml,drawing)?
+    let rich = "<text><r><rPr><b/></rPr><t>Hi </t></r><r><t>世界</t></r></text>"
+    let comments = xml_part(z,parts.comments)?.replace(note_text_node("Blank cell note"),rich).replace("ref='A1'","ref='A1' custom='keep'")
+    store_part(mut z,parts.comments,comments)?
+    let data = z.to_bytes()
+    let b = Book { pages: unpack(data)?,original_xlsx: data.clone() }
+    assert b.pages[0].notes.items.get(16385)?.text=="Hi 世界"
+    assert note_change(mut b.pages[0],0,.Some(CellNote { author: "Sam",text: "Revised" })).is_empty()
+    assert replay(mut b.pages[0],true) && b.pages[0].notes.edited.is_empty() && workbook_bytes(b)?==data
+    assert replay(mut b.pages[0],false)
+    let updated = zip.Archive.from_bytes_with(workbook_bytes(b)?,xlsx_limits())?
+    assert xml_part(updated,parts.vml)?==drawing
+    let saved = xml_part(updated,parts.comments)?
+    assert saved.contains(rich) && saved.contains("custom='keep'") && saved.contains("Revised")
+    assert note_change(mut b.pages[0],0,.None).is_empty()
+    let removed = zip.Archive.from_bytes_with(workbook_bytes(b)?,xlsx_limits())?
+    assert xml_part(removed,parts.vml)?.contains(shape) && elements(xml_part(removed,parts.vml)?,"shape")?.len()==2
+    let thread = "<Relationship Id='rId9' Type='http://schemas.microsoft.com/office/2017/10/relationships/threadedComment' Target='../threadedComments/threadedComment1.xml'/>"
+    store_part(mut z,parts.rel_path,append_xml(parts.rels,"Relationships",thread)?)?
+    let draft = unpack(z.to_bytes())?
+    assert draft[0].notes.blocked && !note_change(mut draft[0],0,.None).is_empty()
+}

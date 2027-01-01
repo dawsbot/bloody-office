@@ -1,0 +1,120 @@
+namespace sheets
+
+priv fn note_text_xml(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    xml.escape_text(mut out,text)
+    out.to_str() ?? ""
+}
+
+priv fn note_text_node(text: str) -> str {
+    "<text><t xml:space='preserve'>${note_text_xml(text)}</t></text>"
+}
+
+// Preserve unedited comments (including rich runs) byte-for-byte. An edit
+// replaces only the requested text or author, retaining UID and commentPr.
+priv fn patch_comments(source: str,notes: CellNotes,keys: Vec<u64>) -> str fails { Invalid } {
+    let authors = note_authors(source)?
+    let ids: Map<str,u64> = Map.new()
+    for i in 0..authors.len() { ids.insert(authors[i].clone(),i) }
+    let added = ""
+    for k in keys {
+        if notes.items.lookup(k) is .Some(note) && !ids.contains(note.author) {
+            ids.insert(note.author.clone(),authors.len())
+            authors.push(note.author.clone())
+            added.push("<author>${note_text_xml(note.author)}</author>")
+        }
+    }
+    let out = ""
+    let offset: u64 = 0
+    let seen = std.Set.new()
+    for e in elements(source,"comment")? {
+        let k = comment_ref(e,source)?
+        let _ = seen.insert(k)
+        if !notes.edited.contains(k) { continue }
+        out.push(source[offset..e.tag.start])
+        offset = e.end
+        if notes.items.lookup(k) is .Some(note) {
+            let node = source[e.tag.start..e.end].clone()
+            if note_body(node)?!=note.text {
+                node = replace_element(node,element(node,"text")?,note_text_node(note.text))
+            }
+            let index = ids.get(note.author) ?? authors.len()
+            if index>=authors.len() { fail .File }
+            out.push(set_attr(node,element(node,"comment")?.tag,"authorId",index))
+        }
+    }
+    out.push(source[offset..source.len()])
+    let extra = ""
+    for k in keys {
+        if seen.contains(k) { continue }
+        if notes.items.lookup(k) is .Some(note) {
+            let index = ids.get(note.author) ?? authors.len()
+            if index>=authors.len() { fail .File }
+            extra.push("<comment ref='${label(k)}' authorId='$index'>${note_text_node(note.text)}</comment>")
+        }
+    }
+    append_xml(append_xml(out,"authors",added)?,"commentList",extra)?
+}
+
+priv fn attach_note_part(mut z: zip.Archive,mut parts: NoteParts,kind: str) -> str fails { Invalid } {
+    let used = std.Set.new()
+    for rel in elements(parts.rels,"Relationship")? { let _ = used.insert(attr(rel.tag,parts.rels,"Id")) }
+    let i: u64 = 1
+    while used.contains("rId$i") { i += 1 }
+    let n: u64 = 1
+    let types = xml_part(z,"[Content_Types].xml")?
+    let path = ""
+    loop {
+        path = if kind=="comments" { "xl/comments$n.xml" } else { "xl/drawings/vmlDrawing$n.vml" }
+        if !z.find(path).is_some() && !types.contains("/$path") { break }
+        n += 1
+        if n>65535 { fail .File }
+    }
+    parts.rels = append_xml(parts.rels,"Relationships","<Relationship Id='rId$i' Type='$DOC_REL/$kind' Target='/$path'/>")?
+    if kind=="comments" {
+        parts.comments = path.clone()
+        types = append_xml(types,"Types","<Override PartName='/$path' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml'/>")?
+    } else {
+        parts.vml = path.clone()
+        let needed = true
+        for e in elements(types,"Default")? {
+            if std.text.ascii_lower_str(attr(e.tag,types,"Extension"))=="vml" {
+                if attr(e.tag,types,"ContentType")!="application/vnd.openxmlformats-officedocument.vmlDrawing" { fail .File }
+                needed = false
+            }
+        }
+        if needed { types = insert_xml(types,"Types",["Override"],"<Default Extension='vml' ContentType='application/vnd.openxmlformats-officedocument.vmlDrawing'/>")? }
+    }
+    store_part(mut z,"[Content_Types].xml",types)?
+    "rId$i"
+}
+
+priv fn save_notes(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
+    for i in 0..pages.len() {
+        let notes = pages[i].notes
+        if notes.edited.is_empty() { continue }
+        if notes.blocked { fail .File }
+        let sheet = xml_part(z,paths[i])?
+        let parts = note_parts(z,paths[i],sheet)?
+        if parts.threaded { fail .File }
+        if parts.comments.is_empty() && notes.items.is_empty() { continue }
+        let fresh = parts.comments.is_empty()
+        let new_vml = parts.vml.is_empty()
+        if fresh { let _ = attach_note_part(mut z,mut parts,"comments")? }
+        if new_vml {
+            let id = attach_note_part(mut z,mut parts,"vmlDrawing")?
+            let node = "<legacyDrawing xmlns:r='$DOC_REL' r:id='$id'/>"
+            let following: Vec<str> = ["legacyDrawingHF","picture","oleObjects","controls","webPublishItems","tableParts","extLst"]
+            store_part(mut z,paths[i],insert_xml(sheet,"worksheet",following,node)?)?
+        }
+        if fresh || new_vml { store_part(mut z,parts.rel_path,parts.rels)? }
+        let source = if fresh { "<comments xmlns='$MAIN_XML'><authors/><commentList/></comments>" } else { xml_part(z,parts.comments)? }
+        let drawing = if new_vml { note_vml_root() } else { xml_part(z,parts.vml)? }
+        let keys: Vec<u64> = []
+        for k in notes.edited.items_view() { keys.push(k) }
+        keys.sort()
+        store_part(mut z,parts.comments,patch_comments(source,notes,keys)?)?
+        let updated = patch_note_shapes(drawing,notes,keys)?
+        if new_vml || updated!=drawing { store_part(mut z,parts.vml,updated)? }
+    }
+}

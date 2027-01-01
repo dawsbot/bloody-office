@@ -1,0 +1,114 @@
+namespace sheets
+
+priv fn linked_book() -> Book {
+    let b = Book { pages: [page("Index"),page("East & West")] }
+    b.link = LinkDraft { label: "Latest report",target: "#'East & West'!C3",tip: "Open the report" }
+    save_link(mut b,false)
+    b.pages[0].selected = 16384
+    b.link = LinkDraft { label: "Documentation",target: "https://example.invalid/help?a=2&b=3",tip: "Help & tips" }
+    save_link(mut b,false)
+    put(mut b.pages[0],32768,"=12*3")
+    recalc(mut b.pages[0])
+    b.pages[0].selected = 32768
+    b.link = LinkDraft { target: "#A1" }
+    save_link(mut b,false)
+    b.pages[0].selected = 0
+    b.ribbon = "Link"
+    link_draft(mut b)
+    b.dirty = false
+    b
+}
+
+priv fn link_checks(pages: Vec<Page>,edited: bool) -> bool {
+    if pages.len()!=2 || pages[0].hyperlinks.cells.len()!=(if edited { 2 } else { 3 }) { return false }
+    let p = pages[0]
+    let .Some(first) = link_for(p,0) else { return false }
+    let .Some(last) = link_for(p,32768) else { return false }
+    if shown(p,32768)!="36" || last.target!="#A1" || first.tip!="Open the report" { return false }
+    if edited { return first.target=="#'Daily'!C3" && link_for(p,16384).is_none() && shown(p,16384)=="Documentation" }
+    let .Some(web) = link_for(p,16384) else { return false }
+    first.target=="#'East & West'!C3" && web.tip=="Help & tips" && web.target=="https://example.invalid/help?a=2&b=3"
+}
+
+priv fn change_links(mut b: Book) {
+    b.tab = 1
+    let _ = rename_worksheet(mut b,"Daily")
+    b.tab = 0
+    b.pages[0].selected = 16384
+    save_link(mut b,true)
+}
+
+priv fn check_links() -> bool {
+    let b = linked_book()
+    let .Ok(bytes) = try workbook_bytes(b) else { return false }
+    let .Ok(pages) = try unpack(bytes) else { return false }
+    if !link_checks(pages,false) { return false }
+    let book = Book { pages: pages.clone(),original_xlsx: bytes.clone() }
+    change_links(mut book)
+    let .Ok(saved) = try workbook_bytes(book) else { return false }
+    let .Ok(after) = try unpack(saved) else { return false }
+    link_checks(after,true)
+}
+
+test "Cell links preserve labels, formulas, ScreenTips and renamed destinations" {
+    assert check_links()
+}
+
+test "Cell links undo the visible text and target together without opening external resources" {
+    let b = Book { pages: [page("Links")] }
+    for value in ["javascript:alert(1)","file:///tmp/book","https://name@host.example","https://","https://invalid host","#Unknown!A1"] {
+        b.link = LinkDraft { target: value.clone() }
+        save_link(mut b,false)
+        assert !b.dirty
+    }
+    b.link = LinkDraft { label: "Jump",target: "#B3" }
+    save_link(mut b,false)
+    assert b.dirty && link_for(b.pages[0],0).is_some()
+    assert replay(mut b.pages[0],true)
+    assert shown(b.pages[0],0).is_empty() && link_for(b.pages[0],0).is_none()
+    assert replay(mut b.pages[0],false)
+    assert shown(b.pages[0],0)=="Jump" && link_for(b.pages[0],0).is_some()
+    put(mut b.pages[0],1,"=HYPERLINK(\"#B3\",\"Go\")")
+    let assert .Some(link) = link_for(b.pages[0],1)
+    assert link.target=="#B3"
+}
+
+test "Excel cell links round trip" {
+    let b = linked_book()
+    let bytes = workbook_bytes(b)?
+    let edited = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+        edited = std.sys.Env.var("SHEETS_EDITED").is_some()
+    }
+    let pages = unpack(bytes)?
+    assert link_checks(pages,edited)
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_EDIT_OUT") is .Some(path) {
+            let next = Book { pages,original_xlsx: bytes }
+            change_links(mut next)
+            std.sys.Fs.write_atomic(path,workbook_bytes(next)?)?
+        }
+    }
+}
+
+test "Row and column edits move link anchors without rewriting destination strings" {
+    let b = linked_book()
+    b.pages[0].selected = 16384
+    grid_tool(mut b,.InsertRow)
+    assert link_for(b.pages[0],16384).is_none()
+    let assert .Some(web) = link_for(b.pages[0],32768)
+    assert web.tip=="Help & tips"
+    let assert .Some(local) = link_for(b.pages[0],49152)
+    assert local.target=="#A1"
+    let pages = unpack(workbook_bytes(b)?)?
+    assert pages[0].hyperlinks.cells.len()==3 && shown(pages[0],49152)=="36"
+    assert replay(mut b.pages[0],true)
+    assert link_checks(b.pages,false)
+    b.pages[0].selected = 0
+    grid_tool(mut b,.RemoveCol)
+    assert b.pages[0].hyperlinks.cells.is_empty()
+    assert replay(mut b.pages[0],true)
+    assert link_checks(b.pages,false)
+}

@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[28,308 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. Use a space to intersect ranges, as in `=SUM(A1:B4 B2:C5)`. Parenthesized unions can include multiple areas, as in `=INDEX((A1:B4,D1:E4),2,1,2)`.
+**[30,368 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. Use a space to intersect ranges, as in `=SUM(A1:B4 B2:C5)`. Parenthesized unions can include multiple areas, as in `=INDEX((A1:B4,D1:E4),2,1,2)`.
 
 Use `=@C1:C5` for the cell in column C on the formula’s row. Some Excel files store implicit intersection without an explicit operator. Sheets recognizes direct multi-cell ranges, SEQUENCE and selected INDEX formulas in legacy cells. Ambiguous legacy expressions can still differ.
 
@@ -111,7 +111,9 @@ Use **Formulas → Show Formulas** to switch between expressions and results. **
 | Data → Data Validation | Use **Allow** to choose a list, whole number, decimal, date, time, text length or custom formula. Enter the criteria and choose **Apply**. A list can contain `Open,Closed` or refer to a range. Use **Input Message** for selection prompts and **Error Alert** for the alert style, title and message. Select the same range to edit or clear the rule. |
 | Review → Protect Sheet | First turn off **Lock Cell** for the inputs you want people to edit. Select formulas and turn on **Hide Formula** to hide their expressions while protected. New sheet locks use no password. Imported workbook structure locks block creating tabs and reports. |
 | Home → Cells | Resize the active column or row, or delete it. XLSX saves the dimensions. |
-| Insert | Add a row above or a column to the left. Structural edits adjust ordinary references on that sheet. References from other sheets, named ranges, tables and anchored objects can need manual updates. |
+| Insert | Select consecutive rows or columns to insert or delete them together. Structural edits adjust supported cross-sheet references, names and table ranges. Disjoint selections and edits generating over 200,000 styles or formulas are blocked. |
+| Insert → Link | Use Ctrl+K or Command+K to add, edit or remove a link and its ScreenTip. Enter a destination like `#Sheet1!A1` or an HTTPS URL. Choose **Open Link** to follow it. Single-cell links and literal HYPERLINK destinations appear underlined in blue. Row and column edits move the linked cell and keep the destination text unchanged. |
+| Review → New Note | Press Shift+F2 to add or edit a legacy cell note. Enter inserts a line break, Ctrl+Enter or Command+Enter saves and Esc cancels. Look for a red corner or use Next Note and Previous Note across visible sheets. Show and Hide are local. Editing the body replaces rich text with plain text. Threaded discussions are read-only. |
 
 Protection keeps ordinary sheet edits within unlocked cells. Password changes and fine-grained permissions such as allowing sorting on a protected sheet are unsupported.
 
@@ -127,7 +129,7 @@ For **Remove Duplicates**, select the records and choose Data → Remove Duplica
 
 For **Flash Fill**, type an example beside a column of names, identifiers or other text. Select the result column and press Ctrl+E or Command+E. This local pattern matcher handles common initials, names, separators, email addresses and digit groups. It fills blank cells only, checks later examples and supports up to 20,000 rows. Review the values and use Undo to reverse the fill.
 
-Row and column edits update supported table ranges, calculated columns, totals and structured references. Simple table value filters follow supported edits. Turn off an ordinary worksheet filter before moving its range. Header deletion and removing the last body row or column are blocked.
+Row and column edits update supported table ranges, calculated columns, totals and structured references. Simple table value filters follow supported edits. Worksheet filter ranges and supported value, comparison and rank filters follow row and column edits. Header deletion and removing the last body row or column are blocked.
 
 For an **Excel table**, include one row of unique text headers and at least one data row. Type or paste values immediately below the table to extend it, or add a header immediately to its right to include another column. Editing a header updates structured references, including column ranges and escaped names. Combine selectors such as `Orders[[#Headers],[#Data],[Sales]]` or use `[@Sales]` for the current row. Sheets writes the full `#This Row` selector to XLSX. Horizontal fill shifts relative column references. Copy and paste keeps the field names. Use **Calculated column** on a formula to fill an otherwise empty column. **Totals row** adds filtered sums, **Table style** switches between two styles, and **Filter ▾ → Select Multiple** lets you combine displayed values and blanks in a column. Choose **Apply** to filter or **Close** to discard pending choices. Selected values save to XLSX. Complex imported filters are preserved and changes to them are session-only. Tables with totals rows or hidden headers cannot be resized here.
 
@@ -201,6 +203,8 @@ In implementation order. Each box covers the full item.
 - [x] Remove duplicate table records and preserve totals.
 - [x] Evaluate explicit implicit intersection with `@` and read supported legacy formulas.
 - [x] Split delimited or fixed-width text and remove duplicate records from selected ranges.
+- [x] Edit legacy notes and single-cell links.
+- [x] Move worksheet filters with bulk row and column edits.
 - [x] Insert and delete rows and columns within supported tables, including calculated columns and totals.
 - [x] Preserve and highlight trim references, including `A1.:D20`, `A1:.D20` and `A1.:.D20`.
 - [x] Add Flash Fill for common examples and Series controls for step and stop values.
@@ -280,7 +284,7 @@ In implementation order. Each box covers the full item.
 
 ### Check against desktop Excel
 
-Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 28,308 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 30,368 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 

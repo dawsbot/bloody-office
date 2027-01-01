@@ -168,16 +168,18 @@ priv fn sort_or_fill(mut p: Page, tool: Tool, area: Rect, seeds: u64, tab: u64, 
     }
 }
 
-priv fn shift_hidden(mut hidden: std.Set<u64>, mut edits: std.Set<u64>, at: u64, edge: u64, remove: bool) -> bool {
+priv fn shift_hidden(mut hidden: std.Set<u64>,mut edits: std.Set<u64>,ctx: LineShift) -> bool {
     if hidden.is_empty() { return true }
-    if !remove && hidden.contains(edge) { return false }
+    if !ctx.remove {
+        for pos in hidden.items_view() { if pos+ctx.count>line_edge(ctx) { return false } }
+    }
     let moved = std.Set.new()
     for pos in hidden.items_view() {
-        if pos<at { let _ = moved.insert(pos)
+        if pos<ctx.at { let _ = moved.insert(pos)
             continue }
         let _ = edits.insert(pos)
-        if remove && pos==at { continue }
-        let dest = if remove { pos-1 } else { pos+1 }
+        if line_deleted(ctx,pos) { continue }
+        let dest = if ctx.remove { pos-ctx.count } else { pos+ctx.count }
         let _ = moved.insert(dest)
         let _ = edits.insert(dest)
     }
@@ -187,12 +189,14 @@ priv fn shift_hidden(mut hidden: std.Set<u64>, mut edits: std.Set<u64>, at: u64,
 
 // Transform the populated cells using a snapshot, so insertion order cannot
 // overwrite a source before its destination has been computed.
-priv fn shift_line(mut p: Page, tool: Tool,updates: Map<u64,str>) -> bool {
-    let row = tool is .InsertRow | .RemoveRow
-    let remove = tool is .RemoveRow | .RemoveCol
-    let at = if row { p.selected/16384 } else { p.selected%16384 }
-    let edge: u64 = if row { 1048575 } else { 16383 }
+priv fn shift_line(mut p: Page,ctx: LineShift,updates: Map<u64,str>) -> bool {
+    let row = ctx.row
+    let remove = ctx.remove
+    let at = ctx.at
+    let edge = line_edge(ctx)
     let step: u64 = if row { 16384 } else { 1 }
+    let delta = step*ctx.count
+    let extra: u64 = 0
     let next: Map<u64,str> = Map.new()
     let looks: Map<u64,CellLook> = Map.new()
     let all = p.bold.clone()
@@ -213,15 +217,19 @@ priv fn shift_line(mut p: Page, tool: Tool,updates: Map<u64,str>) -> bool {
     for k in p.alignments.keys_view() { let _ = all.insert(k) }
     for k in all.items_view() {
         let pos = if row { k/16384 } else { k%16384 }
-        if !remove && pos==edge { return false }
-        if remove && pos==at { continue }
-        let dest = if pos<at { k } else if remove { k-step } else { k+step }
+        if !remove && pos>=at && pos+ctx.count>edge { return false }
+        if line_deleted(ctx,pos) { continue }
+        let dest = if pos<at { k } else if remove { k-delta } else { k+delta }
         let raw = p.data.raw.get(k) ?? ""
         if !remove && pos+1==at {
             let style = inherited_line_look(p,k,k+step)
-            if style!=(CellLook {}) || style.base!=line_base(p,k+step,row,at,remove) {
-                looks.insert(k+step,move style)
-                next.insert(k+step,"")
+            if style!=(CellLook {}) || style.base!=line_base(p,k+step,ctx) {
+                extra += ctx.count
+                if extra>200000 { return false }
+                for offset in 1..=ctx.count {
+                    looks.insert(k+offset*step,style.clone())
+                    next.insert(k+offset*step,"")
+                }
             }
         }
         looks.insert(dest,look_at(p,k))
@@ -229,21 +237,23 @@ priv fn shift_line(mut p: Page, tool: Tool,updates: Map<u64,str>) -> bool {
     }
     let before = if row { p.data.manual_hidden.clone() } else { p.hidden_cols.clone() }
     if row {
-        if !shift_hidden(mut p.data.manual_hidden,mut p.visibility_edits,at,edge,remove) { return false }
-    } else if !shift_hidden(mut p.hidden_cols,mut p.column_edits,at,edge,remove) { return false }
+        if !shift_hidden(mut p.data.manual_hidden,mut p.visibility_edits,ctx) { return false }
+    } else if !shift_hidden(mut p.hidden_cols,mut p.column_edits,ctx) { return false }
     let after = if row { p.data.manual_hidden.clone() } else { p.hidden_cols.clone() }
     line_visibility(mut p,!row,before,after)
     for k in all.items_view() {
-        if !next.contains(k) { move_cell(mut p,k,"",CellLook { base: line_base(p,k,row,at,remove) }) }
+        if !next.contains(k) { move_cell(mut p,k,"",CellLook { base: line_base(p,k,ctx) }) }
     }
     for k in next.keys_view() {
         let look = looks.get(k) ?? CellLook {}
         // The destination can inherit a different style after layout replay.
         // Preserve explicit exceptions even if the old appearance matched.
-        let materialize = !p.style_ids.contains(k) && look.base!=line_base(p,k,row,at,remove)
+        let materialize = !p.style_ids.contains(k) && look.base!=line_base(p,k,ctx)
         move_cell_base(mut p,k,next.get(k) ?? "",look,materialize)
     }
     p.anchor = .None
+    p.walk = .None
+    p.selected = if row { ctx.at*16384+p.selected%16384 } else { p.selected/16384*16384+ctx.at }
     p.data.filtered = p.saved_filtered.clone()
     p.filters.clear()
     if p.range_filter is .Some(def) { for f in def.criteria { p.filters.push(f.clone()) } }
@@ -313,11 +323,18 @@ priv fn grid_tool_seed(mut b: Book, tool: Tool, seeds: u64) {
         }
     }
     let row_edit = tool is .InsertRow | .RemoveRow
-    if structural && b.pages[i].range_filter is .Some(def) && (if row_edit { row<=def.area.b } else { col<=def.area.r }) {
-        b.info = "Turn off the worksheet filter before moving its range"
-        return
+    let ctx = LineShift { row: row_edit,at: if row_edit { r.t } else { r.l },count: if row_edit { r.b-r.t+1 } else { r.r-r.l+1 },
+        remove: tool is .RemoveRow | .RemoveCol,name: std.text.upper(b.pages[i].name) }
+    if structural {
+        if !b.pages[i].extra_ranges.is_empty() { b.info = "Select one continuous range"
+            return }
+        if ctx.count>line_edge(ctx) { b.info = "Keep at least one worksheet row or column"
+            return }
+        let reason = filter_line_block(b.pages[i],ctx)
+        if !reason.is_empty() { b.info = reason
+            return }
     }
-    if structural && moves_what_if(b.pages[i],row_edit,if row_edit { row } else { col }) ||
+    if structural && moves_what_if(b.pages[i],row_edit,ctx.at) ||
         !structural && what_if_intersects(b.pages[i],r,false) {
         b.info = "This would move a scenario input or change a data table"
         return
@@ -332,7 +349,7 @@ priv fn grid_tool_seed(mut b: Book, tool: Tool, seeds: u64) {
         if def.area.t/1048576!=i { continue }
         let t = local_area(def.area)
         if structural {
-            let reason = table_line_block(def,row_edit,if row_edit { row } else { col },tool is .RemoveRow | .RemoveCol)
+            let reason = table_line_block(def,ctx)
             if !reason.is_empty() { b.info = reason
                 return }
         } else if def.headers>0 && intersects(t,r) && r.t<=t.t {
@@ -342,12 +359,12 @@ priv fn grid_tool_seed(mut b: Book, tool: Tool, seeds: u64) {
     }
     b.pages[i].batch += 1
     if tool is .InsertRow | .RemoveRow | .InsertCol | .RemoveCol {
-        let .Ok(plan) = try line_edits(b,tool) else {
+        let .Ok(plan) = try line_edits(b,mut ctx) else {
             b.info = "Cannot safely update references. Check protected sheets and formula sizes"
             return
         }
         let old_size = b.pages[i].undo.len()
-        if !shift_line(mut b.pages[i],tool,plan.source) { b.info = "No room to insert"
+        if !shift_line(mut b.pages[i],ctx,plan.source) { b.info = "Not enough room to insert or more than 200,000 styles to copy"
             return }
         for k in plan.inserts.keys_view() { record_edit(mut b.pages[i],k,plan.inserts.get(k) ?? "") }
         apply_line_edits(mut b,old_size,plan.groups)

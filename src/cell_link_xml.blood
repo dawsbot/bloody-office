@@ -1,0 +1,115 @@
+namespace sheets
+
+priv fn link_rels(path: str) -> str {
+    let dir = std.path.parent_in(.Posix,path) ?? ""
+    let file = std.path.file_name_in(.Posix,path) ?? ""
+    "$dir/_rels/$file.rels"
+}
+
+priv fn read_links(z: zip.Archive,path: str,text: str) -> LinkState fails { Invalid } {
+    let state = LinkState {}
+    if !text.contains("hyperlink") { return state }
+    let targets: Map<str,str> = Map.new()
+    if (try xml_part(z,link_rels(path))) is .Ok(rels) {
+        for rel in elements(rels,"Relationship")? {
+            if attr(rel.tag,rels,"Type")=="$DOC_REL/hyperlink" && attr(rel.tag,rels,"TargetMode")=="External" {
+                targets.insert(attr(rel.tag,rels,"Id"),attr(rel.tag,rels,"Target"))
+            }
+        }
+    }
+    let nodes = elements(text,"hyperlink")?
+    if nodes.len()>65530 { fail .File }
+    for node in nodes {
+        let t = node.tag
+        let r = simple_area(attr(t,text,"ref"))?
+        let k = r.t*16384+r.l
+        if r.l!=r.r || r.t!=r.b || t.local_start!=t.name_start || state.cells.contains(k) {
+            state.reserved.push(r)
+            continue
+        }
+        let rid = attr(t,text,"id")
+        let location = attr(t,text,"location")
+        let target = targets.get(rid) ?? ""
+        if !rid.is_empty() && target.is_empty() || !rid.is_empty() && !location.is_empty() {
+            state.reserved.push(r)
+            continue
+        }
+        if rid.is_empty() && !location.is_empty() { target = "#$location" }
+        if target.is_empty() { state.reserved.push(r)
+            continue }
+        state.cells.insert(k,CellLink { target,tip: attr(t,text,"tooltip") })
+    }
+    state
+}
+
+priv fn save_links(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
+    for tab in 0..pages.len() {
+        let links = pages[tab].hyperlinks
+        if links.edits.is_empty() { continue }
+        let path = paths[tab]
+        let sheet = xml_part(z,path)?
+        let rel_path = link_rels(path)
+        let rels = if z.find(rel_path).is_some() { xml_part(z,rel_path)? } else { "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'/>" }
+        let ids = std.Set.new()
+        let removed = std.Set.new()
+        let kept = std.Set.new()
+        let rows = std.bytes.Bytes.new()
+        let total: u64 = 0
+        for old in elements(sheet,"hyperlink")? {
+            let ref = simple_area(attr(old.tag,sheet,"ref"))?
+            let id = attr(old.tag,sheet,"id")
+            if links.edits.contains(ref.t*16384+ref.l) && ref.t==ref.b && ref.l==ref.r {
+                if !id.is_empty() { let _ = removed.insert(id) }
+            } else {
+                total += 1
+                rows.push_str(sheet[old.tag.start..old.end])
+                if !id.is_empty() { let _ = kept.insert(id) }
+            }
+        }
+        let next = std.bytes.Bytes.new()
+        let at: u64 = 0
+        for rel in elements(rels,"Relationship")? {
+            let id = attr(rel.tag,rels,"Id")
+            let _ = ids.insert(id.clone())
+            if !removed.contains(id) || kept.contains(id) || attr(rel.tag,rels,"Type")!="$DOC_REL/hyperlink" { continue }
+            next.push_str(rels[at..rel.tag.start])
+            at = rel.end
+        }
+        next.push_str(rels[at..rels.len()])
+        let data = next.to_str() ?? ""
+        let additions = std.bytes.Bytes.new()
+        let n: u64 = 1
+        let edited = links.edits.items_view().to_vec()
+        edited.sort()
+        for k in edited {
+            let .Some(item) = links.cells.lookup(k) else { continue }
+            let tip = if item.tip.is_empty() { "" } else { " tooltip='${escaped_attr(item.tip)}'" }
+            let dest = item.target
+            let field = ""
+            if dest.starts_with("#") { field = "location='${escaped_attr(dest[1..dest.len()])}'" }
+            else {
+                if !link_web(dest) { fail .File }
+                while ids.contains("rId$n") { n += 1 }
+                field = "xmlns:r='$DOC_REL' r:id='rId$n'"
+                additions.push_str("<Relationship Id='rId$n' Type='$DOC_REL/hyperlink' Target='${escaped_attr(dest)}' TargetMode='External'/>")
+                n += 1
+            }
+            rows.push_str("<hyperlink ref='${label(k)}' $field$tip/>")
+            total += 1
+        }
+        if total>65530 { fail .File }
+        if !additions.is_empty() { data = append_xml(data,"Relationships",additions.to_str() ?? "")? }
+        if data!=rels { store_part(mut z,rel_path,data)? }
+        let body = rows.to_str() ?? ""
+        let node = if body.is_empty() { "" } else { "<hyperlinks>$body</hyperlinks>" }
+        let output = sheet.clone()
+        if (try element(sheet,"hyperlinks")) is .Ok(old) {
+            if old.tag.local_start!=old.tag.name_start { fail .File }
+            if body.is_empty() || old.tag.kind is .EmptyTag { output = replace_element(sheet,old,node) }
+            else { output = splice(sheet,old.tag.end,old.close,body) }
+        } else if !body.is_empty() {
+            output = insert_xml(sheet,"worksheet",["printOptions","pageMargins","pageSetup","headerFooter","rowBreaks","colBreaks","customProperties","cellWatches","ignoredErrors","smartTags","drawing","legacyDrawing","legacyDrawingHF","picture","oleObjects","controls","webPublishItems","tableParts","extLst"],node)?
+        }
+        store_part(mut z,path,output)?
+    }
+}

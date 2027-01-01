@@ -37,10 +37,14 @@ case ${1:-} in
     --elements) probe='Excel chart elements round trip'; runner=verify-elements.ps1 ;;
     --line-defaults) probe='Excel line defaults round trip'; runner=verify-line-defaults.ps1 ;;
     --order) probe='Excel series order round trip'; runner=verify-order.ps1 ;;
+    --notes) probe='Excel notes round trip'; runner=verify-notes.ps1 ;;
+    --links) probe='Excel cell links round trip'; runner=verify-links.ps1 ;;
+    --multi-lines) probe='Excel bulk structural edits round trip'; runner=verify-multi-lines.ps1 ;;
+    --filter-area-lines) probe='Excel worksheet filter lines round trip'; runner=verify-filter-area-lines.ps1 ;;
     --shared) probe='Excel shared formulas round trip'; runner=verify-shared.ps1 ;;
     --charts) probe='Excel chart edits round trip'; runner=verify-charts.ps1 ;;
     --date-groups) probe='Excel date groups round trip'; runner=verify-date-groups.ps1 ;;
-    *) echo "Usage: $0 [--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--names|--what-if|--print|--external-cache|--spans|--shared|--order|--line-defaults|--elements|--merge-lines|--ranking|--feature-lines|--comparisons|--implicit|--filter-lines|--range-filter|--trim|--table-lines|--lines|--sort|--moves|--chart-groups]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--names|--what-if|--print|--external-cache|--spans|--shared|--filter-area-lines|--multi-lines|--links|--notes|--order|--line-defaults|--elements|--merge-lines|--ranking|--feature-lines|--comparisons|--implicit|--filter-lines|--range-filter|--trim|--table-lines|--lines|--sort|--moves|--chart-groups]" >&2; exit 2 ;;
 esac
 SHEETS_PROBE_OUT="$work/input.xlsx" blood test -k "$probe"
 verify_excel_package() {
@@ -71,7 +75,7 @@ if result.returncode or not saved.exists():
 PY
 }
 verify_excel_package 0
-if [ "$runner" = verify-order.ps1 ] || [ "$runner" = verify-line-defaults.ps1 ] || [ "$runner" = verify-elements.ps1 ] || [ "$runner" = verify-range-filter.ps1 ] || [ "$runner" = verify-table-lines.ps1 ] || [ "$runner" = verify-charts.ps1 ] || [ "$runner" = verify-shared.ps1 ]; then
+if [ "$runner" = verify-links.ps1 ] || [ "$runner" = verify-order.ps1 ] || [ "$runner" = verify-line-defaults.ps1 ] || [ "$runner" = verify-elements.ps1 ] || [ "$runner" = verify-range-filter.ps1 ] || [ "$runner" = verify-table-lines.ps1 ] || [ "$runner" = verify-charts.ps1 ] || [ "$runner" = verify-shared.ps1 ]; then
     SHEETS_PROBE_IN="$work/saved.xlsx" SHEETS_EDIT_OUT="$work/input.xlsx" blood test -k "$probe"
     verify_excel_package 1
     export SHEETS_EDITED=1

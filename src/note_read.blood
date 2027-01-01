@@ -1,0 +1,117 @@
+namespace sheets
+
+// Keep VML client objects and threaded discussions separate from legacy
+// comments. Resolve only internal worksheet relationships in this package.
+priv struct NoteParts {
+    rel_path: str,
+    rels: str,
+    comments: str = "",
+    vml: str = "",
+    threaded: bool = false,
+}
+
+priv fn note_parts(z: zip.Archive,path: str,sheet: str) -> NoteParts fails { Invalid } {
+    let dir = std.path.parent_in(.Posix,path) ?? ""
+    let file = std.path.file_name_in(.Posix,path) ?? ""
+    let rel_path = "$dir/_rels/$file.rels"
+    let rels = if z.find(rel_path).is_some() { xml_part(z,rel_path)? } else { "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'/>" }
+    let parts = NoteParts { rel_path,rels }
+    let legacy = ""
+    if sheet.contains("legacyDrawing") {
+        for e in elements(sheet,"legacyDrawing")? {
+            if !legacy.is_empty() { fail .File }
+            legacy = attr(e.tag,sheet,"id")
+            if legacy.is_empty() { fail .File }
+        }
+    }
+    for e in elements(parts.rels,"Relationship")? {
+        let kind = attr(e.tag,parts.rels,"Type")
+        if std.text.ascii_lower_str(kind).contains("threadedcomment") { parts.threaded = true }
+        let comments = kind.ends_with("/comments")
+        let vml = !legacy.is_empty() && legacy==attr(e.tag,parts.rels,"Id")
+        if !comments && !vml { continue }
+        if attr(e.tag,parts.rels,"TargetMode")=="External" { fail .File }
+        let target = attr(e.tag,parts.rels,"Target")
+        let part = if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"$dir/$target") }
+        if !part.starts_with("xl/") || part.contains("..") || !z.find(part).is_some() { fail .File }
+        if comments {
+            if kind!="$DOC_REL/comments" || !parts.comments.is_empty() || !part.ends_with(".xml") { fail .File }
+            parts.comments = part.clone()
+        } else {
+            if kind!="$DOC_REL/vmlDrawing" || !parts.vml.is_empty() || !part.ends_with(".vml") { fail .File }
+            parts.vml = part.clone()
+        }
+    }
+    if !legacy.is_empty() && parts.vml.is_empty() { fail .File }
+    parts
+}
+
+priv fn comment_ref(e: Element,text: str) -> u64 fails { Invalid } {
+    let .Ok(k) = try address(attr(e.tag,text,"ref")) else { fail .File }
+    k
+}
+
+priv fn note_authors(text: str) -> Vec<str> fails { Invalid } {
+    let names: Vec<str> = []
+    for e in elements(text,"author")? {
+        names.push(if e.tag.kind is .EmptyTag { "" } else { xml.decode(text[e.tag.end..e.close]) })
+    }
+    names
+}
+
+priv fn note_body(node: str) -> str fails { Invalid } {
+    let content = element(node,"text")?
+    if content.tag.kind is .EmptyTag { return "" }
+    let inner = node[content.tag.end..content.close]
+    let result = ""
+    for t in elements(inner,"t")? {
+        if t.tag.kind is .StartTag { result.push(xml.decode(inner[t.tag.end..t.close])) }
+    }
+    result
+}
+
+priv fn note_shape_id(node: str) -> Option<u64> fails { Invalid } {
+    for client in elements(node,"ClientData")? {
+        if attr(client.tag,node,"ObjectType")!="Note" { continue }
+        let row = element(node,"Row")?
+        let col = element(node,"Column")?
+        if !(row.tag.kind is .StartTag) || !(col.tag.kind is .StartTag) { fail .File }
+        let y = std.num.parse_u64(node[row.tag.end..row.close].trim()) ?? 1048576
+        let x = std.num.parse_u64(node[col.tag.end..col.close].trim()) ?? 16384
+        if y>=1048576 || x>=16384 { fail .File }
+        return .Some(y*16384+x)
+    }
+    .None
+}
+
+priv fn read_notes(z: zip.Archive,path: str,sheet: str) -> CellNotes fails { Invalid } {
+    let parts = note_parts(z,path,sheet)?
+    let state = CellNotes { blocked: parts.threaded }
+    if !parts.comments.is_empty() {
+        let text = xml_part(z,parts.comments)?
+        let authors = note_authors(text)?
+        let _ = element(text,"authors")?
+        let _ = element(text,"commentList")?
+        for e in elements(text,"comment")? {
+            let k = comment_ref(e,text)?
+            let id = std.num.parse_u64(attr(e.tag,text,"authorId")) ?? authors.len()
+            if id>=authors.len() || state.items.contains(k) || state.items.len()>=200000 { fail .File }
+            if authors[id].starts_with("tc=") { state.blocked = true
+                continue }
+            let body = note_body(text[e.tag.start..e.end])?
+            state.items.insert(k,CellNote { author: authors[id].clone(),text: body })
+        }
+    }
+    if !parts.vml.is_empty() {
+        let vml = xml_part(z,parts.vml)?
+        let _ = element(vml,"xml")?
+        let seen = std.Set.new()
+        for shape in elements(vml,"shape")? {
+            if note_shape_id(vml[shape.tag.start..shape.end])? is .Some(k) {
+                if !state.items.contains(k) || !seen.insert(k) { state.blocked = true }
+            }
+        }
+        if seen.len()!=state.items.len() { state.blocked = true }
+    } else if !state.items.is_empty() { state.blocked = true }
+    state
+}

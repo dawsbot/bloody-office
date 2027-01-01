@@ -1,0 +1,152 @@
+namespace sheets
+
+priv fn multi_line_fixture() -> Book {
+    let b = Book { pages: [page("Data"),page("Reference")] }
+    for y in 2..8 { for x in 1..6 { put(mut b.pages[0],y*16384+x,"2") } }
+    put(mut b.pages[0],32769,"4")
+    put(mut b.pages[0],32775,"Heading")
+    b.pages[0].merges.push(rect(32775,81929))
+    b.pages[0].merge_changed = true
+    b.pages[0].frozen = 65539
+    b.pages[0].freeze_changed = true
+    assign_size(mut b.pages[0],false,1,25.0/0.75)
+    assign_size(mut b.pages[0],true,1,175.0)
+    put(mut b.pages[1],0,"=SUM(Data!$$B$$3:$$F$$8)")
+    put(mut b.pages[1],1,"=Data!$$B$$3")
+    recalc(mut b.pages[0])
+    recalc(mut b.pages[1])
+    recalc_links(mut b.pages,false)
+    b
+}
+
+priv fn multi_line_case(mut b: Book,action: str,spec: str) {
+    let lines = spec.split(":")
+    let start = (std.num.parse_u64(lines[0]) ?? 1)-1
+    let end = (std.num.parse_u64(lines[1]) ?? 1)-1
+    let row = action.ends_with("Row")
+    b.pages[0].anchor = .Some(if row { start*16384 } else { start })
+    b.pages[0].selected = if row { end*16384+16383 } else { TAB_SIZE-16384+end }
+    let tool = match action {
+        "insertRow" => Tool.InsertRow,
+        "removeRow" => Tool.RemoveRow,
+        "insertCol" => Tool.InsertCol,
+        _ => Tool.RemoveCol,
+    }
+    grid_tool(mut b,tool)
+}
+
+priv fn multi_line_result(pages: Vec<Page>,fields: Vec<str>) -> bool {
+    let p = pages[0]
+    if p.merges.len()!=1 || area_text(p.merges[0])!=fields[7] || "${p.frozen%16384},${p.frozen/16384}"!=fields[5] { return false }
+    for i in 0..2 {
+        let formula = pages[1].data.raw.get(i) ?? ""
+        if formula.replace("Data!","").replace("$","")!=fields[i+2] { return false }
+    }
+    if shown(pages[1],0)!=fields[4] { return false }
+    let sizes = fields[6].split(",")
+    for i in 0..5 {
+        let pair = sizes[i].split("/")
+        let height = (p.heights.get(i) ?? 20.0).to_f64()*0.75
+        let width = if p.widths.lookup(i) is .Some(w) { w.to_f64()/7.0 } else { 8.43 }
+        if (height-(std.num.parse_f64(pair[0]) ?? 0.0)).abs()>0.01 || (width-(std.num.parse_f64(pair[1]) ?? 0.0)).abs()>0.01 { return false }
+    }
+    true
+}
+
+test "Bulk insert and delete match 32 native formulas, panes, dimensions and merged ranges" {
+    provide { std.sys.Host } {
+        let count: u64 = 0
+        let bytes = workbook_bytes(multi_line_fixture())?
+        for line in std.sys.Fs.read_text("tests/multi-lines.tsv")?.lines() {
+            if line.is_empty() { continue }
+            let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+            let fields = line.split("\t")
+            multi_line_case(mut b,fields[0],fields[1])
+            if !multi_line_result(b.pages,fields) { std.sys.Stdio.eprintln("Before $line")
+                continue }
+            let pages = unpack(workbook_bytes(b)?)?
+            if !multi_line_result(pages,fields) { std.sys.Stdio.eprintln("After $line")
+                continue }
+            count += 1
+        }
+        assert count==32
+    }
+}
+
+priv fn check_multi_lines() -> bool {
+    let b = multi_line_fixture()
+    multi_line_case(mut b,"insertRow","4:5")
+    multi_line_case(mut b,"removeCol","3:4")
+    if shown(b.pages[1],0)!="38" || b.pages[0].frozen!=98306 || area_text(b.pages[0].merges[0])!="F3:H8" { return false }
+    if !replay_move(mut b,true) || shown(b.pages[1],0)!="62" || b.pages[0].frozen!=98307 { return false }
+    if !replay_move(mut b,true) || b.pages[0].frozen!=65539 || area_text(b.pages[0].merges[0])!="H3:J6" { return false }
+    if !replay_move(mut b,false) || !replay_move(mut b,false) { return false }
+    shown(b.pages[1],0)=="38" && area_text(b.pages[0].merges[0])=="F3:H8"
+}
+
+test "Bulk insert updates calculated tables and deletes every selected field atomically" {
+    let b = table_line_fixture(false)
+    multi_line_case(mut b,"insertRow","4:5")
+    assert area_text(b.pages[0].data.tables[0].area)=="B3:E9"
+    assert b.pages[0].data.raw.get(49156)?=="=[@Units]*[@Price]"
+    assert b.pages[0].data.raw.get(65540)?=="=[@Units]*[@Price]"
+    multi_line_case(mut b,"insertCol","3:4")
+    assert shown(b.pages[0],32770)=="Column1" && shown(b.pages[0],32771)=="Column2"
+    multi_line_case(mut b,"removeCol","5:6")
+    assert b.pages[0].data.raw.get(49156)?=="=#REF!*#REF!"
+    assert shown(b.pages[1],0)=="#REF!"
+    let saved = unpack(workbook_bytes(b)?)?
+    assert area_text(saved[0].data.tables[0].area)=="B3:E9" && shown(saved[1],0)=="#REF!"
+    let n = b.pages[0].undo.len()
+    multi_line_case(mut b,"removeRow","2:5")
+    multi_line_case(mut b,"removeCol","1:6")
+    assert b.pages[0].undo.len()==n && b.info.contains("Keep")
+}
+
+test "Bulk edits use one contiguous selection and preserve bounds" {
+    let b = multi_line_fixture()
+    b.pages[0].extra_ranges.push(rect(3,4))
+    multi_line_case(mut b,"removeRow","2:4")
+    assert !b.dirty && b.pages[0].undo.is_empty() && shown(b.pages[1],0)=="62"
+    b.pages[0].extra_ranges.clear()
+    put(mut b.pages[0],TAB_SIZE-16385,"keep")
+    multi_line_case(mut b,"insertRow","4:5")
+    assert b.pages[0].undo.is_empty() && shown(b.pages[0],TAB_SIZE-16385)=="keep"
+    assert line_action_label(rect(3,49154),.RemoveRow,"Delete row")=="Delete 4 rows"
+    assert line_action_label(rect(3,49154),.InsertCol,"Column left")=="Insert 2 columns"
+}
+
+test "Excel bulk structural edits round trip" {
+    assert check_multi_lines()
+    provide { std.sys.Host } {
+        let b = multi_line_fixture()
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("tests/multi-lines.tsv")?.lines() {
+            if line.is_empty() { continue }
+            put(mut b.pages[1],count*16384+3,line)
+            count += 1
+        }
+        assert count==32
+        multi_line_case(mut b,"insertRow","4:5")
+        multi_line_case(mut b,"removeCol","3:4")
+        let out = workbook_bytes(b)?
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,out)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { out = std.sys.Fs.read(path)? }
+        let pages = unpack(out)?
+        assert shown(pages[1],0)=="38" && pages[0].frozen==98306 && area_text(pages[0].merges[0])=="F3:H8"
+    }
+}
+
+test "Ribbon structural actions do not collapse disjoint selections before checking them" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = multi_line_fixture()
+            let cmds = ui.Cmds.new<Msg>()
+            b.pages[0].extra_ranges.push(rect(4,6))
+            on(mut b,.Ribbon { name: "Cells" },mut cmds)
+            on(mut b,.Action { tool: .RemoveRow },mut cmds)
+            assert !b.dirty && b.info=="Select one continuous range"
+            assert b.pages[0].extra_ranges.len()==1 && shown(b.pages[1],0)=="62"
+        }
+    }
+}

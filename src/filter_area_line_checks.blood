@@ -1,0 +1,166 @@
+namespace sheets
+
+priv fn filter_area_fixture(kind: str) -> Book {
+    let b = Book { pages: [page("Data"),page("Reference")] }
+    put(mut b.pages[0],32769,"Sales")
+    if kind!="single" {
+        put(mut b.pages[0],32770,"Region")
+        put(mut b.pages[0],32771,"Product")
+        let regions = ["East","West","East","North","South"]
+        for j in 0..regions.len() {
+            put(mut b.pages[0],(j+3)*16384+1,"${j+4}")
+            put(mut b.pages[0],(j+3)*16384+2,regions[j])
+            put(mut b.pages[0],(j+3)*16384+3,"item${j+4}")
+        }
+        navigate(mut b,"B3:D8")
+    } else {
+        put(mut b.pages[0],49153,"4")
+        navigate(mut b,"B3:B4")
+    }
+    recalc(mut b.pages[0])
+    toggle_range_filter(mut b)
+    if kind=="value" {
+        navigate(mut b,"C4")
+        filter_command(mut b,"filter")
+    } else {
+        navigate(mut b,"B3")
+        b.filter_draft = if kind=="rank" { FilterDraft { mode: 1,first: "3" } } else { FilterDraft { first: ">=5" } }
+        apply_custom_filter(mut b)
+        if kind=="compare" {
+            navigate(mut b,"C3")
+            b.filter_draft = FilterDraft { first: "<>North" }
+            apply_custom_filter(mut b)
+        }
+    }
+    b
+}
+
+priv fn area_filter_result(p: Page) -> str {
+    let ref = "-"
+    let filters: Vec<str> = []
+    if p.range_filter is .Some(def) {
+        let r = def.area
+        ref = if r.t==r.b && r.l==r.r { label(line_anchor(r)) } else { area_text(r) }
+        for f in def.criteria {
+            let k = f.col-r.l+1
+            if f.rank is .Some(rank) {
+                if rank.n!=3 || rank.threshold!=.Some(6.0) { return "Rank mismatch" }
+                filters.push("$k>=6")
+            } else if !f.tests.is_empty() { filters.push("$k${f.tests[0].op}${f.tests[0].value}") }
+            else if !f.values.is_empty() { filters.push("$k=${f.values[0]}") }
+        }
+    }
+    let hidden: Vec<str> = []
+    for i in 0..10 { if row_hidden(p,i) { hidden.push("${i+1}") } }
+    if filters.is_empty() { filters.push("-") }
+    if hidden.is_empty() { hidden.push("-") }
+    "$ref\t${std.text.join(filters,",")}\t${std.text.join(hidden,",")}"
+}
+
+test "Worksheet AutoFilter ranges, visibility and criteria match 104 native structural edits" {
+    provide { std.sys.Host } {
+        let count: u64 = 0
+        let kind = ""
+        let bytes = workbook_bytes(filter_area_fixture("value"))?
+        for line in std.sys.Fs.read_text("tests/filter-area-lines.tsv")?.lines() {
+            if line.is_empty() { continue }
+            let fields = line.split("\t")
+            if fields[0]!=kind {
+                kind = fields[0].clone()
+                bytes = workbook_bytes(filter_area_fixture(kind))?
+            }
+            let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+            table_line_case(mut b,fields[1],std.num.parse_u64(fields[2]) ?? 1)
+            let pages = unpack(workbook_bytes(b)?)?
+            let before = area_filter_result(b.pages[0])
+            let after = area_filter_result(pages[0])
+            if before!=after || line!="${fields[0]}\t${fields[1]}\t${fields[2]}\t$before" {
+                std.sys.Stdio.eprintln("$line before $before after $after")
+                continue
+            }
+            count += 1
+        }
+        assert count==104
+    }
+}
+
+priv fn check_filter_area_lines() -> bool {
+    let b = filter_area_fixture("compare")
+    let old = area_filter_result(b.pages[0])
+    table_line_case(mut b,"insertRow",5)
+    table_line_case(mut b,"insertCol",3)
+    if area_filter_result(b.pages[0])!="B3:E9\t1>=5,3<>North\t4,8" { return false }
+    table_line_case(mut b,"removeCol",2)
+    if area_filter_result(b.pages[0])!="B3:D9\t2<>North\t8" { return false }
+    table_line_case(mut b,"removeRow",3)
+    if area_filter_result(b.pages[0])!="-\t-\t-" { return false }
+    for _ in 0..4 { if !replay(mut b.pages[0],true) { return false } }
+    if area_filter_result(b.pages[0])!=old { return false }
+    for _ in 0..3 { if !replay(mut b.pages[0],false) { return false } }
+    let .Ok(data) = try workbook_bytes(b) else { return false }
+    let .Ok(saved) = try unpack(data) else { return false }
+    area_filter_result(saved[0])=="B3:D9\t2<>North\t8"
+}
+
+test "Excel worksheet filter lines round trip" {
+    assert check_filter_area_lines()
+    provide { std.sys.Host } {
+        let b = filter_area_fixture("compare")
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("tests/filter-area-lines.tsv")?.lines() {
+            if line.is_empty() { continue }
+            put(mut b.pages[1],count*16384+1,line)
+            count += 1
+        }
+        assert count==104
+        table_line_case(mut b,"insertRow",5)
+        table_line_case(mut b,"insertCol",3)
+        let out = workbook_bytes(b)?
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,out)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { out = std.sys.Fs.read(path)? }
+        let pages = unpack(out)?
+        assert area_filter_result(pages[0])=="B3:E9\t1>=5,3<>North\t4,8"
+    }
+}
+
+test "Filter history preserves new criteria and opaque filter controls" {
+    let b = filter_area_fixture("compare")
+    table_line_case(mut b,"insertCol",3)
+    assert filter_history_matches(b.pages[0],b.pages[0].undo,true)
+    navigate(mut b,"B3")
+    b.filter_draft = FilterDraft { first: ">7" }
+    apply_custom_filter(mut b)
+    let next = area_filter_result(b.pages[0])
+    assert replay_move(mut b,true)
+    assert b.info.contains("filter") && area_filter_result(b.pages[0])==next
+    let p = page("Data")
+    read_worksheet_filter(mut p,"<worksheet><autoFilter ref='A1:B4'><filterColumn colId='1'><colorFilter dxfId='3'/></filterColumn></autoFilter></worksheet>")
+    let keep = Book { pages: [p] }
+    table_line_case(mut keep,"insertRow",1)
+    assert keep.pages[0].undo.is_empty() && keep.info.contains("unsupported")
+}
+
+test "Removing a filter column preserves exclusions from adjacent tables and manual hides" {
+    let b = line_filter_fixture()
+    for y in 2..8 { put(mut b.pages[0],y*16384+6,if y==2 { "Header" } else if y==3 { "No" } else { "Yes" }) }
+    navigate(mut b,"G3:G8")
+    toggle_range_filter(mut b)
+    navigate(mut b,"G5")
+    filter_command(mut b,"filter")
+    let _ = b.pages[0].data.manual_hidden.insert(10)
+    assert b.pages[0].saved_filtered.len()==4
+    table_line_case(mut b,"removeCol",7)
+    assert b.pages[0].range_filter.is_none() && b.pages[0].saved_filtered.len()==3
+    assert !row_hidden(b.pages[0],3) && row_hidden(b.pages[0],4) && row_hidden(b.pages[0],10)
+    assert replay(mut b.pages[0],true) && b.pages[0].saved_filtered.len()==4
+}
+
+test "Filter ref updates retain extension identifiers" {
+    let source = "<worksheet xmlns:xr='urn:revision'><sheetData/><autoFilter ref='A1:B4' xr:uid='preserve'/></worksheet>"
+    let p = page("Sheet")
+    read_worksheet_filter(mut p,source)
+    let b = Book { pages: [p] }
+    table_line_case(mut b,"insertRow",1)
+    let text = patch_filter_sheet(source,b.pages[0])?
+    assert text.contains("A2:B5") && text.contains("xr:uid='preserve'")
+}
