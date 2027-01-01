@@ -56,7 +56,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 - **Paste Special** is on Home and the right-click toolbar. Use Ctrl+Alt+V on Windows or Command+Option+V on Mac. Choose Values, Formats, Formulas, Transpose Values or Skip Blanks. Within a workbook, ordinary paste includes cell formatting. Formats leaves cell contents alone. Formulas copies formulas and constants while keeping destination formats. Undo reverses all cells in a paste together. Ctrl+Shift+V or Command+Shift+V pastes values directly. Values uses calculated results copied in Sheets and rejects external formula text beginning with `=`. Copy a rectangle or aligned areas like `A1:A5,C1:C5`. Gaps close in worksheet order. Relative references move from each original source cell. Paste into a cell or multiple non-overlapping selections sized in whole multiples of the source. Cut requires one rectangle.
 - **File** lives in the macOS menu bar. On Windows and Linux, click the **File** tab or press Alt+F. Press Escape to return to the grid.
 - **Print** with ⌘P or Ctrl+P. Choose **Print Selection** for just the highlighted cells. The final preview opens in your browser.
-- **Save** as XLSX to keep formulas and sheets. CSV exports the active sheet’s values.
+- **Save** as XLSX to keep formulas and sheets. Choose **Save a Copy** under File → Save As on Windows or directly in File on Mac to write an XLSX without switching workbooks or clearing unsaved changes. CSV and TSV export the active sheet’s values.
 
 ### ⚠️ Keep your originals
 
@@ -112,6 +112,10 @@ In implementation order. Each box covers the full item.
 - [x] Export line, pie, scatter and combo charts and change new single-series chart types.
 - [x] Exercise exported workbooks in Excel and check preservation against public sample workbooks.
 - [x] Add list validation, dropdowns, bounded Goal Seek, local optimization and basic sheet protection.
+- [x] Highlight the current formula argument, select and resize headers, and summarize selected values.
+- [x] Add Find, Replace, Go To, AutoSum, directional fill and numeric series.
+- [x] Add Paste Special, aligned multi-area copy, tiled paste and grouped Undo.
+- [x] Add Save a Copy and TSV export to both desktop File menus.
 - [ ] Support arbitrary formula cursor insertion, inline syntax coloring and full multi-area clipboard operations.
 - [ ] Add nested row and column fields, date grouping, slicer synchronization and editing arbitrary imported charts.
 - [ ] Add custom conditional palettes, rule priority editing, additional validation types, individual cell permissions and general Solver constraints.

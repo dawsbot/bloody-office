@@ -91,7 +91,7 @@ priv fn files(mut b: Book, msg: Msg) needs { std.sys.Fs, ui.desktop.Host } {
         load(mut b, path)
         return
     }
-    let ext = if msg is .Csv { "csv" } else { "xlsx" }
+    let ext = export_extension(msg)
     let path = if msg is .Save && b.saved_here {
         b.path.clone()
     } else if std.os.linux() {
@@ -99,22 +99,43 @@ priv fn files(mut b: Book, msg: Msg) needs { std.sys.Fs, ui.desktop.Host } {
             return }
         b.file_path.clone()
     } else {
-        let .Some(path) = ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some("Workbook.$ext"), allowed_extensions: [ext.clone()] }) ?? .None else { return }
+        let .Some(path) = ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some(suggested_filename(b.path,msg)), allowed_extensions: [ext.clone()] }) ?? .None else { return }
         path.clone()
     }
-    let data = if msg is .Csv {
+    save_to(mut b,msg,path)
+}
+
+priv fn export_extension(msg: Msg) -> str {
+    if msg is .Csv { "csv" } else if msg is .Tsv { "tsv" } else { "xlsx" }
+}
+
+priv fn suggested_filename(path: str, msg: Msg) -> str {
+    let name = std.path.file_name(path) ?? "Book1"
+    let dot = std.text.rfind(name,".") ?? name.len()
+    let stem = if dot==0 { "Book1" } else { name[0..dot].clone() }
+    let ext = export_extension(msg)
+    if msg is .SaveCopy { "$stem - Copy.xlsx" } else { "$stem.$ext" }
+}
+
+priv fn save_to(mut b: Book, msg: Msg, path: str) needs { std.sys.Fs } {
+    let ext = export_extension(msg)
+    if msg is .SaveCopy && std.text.upper(path)==std.text.upper(b.path) {
+        b.info = "Choose a different name for the copy"
+        return
+    }
+    let data = if msg is .Csv | .Tsv {
         let p = b.pages[b.tab]
         let s = rect(0, last(p))
-        if (s.b+1)*(s.r+1)>10000000 { b.info = "CSV too large"
+        if (s.b+1)*(s.r+1)>10000000 { b.info = "Sheet too large to export"
             return }
-        let bytes = table(p,s,false)
+        let bytes = table(p,s,msg is .Tsv)
         std.bytes.Bytes.into_vec(move bytes)
     } else {
         let .Ok(bytes) = try workbook_bytes(b) else { b.info = "Cannot encode XLSX"
             return }
         bytes
     }
-    let backup = if msg is .Save | .SaveAs {
+    let backup = if msg is .Save | .SaveAs | .SaveCopy {
         let .Ok(name) = try backup_workbook(path) else {
             b.info = "Backup failed. Save to a new file."
             return
@@ -128,7 +149,7 @@ priv fn files(mut b: Book, msg: Msg) needs { std.sys.Fs, ui.desktop.Host } {
         b.path = path.clone()
         b.saved_here = true
     }
-    b.info = if backup.is_empty() { "Saved $ext" } else { "Saved. Original: $backup" }
+    b.info = if msg is .SaveCopy { "Saved a copy" } else if backup.is_empty() { "Saved $ext" } else { "Saved. Original: $backup" }
 }
 
 test "csv round trip" {
@@ -151,5 +172,38 @@ test "workbook backups never replace earlier originals" {
         defer { let _ = try std.sys.Fs.remove(b) }
         assert std.sys.Fs.read_text(a)? == "first"
         assert std.sys.Fs.read_text(b)? == "second"
+    }
+}
+
+priv fn check_exports() -> bool {
+    if suggested_filename("Report.Q4.xlsx",.SaveCopy)!="Report.Q4 - Copy.xlsx" { return false }
+    if suggested_filename("Report.Q4.xlsx",.Tsv)!="Report.Q4.tsv" { return false }
+    let p = page("Values")
+    put(mut p,0,"a\tb")
+    put(mut p,1,"line\nbreak")
+    put(mut p,2,"=5+2")
+    recalc(mut p)
+    let data = table(p,rect(0,2),true)
+    let .Ok(sheet) = try delimited(std.bytes.Bytes.into_vec(move data),true) else { return false }
+    shown(sheet,0)=="a\tb" && shown(sheet,1)=="line\nbreak" && shown(sheet,2)=="7"
+}
+
+test "TSV quotes tabs and newlines and exports active sheet values" {
+    assert check_exports()
+}
+
+test "save a copy keeps the current workbook name and unsaved changes" {
+    provide { std.sys.Host } {
+        let (pid,nonce) = std.sys.Fs.temp_seed("copy")
+        let path = std.path.join(std.sys.temp_dir(),"sheets-$pid-$nonce.xlsx")
+        let b = Book { pages: [sample()], path: "Original.xlsx", dirty: true, saved_here: true }
+        save_to(mut b,.SaveCopy,path)
+        defer { let _ = try std.sys.Fs.remove(path) }
+        let pages = unpack(std.sys.Fs.read(path)?)?
+        assert pages[0].name=="Budget"
+        assert b.path=="Original.xlsx" && b.dirty && b.saved_here
+        b.path = path.clone()
+        save_to(mut b,.SaveCopy,path)
+        assert b.info=="Choose a different name for the copy"
     }
 }
