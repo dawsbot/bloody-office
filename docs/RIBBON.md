@@ -21,7 +21,7 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 85 | 19 | 36 |
+| Ribbon commands (below) | 85 | 20 | 35 |
 | Windows shortcuts | 131 | 3 | 14 |
 | Mac shortcuts | 93 | 8 | 5 |
 
@@ -74,7 +74,7 @@ two-letter key tips. Before the change the counts were:
 | Number | More Number Formats (Format Cells) | yes | |
 | Styles | Conditional Formatting | yes | Color scales, data bars, icons, top/bottom, duplicates, formulas, Manage Rules |
 | Styles | Format as Table | partial | Table styles from **Insert → Table** |
-| Styles | Cell Styles | missing | |
+| Styles | Cell Styles | partial | 16 built-in styles (Good, Bad, Neutral, headings, Input, Output, Note and more) applied as direct formatting and saved in cellStyles; no custom or modified styles |
 | Cells | Insert Cells (shift right or down, entire row or column) | yes | New. Moves the block with Cut and Paste, so formulas follow the cells |
 | Cells | Delete Cells (shift left or up, entire row or column) | partial | New. References to deleted cells are not changed to #REF! |
 | Cells | Insert or delete sheet rows and columns | yes | |
