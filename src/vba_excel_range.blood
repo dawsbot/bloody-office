@@ -290,6 +290,17 @@ priv fn vba_xl_range_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,
             vba_bool(true)
         },
         "FIND" => vba_xl_find(prog,mut rt,tab,r,args)?,
+        "REPLACE" => vba_xl_replace(prog,mut rt,tab,r,args)?,
+        "BORDERS" => {
+            let index = if vba_arg(args,0,"INDEX") is .Some(v) { vba_xl_long(prog,mut rt,v)? } else { 0 }
+            if index<0 || index>12 { fail vba_xl_error(1004,"Unable to get the Item property of the Borders class") }
+            vba_xl_object(mut rt,"BORDERS",index.to_u64(),rt.objects[h].host)?
+        },
+        "BORDERAROUND" => {
+            let style = if vba_arg(args,0,"LINESTYLE") is .Some(v) { vba_xl_long(prog,mut rt,v)? } else { 1 }
+            vba_xl_set_borders(mut rt,tab,r,style!= -4142)?
+            vba_bool(true)
+        },
         "SPECIALCELLS" => {
             let .Some(t) = vba_arg(args,0,"TYPE") else { fail vba_fail(449) }
             let kind_code = vba_xl_long(prog,mut rt,t)?
@@ -549,6 +560,102 @@ priv fn vba_xl_find(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,r: Rect,args: V
     }
     if by_cols { pick = (pick%VBA_XL_ROWS)*16384+pick/VBA_XL_ROWS }
     vba_xl_range(mut rt,tab,rect(pick,pick),VBA_XL_CELLS)?
+}
+
+// Range.Replace: replace What with Replacement in each cell's input,
+// formulas included, as whole cells (xlWhole) or parts (xlPart, the
+// default), ignoring case unless MatchCase. Changed cells are entered again
+// as typed text, so numbers and formulas are parsed as in Excel.
+priv fn vba_xl_replace(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,r: Rect,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let .Some(what) = vba_arg(args,0,"WHAT") else { fail vba_fail(449) }
+    let .Some(with) = vba_arg(args,1,"REPLACEMENT") else { fail vba_fail(449) }
+    let needle = vba_xl_text(prog,mut rt,what)?
+    let replacement = vba_xl_text(prog,mut rt,with)?
+    let whole = if vba_arg(args,2,"LOOKAT") is .Some(v) { vba_xl_long(prog,mut rt,v)?==1 } else { false }
+    let case = if vba_arg(args,4,"MATCHCASE") is .Some(v) { vba_xl_truth(prog,mut rt,v)? } else { false }
+    if needle.is_empty() { return vba_bool(true) }
+    vba_xl_flush(mut rt.excel)
+    let changes: Vec<(u64,str)> = []
+    for k in rt.excel.pages[tab].data.raw.keys_view() {
+        if !contains_cell(r,k) { continue }
+        let raw = rt.excel.pages[tab].data.raw.lookup(k) ?? ""
+        let text = if raw.starts_with("=") { raw.clone() } else { input_label(raw) }
+        let next = if whole {
+            if (if case { text==needle } else { std.text.lower(text)==std.text.lower(needle) }) { replacement.clone() } else { text.clone() }
+        } else { vba_xl_replace_all(text,needle,replacement,case) }
+        if next!=text { changes.push((k,next)) }
+    }
+    for (k,next) in changes {
+        let (row,col) = (k/16384,k%16384)
+        vba_xl_write_area(prog,mut rt,tab,Rect { l: col, r: col, t: row, b: row },vba_str(next),.Value)?
+    }
+    vba_bool(true)
+}
+
+priv fn vba_xl_replace_all(text: str,needle: str,replacement: str,case: bool) -> str {
+    let hay = if case { text.clone() } else { std.text.lower(text) }
+    let pat = if case { needle.clone() } else { std.text.lower(needle) }
+    // Lowercasing can change byte lengths outside ASCII; fall back to exact matching then.
+    if hay.len()!=text.len() || pat.len()!=needle.len() { return text.replace(needle,replacement) }
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let .Ok(i) = try hay.find_from(pat,at) else { break }
+        out.push(text[at..i])
+        out.push(replacement)
+        at = i+pat.len()
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+// Borders draw as the grid's thin cell box: any line style turns it on,
+// xlNone turns it off. Weight, color and single edges are not kept apart.
+priv fn vba_xl_set_borders(mut rt: VbaRuntime,tab: u64,r: Rect,on: bool) fails { VbaError } {
+    if (r.r-r.l+1)*(r.b-r.t+1)>4000000 { fail vba_fail(7) }
+    for y in r.t..=r.b {
+        for c in r.l..=r.r {
+            let k = y*16384+c
+            let look = look_at(rt.excel.pages[tab],k)
+            look.border = on
+            look.change_border = true
+            assign_look(mut rt.excel.pages[tab],k,look)
+        }
+    }
+}
+
+priv fn vba_xl_borders_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let o = rt.objects[h].clone()
+    let tab = vba_xl_tab_of(rt,o.host.sheet)?
+    let r = vba_xl_host_rect(o.host)
+    let on = rt.excel.pages[tab].bordered.contains(r.t*16384+r.l)
+    match key {
+        "" | "ITEM" => {
+            let .Some(v) = vba_arg(args,0,"INDEX") else { return vba_object(h) }
+            let index = vba_xl_long(prog,mut rt,v)?
+            if index<1 || index>12 { fail vba_xl_error(1004,"Unable to get the Item property of the Borders class") }
+            vba_xl_object(mut rt,"BORDERS",index.to_u64(),o.host)?
+        },
+        "LINESTYLE" => vba_long(if on { 1 } else { -4142 }),
+        "WEIGHT" => vba_long(2),
+        "COLOR" => vba_double(0.0),
+        "COLORINDEX" => vba_long(-4105),
+        "COUNT" => vba_long(6),
+        _ => fail vba_fail(438),
+    }
+}
+
+priv fn vba_xl_borders_set(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,move value: VbaValue) fails { VbaError } {
+    let o = rt.objects[h].clone()
+    let tab = vba_xl_tab_of(rt,o.host.sheet)?
+    let r = vba_xl_host_rect(o.host)
+    let v = vba_xl_scalar(prog,mut rt,value)?
+    match key {
+        "LINESTYLE" => vba_xl_set_borders(mut rt,tab,r,vba_to_tag(v,.Long)?.i!= -4142)?,
+        // Setting a weight or color draws the line, as in Excel.
+        "WEIGHT" | "COLOR" | "COLORINDEX" | "THEMECOLOR" | "TINTANDSHADE" => vba_xl_set_borders(mut rt,tab,r,true)?,
+        _ => fail vba_fail(438),
+    }
 }
 
 priv fn vba_xl_find_order(k: u64,by_cols: bool) -> u64 { if by_cols { (k%16384)*VBA_XL_ROWS+k/16384 } else { k } }
