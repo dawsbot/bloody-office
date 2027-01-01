@@ -168,6 +168,56 @@ priv fn vba_compile_error(message: str) -> VbaError {
 }
 
 priv fn vba_eval(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExpression,id: u64) -> VbaValue fails { VbaError } {
+    if !rt.nest || !vba_nest_here(rt,f) { return vba_eval_node(prog,mut rt,mut f,e,id)? }
+    let n = e.nodes[id]
+    if !(n.kind is .Name | .Member | .Call) && !(n.kind==.Unary && n.text=="NEW") { return vba_eval_node(prog,mut rt,mut f,e,id)? }
+    let key = vba_memo_key(n,id)
+    if rt.memo.lookup(key) is .Some(v) { return v }
+    rt.open += 1
+    let r = try vba_eval_node(prog,mut rt,mut f,e,id)
+    rt.open -= 1
+    match r {
+        .Ok(v) => {
+            rt.memo.insert(key,v.clone())
+            v
+        },
+        .Err(err) => {
+            // The innermost node that was evaluating receives the entered call's result.
+            if rt.entering.is_some() && !rt.sited {
+                rt.site = key
+                rt.sited = true
+            }
+            fail err
+        },
+    }
+}
+
+// The session's current statement is evaluating in its own frame, not in
+// a procedure that runs natively or in another frame's expressions.
+priv fn vba_nest_here(rt: VbaRuntime,f: VbaFrame) -> bool {
+    rt.depth==rt.ask_depth && f.base==rt.nest_base && f.proc==rt.nest_proc && f.module==rt.nest_module
+}
+
+// Nodes of one statement differ in their token span or index.
+@overflow(wrap)
+priv fn vba_memo_key(n: VbaExprNode,id: u64) -> u64 {
+    ((n.first&16777215)<<40) ^ ((n.end&1048575)<<20) ^ id
+}
+
+// Call a user procedure from an expression. In a session statement that
+// allows it, the call is entered and the statement stops so the session
+// can run it as a frame (see VbaRuntime.nest); otherwise it runs natively.
+priv fn vba_invoke_nested(prog: VbaProgram,mut rt: VbaRuntime,f: VbaFrame,p: VbaProc,me: u64,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    if !rt.nest || rt.open==0 || !vba_nest_here(rt,f) { return vba_invoke(prog,mut rt,p,me,args)? }
+    rt.nest = false
+    let c = try vba_enter(prog,mut rt,p,me,args)
+    rt.nest = true
+    rt.entering = .Some(c?)
+    rt.sited = false
+    fail VbaError { number: 0, description: "Entering a procedure", fatal: true }
+}
+
+priv fn vba_eval_node(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExpression,id: u64) -> VbaValue fails { VbaError } {
     let n = e.nodes[id]
     match n.kind {
         .Number => vba_number_literal(n.text)?,
@@ -270,7 +320,7 @@ priv fn vba_eval_name(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,text: 
         if vba_form_control_name(mut rt,f.me,key)? is .Some(c) { return c }
     }
     if vba_form_global(prog,mut rt,key)? is .Some(v) { return v }
-    if vba_find_callable(prog,f,key,false) is .Some(p) { return vba_invoke(prog,mut rt,p,f.me,[])? }
+    if vba_find_callable(prog,f,key,false) is .Some(p) { return vba_invoke_nested(prog,mut rt,f,p,f.me,[])? }
     if vba_constant(key) is .Some(v) { return v }
     if vba_builtin(prog,mut rt,mut f,key,[])? is .Some(v) { return v }
     // [A1] and [Total] evaluate with the host, not as plain identifiers.
@@ -326,7 +376,7 @@ priv fn vba_eval_member(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: V
         }
         let found: Option<VbaProc> = if vba_find_in(prog,m,key) is .Some(x) { .Some(x) } else { vba_find_in(prog,m,"GET:$key") }
         let .Some(p) = found else { fail vba_fail(438) }
-        return vba_invoke(prog,mut rt,p,0,args)?
+        return vba_invoke_nested(prog,mut rt,f,p,0,args)?
     }
     let on = e.nodes[object]
     if on.kind==.Name {
@@ -418,7 +468,7 @@ priv fn vba_eval_call(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: Vba
 }
 
 priv fn vba_call_named(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
-    if vba_find_callable(prog,f,key,false) is .Some(p) { return vba_invoke(prog,mut rt,p,f.me,args)? }
+    if vba_find_callable(prog,f,key,false) is .Some(p) { return vba_invoke_nested(prog,mut rt,f,p,f.me,args)? }
     if rt.constants.lookup(key) is .Some(v) { return vba_apply(prog,mut rt,mut f,v,args)? }
     if key=="ERR" { return vba_member_args(prog,mut rt,mut f,rt.err_object,"",args)? }
     if key=="ME" && f.me!=0 { return vba_member_args(prog,mut rt,mut f,f.me,"",args)? }
