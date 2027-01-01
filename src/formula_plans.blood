@@ -1,0 +1,197 @@
+namespace sheets
+
+// The evaluator works on formula text. Arithmetic over cell references and
+// literals is split into a plan once per formula, so later calculations
+// skip rescanning the text. Each node makes the same decision, charge and
+// call as `eval_plain` on the same text; everything else stays text.
+//
+// A plan depends only on its formula text: edits, fills, inserted or
+// deleted rows and renamed sheets change the text, and the text is compared
+// on every use. References with a sheet name stay text. Cell references
+// are read as text again while the workbook has defined names or tables.
+@derive(Eq)
+priv enum PlanNode {
+    Text(str),
+    Constant(Atom),
+    Cell { text: str, index: u64 },
+    Binary { op: str, left: PlanNode, right: PlanNode },
+    Unary { factor: f64, arg: PlanNode },
+    Group(PlanNode),
+}
+
+priv struct FormulaPlan { text: str, root: PlanNode }
+
+// Split like `eval_plain`, in the same order of tests.
+priv fn plan_node(input: str) -> PlanNode {
+    let s = input.trim()
+    let text = PlanNode.Text(input.clone())
+    if s.is_empty() || s.len()>1024 { return text }
+    if (try std.num.parse_f64(s)) is .Ok(n) {
+        if n.is_finite() { return .Constant(.Num(literal_number(s,n))) }
+    }
+    if s.starts_with("#") { return text }
+    let .Ok((cut,size)) = try infix(s) else { return text }
+    if cut>0 {
+        if cut+size>=s.len() { return text }
+        return .Binary { op: s[cut..cut+size].clone(), left: plan_node(s[0..cut].clone()), right: plan_node(s[cut+size..s.len()].clone()) }
+    }
+    if s.starts_with("\"") && s.ends_with("\"") && s.len()>=2 {
+        return .Constant(.Text(s[1..s.len()-1].clone().replace("\"\"","\"")))
+    }
+    if s.starts_with("-") || s.starts_with("+") || s.ends_with("%") {
+        let percent = s.ends_with("%")
+        let arg = if percent { s[0..s.len()-1].clone() } else { s[1..s.len()].clone() }
+        let factor: f64 = if percent { 0.01 } else if s.starts_with("-") { -1.0 } else { 1.0 }
+        return .Unary { factor, arg: plan_node(arg) }
+    }
+    // Reference operators, ranges, entity fields, arrays and structured
+    // references have their own rules.
+    if s.contains(" ") || s.contains(",") || s.contains(":") || s.contains(".") || s.contains("!") ||
+        s.contains("[") || s.contains("{") || s.contains("@") || s.contains("#") || s.contains("'") { return text }
+    if s.ends_with(")") {
+        if !s.starts_with("(") || s.contains(")(") { return text }
+        return .Group(plan_node(s[1..s.len()-1].trim()))
+    }
+    if s.contains("(") || s.contains(")") { return text }
+    let token = std.text.ascii_upper_str(s)
+    if token.contains("_XLPM.") { return text }
+    if token=="TRUE" || token=="FALSE" { return .Constant(.Bool(token=="TRUE")) }
+    let .Ok(index) = try address(token.replace("$","")) else { return text }
+    .Cell { text: input.clone(), index }
+}
+
+priv fn plan_charge(mut sh: Sheet, depth: u64) fails { Fault } {
+    if depth>80 { fail .Limit }
+    charge(mut sh,1)?
+}
+
+// `eval_plain` for a plan.
+priv fn eval_node(mut sh: Sheet, node: PlanNode, depth: u64, mut env: Vec<Binding>) -> Grid fails { Fault } {
+    match node {
+        .Text(input) => eval_plain(mut sh,input,depth,mut env)?,
+        .Constant(a) => {
+            plan_charge(mut sh,depth)?
+            scalar(a.clone())
+        },
+        .Cell { text, index } => {
+            if !sh.names.is_empty() || !sh.tables.is_empty() { return eval_plain(mut sh,text,depth,mut env)? }
+            plan_charge(mut sh,depth)?
+            let id = (sh.evaluating ?? 0)/TAB_SIZE*TAB_SIZE+index
+            if sh.evaluating is .Some(owner) { sh.inputs.push_entry(owner,rect(id,id)) }
+            let g = scalar(cell(mut sh,id,depth)?)
+            g.from_range = true
+            g.origin = .Some(rect(id,id))
+            if icon_at(sh,id) is .Some(icon) { g.icons.insert(0,icon) }
+            if !sh.cube_refs.is_empty() { g.cube = sh.cube_refs.lookup(id) }
+            if metadata_at(sh,id) is .Some(fields) { g.metadata.insert(0,fields) }
+            if preferred_at(sh,id) is .Some(pattern) { g.preferred.insert(0,pattern) }
+            g
+        },
+        .Binary { op, left, right } => {
+            plan_charge(mut sh,depth)?
+            let a = branch_node(mut sh,left,depth+1,mut env)?
+            let b = branch_node(mut sh,right,depth+1,mut env)?
+            combine(mut sh,a,b,op)?
+        },
+        .Unary { factor, arg } => {
+            plan_charge(mut sh,depth)?
+            let a = expr_node(mut sh,arg,depth+1,mut env)?
+            combine(mut sh,a,scalar(.Num(factor)),"*")?
+        },
+        .Group(arg) => {
+            plan_charge(mut sh,depth)?
+            expr_node(mut sh,arg,depth+1,mut env)?
+        },
+    }
+}
+
+// `expr` for a plan. No plan node is a memo candidate.
+priv fn expr_node(mut sh: Sheet, node: PlanNode, depth: u64, mut env: Vec<Binding>) -> Grid fails { Fault } {
+    if node is .Text(input) { return expr(mut sh,input,depth,mut env)? }
+    let base = sh.functions.len()
+    let keep = false
+    defer { if !keep && sh.functions.len()>base { release_functions(mut sh,base) } }
+    let grid = eval_node(mut sh,node,depth,mut env)?
+    if !grid.callables.is_empty() {
+        keep = true
+        return grid
+    }
+    if !grid.array_value && grid.items.len()==1 && grid.items[0] is .Error(e) { fail e }
+    grid
+}
+
+// `branch_grid` for a plan.
+priv fn branch_node(mut sh: Sheet, node: PlanNode, depth: u64, mut env: Vec<Binding>) -> Grid fails { Fault } {
+    match move (try expr_node(mut sh,node,depth,mut env)) {
+        .Ok(g) => g,
+        .Err(e) => {
+            if e is .Limit | .Cycle { fail e }
+            scalar(.Error(e))
+        },
+    }
+}
+
+// The body of the formula in cell `id`. The plan is taken out while it
+// runs, because evaluating it reads and changes the sheet.
+priv fn formula_grid(mut sh: Sheet, id: u64, raw: str, depth: u64, mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let body = raw[1..raw.len()]
+    if !sh.inspect_id.is_none() || !env.is_empty() { return expr(mut sh,body,depth,mut env)? }
+    let plan = match move sh.plans.remove(id) {
+        .Some(found) => if found.text==raw { found } else { FormulaPlan { text: raw.clone(), root: plan_node(body.clone()) } },
+        .None => FormulaPlan { text: raw.clone(), root: plan_node(body.clone()) },
+    }
+    let out = try expr_node(mut sh,plan.root,depth,mut env)
+    if sh.plans.len()>=4194304 { sh.plans.clear() }
+    sh.plans.insert(id,move plan)
+    match move out {
+        .Ok(g) => g,
+        .Err(e) => fail e,
+    }
+}
+
+test "formula plans split arithmetic and keep other text" {
+    assert plan_node(" A1 + $$B$$2*3") is .Binary { .. }
+    assert plan_node("A1") is .Cell { index: 0, .. }
+    assert plan_node("-(B2)%") is .Unary { .. }
+    assert plan_node("(A1+1)") is .Group(_)
+    assert plan_node("\"a\"\"b\"") == PlanNode.Constant(.Text("a\"b"))
+    assert plan_node("true") == PlanNode.Constant(.Bool(true))
+    assert plan_node("SUM(A1:A3)") is .Text(_)
+    assert plan_node("Data!A1") is .Text(_)
+    assert plan_node("A1:B2") is .Text(_)
+    assert plan_node("A1#") is .Text(_)
+    assert plan_node("Sales") is .Text(_)
+    assert plan_node("A1 B1") is .Text(_)
+    assert plan_node("(A1,B1)") is .Text(_)
+    assert plan_node("A1.Price") is .Text(_)
+    assert plan_node("@A1") is .Text(_)
+    assert plan_node("#N/A") is .Text(_)
+}
+
+// Each formula must show what it showed before plans, after edits that
+// change the meaning of unchanged text.
+test "formula plans follow edits, names, tables and errors" {
+    let p = page("Plans")
+    put(mut p,0,"2")
+    put(mut p,1,"=A1*3+1")
+    put(mut p,2,"=-(B1-A1)%")
+    put(mut p,3,"=A1&\"x\"=\"2X\"")
+    put(mut p,4,"=1/0+A1")
+    put(mut p,5,"=IFERROR(E1,B1)+(A1)")
+    put(mut p,6,"=G1+1")
+    put(mut p,7,"=ZZ9")
+    put(mut p,8,"=TRUE+A1^2")
+    recalc(mut p)
+    assert shown(p,1)=="7" && shown(p,2)=="-0.05" && shown(p,3)=="TRUE"
+    assert shown(p,4)=="#DIV/0!" && shown(p,5)=="9" && shown(p,6)=="#CYCLE!"
+    assert shown(p,7)=="0" && shown(p,8)=="5"
+    p.selected = 0
+    edit(mut p,"5")
+    assert shown(p,1)=="16" && shown(p,2)=="-0.11" && shown(p,8)=="26"
+    p.selected = 1
+    edit(mut p,"=A1*2")
+    assert shown(p,1)=="10" && shown(p,5)=="15"
+    p.data.names.insert(":ZZ9","40")
+    recalc(mut p)
+    assert shown(p,7)=="40"
+}

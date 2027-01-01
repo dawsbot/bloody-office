@@ -1,0 +1,169 @@
+namespace sheets
+
+// Within one calculation pass, a column of `COUNTIF(B:B,Bn)` or
+// `SUMIFS(A:A,B:B,Bn)` reads the same ranges on every row with a different
+// criterion. The gathered ranges are kept once a second formula reads them,
+// and equality criteria look their rows up in a per-range index instead of
+// testing every row.
+priv struct CriteriaMemo { grids: Vec<Grid>, empty: u64, index: Map<u64,Map<str,Vec<u64>>> }
+
+// A cell that is being evaluated must still read as a cycle, so ranges
+// that hold one are gathered normally.
+priv fn criteria_memo_usable(sh: Sheet,areas: Vec<Rect>) -> bool {
+    if !sh.memo_on || sh.in_what_if || sh.evaluating.is_none() || !sh.inspect_id.is_none() || sh.active.len()>64 { return false }
+    for id in sh.active.items_view() {
+        for area in areas { if contains_cell(area,id) { return false } }
+    }
+    true
+}
+
+priv fn shared_criteria(mut sh: Sheet,name: str,mut args: Vec<Grid>,areas: Vec<Rect>,slots: Vec<u64>,
+    width: u64,height: u64,depth: u64) -> Grid fails { Fault } {
+    let key = "c"
+    for area in areas { key.push("|${area.l}:${area.t}:${area.r}:${area.b}") }
+    let found = sh.memo_criteria.remove(key)
+    let keep = found.is_some()
+    let entry = match move found {
+        .Some(hit) => {
+            if sh.evaluating is .Some(owner) {
+                for area in areas { sh.inputs.push_entry(owner,area) }
+            }
+            charge(mut sh,1)?
+            hit
+        },
+        .None => {
+            let epoch = sh.memo_epoch
+            let empty = match (try criteria_ranges(mut sh,mut args,areas,slots,depth)) {
+                .Ok(n) => n,
+                .Err(e) => return numeric_fault_grid(mut sh,width,height,e)?,
+            }
+            let grids: Vec<Grid> = []
+            let size: u64 = 0
+            for j in slots {
+                size += args[j].items.len()
+                grids.push(std.mem.replace(mut args[j],scalar(.Blank)))
+            }
+            // Keep the ranges once a second formula reads them, within the
+            // same budget as the other pass memos.
+            keep = sh.memo_on && sh.memo_epoch==epoch && !sh.memo_seen.insert(key.clone()) && sh.memo_size+size<=8388608
+            if keep { sh.memo_size += size }
+            CriteriaMemo { grids, empty, index: Map.new() }
+        },
+    }
+    for j in 0..slots.len() { args[slots[j]] = std.mem.replace(mut entry.grids[j],scalar(.Blank)) }
+    let out = try criteria_totals(mut sh,name,args,width,height,entry.empty,mut entry.index,keep)
+    if keep {
+        for j in 0..slots.len() { entry.grids[j] = std.mem.replace(mut args[slots[j]],scalar(.Blank)) }
+        sh.memo_criteria.insert(key,move entry)
+    }
+    match move out {
+        .Ok(g) => g,
+        .Err(e) => fail e,
+    }
+}
+
+// Equal numbers, logical values and case-insensitive text share a key, as
+// in `conditional_match` for an `=` criterion without wildcards.
+priv fn number_key(n: f64) -> str { if n==0.0 { "n0" } else { "n${std.text.show(n)}" } }
+
+priv fn atom_key(a: Atom) -> Option<str> {
+    match a {
+        .Num(n) => .Some(number_key(n)),
+        .Bool(v) => .Some(if v { "b1" } else { "b0" }),
+        .Text(t) => .Some("t${std.text.upper(t)}"),
+        _ => .None,
+    }
+}
+
+priv fn criterion_key(rule: Criterion) -> Option<str> {
+    if rule.op!="=" || !rule.pattern.is_empty() { return .None }
+    match rule.value {
+        .Num(n) => if n.is_finite() { .Some(number_key(n)) } else { .None },
+        .Bool(v) => .Some(if v { "b1" } else { "b0" }),
+        .Text(t) => if t.is_empty() { .None } else { .Some("t${std.text.upper(t)}") },
+        _ => .None,
+    }
+}
+
+// The ascending rows that can satisfy every criterion, taken from the
+// most selective indexable one. `.None` means every row must be tested.
+priv fn criteria_rows(mut index: Map<u64,Map<str,Vec<u64>>>,args: Vec<Grid>,rules: Vec<Criterion>,first: u64) -> Option<Vec<u64>> {
+    let best: Option<Vec<u64>> = .None
+    for j in 0..rules.len() {
+        let .Some(key) = criterion_key(rules[j]) else { continue }
+        let k = first+2*j
+        if !index.contains(k) {
+            let keys: Map<str,Vec<u64>> = Map.new()
+            let items = args[k].items
+            for i in 0..items.len() {
+                if atom_key(items[i]) is .Some(text) { keys.push_entry(text,i) }
+            }
+            index.insert(k,move keys)
+        }
+        let .Some(keys) = index.get_view(k) else { continue }
+        let rows = if keys.get_view(key) is .Some(v) { v.to_owned() } else { [] }
+        let better = if best is .Some(b) { rows.len()<b.len() } else { true }
+        if better { best = .Some(move rows) }
+    }
+    best
+}
+
+// Each formula of a shared column must agree with the same formula
+// calculated alone, which gathers its ranges and tests every row.
+test "shared criteria match criteria calculated alone" {
+    let values: Vec<str> = ["1","2","1","x","X","TRUE","FALSE","","0","-0","=1/0","=NA()","'1","abc","a*c","1.5","2","true","Abc","=\"\""]
+    let criteria: Vec<str> = ["1","\"1\"","\"x\"","TRUE","\"TRUE\"","0","\"\"","\"=\"","\"<>1\"","\">1\"","\"a*\"","\"a~*c\"","A3","A6","A8","A11","A12","\"=abc\"","1.5","\"=1.5\"","NA()","\"#N/A\"","-0"]
+    let p = page("Rows")
+    for i in 0..values.len() {
+        if !values[i].is_empty() { p.data.raw.insert(i*16384,values[i].clone()) }
+        p.data.raw.insert(i*16384+1,"${i%3}")
+        p.data.raw.insert(i*16384+2,"${i*7%5}.5")
+    }
+    let formulas: Vec<str> = []
+    for c in criteria {
+        formulas.push("=COUNTIF(A:A,$c)")
+        formulas.push("=COUNTIF(A1:A20,$c)")
+        formulas.push("=SUMIF(A:A,$c,C:C)")
+        formulas.push("=SUMIF(A1:A20,$c,C1)")
+        formulas.push("=AVERAGEIF(A:A,$c,C:C)")
+        formulas.push("=COUNTIFS(A:A,$c,B:B,1)")
+        formulas.push("=SUMIFS(C:C,B:B,\">0\",A:A,$c)")
+        formulas.push("=AVERAGEIFS(C1:C20,A1:A20,$c)")
+        formulas.push("=MAXIFS(C:C,A:A,$c)")
+        formulas.push("=COUNTIF(A:A,{1,\"x\",TRUE,$c})")
+        formulas.push("=SUMIF(A:A,$c,C:C)+COUNTIF(A:A,$c)")
+    }
+    for i in 0..formulas.len() { p.data.raw.insert((30+i)*16384+4,formulas[i].clone()) }
+    let alone = p.clone()
+    recalc(mut p)
+    for i in 0..formulas.len() {
+        let k = (30+i)*16384+4
+        let q = alone.clone()
+        for j in 0..formulas.len() { if j!=i { let _ = q.data.raw.remove((30+j)*16384+4) } }
+        recalc(mut q)
+        assert shown(p,k)==shown(q,k)
+    }
+}
+
+test "shared criteria follow edits and cycles" {
+    let p = page("Rows")
+    for y in 0..200 {
+        let n = y+1
+        p.data.raw.insert(y*16384,"${y%7}")
+        p.data.raw.insert(y*16384+1,"$n")
+        p.data.raw.insert(y*16384+2,"=COUNTIF(A:A,A$n)")
+        p.data.raw.insert(y*16384+3,"=SUMIF(A:A,A$n,B:B)")
+    }
+    // Reads its own column, so it is a cycle however often the range is shared.
+    p.data.raw.insert(5,"=COUNTIF(F:F,1)")
+    p.data.raw.insert(16384+5,"=COUNTIF(F:F,1)")
+    recalc(mut p)
+    assert shown(p,199*16384+2)=="29"
+    assert shown(p,2)=="29"
+    assert shown(p,5)=="#CYCLE!" && shown(p,16384+5)=="#CYCLE!"
+    p.selected = 0
+    edit(mut p,"3")
+    assert shown(p,2)=="30" && shown(p,3*16384+2)=="30"
+    assert shown(p,16384+2)=="29"
+    assert shown(p,3*16384+3)=="2959"
+}
