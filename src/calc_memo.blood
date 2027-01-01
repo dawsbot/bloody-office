@@ -1,0 +1,175 @@
+namespace sheets
+
+// One calculation pass reads each cell value once, so an aggregate of a
+// plain range has the same result wherever it appears on a sheet. A column
+// of `=A2/SUM(A:A)` then totals the column once instead of once per row.
+priv struct MemoResult { grid: Grid, inputs: Vec<Rect> }
+
+priv fn forget_memo(mut sh: Sheet) {
+    sh.memo.clear()
+    sh.memo_ids.clear()
+    sh.memo_axes.clear()
+    sh.memo_seen.clear()
+    sh.memo_size = 0
+    sh.memo_epoch += 1
+}
+
+// `SUM(A1:B9)`, `COUNT($A:$A)`, `MAX(Data!1:3)` and the like: one call of
+// an aggregate over one plain range. Names, tables, functions of the
+// calling cell and anything under LAMBDA bindings are evaluated normally.
+priv fn memo_candidate(input: str) -> bool {
+    let s: [u8] = input
+    if s.len()<8 || s.len()>96 || s[s.len()-1]!=41 { return false }
+    let open: u64 = 0
+    while open<s.len() && std.text.is_ascii_alpha(s[open]) { open += 1 }
+    if open==0 || open>=s.len() || s[open]!=40 { return false }
+    let name = std.text.ascii_upper_str(input[0..open].clone())
+    if !(name=="SUM" || name=="COUNT" || name=="COUNTA" || name=="AVERAGE" || name=="MIN" || name=="MAX" || name=="PRODUCT") { return false }
+    let colons: u64 = 0
+    let sheet = false
+    for i in open+1..s.len()-1 {
+        let c = s[i]
+        if c==58 { colons += 1 }
+        else if c==33 {
+            if sheet || colons>0 { return false }
+            sheet = true
+        } else if !(std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c==36 || sheet==false && c==95) { return false }
+    }
+    colons==1 && s[open+1]!=58 && s[s.len()-2]!=58
+}
+
+priv fn memo_grid(mut sh: Sheet, input: str, depth: u64, mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let .Some(owner) = sh.evaluating else { return eval_plain(mut sh,input,depth,mut env)? }
+    let key = "${owner/TAB_SIZE}!$input"
+    if sh.memo.get_view(key) is .Some(hit) {
+        for area in hit.inputs { sh.inputs.push_entry(owner,area) }
+        charge(mut sh,1)?
+        return hit.grid.clone()
+    }
+    let before = if sh.inputs.get_view(owner) is .Some(areas) { areas.len() } else { 0 }
+    let epoch = sh.memo_epoch
+    let grid = eval_plain(mut sh,input,depth,mut env)?
+    // A spill during the call may have changed what the range reads.
+    if !sh.memo_on || sh.in_what_if || sh.memo_epoch!=epoch || !grid.callables.is_empty() { return grid }
+    let added: Vec<Rect> = []
+    if sh.inputs.get_view(owner) is .Some(areas) {
+        for i in before..areas.len() { added.push(areas[i]) }
+    }
+    sh.memo.insert(key,MemoResult { grid: grid.clone(), inputs: move added })
+    grid
+}
+
+test "aggregates of one range are recognized for the calculation memo" {
+    assert memo_candidate("SUM(A:A)")
+    assert memo_candidate("sum($$A$$1:$$A$$10000)")
+    assert memo_candidate("MAX(Data!B2:C9)")
+    assert memo_candidate("COUNTA(1:3)")
+    assert !memo_candidate("SUM(A1)")
+    assert !memo_candidate("SUM(A1:A9,B1)")
+    assert !memo_candidate("SUM(A1:A9)+1")
+    assert !memo_candidate("SUMIF(A:A,1)")
+    assert !memo_candidate("SUM(Sales)")
+    assert !memo_candidate("SUM(Table1[Cost])")
+    assert !memo_candidate("SUM(OFFSET(A1,0,0):B2)")
+    assert !memo_candidate("ROWS(A:A)")
+}
+
+// A column of totals, shares and lookups over 10,000 rows stays within
+// each formula's budget and matches the values of a plain pass.
+test "long columns of shared totals and lookups calculate every row" {
+    let p = page("Rows")
+    for y in 0..3000 {
+        let n = y+1
+        p.data.raw.insert(y*16384,"$n")
+        p.data.raw.insert(y*16384+1,"${y%7}")
+        p.data.raw.insert(y*16384+2,"=A$n/SUM(A:A)")
+        p.data.raw.insert(y*16384+3,"=A$n/SUM($$A$$1:$$A$$3000)")
+        p.data.raw.insert(y*16384+4,"=MATCH($n,A:A,0)")
+        p.data.raw.insert(y*16384+5,"=COUNTIF(B:B,B$n)")
+        p.data.raw.insert(y*16384+6,"=VLOOKUP(${3001-n},A$$1:B$$3000,2,FALSE)")
+        p.data.raw.insert(y*16384+7,"=HLOOKUP(\"x\",$$I$$1:$$K$$2,2,FALSE)")
+    }
+    p.data.raw.insert(9,"w")
+    p.data.raw.insert(10,"x")
+    p.data.raw.insert(16384+10,"found")
+    recalc(mut p)
+    assert shown(p,2999*16384+2)==display(.Num(3000.0/4501500.0))
+    assert shown(p,2999*16384+3)==shown(p,2999*16384+2)
+    assert shown(p,2999*16384+4)=="3000"
+    assert shown(p,2999*16384+5)=="429"
+    assert shown(p,6)==shown(p,2999*16384+1)
+    assert shown(p,2999*16384+6)=="0"
+    assert shown(p,2999*16384+7)=="found"
+    p.selected = 0
+    edit(mut p,"4501501")
+    assert shown(p,2999*16384+2)==display(.Num(3000.0/9003000.0))
+    assert shown(p,0*16384+4)=="#N/A"
+}
+
+test "a spill into a memoized range is read by later formulas" {
+    let p = page("Spill")
+    put(mut p,1,"=SUM(C:C)")
+    put(mut p,2,"=SEQUENCE(3)")
+    put(mut p,16384*5+3,"=SUM(C:C)")
+    put(mut p,16384*6+3,"=SUM(C:C)*2")
+    recalc(mut p)
+    assert shown(p,1)=="6"
+    assert shown(p,16384*5+3)=="6"
+    assert shown(p,16384*6+3)=="12"
+}
+
+// Shared lookups use the exact-match index; each must agree with the same
+// formula calculated alone, which scans the keys in order.
+test "shared exact lookups match lookups calculated alone" {
+    let keys: Vec<str> = ["1","0","-0","abc","ABC","TRUE","FALSE","#N/A","","1.5","'1","a*c","x","2","1","=1/0","=\"\"","0.1"]
+    let queries: Vec<str> = ["1","0","\"abc\"","\"Abc\"","TRUE","FALSE","1.5","\"1\"","\"a*c\"","\"a?c\"","\"x\"","2","-0","\"\"","0.1","A5","A6","A9","#N/A","3"]
+    let p = page("Keys")
+    for i in 0..keys.len() {
+        if !keys[i].is_empty() { p.data.raw.insert(i*16384,keys[i].clone()) }
+        p.data.raw.insert(i*16384+1,"v$i")
+    }
+    let formulas: Vec<str> = []
+    for q in queries {
+        formulas.push("=MATCH($q,A1:A18,0)")
+        formulas.push("=VLOOKUP($q,A1:B18,2,FALSE)")
+        formulas.push("=MATCH($q,A:A,0)")
+        formulas.push("=HLOOKUP($q,D1:W2,2,FALSE)")
+    }
+    for i in 0..keys.len() {
+        if !keys[i].is_empty() { p.data.raw.insert(3+i,keys[i].clone()) }
+        p.data.raw.insert(16384+3+i,"h$i")
+    }
+    for i in 0..formulas.len() { p.data.raw.insert((40+i)*16384+2,formulas[i].clone()) }
+    let alone = p.clone()
+    recalc(mut p)
+    for i in 0..formulas.len() {
+        let k = (40+i)*16384+2
+        let q = alone.clone()
+        for j in 0..formulas.len() { if j!=i { let _ = q.data.raw.remove((40+j)*16384+2) } }
+        recalc(mut q)
+        assert shown(p,k)==shown(q,k)
+    }
+}
+
+test "shared aggregates match aggregates calculated alone" {
+    let p = page("Mixed")
+    let cells: Vec<str> = ["4","x","TRUE","=1/0","2.5","","'7","=SEQUENCE(2)","-3","=B3*2"]
+    for i in 0..cells.len() { if !cells[i].is_empty() { p.data.raw.insert(i*16384+1,cells[i].clone()) } }
+    let formulas: Vec<str> = []
+    for f in ["SUM","COUNT","COUNTA","AVERAGE","MIN","MAX","PRODUCT"] {
+        formulas.push("=$f(B1:B12)")
+        formulas.push("=$f(B:B)")
+        formulas.push("=$f(B5:B12)+1")
+        formulas.push("=IFERROR($f(B:B),\"e\")")
+    }
+    for i in 0..formulas.len() { p.data.raw.insert((20+i)*16384+3,formulas[i].clone()) }
+    let alone = p.clone()
+    recalc(mut p)
+    for i in 0..formulas.len() {
+        let k = (20+i)*16384+3
+        let q = alone.clone()
+        for j in 0..formulas.len() { if j!=i { let _ = q.data.raw.remove((20+j)*16384+3) } }
+        recalc(mut q)
+        assert shown(p,k)==shown(q,k)
+    }
+}

@@ -34,6 +34,8 @@ Both apps exported **all 10,000 rows with matching values**. Both reopened their
 
 These timings cover file operations and edits. Sheets times its own code. Numbers includes AppleScript overhead, especially for edits. Screen redraw and launch time are outside the test. [Raw runs, methodology and Windows caveats →](docs/BENCHMARKS.md)
 
+Large workbooks have their own benchmarks: 200,000 × 20 values, 50,000 chained formulas, fill-down, sort and save. Run them with `blood bench -k large`. [Numbers and remaining bottlenecks →](docs/PERFORMANCE.md)
+
 ## 🧮 Give it a workout
 
 Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit right away.

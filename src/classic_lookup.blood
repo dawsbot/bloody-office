@@ -66,6 +66,42 @@ priv fn classic_keys(mut sh: Sheet,table: XSource,horizontal: bool,indexed: bool
     axis_data
 }
 
+// A column of lookups into one range reads and indexes its keys once per
+// pass. The second lookup builds the exact-match index and keeps it; the
+// memo key is empty when the axis is not kept.
+priv fn lookup_axis(mut sh: Sheet,table: XSource,horizontal: bool,indexed: bool) -> (ClassicAxis,str) fails { Fault } {
+    let .Some(area) = table.area else { return (classic_keys(mut sh,table,horizontal,indexed)?,"") }
+    if !sh.memo_on || sh.in_what_if || !table.positions.is_empty() || !table.runs.is_empty() {
+        return (classic_keys(mut sh,table,horizontal,indexed)?,"")
+    }
+    let key = "${if horizontal { "h" } else { "v" }}${sh.memo_epoch}:${area.l}:${area.t}:${area.r}:${area.b}"
+    if sh.memo_axes.remove(key) is .Some(axis) {
+        charge(mut sh,1)?
+        let length = if horizontal { table.width } else { table.height }
+        if length>=16384 && sh.evaluating is .Some(owner) {
+            let line = area
+            if horizontal { line.b = line.t } else { line.r = line.l }
+            sh.inputs.push_entry(owner,line)
+        }
+        return (axis,key)
+    }
+    let length = if horizontal { table.width } else { table.height }
+    if sh.memo_seen.insert("axis $key") || sh.memo_size+std.num.min(length,sh.raw.len()+sh.spills.len())>8388608 {
+        return (classic_keys(mut sh,table,horizontal,indexed)?,"")
+    }
+    let axis = classic_keys(mut sh,table,horizontal,true)?
+    sh.memo_size += axis.entries[0].len()+axis.entries[1].len()+axis.entries[2].len()
+    (axis,key)
+}
+
+// The key names the epoch it was read in, so an axis read before a spill
+// is not put back.
+priv fn keep_axis(mut sh: Sheet,key: str,move axis: ClassicAxis) {
+    if !key.is_empty() && sh.memo_on && (key.starts_with("h${sh.memo_epoch}:") || key.starts_with("v${sh.memo_epoch}:")) {
+        sh.memo_axes.insert(key.clone(),move axis)
+    }
+}
+
 // Excel's ascending search starts at the lower midpoint and, for an
 // exact hit, advances through consecutive duplicates. Searching by
 // source position keeps empty tails in the midpoint calculation.
@@ -166,7 +202,8 @@ priv fn classic_lookup(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut en
     let height = std.num.max(query.items.len()/query.width,mode.items.len()/mode.width)
     let array = width*height>1 || query.array_value || mode.array_value
     reshape_charge(mut sh,width,height)?
-    let keys = classic_keys(mut sh,table,horizontal,width*height>1)?
+    let (keys,memo) = lookup_axis(mut sh,table,horizontal,width*height>1)?
+    defer { keep_axis(mut sh,memo,move keys) }
     let items: Vec<Atom> = []
     for y in 0..height {
         for x in 0..width {
