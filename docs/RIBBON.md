@@ -22,8 +22,8 @@ Review menus.
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
 | Ribbon commands (below) | 85 | 20 | 35 |
-| Windows shortcuts | 131 | 3 | 14 |
-| Mac shortcuts | 93 | 8 | 5 |
+| Windows shortcuts | 135 | 4 | 10 |
+| Mac shortcuts | 94 | 8 | 4 |
 
 This change added AutoFit, Insert Function and the Function Library,
 Calculation Options with Calculate Sheet, Move or Copy Sheet and Tab Color,
