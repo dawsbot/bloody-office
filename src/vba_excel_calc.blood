@@ -1,0 +1,291 @@
+namespace sheets
+
+// Application.Evaluate, [A1] and WorksheetFunction evaluate formula text
+// with the app's calculation engine over the whole workbook, so every
+// worksheet function and cross-sheet reference behaves as in a cell.
+
+// Evaluate formula text (without the leading =) as if it were in the
+// first cell of page `tab`. The pages' inputs and computed values move
+// into one temporary evaluator and back, as linked recalculation does.
+priv fn vba_xl_eval_grid(mut x: VbaExcel,tab: u64,text: str) -> Grid fails { Fault } {
+    vba_xl_flush(mut x)
+    let all = blank()
+    all.date1904 = x.pages[0].data.date1904
+    all.today = x.pages[0].data.today
+    all.day_fraction = x.pages[0].data.day_fraction
+    all.random_seed = x.pages[0].data.random_seed
+    all.japanese = x.pages[0].data.japanese
+    all.language = x.pages[0].data.language.clone()
+    all.workbook_path = x.pages[0].data.workbook_path.clone()
+    all.names = std.mem.take(mut x.pages[0].data.names)
+    all.tables = std.mem.take(mut x.pages[0].data.tables)
+    for i in 0..x.pages.len() {
+        all.tabs.insert(std.text.upper(x.pages[i].name),i)
+        all.sources.push(std.mem.take(mut x.pages[i].data.raw))
+        all.saved_values.push(std.mem.take(mut x.pages[i].data.cache))
+        for k in x.pages[i].data.spills.keys_view() {
+            all.spills.insert(i*TAB_SIZE+k,x.pages[i].data.spills.get(k) ?? .Blank)
+        }
+        for k in x.pages[i].data.shapes.keys_view() {
+            let area = x.pages[i].data.shapes.get(k) ?? rect(k,k)
+            area.t += i*1048576
+            area.b += i*1048576
+            all.shapes.insert(i*TAB_SIZE+k,area)
+        }
+    }
+    all.fuel = 5000000
+    all.evaluating = .Some(tab*TAB_SIZE)
+    let env: Vec<Binding> = []
+    let result = try expr(mut all,text,0,mut env)
+    x.pages[0].data.names = std.mem.take(mut all.names)
+    x.pages[0].data.tables = std.mem.take(mut all.tables)
+    for i in 0..x.pages.len() {
+        x.pages[i].data.raw = std.mem.take(mut all.sources[i])
+        x.pages[i].data.cache = std.mem.take(mut all.saved_values[i])
+    }
+    result?
+}
+
+priv fn vba_xl_atom(x: VbaExcel,a: Atom) -> VbaValue {
+    match a {
+        .Blank => vba_empty(),
+        .Num(n) => vba_double(n),
+        .Text(t) => vba_str(t),
+        .Bool(b) => vba_bool(b),
+        .Error(e) => vba_error_value(vba_xl_fault_code(e)),
+        .Picture(pic) => vba_str(pic.alt),
+        .Entity { title, .. } => vba_str(title),
+    }
+}
+
+// A grid as a Variant: a scalar, a 1-based row vector for one row, or a
+// 1-based two-dimensional array, as Excel returns arrays to VBA.
+priv fn vba_xl_grid_value(mut rt: VbaRuntime,g: Grid) -> VbaValue fails { VbaError } {
+    if g.items.len()==1 { return vba_xl_atom(rt.excel,g.items[0]) }
+    let width = std.num.max(g.width,1)
+    let rows = g.items.len()/width
+    let items: Vec<VbaValue> = []
+    for a in g.items { items.push(vba_xl_atom(rt.excel,a)) }
+    if rows==1 { return vba_temp_array(mut rt,VbaArray { lower: [1], upper: [width.to_i64()], items })? }
+    vba_temp_array(mut rt,VbaArray { lower: [1,1], upper: [rows.to_i64(),width.to_i64()], items })?
+}
+
+// Evaluate("expr"), Worksheet.Evaluate and [expr]. References come back as
+// Range objects; errors come back as CVErr values.
+priv fn vba_xl_evaluate(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,text: str,strict: bool) -> VbaValue fails { VbaError } {
+    let t = text.trim()
+    if t.starts_with("=") { t = t[1..t.len()].trim() }
+    if t.is_empty() { return vba_error_value(2015) }
+    // Plain references, names and sheet-qualified areas resolve directly.
+    let resolved = try vba_xl_resolve(rt.excel,tab,t,0)
+    if resolved is .Ok(pair) {
+        let (rtab,areas) = pair
+        return vba_xl_areas_range(mut rt,rtab,areas)?
+    }
+    let attempt = try vba_xl_eval_grid(mut rt.excel,tab,t)
+    let g = match move attempt {
+        .Ok(v) => v,
+        .Err(e) => return vba_error_value(vba_xl_fault_code(e)),
+    }
+    if g.from_range && g.origin is .Some(o) && g.items.len()>0 {
+        let gtab = o.t/VBA_XL_ROWS
+        if gtab<rt.excel.pages.len() {
+            let local = Rect { l: o.l, r: o.r, t: o.t%VBA_XL_ROWS, b: o.b%VBA_XL_ROWS }
+            return vba_xl_range(mut rt,gtab,local,VBA_XL_CELLS)?
+        }
+    }
+    vba_xl_grid_value(mut rt,g)?
+}
+
+priv fn vba_xl_is_function(key: str) -> bool {
+    let name = key.replace("_",".")
+    !name.is_empty() && !name.contains(" ") && " ${function_names()} ".contains(" $name ")
+}
+
+priv fn vba_xl_number_literal(x: f64) -> str {
+    if x<0.0 { return "(-${display(.Num(-x))})" }
+    display(.Num(x))
+}
+
+// One argument as formula text. Ranges keep their sheet, arrays become
+// array constants and strings are quoted.
+priv fn vba_xl_arg_text(prog: VbaProgram,mut rt: VbaRuntime,v: VbaValue,nested: bool) -> str fails { VbaError } {
+    if vba_xl_is_range(rt,v) && !nested {
+        let h = v.i.to_u64()
+        let tab = vba_xl_tab_of(rt,rt.objects[h].host.sheet)?
+        let sheet = vba_xl_quote_sheet(rt.excel.pages[tab].name)
+        let parts: Vec<str> = []
+        for r in vba_xl_all_areas(rt,h) { parts.push("$sheet!${vba_xl_a1_address(r,true,true)}") }
+        if parts.len()==1 { return parts[0].clone() }
+        return "(${std.text.join(parts,",")})"
+    }
+    let s = if v.tag==.Object { vba_xl_scalar(prog,mut rt,v.clone())? } else { v.clone() }
+    match s.tag {
+        .Missing => "",
+        .Empty => if nested { "0" } else { "" },
+        .Null => "",
+        .Boolean => if s.i!=0 { "TRUE" } else { "FALSE" },
+        .Byte | .Integer | .Long | .LongLong => if s.i<0 { "(${s.i})" } else { "${s.i}" },
+        .Single | .Double => vba_xl_number_literal(s.f),
+        .Currency => vba_xl_number_literal(s.i.to_f64()/10000.0),
+        .Date => vba_xl_number_literal(vba_xl_date_to_serial(rt.excel,s.f)),
+        .String => "\"${s.s.replace("\"","\"\"")}\"",
+        .Error => vba_xl_code_text(s.i),
+        .Array => {
+            let a = rt.arrays[s.i.to_u64()].clone()
+            if a.lower.is_empty() || a.items.is_empty() { fail vba_fail(13) }
+            let cols: u64 = if a.lower.len()==2 { (a.upper[1]-a.lower[1]+1).to_u64() } else { a.items.len() }
+            let out = "{"
+            for i in 0..a.items.len() {
+                if i>0 { out.push(if i%cols==0 { ";" } else { "," }) }
+                let item = vba_xl_arg_text(prog,mut rt,a.items[i],true)?
+                out.push(if item.starts_with("(") { item[1..item.len()-1].clone() } else { item })
+            }
+            out.push("}")
+            out
+        },
+        .Object => fail vba_fail(13),
+    }
+}
+
+// The WorksheetFunction method name Excel reports in error 1004.
+priv fn vba_xl_function_title(key: str) -> str {
+    match key {
+        "VLOOKUP" => "VLookup", "HLOOKUP" => "HLookup", "XLOOKUP" => "XLookup", "COUNTA" => "CountA",
+        "COUNTIF" => "CountIf", "COUNTIFS" => "CountIfs", "SUMIF" => "SumIf", "SUMIFS" => "SumIfs",
+        "AVERAGEIF" => "AverageIf", "AVERAGEIFS" => "AverageIfs", "SUMPRODUCT" => "SumProduct",
+        "COUNTBLANK" => "CountBlank", "STDEV" => "StDev", "STDEVP" => "StDevP", "ISNA" => "IsNA",
+        "ISERROR" => "IsError", "ISNUMBER" => "IsNumber", "ISTEXT" => "IsText", "ISLOGICAL" => "IsLogical",
+        "MMULT" => "MMult", "MINVERSE" => "MInverse", "ROUNDUP" => "RoundUp", "ROUNDDOWN" => "RoundDown",
+        "XMATCH" => "XMatch", "EOMONTH" => "EoMonth", "NETWORKDAYS" => "NetworkDays", "WORKDAY" => "WorkDay",
+        "TEXTJOIN" => "TextJoin", "MAXIFS" => "MaxIfs", "MINIFS" => "MinIfs", "IFERROR" => "IfError",
+        _ => {
+            let parts = std.text.lower(key).split("_")
+            let out: Vec<str> = []
+            for p in parts {
+                if p.is_empty() { out.push("")
+                    continue }
+                out.push("${std.text.upper(p[0..1])}${p[1..p.len()]}")
+            }
+            std.text.join(out,"_")
+        },
+    }
+}
+
+// WorksheetFunction.X raises run-time error 1004 on a worksheet error;
+// Application.X returns the error value instead.
+priv fn vba_xl_worksheet_function(prog: VbaProgram,mut rt: VbaRuntime,key: str,args: Vec<VbaValue>,raise: bool) -> VbaValue fails { VbaError } {
+    let name = key.replace("_",".")
+    if key=="APPLICATION" || key=="PARENT" { return vba_xl_app(mut rt)? }
+    if !vba_xl_is_function(key) { fail vba_fail(438) }
+    if rt.excel.pages.is_empty() { rt.excel = vba_excel_from_pages([page("Sheet1")]) }
+    let texts: Vec<str> = []
+    for a in args { texts.push(vba_xl_arg_text(prog,mut rt,a,false)?) }
+    while texts.len()>0 && texts[texts.len()-1].is_empty() && args[texts.len()-1].tag==.Missing { let _ = try texts.pop() }
+    let formula = "$name(${std.text.join(texts,",")})"
+    let failure = VbaError { number: 1004, description: "Unable to get the ${vba_xl_function_title(key)} property of the WorksheetFunction class" }
+    let attempt = try vba_xl_eval_grid(mut rt.excel,rt.excel.active,formula)
+    let g = match move attempt {
+        .Ok(v) => v,
+        .Err(e) => {
+            if raise { fail failure }
+            return vba_error_value(vba_xl_fault_code(e))
+        },
+    }
+    if g.items.len()==1 && g.items[0] is .Error(e) {
+        if raise { fail failure }
+        return vba_error_value(vba_xl_fault_code(e))
+    }
+    if name=="INDEX" && g.from_range && g.origin is .Some(o) && g.items.len()==1 {
+        let gtab = o.t/VBA_XL_ROWS
+        if gtab<rt.excel.pages.len() {
+            return vba_xl_range(mut rt,gtab,Rect { l: o.l, r: o.r, t: o.t%VBA_XL_ROWS, b: o.b%VBA_XL_ROWS },VBA_XL_CELLS)?
+        }
+    }
+    vba_xl_grid_value(mut rt,g)?
+}
+
+// Application.Run "Macro", args: a Sub or Function of this project,
+// optionally qualified by workbook or module.
+priv fn vba_xl_run(prog: VbaProgram,mut rt: VbaRuntime,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let .Some(m) = vba_arg(args,0,"MACRO") else { fail vba_fail(449) }
+    let name = vba_xl_text(prog,mut rt,m)?
+    let bare = name.trim()
+    if (try std.text.rfind(bare,"!")) is .Ok(bang) { bare = bare[bang+1..bare.len()].trim() }
+    if bare.starts_with("'") && bare.ends_with("'") && bare.len()>=2 { bare = bare[1..bare.len()-1].clone() }
+    let .Some(p) = vba_macro_proc(prog,bare) else {
+        fail VbaError { number: 1004, description: "Cannot run the macro '$name'. The macro may not be available in this workbook or all macros may be disabled." }
+    }
+    let rest: Vec<VbaArg> = []
+    let positional: u64 = 0
+    for a in args {
+        if !a.name.is_empty() { continue }
+        positional += 1
+        if positional==1 { continue }
+        rest.push(VbaArg { value: a.value.clone(), omitted: a.omitted })
+    }
+    vba_invoke(prog,mut rt,p,0,rest)?
+}
+
+priv fn vba_xl_range_list(prog: VbaProgram,mut rt: VbaRuntime,args: Vec<VbaArg>) -> (u64,Vec<Vec<Rect>>) fails { VbaError } {
+    let tab: Option<u64> = .None
+    let lists: Vec<Vec<Rect>> = []
+    for a in args {
+        if a.omitted { continue }
+        if !vba_xl_is_range(rt,a.value) { fail vba_fail(13) }
+        let h = a.value.i.to_u64()
+        let t = vba_xl_tab_of(rt,rt.objects[h].host.sheet)?
+        if tab is .Some(t0) && t0!=t { fail vba_xl_error(1004,"Method of object '_Global' failed") }
+        tab = .Some(t)
+        lists.push(vba_xl_all_areas(rt,h))
+    }
+    if lists.len()<2 { fail vba_fail(450) }
+    (tab ?? 0,lists)
+}
+
+priv fn vba_xl_intersect(prog: VbaProgram,mut rt: VbaRuntime,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let (tab,lists) = vba_xl_range_list(prog,mut rt,args)?
+    let current = lists[0].clone()
+    for k in 1..lists.len() {
+        let next: Vec<Rect> = []
+        for a in current {
+            for b in lists[k] {
+                let r = Rect { l: std.num.max(a.l,b.l), t: std.num.max(a.t,b.t), r: std.num.min(a.r,b.r), b: std.num.min(a.b,b.b) }
+                if r.l<=r.r && r.t<=r.b { next.push(r) }
+            }
+        }
+        current = next
+    }
+    if current.is_empty() { return vba_nothing() }
+    vba_xl_areas_range(mut rt,tab,current)?
+}
+
+priv fn vba_xl_union(prog: VbaProgram,mut rt: VbaRuntime,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let (tab,lists) = vba_xl_range_list(prog,mut rt,args)?
+    let areas: Vec<Rect> = []
+    for list in lists { for r in list { areas.push(r) } }
+    // Join areas that together form one rectangle, as Excel reports them.
+    let merged = true
+    while merged && areas.len()>1 {
+        merged = false
+        for i in 0..areas.len() {
+            if merged { break }
+            for j in i+1..areas.len() {
+                let a = areas[i]
+                let b = areas[j]
+                let joined: Option<Rect> = .None
+                if a.l<=b.l && a.r>=b.r && a.t<=b.t && a.b>=b.b { joined = .Some(a) }
+                else if b.l<=a.l && b.r>=a.r && b.t<=a.t && b.b>=a.b { joined = .Some(b) }
+                else if a.l==b.l && a.r==b.r && a.b+1>=b.t && b.b+1>=a.t { joined = .Some(Rect { l: a.l, r: a.r, t: std.num.min(a.t,b.t), b: std.num.max(a.b,b.b) }) }
+                else if a.t==b.t && a.b==b.b && a.r+1>=b.l && b.r+1>=a.l { joined = .Some(Rect { t: a.t, b: a.b, l: std.num.min(a.l,b.l), r: std.num.max(a.r,b.r) }) }
+                if joined is .Some(r) {
+                    areas[i] = r
+                    let _ = try areas.remove(j)
+                    merged = true
+                    break
+                }
+            }
+        }
+    }
+    vba_xl_areas_range(mut rt,tab,areas)?
+}
