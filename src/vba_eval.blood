@@ -40,6 +40,14 @@ priv fn vba_find_in(prog: VbaProgram,module: u64,key: str) -> Option<VbaProc> {
     .None
 }
 
+// Create the object of an As New variable that is still Nothing.
+priv fn vba_auto_new(prog: VbaProgram,mut rt: VbaRuntime,p: VbaPlace) fails { VbaError } {
+    let auto = match p { .Stack(i) => rt.stack[i].auto && rt.stack[i].value.i==0, .Heap(i) => rt.heap[i].auto && rt.heap[i].value.i==0, _ => false }
+    if !auto { return }
+    let obj = vba_create(prog,mut rt,vba_slot_decl(rt,p))?
+    vba_slot_put(mut rt,p,obj)
+}
+
 priv fn vba_read(rt: VbaRuntime,p: VbaPlace) -> VbaValue {
     let v = vba_slot_get(rt,p)
     let decl = vba_slot_decl(rt,p)
@@ -93,6 +101,7 @@ priv fn vba_eval_args(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: Vba
         }
         let place = vba_place_of(prog,mut rt,mut f,e,target)?
         if place is .Some(p) {
+            vba_auto_new(prog,mut rt,p)?
             out.push(VbaArg { name, value: vba_read(rt,p), place })
         } else {
             out.push(VbaArg { name, value: vba_eval(prog,mut rt,mut f,e,target)? })
@@ -117,6 +126,14 @@ priv fn vba_place_of(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaE
     }
     if n.kind==.Call && n.text=="()" && n.children.len()>1 {
         let callee = e.nodes[n.children[0]]
+        // Nested arrays: v(0)(1) indexes the element array in place.
+        if callee.kind==.Call {
+            let .Some(inner) = vba_place_of(prog,mut rt,mut f,e,n.children[0])? else { return .None }
+            let v = vba_slot_get(rt,inner)
+            if v.tag!=.Array { return .None }
+            let args = vba_eval_args(prog,mut rt,mut f,e,id)?
+            return .Some(vba_element(prog,mut rt,mut f,v,vba_arg_values(args))?)
+        }
         if callee.kind!=.Name { return .None }
         let .Some(p) = vba_scope_find(rt,f,vba_key_of(callee.text)) else { return .None }
         if f.result==.Some(p) { return .None }
@@ -178,6 +195,7 @@ priv fn vba_eval(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExpre
         .TypeOf => {
             let v = vba_eval(prog,mut rt,mut f,e,n.children[0])?
             if v.tag!=.Object { fail vba_fail(424) }
+            if v.i==0 { fail vba_fail(91) }
             let class = vba_decl_name(vba_dotted(e,n.children[1]))
             vba_bool(vba_is_class(prog,rt,v,class))
         },
@@ -214,7 +232,10 @@ priv fn vba_is_class(prog: VbaProgram,rt: VbaRuntime,v: VbaValue,class: str) -> 
 
 priv fn vba_eval_name(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,text: str) -> VbaValue fails { VbaError } {
     let key = vba_key_of(text)
-    if vba_scope_find(rt,f,key) is .Some(p) { return vba_read(rt,p) }
+    if vba_scope_find(rt,f,key) is .Some(p) {
+        vba_auto_new(prog,mut rt,p)?
+        return vba_read(rt,p)
+    }
     if rt.constants.lookup(key) is .Some(v) { return v }
     if key=="ME" {
         if f.me==0 { fail vba_compile_error("Invalid use of Me keyword") }
@@ -283,6 +304,13 @@ priv fn vba_eval_member(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: V
         if vba_scope_find(rt,f,ok).is_none() {
             // Enum members qualified by the enumeration: Colors.Blue.
             if args.is_empty() && rt.constants.lookup("$ok.$key") is .Some(v) { return v }
+            if ok=="VBA" && key=="ARRAY" {
+                // VBA.Array always starts at 0, whatever Option Base says.
+                let items: Vec<VbaValue> = []
+                for a in vba_arg_values(args) { items.push(vba_adopt(mut rt,a.clone())?) }
+                let n = items.len().to_i64()
+                return vba_temp_array(mut rt,VbaArray { lower: [0], upper: [n-1], items })?
+            }
             if ok=="VBA" || ok=="STRINGS" || ok=="MATH" || ok=="INTERACTION" || ok=="CONVERSION" || ok=="DATETIME" || ok=="INFORMATION" || ok=="FILESYSTEM" {
                 let .Some(v) = vba_builtin(prog,mut rt,mut f,key,vba_arg_values(args))? else { fail vba_fail(438) }
                 return v

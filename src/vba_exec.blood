@@ -138,7 +138,14 @@ priv fn vba_invoke(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: 
     } else { vba_empty() }
     vba_truncate_stack(mut rt,f.base)
     match outcome {
-        .Ok(_) => {},
+        .Ok(_) => {
+            // Leaving a procedure from inside its error handler clears Err.
+            if f.handling {
+                rt.err_number = 0
+                rt.err_description = ""
+                rt.err_source = ""
+            }
+        },
         .Err(e) => fail e,
     }
     result
@@ -146,12 +153,27 @@ priv fn vba_invoke(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: 
 
 // Handle a run-time error raised by a statement. Returns the next program
 // counter, or fails when no handler applies.
-priv fn vba_trap(mut rt: VbaRuntime,mut f: VbaFrame,move e: VbaError,pc: u64,line: u64) -> u64 fails { VbaError } {
+// The nearest numeric line label at or before a statement, as Erl reports.
+priv fn vba_erl(m: VbaModule,proc: u64,pc: u64) -> i64 {
+    let k = pc
+    while k>proc {
+        let s = m.statements[k]
+        if s.kind=="Label" {
+            let n: Option<i64> = try std.num.parse_i64(s.name.replace(":",""))
+            if n is .Some(v) { return v }
+        }
+        k -= 1
+    }
+    0
+}
+
+priv fn vba_trap(mut rt: VbaRuntime,mut f: VbaFrame,move e: VbaError,pc: u64,line: u64,erl: i64) -> u64 fails { VbaError } {
     if e.fatal { fail e }
     if f.handling { fail e }
     match f.on_error {
         .Off => fail e,
         .ResumeNext => {
+            rt.err_erl = erl
             rt.err_number = e.number
             rt.err_description = e.description.clone()
             rt.err_source = e.source.clone()
@@ -159,6 +181,7 @@ priv fn vba_trap(mut rt: VbaRuntime,mut f: VbaFrame,move e: VbaError,pc: u64,lin
             pc+1
         },
         .Handler(target) => {
+            rt.err_erl = erl
             rt.err_number = e.number
             rt.err_description = e.description.clone()
             rt.err_source = e.source.clone()
@@ -187,8 +210,9 @@ priv fn vba_run(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,start: u64,e
         }
         f.line = pc
         let stmt = m.statements[pc]
+        let mark = rt.temps.len()
         let step = try vba_step(prog,mut rt,mut f,stmt,pc)
-        vba_release_temps(mut rt)
+        vba_release_temps_from(mut rt,mark)
         pc = match step {
             .Ok(next) => next,
             .Err(e) => {
@@ -198,7 +222,7 @@ priv fn vba_run(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,start: u64,e
                     e.procedure = f.name.clone()
                 }
                 if e.source.is_empty() { e.source = "VBAProject" }
-                vba_trap(mut rt,mut f,e,pc,vba_statement_line(m,stmt))?
+                vba_trap(mut rt,mut f,e,pc,vba_statement_line(m,stmt),vba_erl(m,f.proc,pc))?
             },
         }
         if pc==VBA_RETURN { return }
@@ -242,6 +266,12 @@ priv fn vba_assign(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExp
     }
     if n.kind==.Call {
         let callee = e.nodes[n.children[0]]
+        if callee.kind==.Call {
+            if vba_place_of(prog,mut rt,mut f,e,id)? is .Some(p) {
+                vba_store(prog,mut rt,mut f,p,value,is_set)?
+                return
+            }
+        }
         let args = vba_eval_args(prog,mut rt,mut f,e,id)?
         if callee.kind==.Name {
             let key = vba_key_of(callee.text)
@@ -336,11 +366,15 @@ priv fn vba_store(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,p: VbaPlac
     let old = vba_slot_get(rt,p)
     if is_set {
         if !(decl.is_empty() || decl=="VARIANT" || vba_is_object_decl(decl)) { fail vba_compile_error("Object required") }
+        // A variable typed as a class or collection accepts only that class.
+        if value.i!=0 && vba_checked_class(prog,decl) && !vba_is_class(prog,rt,value,decl) { fail vba_fail(13) }
         vba_slot_put(mut rt,p,VbaValue { tag: .Object, i: value.i })
         return
     }
     // Let on an object variable assigns its default member.
-    if vba_is_object_decl(decl) || (old.tag==.Object && old.i!=0 && (decl.is_empty() || decl=="VARIANT") && false) {
+    if vba_is_object_decl(decl) {
+        vba_auto_new(prog,mut rt,p)?
+        let old = vba_slot_get(rt,p)
         if old.tag!=.Object || old.i==0 { fail vba_fail(91) }
         vba_member_set(prog,mut rt,mut f,old.i.to_u64(),"",[],value)?
         return
@@ -407,8 +441,11 @@ priv fn vba_loop_items(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,v: Vb
             return keys
         }
         if o.class=="CLASS" {
-            // A class exposing NewEnum through a Collection-valued property is not modelled.
-            fail vba_fail(438)
+            // A class enumerates through its VB_UserMemId = -4 member.
+            let .Some(p) = vba_enum_member(prog,o.module) else { fail vba_fail(438) }
+            let en = vba_invoke(prog,mut rt,p,v.i.to_u64(),[])?
+            if en.tag!=.Object || en.i==0 || en.i==v.i { fail vba_fail(438) }
+            return vba_loop_items(prog,mut rt,mut f,en)?
         }
         return vba_excel_items(prog,mut rt,v.i.to_u64())?
     }
@@ -806,6 +843,7 @@ priv fn vba_redim(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,v: VbaVari
             for d in 0..dims-1 {
                 if src.lower[d]!=lower[d] || src.upper[d]!=upper[d] { fail vba_fail(9) }
             }
+            if src.lower[dims-1]!=lower[dims-1] { fail vba_fail(9) }
             // Only the last dimension may change; copy overlapping elements.
             let old_last = (src.upper[dims-1]-src.lower[dims-1]+1).to_u64()
             let new_last = (upper[dims-1]-lower[dims-1]+1).to_u64()
