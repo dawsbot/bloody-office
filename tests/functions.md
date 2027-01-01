@@ -1,8 +1,8 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. Sheets recognizes 533 entries. 533 appear in 34,292 native formula cases. Of these, 512 entries appear in 34,015 formulas in the Windows Excel comparison suite.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. Sheets recognizes 533 entries. 533 appear in 36,136 native formula cases. Of these, 520 entries appear in 35,918 formulas in the Windows Excel comparison suite.
 
-**484 entries** have at least one standalone Excel comparison with a shared, non-error expected value. This stricter count requires exactly one function call with no other parentheses outside quoted strings. It excludes rows with different expected results for Excel and Sheets.
+**487 entries** have at least one standalone Excel comparison with a shared, non-error expected value. This stricter count requires exactly one function call with no other parentheses outside quoted strings. It excludes rows with different expected results for Excel and Sheets.
 
 The native and Excel case counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.
 
@@ -28,8 +28,8 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `ACOTH` | Implemented | 8 | 8 | 3 |
 | `ADDRESS` | Implemented | 44 | 44 | 14 |
 | `AGGREGATE` | Implemented | 262 | 262 | 155 |
-| `AMORDEGRC` | Implemented | 6 | 6 | 2 |
-| `AMORLINC` | Implemented | 9 | 9 | 1 |
+| `AMORDEGRC` | Implemented | 64 | 64 | 2 |
+| `AMORLINC` | Implemented | 64 | 64 | 1 |
 | `AND` | Implemented | 230 | 230 | 1 |
 | `ARABIC` | Implemented | 30 | 30 | 25 |
 | `AREAS` | Implemented | 184 | 184 | 21 |
@@ -48,7 +48,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `BAHTTEXT` | Implemented | 4 | 4 | 4 |
 | `BASE` | Implemented | 39 | 39 | 16 |
 | `BESSELI` | Implemented | 24 | 24 | 7 |
-| `BESSELJ` | Implemented | 87 | 87 | 9 |
+| `BESSELJ` | Implemented | 87 | 87 | 10 |
 | `BESSELK` | Implemented | 25 | 25 | 6 |
 | `BESSELY` | Implemented | 23 | 23 | 4 |
 | `BETA.DIST` | Implemented | 33 | 33 | 21 |
@@ -130,25 +130,25 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `CUBEVALUE` | Implemented | 1 | 1 | 0 |
 | `CUMIPMT` | Implemented | 33 | 33 | 2 |
 | `CUMPRINC` | Implemented | 34 | 34 | 2 |
-| `DATE` | Implemented | 540 | 539 | 216 |
+| `DATE` | Implemented | 1688 | 1687 | 216 |
 | `DATEDIF` | Implemented | 31 | 31 | 24 |
 | `DATEVALUE` | Implemented | 24 | 24 | 8 |
 | `DAVERAGE` | Implemented | 13 | 13 | 12 |
 | `DAY` | Implemented | 23 | 23 | 13 |
 | `DAYS` | Implemented | 18 | 18 | 4 |
 | `DAYS360` | Implemented | 17 | 17 | 1 |
-| `DB` | Implemented | 17 | 17 | 11 |
+| `DB` | Implemented | 85 | 85 | 43 |
 | `DBCS` | Implemented | 12 | 12 | 10 |
 | `DCOUNT` | Implemented | 25 | 25 | 25 |
 | `DCOUNTA` | Implemented | 18 | 18 | 18 |
-| `DDB` | Implemented | 13 | 13 | 6 |
+| `DDB` | Implemented | 77 | 77 | 36 |
 | `DEC2BIN` | Implemented | 20 | 20 | 12 |
 | `DEC2HEX` | Implemented | 38 | 38 | 14 |
 | `DEC2OCT` | Implemented | 22 | 22 | 14 |
 | `DECIMAL` | Implemented | 20 | 20 | 8 |
 | `DEGREES` | Implemented | 55 | 55 | 50 |
 | `DELTA` | Implemented | 49 | 49 | 24 |
-| `DETECTLANGUAGE` | Implemented | 88 | 0 | 0 |
+| `DETECTLANGUAGE` | Implemented | 89 | 2 | 0 |
 | `DEVSQ` | Implemented | 11 | 11 | 4 |
 | `DGET` | Implemented | 9 | 9 | 3 |
 | `DISC` | Implemented | 18 | 18 | 1 |
@@ -162,7 +162,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `DSTDEV` | Implemented | 12 | 12 | 10 |
 | `DSTDEVP` | Implemented | 12 | 12 | 12 |
 | `DSUM` | Implemented | 14 | 14 | 13 |
-| `DURATION` | Implemented | 14 | 14 | 1 |
+| `DURATION` | Implemented | 226 | 226 | 1 |
 | `DVAR` | Implemented | 12 | 12 | 10 |
 | `DVARP` | Implemented | 12 | 12 | 12 |
 | `EDATE` | Implemented | 80 | 80 | 63 |
@@ -175,7 +175,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `ERFC` | Implemented | 16 | 16 | 13 |
 | `ERFC.PRECISE` | Implemented | 16 | 16 | 13 |
 | `ERROR.TYPE` | Implemented | 124 | 124 | 17 |
-| `EUROCONVERT` | Implemented | 50 | 0 | 0 |
+| `EUROCONVERT` | Implemented | 138 | 138 | 112 |
 | `EVEN` | Implemented | 51 | 51 | 50 |
 | `EXACT` | Implemented | 30 | 30 | 1 |
 | `EXP` | Implemented | 51 | 51 | 50 |
@@ -191,7 +191,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `FACTDOUBLE` | Implemented | 9 | 9 | 7 |
 | `FALSE` | Implemented | 103 | 103 | 1 |
 | `FDIST` | Implemented | 10 | 10 | 8 |
-| `FIELDVALUE` | Implemented | 3 | 0 | 0 |
+| `FIELDVALUE` | Implemented | 12 | 10 | 0 |
 | `FILTER` | Implemented | 495 | 495 | 1 |
 | `FILTERXML` | Implemented | 37 | 36 | 24 |
 | `FIND` | Implemented | 24 | 24 | 5 |
@@ -244,7 +244,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `IFNA` | Implemented | 107 | 107 | 1 |
 | `IFS` | Implemented | 335 | 335 | 25 |
 | `IMABS` | Implemented | 14 | 14 | 10 |
-| `IMAGE` | Implemented | 7 | 0 | 0 |
+| `IMAGE` | Implemented | 16 | 11 | 0 |
 | `IMAGINARY` | Implemented | 205 | 205 | 11 |
 | `IMARGUMENT` | Implemented | 15 | 15 | 10 |
 | `IMCONJUGATE` | Implemented | 13 | 13 | 10 |
@@ -276,10 +276,10 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `INTERCEPT` | Implemented | 8 | 8 | 7 |
 | `INTRATE` | Implemented | 13 | 13 | 1 |
 | `IPMT` | Implemented | 24 | 24 | 15 |
-| `IRR` | Implemented | 12 | 12 | 2 |
+| `IRR` | Implemented | 108 | 108 | 71 |
 | `ISBLANK` | Implemented | 141 | 140 | 2 |
 | `ISERR` | Implemented | 37 | 37 | 1 |
-| `ISERROR` | Implemented | 177 | 177 | 2 |
+| `ISERROR` | Implemented | 178 | 178 | 2 |
 | `ISEVEN` | Implemented | 42 | 42 | 2 |
 | `ISFORMULA` | Implemented | 101 | 101 | 1 |
 | `ISLOGICAL` | Implemented | 35 | 35 | 2 |
@@ -321,7 +321,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `MAXA` | Implemented | 16 | 16 | 5 |
 | `MAXIFS` | Implemented | 25 | 25 | 1 |
 | `MDETERM` | Implemented | 29 | 29 | 6 |
-| `MDURATION` | Implemented | 13 | 13 | 1 |
+| `MDURATION` | Implemented | 104 | 104 | 1 |
 | `MEDIAN` | Implemented | 242 | 242 | 198 |
 | `MID` | Implemented | 227 | 227 | 202 |
 | `MIDB` | Implemented | 2 | 2 | 1 |
@@ -330,7 +330,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `MINIFS` | Implemented | 20 | 20 | 1 |
 | `MINUTE` | Implemented | 86 | 86 | 69 |
 | `MINVERSE` | Implemented | 53 | 53 | 1 |
-| `MIRR` | Implemented | 5 | 5 | 2 |
+| `MIRR` | Implemented | 21 | 21 | 17 |
 | `MMULT` | Implemented | 57 | 57 | 1 |
 | `MOD` | Implemented | 200 | 200 | 180 |
 | `MODE` | Implemented | 19 | 19 | 1 |
@@ -341,7 +341,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `MULTINOMIAL` | Implemented | 65 | 65 | 4 |
 | `MUNIT` | Implemented | 108 | 108 | 1 |
 | `N` | Implemented | 102 | 102 | 2 |
-| `NA` | Implemented | 240 | 240 | 0 |
+| `NA` | Implemented | 244 | 244 | 0 |
 | `NEGBINOM.DIST` | Implemented | 18 | 18 | 16 |
 | `NEGBINOMDIST` | Implemented | 10 | 10 | 8 |
 | `NETWORKDAYS` | Implemented | 11 | 11 | 4 |
@@ -364,10 +364,10 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `OCT2DEC` | Implemented | 13 | 13 | 9 |
 | `OCT2HEX` | Implemented | 19 | 19 | 12 |
 | `ODD` | Implemented | 51 | 51 | 50 |
-| `ODDFPRICE` | Implemented | 7 | 7 | 0 |
-| `ODDFYIELD` | Implemented | 7 | 7 | 0 |
-| `ODDLPRICE` | Implemented | 8 | 8 | 1 |
-| `ODDLYIELD` | Implemented | 8 | 8 | 1 |
+| `ODDFPRICE` | Implemented | 83 | 83 | 0 |
+| `ODDFYIELD` | Implemented | 80 | 80 | 0 |
+| `ODDLPRICE` | Implemented | 82 | 82 | 1 |
+| `ODDLYIELD` | Implemented | 80 | 80 | 1 |
 | `OFFSET` | Implemented | 551 | 551 | 1 |
 | `OR` | Implemented | 224 | 224 | 1 |
 | `PDURATION` | Implemented | 4 | 4 | 2 |
@@ -390,7 +390,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `POISSON.DIST` | Implemented | 29 | 29 | 18 |
 | `POWER` | Implemented | 328 | 328 | 161 |
 | `PPMT` | Implemented | 24 | 24 | 15 |
-| `PRICE` | Implemented | 19 | 19 | 1 |
+| `PRICE` | Implemented | 239 | 239 | 1 |
 | `PRICEDISC` | Implemented | 13 | 13 | 1 |
 | `PRICEMAT` | Implemented | 12 | 12 | 1 |
 | `PROB` | Implemented | 32 | 32 | 21 |
@@ -408,7 +408,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `RANK` | Implemented | 17 | 17 | 8 |
 | `RANK.AVG` | Implemented | 22 | 22 | 8 |
 | `RANK.EQ` | Implemented | 17 | 17 | 8 |
-| `RATE` | Implemented | 59 | 59 | 1 |
+| `RATE` | Implemented | 119 | 119 | 32 |
 | `RECEIVED` | Implemented | 13 | 13 | 1 |
 | `REDUCE` | Implemented | 281 | 281 | 1 |
 | `REGEXEXTRACT` | Implemented | 10 | 10 | 5 |
@@ -417,7 +417,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `REGISTER.ID` | Implemented | 6 | 0 | 0 |
 | `REPLACE` | Implemented | 19 | 19 | 4 |
 | `REPLACEB` | Implemented | 2 | 2 | 2 |
-| `REPT` | Implemented | 40 | 38 | 12 |
+| `REPT` | Implemented | 42 | 40 | 12 |
 | `RIGHT` | Implemented | 236 | 236 | 25 |
 | `RIGHTB` | Implemented | 11 | 11 | 3 |
 | `ROMAN` | Implemented | 43 | 43 | 22 |
@@ -428,7 +428,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `ROWS` | Implemented | 356 | 352 | 35 |
 | `RRI` | Implemented | 5 | 5 | 2 |
 | `RSQ` | Implemented | 8 | 8 | 7 |
-| `RTD` | Implemented | 7 | 0 | 0 |
+| `RTD` | Implemented | 9 | 2 | 0 |
 | `SCAN` | Implemented | 268 | 268 | 0 |
 | `SEARCH` | Implemented | 21 | 21 | 6 |
 | `SEARCHB` | Implemented | 2 | 2 | 2 |
@@ -444,7 +444,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `SINH` | Implemented | 52 | 52 | 50 |
 | `SKEW` | Implemented | 6 | 6 | 4 |
 | `SKEW.P` | Implemented | 5 | 5 | 4 |
-| `SLN` | Implemented | 5 | 5 | 2 |
+| `SLN` | Implemented | 7 | 7 | 3 |
 | `SLOPE` | Implemented | 10 | 10 | 7 |
 | `SMALL` | Implemented | 32 | 32 | 18 |
 | `SORT` | Implemented | 571 | 571 | 1 |
@@ -459,7 +459,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `STDEVP` | Implemented | 32 | 32 | 28 |
 | `STDEVPA` | Implemented | 15 | 15 | 5 |
 | `STEYX` | Implemented | 7 | 7 | 5 |
-| `STOCKHISTORY` | Implemented | 16 | 0 | 0 |
+| `STOCKHISTORY` | Implemented | 22 | 8 | 0 |
 | `SUBSTITUTE` | Implemented | 27 | 27 | 12 |
 | `SUBTOTAL` | Implemented | 202 | 202 | 23 |
 | `SUM` | Implemented | 1610 | 1603 | 244 |
@@ -471,7 +471,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `SUMX2PY2` | Implemented | 52 | 52 | 2 |
 | `SUMXMY2` | Implemented | 52 | 52 | 2 |
 | `SWITCH` | Implemented | 231 | 231 | 25 |
-| `SYD` | Implemented | 6 | 6 | 3 |
+| `SYD` | Implemented | 56 | 56 | 50 |
 | `T` | Implemented | 61 | 61 | 1 |
 | `T.DIST` | Implemented | 27 | 27 | 26 |
 | `T.DIST.2T` | Implemented | 9 | 9 | 7 |
@@ -497,7 +497,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `TOCOL` | Implemented | 159 | 159 | 1 |
 | `TODAY` | Implemented | 5 | 5 | 0 |
 | `TOROW` | Implemented | 141 | 141 | 1 |
-| `TRANSLATE` | Implemented | 4 | 0 | 0 |
+| `TRANSLATE` | Implemented | 9 | 7 | 3 |
 | `TRANSPOSE` | Implemented | 295 | 295 | 1 |
 | `TREND` | Implemented | 30 | 30 | 1 |
 | `TRIM` | Implemented | 20 | 20 | 12 |
@@ -519,10 +519,10 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `VARA` | Implemented | 30 | 30 | 5 |
 | `VARP` | Implemented | 32 | 32 | 28 |
 | `VARPA` | Implemented | 15 | 15 | 5 |
-| `VDB` | Implemented | 21 | 21 | 7 |
+| `VDB` | Implemented | 91 | 91 | 51 |
 | `VLOOKUP` | Implemented | 567 | 567 | 11 |
 | `VSTACK` | Implemented | 108 | 108 | 1 |
-| `WEBSERVICE` | Implemented | 6 | 0 | 0 |
+| `WEBSERVICE` | Implemented | 13 | 8 | 0 |
 | `WEEKDAY` | Implemented | 104 | 104 | 88 |
 | `WEEKNUM` | Implemented | 84 | 84 | 66 |
 | `WEIBULL` | Implemented | 21 | 21 | 1 |
@@ -531,14 +531,14 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `WORKDAY.INTL` | Implemented | 100 | 100 | 86 |
 | `WRAPCOLS` | Implemented | 111 | 111 | 1 |
 | `WRAPROWS` | Implemented | 118 | 118 | 1 |
-| `XIRR` | Implemented | 15 | 15 | 0 |
+| `XIRR` | Implemented | 76 | 76 | 8 |
 | `XLOOKUP` | Implemented | 642 | 642 | 30 |
 | `XMATCH` | Implemented | 649 | 649 | 34 |
-| `XNPV` | Implemented | 14 | 14 | 6 |
+| `XNPV` | Implemented | 96 | 96 | 43 |
 | `XOR` | Implemented | 47 | 47 | 2 |
 | `YEAR` | Implemented | 23 | 23 | 13 |
 | `YEARFRAC` | Implemented | 21 | 21 | 1 |
-| `YIELD` | Implemented | 15 | 15 | 1 |
+| `YIELD` | Implemented | 232 | 232 | 1 |
 | `YIELDDISC` | Implemented | 14 | 14 | 1 |
 | `YIELDMAT` | Implemented | 11 | 11 | 1 |
 | `Z.TEST` | Implemented | 46 | 46 | 24 |
