@@ -1,0 +1,124 @@
+namespace sheets
+
+priv fn check_permissions() -> bool {
+    let b = Book { pages: [page("Inputs"),page("Other")] }
+    put(mut b.pages[0],0,"3")
+    put(mut b.pages[0],1,"=A1+1")
+    put(mut b.pages[0],2,"=FORMULATEXT(B1)")
+    put(mut b.pages[1],0,"=FORMULATEXT(Inputs!B1)")
+    recalc(mut b.pages[0])
+    recalc(mut b.pages[1])
+    recalc_links(mut b.pages,false)
+    if shown(b.pages[1],0)!="=A1+1" { return false }
+    if !decorate(mut b,"lockCell") || permission_bits(b.pages[0],0)!=1 { return false }
+    if !replay(mut b.pages[0],true) || permission_bits(b.pages[0],0)!=0 { return false }
+    if !replay(mut b.pages[0],false) || permission_bits(b.pages[0],0)!=1 { return false }
+    b.pages[0].selected = 1
+    if !decorate(mut b,"hideFormula") || !route_ribbon(mut b,.Run { op: "protect" }) { return false }
+    if !can_edit(b.pages[0],0) || can_edit(b.pages[0],1) || !concealed(b.pages[0],1) { return false }
+    if replay(mut b.pages[0],true) || !visible_input(b.pages[0],1).is_empty() { return false }
+    if shown(b.pages[0],2)!="#N/A" || shown(b.pages[1],0)!="#N/A" || grid_value(b.pages[0],1,true)!="4" { return false }
+    let .Ok(plan) = try copy_plan(b.pages[0]) else { return false }
+    snapshot_copy(mut b,plan,"4",false)
+    if !b.copied_formulas.is_empty() { return false }
+    b.pages[0].selected = 0
+    paste_text(mut b,"4",.Paste)
+    recalc_links(mut b.pages,false)
+    if !can_edit(b.pages[0],0) || shown(b.pages[0],0)!="4" || shown(b.pages[0],1)!="5" { return false }
+    paste_text(mut b,"9\t8",.PasteValues)
+    if shown(b.pages[0],0)!="4" || shown(b.pages[0],1)!="5" { return false }
+    b.pages[0].anchor = .Some(1)
+    if format_range(mut b.pages[0],.Clear) || shown(b.pages[0],0)!="4" { return false }
+    if !route_ribbon(mut b,.Run { op: "protect" }) { return false }
+    shown(b.pages[1],0)=="=A1+1" && visible_input(b.pages[0],1)=="=A1+1"
+}
+
+test "Cell permissions hide protected formulas and prevent partial clipboard edits" {
+    assert check_permissions()
+}
+
+test "Cell permissions preserve protected imports, inherited styles and unrelated controls" {
+    let z = zip.Archive.from_bytes(pack([page("Inputs")])?)?
+    let path = "xl/worksheets/sheet1.xml"
+    let styles = read_styles(default_styles())?
+    styles.new_xfs.push(apply_protection(styles.xfs[0],1)?)
+    store_part(mut z,"xl/styles.xml",style_xml(styles)?)?
+    let control = "<sheetProtection sheet='true' password='ABCD' sort='0' objects='1'/>"
+    let xml = "<worksheet><cols><col min='2' max='3' style='4'/></cols><sheetData><row r='1' s='4' customFormat='1'><c r='B1' s='0'><v>99</v></c></row><row r='2' s='0' customFormat='1'/></sheetData>$control</worksheet>"
+    store_part(mut z,path,xml)?
+    let bytes = z.to_bytes()
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+    assert b.pages[0].locked && b.pages[0].lock_imported
+    assert route_ribbon(mut b,.Run { op: "protect" })
+    assert b.pages[0].locked && !b.pages[0].lock_changed
+    assert can_edit(b.pages[0],0) && !can_edit(b.pages[0],1)
+    assert !can_edit(b.pages[0],16385) && can_edit(b.pages[0],32769)
+    assert !can_edit(b.pages[0],32768)
+    paste_text(mut b,"12",.Paste)
+    b.pages[0].selected = 1
+    paste_text(mut b,"42",.Paste)
+    let saved = workbook_bytes(b)?
+    let result = zip.Archive.from_bytes(saved)?
+    assert xml_part(result,path)?.contains(control)
+    let p = unpack(saved)?[0]
+    assert p.locked && p.lock_imported && can_edit(p,0)
+    assert shown(p,0)=="12" && shown(p,1)=="99"
+}
+
+test "Cell permissions enforce typed, dropdown, clear, fill, undo and replace transactions" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [page("Data")] }
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Decorate { op: "lockCell" },mut cmds)
+            put(mut b.pages[0],1,"Blue")
+            on(mut b,.Run { op: "protect" },mut cmds)
+            on(mut b,.Start { text: "Blue" },mut cmds)
+            on(mut b,.Choose { id: 1 },mut cmds)
+            on(mut b,.Start { text: "Red" },mut cmds)
+            assert b.pages[0].entry.is_none()
+            b.picker = "list"
+            on(mut b,.Pick { value: "Red" },mut cmds)
+            on(mut b,.Decorate { op: "lockCell" },mut cmds)
+            assert !can_edit(b.pages[0],1) && shown(b.pages[0],1)=="Blue"
+            b.search = Search { query: "Blue",replacement: "Black" }
+            replace_cells(mut b,true)
+            assert shown(b.pages[0],0)=="Blue"
+            on(mut b,.Choose { id: 0 },mut cmds)
+            replace_cells(mut b,false)
+            assert shown(b.pages[0],0)=="Black"
+            on(mut b,.Undo,mut cmds)
+            assert shown(b.pages[0],0)=="Blue"
+            on(mut b,.Clear,mut cmds)
+            assert shown(b.pages[0],0).is_empty()
+            b.pages[0].anchor = .Some(1)
+            on(mut b,.Start { text: "42" },mut cmds)
+            on(mut b,.FillEntry,mut cmds)
+            assert shown(b.pages[0],0).is_empty() && shown(b.pages[0],1)=="Blue"
+        }
+    }
+}
+
+test "Cell permissions persist through imported and newly appended worksheet formatting" {
+    let bytes = pack([page("Existing")])?
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+    b.pages.push(page("Added"))
+    for i in 0..2 {
+        let p = b.pages[i]
+        b.pages[i].anchor = .Some(p.selected+1)
+        assert format_range(mut b.pages[i],.Decorate { op: "lockCell" })
+        assert format_range(mut b.pages[i],.Bold)
+        b.pages[i].anchor = .None
+        assert format_range(mut b.pages[i],.Decorate { op: "hideFormula" })
+        put(mut b.pages[i],0,"=3+2")
+        b.pages[i].locked = true
+        b.pages[i].lock_changed = true
+        recalc(mut b.pages[i])
+    }
+    let pages = unpack(workbook_bytes(b)?)?
+    for p in pages {
+        assert p.locked && p.bold.contains(0) && p.bold.contains(1)
+        assert permission_bits(p,0)==3 && permission_bits(p,1)==1 && permission_bits(p,2)==0
+        assert concealed(p,0) && shown(p,0)=="5"
+    }
+}

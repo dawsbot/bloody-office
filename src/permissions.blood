@@ -1,0 +1,92 @@
+namespace sheets
+
+// Excel protects cells by default. Bit 0 grants editing, bit 1 hides formulas.
+// A pending edit can explicitly restore both defaults, so zero is meaningful.
+priv struct CellPermissions {
+    styles: Vec<u64> = [],
+    columns: Map<u64,u64> = Map.new(),
+    rows: Map<u64,u64> = Map.new(),
+    edits: Map<u64,u64> = Map.new(),
+}
+
+priv fn inherited_style(p: Page,k: u64) -> u64 {
+    p.style_ids.get(k) ?? (p.permissions.rows.get(k/16384) ?? (p.permissions.columns.get(k%16384) ?? 0))
+}
+
+priv fn permission_bits(p: Page,k: u64) -> u64 {
+    if p.permissions.edits.lookup(k) is .Some(bits) { return bits }
+    let id = inherited_style(p,k)
+    if id<p.permissions.styles.len() { p.permissions.styles[id] } else { 0 }
+}
+
+priv fn can_edit(p: Page,k: u64) -> bool {
+    !p.locked || permission_bits(p,k)%2==1
+}
+
+priv fn concealed(p: Page,k: u64) -> bool {
+    p.locked && p.formulas.contains(k) && permission_bits(p,k)>=2 && !(p.entry is .Some(draft) && draft.id==k)
+}
+
+priv fn visible_input(p: Page,k: u64) -> str {
+    if concealed(p,k) { "" } else { p.data.raw.get(k) ?? "" }
+}
+
+priv fn protection_bits(xf: str,base: u64) -> u64 fails { Invalid } {
+    let apply = attr(element(xf,"xf")?.tag,xf,"applyProtection")
+    if apply=="0" || apply=="false" { return base }
+    for e in elements(xf,"protection")? {
+        let lock = attr(e.tag,xf,"locked")
+        let hide = attr(e.tag,xf,"hidden")
+        let bits: u64 = if lock=="0" || lock=="false" { 1 } else { 0 }
+        if hide=="1" || hide=="true" { bits += 2 }
+        return bits
+    }
+    if apply=="1" || apply=="true" { 0 } else { base }
+}
+
+priv fn protection_styles(z: zip.Archive) -> Vec<u64> fails { Invalid } {
+    let path = style_path(z)?
+    if path.is_empty() { return [] }
+    let source = xml_part(z,path)?
+    let parents: Vec<u64> = []
+    for xf in records(source,"cellStyleXfs","xf") ?? [] { parents.push(protection_bits(xf,0)?) }
+    let result: Vec<u64> = []
+    for xf in records(source,"cellXfs","xf")? {
+        let id = std.num.parse_u64(attr(element(xf,"xf")?.tag,xf,"xfId")) ?? parents.len()
+        result.push(protection_bits(xf,if id<parents.len() { parents[id] } else { 0 })?)
+    }
+    result
+}
+
+priv fn apply_protection(xf: str,bits: u64) -> str fails { Invalid } {
+    let text = set_attr(xf,element(xf,"xf")?.tag,"applyProtection",1)
+    if elements(text,"protection")?.is_empty() { text = insert_xml(text,"xf",["extLst"],"<protection/>")? }
+    text = set_attr(text,element(text,"protection")?.tag,"locked",1-bits%2)
+    set_attr(text,element(text,"protection")?.tag,"hidden",bits/2)
+}
+
+// Protected sheets allow undo of input batches only. Formatting, moves and
+// layout history may have been recorded before protection was enabled.
+priv fn editable_history(p: Page,edits: Vec<Edit>) -> bool {
+    if edits.is_empty() { return false }
+    let group = edits[edits.len()-1].batch
+    for n in 0..edits.len() {
+        let e = edits[edits.len()-1-n]
+        if n>0 && (group==0 || e.batch!=group) { break }
+        if e.move_id!=0 || !can_edit(p,e.id) || e.layout.is_some() || e.looks.is_some() { return false }
+    }
+    true
+}
+
+priv fn protection_blocks(p: Page,msg: Msg) -> bool {
+    if !p.locked { return false }
+    match msg {
+        .Type { .. } | .Start { .. } => !can_edit(p,p.selected),
+        .Undo => !editable_history(p,p.undo),
+        .Redo => !editable_history(p,p.redo),
+        .Cycle | .Complete => !can_edit(p,p.selected) || concealed(p,p.selected),
+        .Bold | .Fill | .Sum | .PasteFormats | .Cut | .Run { .. } | .Define { .. } |
+            .Decorate { .. } | .Action { .. } | .Format { .. } => true,
+        _ => false,
+    }
+}

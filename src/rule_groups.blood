@@ -1,0 +1,157 @@
+namespace sheets
+
+priv fn group_rule(op: str) -> bool {
+    op=="duplicateValues" || op=="uniqueValues" || op=="top10" || op=="aboveAverage"
+}
+
+priv fn group_command(op: str) -> bool {
+    group_rule(op) || op=="bottom10" || op=="topPercent" || op=="bottomPercent" || op=="belowAverage"
+}
+
+priv fn group_rule_valid(rank: u64,percent: bool) -> bool {
+    rank>=1 && rank<=(if percent { 100 } else { 1000 })
+}
+
+priv fn add_group_rule(mut b: Book,op: str,area: Rect) -> bool {
+    if op=="duplicateValues" || op=="uniqueValues" { return add_rule(mut b,Rule { area,op: op.clone() }) }
+    if op=="aboveAverage" || op=="belowAverage" {
+        return add_rule(mut b,Rule { area,op: "aboveAverage",bottom: op=="belowAverage" })
+    }
+    let percent = op=="topPercent" || op=="bottomPercent"
+    let bottom = op=="bottom10" || op=="bottomPercent"
+    let s = b.rule_editor.rank
+    let raw = if percent && s.ends_with("%") { s[0..s.len()-1] } else { s }
+    let rank = std.num.parse_u64(raw) ?? 0
+    if !group_rule_valid(rank,percent) {
+        b.info = if percent { "Enter a percentage from 1 to 100" } else { "Enter an item count from 1 to 1000" }
+        return false
+    }
+    add_rule(mut b,Rule { area,op: "top10",rank,bottom,percent })
+}
+
+priv fn read_group_rule(text: str,tag: xml.Token,area: Rect,op: str) -> Rule fails { Invalid } {
+    let rule = Rule { area,op: op.clone(),fresh: false }
+    if op=="top10" {
+        rule.rank = std.num.parse_u64(attr(tag,text,"rank")) ?? 0
+        rule.percent = validation_flag(attr(tag,text,"percent"))
+        rule.bottom = validation_flag(attr(tag,text,"bottom"))
+        if !group_rule_valid(rule.rank,rule.percent) { fail .File }
+    }
+    if op=="aboveAverage" {
+        let deviations = attr(tag,text,"stdDev")
+        if !deviations.is_empty() && deviations!="0" { fail .File }
+        let above = attr(tag,text,"aboveAverage")
+        rule.bottom = above=="0" || above=="false"
+        rule.equal = validation_flag(attr(tag,text,"equalAverage"))
+    }
+    rule
+}
+
+priv fn group_attrs(rule: Rule) -> str {
+    if rule.op=="top10" { return " rank='${rule.rank}' percent='${if rule.percent { 1u64 } else { 0 }}' bottom='${if rule.bottom { 1u64 } else { 0 }}'" }
+    if rule.op=="aboveAverage" { return " aboveAverage='${if rule.bottom { 0 } else { 1u64 }}' equalAverage='${if rule.equal { 1u64 } else { 0 }}'" }
+    ""
+}
+
+priv fn group_title(rule: Rule) -> str {
+    if rule.op=="duplicateValues" { return "Duplicate Values" }
+    if rule.op=="uniqueValues" { return "Unique Values" }
+    if rule.op=="aboveAverage" {
+        let direction = if rule.bottom { "Below" } else { "Above" }
+        return if rule.equal { "At or $direction Average" } else { "$direction Average" }
+    }
+    let direction = if rule.bottom { "Bottom" } else { "Top" }
+    if rule.percent { "$direction ${rule.rank}%" } else { "$direction ${rule.rank}" }
+}
+
+priv struct RuleStats {
+    counts: Map<str,u64> = Map.new(),
+    numbers: Vec<f64> = [],
+    low: f64 = 0.0,
+    high: f64 = 0.0,
+    cutoff: f64 = 0.0,
+    n: u64 = 0,
+}
+
+priv fn rule_key(a: Atom) -> str {
+    match a {
+        .Num(n) => if n==0.0 { "n0" } else { "n$n" },
+        .Text(s) => if s.is_empty() { "" } else { "t${std.text.upper(s)}" },
+        .Bool(x) => if x { "l1" } else { "l0" },
+        .Error(_) => "e${display(a)}",
+        _ => "",
+    }
+}
+
+priv fn tally_rule(mut stats: RuleStats,p: Page,k: u64,op: str) {
+    let a = value_at(p,k)
+    if op=="duplicateValues" || op=="uniqueValues" {
+        let key = rule_key(a)
+        if key.is_empty() { return }
+        let n = stats.counts.get(key) ?? 0
+        if n<2 { stats.counts.insert(key,n+1) }
+        return
+    }
+    let .Num(n) = a else { return }
+    if !n.is_finite() { return }
+    if stats.n==0 || stats.low>n { stats.low = n }
+    if stats.n==0 || stats.high<n { stats.high = n }
+    stats.n += 1
+    if op=="top10" { stats.numbers.push(n) }
+    if op=="aboveAverage" {
+        let delta = n-stats.cutoff
+        let count = stats.n.to_f64()
+        if delta.is_finite() { stats.cutoff += delta/count }
+        else { stats.cutoff = stats.cutoff*((count-1.0)/count)+n/count }
+    }
+}
+
+// The range may cover an entire sheet. Visit at most the stored cells
+// including spill children and count each spill anchor once.
+priv fn rule_stats(p: Page,rule: Rule) -> RuleStats {
+    let stats = RuleStats {}
+    let r = rule.area
+    if (r.r-r.l+1)*(r.b-r.t+1)<=p.data.raw.len()+p.data.spills.len() {
+        for y in r.t..=r.b { for x in r.l..=r.r { tally_rule(mut stats,p,y*16384+x,rule.op) } }
+    } else {
+        for k in p.data.raw.keys_view() { if contains_cell(r,k) { tally_rule(mut stats,p,k,rule.op) } }
+        for k in p.data.spills.keys_view() {
+            if !p.data.raw.contains(k) && contains_cell(r,k) { tally_rule(mut stats,p,k,rule.op) }
+        }
+    }
+    if rule.op=="top10" && stats.n>0 {
+        let rank = if rule.percent { (rule.rank*stats.n+99)/100 } else { std.num.min(rule.rank,stats.n) }
+        if rank==stats.n { stats.cutoff = if rule.bottom { stats.high } else { stats.low } }
+        else {
+            stats.numbers.sort_by { a,b => if a<b { .Less } else if a>b { .Greater } else { .Equal } }
+            stats.cutoff = stats.numbers[if rule.bottom { rank-1 } else { stats.n-rank }]
+        }
+        stats.numbers.clear()
+    }
+    stats
+}
+
+priv fn group_matches(stats: RuleStats,rule: Rule,a: Atom) -> bool {
+    if rule.op=="duplicateValues" || rule.op=="uniqueValues" {
+        let count = stats.counts.get(rule_key(a)) ?? 0
+        return if rule.op=="duplicateValues" { count>1 } else { count==1 }
+    }
+    let .Num(n) = a else { return false }
+    if stats.n==0 { return false }
+    if n==stats.cutoff { return rule.op=="top10" || rule.equal }
+    if rule.bottom { n<stats.cutoff } else { n>stats.cutoff }
+}
+
+priv fn group_buttons(mut commands: RibbonStrip,normal: ui.StyleId) {
+    for op in ["top10","bottom10","topPercent","bottomPercent","aboveAverage","belowAverage"] {
+        let label = match op {
+            "top10" => "Top Items",
+            "bottom10" => "Bottom Items",
+            "topPercent" => "Top %",
+            "bottomPercent" => "Bottom %",
+            "aboveAverage" => "Above Average",
+            _ => "Below Average",
+        }
+        ribbon_button(mut commands,op,label,normal,.Decorate { op: op.clone() })
+    }
+}

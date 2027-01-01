@@ -4,9 +4,11 @@ priv struct Edit { id: u64, before: str, after: str, batch: u64 = 0, move_id: u6
 priv struct Page {
     name: str,
     data: Sheet,
+    structure_locked: bool = false,
     lists: Vec<Validation> = [],
     lists_changed: bool = false,
     removed_validations: std.Set<u64> = std.Set.new(),
+    permissions: CellPermissions = CellPermissions {},
     locked: bool = false,
     lock_imported: bool = false,
     lock_changed: bool = false,
@@ -155,6 +157,7 @@ priv fn put(mut p: Page, id: u64, s: str) {
 }
 
 priv fn edit(mut p: Page, text: str) {
+    if !can_edit(p,p.selected) { return }
     let id = p.selected
     let before = p.data.raw.get(id) ?? ""
     if before == text { return }
@@ -190,13 +193,12 @@ priv fn sample() -> Page {
 
 priv fn act(mut p: Page, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> bool {
     let id = p.selected
-    let row = id / 16384
-    let col = id % 16384
     if msg is .Type { text } | .Start { text } {
+        if !can_edit(p,id) { return false }
         if msg is .Start || !cursor_matches(p,text) { position_formula(mut p,text,text.len()) }
         p.highlights = formula_ranges(text,p.name)
     } else if (msg is .Focus) || (msg is .Choose { id: next } && next==id) {
-        p.highlights = formula_ranges(p.data.raw.get(id) ?? "",p.name)
+        p.highlights = formula_ranges(visible_input(p,id),p.name)
     }
     if msg is .Extend | .All { p.walk = .None }
     if msg is .Extend { key, edge } {
@@ -215,8 +217,6 @@ priv fn act(mut p: Page, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> bool {
         p.anchor = .None
         p.walk = .None
     }
-    let down = msg is .Down | .Next
-    let right = msg is .Right
     match move msg {
         .Choose { id: next } => {
             if id == next { cmds.focus(ui.key("root").child("formula").child("input")) }
@@ -229,14 +229,12 @@ priv fn act(mut p: Page, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> bool {
         }
         .Jump { key } => p.selected = target(p, key, true)
         .Focus => cmds.focus(ui.key("root").child("formula").child("input"))
-        .Left => p.selected = row*16384+column_neighbor(p,col,false)
-        .Right => p.selected = row*16384+column_neighbor(p,col,true)
-        .Up => while p.selected>=16384 { p.selected -= 16384
-            if !row_hidden(p,p.selected/16384) { break } }
-        .Down => while p.selected/16384<1048575 { p.selected += 16384
-            if !row_hidden(p,p.selected/16384) { break } }
-        .Prev => p.selected -= std.num.min(row, 20)*16384
-        .Next => p.selected += std.num.min(1048575-row, 20)*16384
+        .Left => p.selected = target(p,.Left,false)
+        .Right => p.selected = target(p,.Right,false)
+        .Up => p.selected = target(p,.Up,false)
+        .Down => p.selected = target(p,.Down,false)
+        .Prev => p.selected = nav_page(p,false)
+        .Next => p.selected = nav_page(p,true)
         .Type { text } => { preview_entry(mut p, text)
             return true }
         .Undo => return replay(mut p,true)
@@ -245,11 +243,6 @@ priv fn act(mut p: Page, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> bool {
     }
     if merge_at(p,p.selected) is .Some(r) {
         p.selected = r.t*16384+r.l
-        if id==p.selected {
-            if right && r.r<16383 { p.selected = r.t*16384+r.r+1 }
-            if down && r.b<1048575 { p.selected = (r.b+1)*16384+r.l }
-        }
-        if merge_at(p,p.selected) is .Some(next) { p.selected = next.t*16384+next.l }
     }
     false
 }
@@ -275,7 +268,7 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
     }
     if msg is .FormulaChange { tab: origin,id,change } {
         if origin!=b.tab || b.pick_origin.is_some() || id!=b.pages[b.tab].selected { return }
-        if b.pages[b.tab].locked { b.info = "Protected sheet"
+        if !can_edit(b.pages[b.tab],id) { b.info = "Protected sheet"
             return }
         if formula_change(mut b.pages[b.tab],change) is .Some(value) {
             on(mut b,.Type { text: value },mut cmds)
@@ -321,7 +314,9 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         let k = b.pages[tab].selected
         if b.picker=="validationType" || b.picker=="validationOp" {
             validation_pick(mut b,value)
-        } else if b.picker=="list" && !b.pages[tab].locked {
+        } else if b.picker=="list" {
+            if !can_edit(b.pages[tab],k) { b.info = "Protected sheet"
+                return }
             let rejected = validate_entry(b,tab,k,value)
             if !rejected.is_empty() { b.info = rejected
                 return }
@@ -330,6 +325,8 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             recalc_links(mut b.pages,false)
             b.dirty = true
         } else if b.picker=="filter" || b.picker=="slice" {
+            if b.pages[tab].locked { b.info = "Protected sheet"
+                return }
             if choice_area(b) is .Some(r) { filter_area(mut b.pages[tab],r,k%16384,value)
                 recalc_links(mut b.pages,false)
                 sync_filters(mut b)
@@ -341,6 +338,7 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
     if !(msg is .Tick | .Drag { .. } | .Release) { b.picker = "" }
     if msg is .Setting { key, text } {
         match key {
+            "ruleRank" => b.rule_editor.rank = text.clone(),
             "rulePrimary" => b.rule_editor.primary = text.clone(),
             "ruleHigh" => b.rule_editor.secondary = text.clone(),
             "address" => b.go_reference = text.clone(),
@@ -380,7 +378,7 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         return
     }
     if route_ribbon(mut b,msg) { return }
-    if b.pages[tab].locked && (msg is .Type { .. } | .Start { .. } | .Undo | .Redo | .Bold | .Fill | .Clear | .Sum | .Paste | .PasteValues | .PasteFormats | .PasteFormulas | .TransposeValues | .SkipBlanks | .Cut | .Run { .. } | .Define { .. } | .Decorate { .. } | .Action { .. } | .Format { .. } | .Cycle | .Complete) {
+    if protection_blocks(b.pages[tab],msg) {
         b.info = "Protected sheet"
         return
     }
@@ -437,7 +435,7 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         b.pages[tab].highlights.clear()
         if msg is .Up | .Down | .Next | .Prev | .Jump { .. } | .Extend { .. } | .Choose { .. } | .Locate { b.pages[tab].scroll_row = .None
             b.pages[tab].wheel = 0.0 }
-        let style = msg is .Decorate { op } && (op=="border" || op=="resetStyle" || op=="left" || op=="center" || op=="right")
+        let style = msg is .Decorate { op } && (op=="lockCell" || op=="hideFormula" || op=="border" || op=="resetStyle" || op=="left" || op=="center" || op=="right")
         if !style && !(msg is .Type | .Start | .Focus | .Format { .. } | .Mask { .. } | .Bold | .Fill | .Clear | .Copy | .Cut | .Paste | .PasteValues | .PasteFormats | .PasteFormulas | .TransposeValues | .SkipBlanks) { b.pages[tab].extra_ranges.clear() }
     }
     if msg is .Threshold { text } { b.threshold = text.clone()
@@ -494,6 +492,7 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .Print | .PrintRange => preview(mut b, msg is .PrintRange)
         .Tab { i } => b.tab = i
         .Add | .Demo => {
+            if block_structure(mut b) { return }
             let next = if msg is .Demo { sample() } else { page("Sheet ${b.pages.len()+1}") }
             let base = next.name.clone()
             let suffix: u64 = 2
@@ -523,6 +522,8 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
                     b.info = "Cannot replace part of a spilled array"
                     return
                 }
+                if !can_edit(b.pages[i],b.pages[i].selected) { b.info = "Protected sheet"
+                    return }
                 begin_entry(mut b)
             }
             if (msg is .Undo | .Redo) && replay_move(mut b,msg is .Undo) { return }

@@ -146,6 +146,8 @@ try {
         $metrics = $book.Worksheets.Item(4)
         $table = $metrics.ListObjects.Item("MetricsTable")
         if (!$metrics.ProtectContents) { throw 'Sheet protection' }
+        if ($metrics.Range('R2').Locked) { throw 'Editable input R2' }
+        if (!$metrics.Range('S2').Locked -or !$metrics.Range('S2').FormulaHidden -or $metrics.Range('S2').Value2 -ne 6) { throw 'Protected formula S2' }
         if (!$table.ShowTotals) { throw 'Totals row' }
         $style = $table.TableStyle
         if ($style -isnot [string]) { $style = $style.Name }
@@ -200,6 +202,23 @@ try {
             throw 'Data bar or color scale RGB mismatch'
         }
         Write-Output 'Verified overlapping fills, priority, Stop If True, formula, bar and two-color scale'
+        # T2:AA6 cover case-insensitive text, ties at the cutoff and strict averages.
+        $patterns = @('10100','01011','00011','11100','00011','11100','00011','11100')
+        for ($j = 0; $j -lt $patterns.Count; $j++) {
+            $rule = $metrics.Cells.Item(2,20+$j).FormatConditions.Item(1)
+            if ($j -ge 2 -and $j -le 5) {
+                $rank = if ($j -ge 4) { 40 } else { 2 }
+                if ($rule.Rank -ne $rank -or [bool]$rule.Percent -ne ($j -ge 4)) { throw "Rank or percent mismatch in column $(20+$j)" }
+            }
+            for ($row = 2; $row -le 6; $row++) {
+                $probe = $metrics.Cells.Item($row,20+$j)
+                $painted = $probe.DisplayFormat.Interior.Color -eq 0xCEEFC6
+                if ($painted -ne ($patterns[$j].Substring($row-2,1) -eq '1')) {
+                    throw "Conditional rule mismatch $($probe.Address()) got $($probe.DisplayFormat.Interior.Color)"
+                }
+            }
+        }
+        Write-Output 'Verified 40 duplicate, unique, top/bottom count and percent, and average display formats'
         $multi = $book.Worksheets.Item(5).PivotTables(1)
         if (!$multi.RefreshTable()) { throw 'Multi-value pivot refresh' }
         $fields = $multi.DataFields()
