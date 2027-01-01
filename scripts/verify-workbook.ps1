@@ -44,7 +44,11 @@ try {
         foreach ($cell in $outputs.Keys) {
             if ($data.Range($cell).Value2 -ne $outputs[$cell]) { throw "Unexpected spill value at $cell $($data.Range($cell).Text)" }
         }
-        Write-Output 'Verified seven spills and spill total'
+        if (!$data.Range('AG1').HasSpill -or $data.Range('AG2').Value2 -ne 2 -or
+            !$data.Range('AG2').Font.Bold -or $data.Range('AI1').Value2 -ne 'preservation') {
+            throw 'Nested array or unrelated edits lost'
+        }
+        Write-Output 'Verified eight spills including an unsupported nested formula and formatted result'
         $pivot = $book.Worksheets.Item(2).PivotTables(1)
         $chart = $book.Worksheets.Item(3).ChartObjects(1).Chart
         $metrics = $book.Worksheets.Item(4)

@@ -64,7 +64,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 
 An unchanged XLSX saves byte for byte. Before overwriting an XLSX, Sheets keeps a numbered copy beside it, such as `Budget.xlsx.backup-1.xlsx`. Editing cells, changing bold or fill, and adding tabs now update the original XLSX archive. Sheets keeps unrelated parts, including embedded charts. Some XML layouts are unsupported. If Sheets cannot safely apply an edit, the save can fail. Keep your originals.
 
-Sheets supports standard dynamic array metadata for SEQUENCE, SORT, FILTER, UNIQUE, TAKE, DROP, CHOOSECOLS, CHOOSEROWS and TRANSPOSE. Other metadata layouts or array expressions may not round-trip.
+Sheets supports standard dynamic array metadata for SEQUENCE, SORT, FILTER, UNIQUE, TAKE, DROP, CHOOSECOLS, CHOOSEROWS and TRANSPOSE. If a nested formula fails to calculate, unrelated edits and formatting preserve its original array and cached results in the XLSX. Sheets may still display an error or blank results until Excel recalculates. Other metadata layouts or array expressions may not round-trip.
 
 Sheets does not run macros or follow links to other workbooks.
 
