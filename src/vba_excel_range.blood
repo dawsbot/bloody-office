@@ -298,9 +298,11 @@ priv fn vba_xl_range_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,
         },
         "BORDERAROUND" => {
             let style = if vba_arg(args,0,"LINESTYLE") is .Some(v) { vba_xl_long(prog,mut rt,v)? } else { 1 }
-            vba_xl_set_borders(mut rt,tab,r,style!= -4142)?
+            let weight = if vba_arg(args,1,"WEIGHT") is .Some(v) { vba_xl_weight(vba_xl_long(prog,mut rt,v)?) } else { vba_xl_style_weight(style) }
+            for index in [7u64,8,9,10] { vba_xl_set_borders(mut rt,tab,r,index,if style== -4142 { 0 } else { weight })? }
             vba_bool(true)
         },
+        "HORIZONTALALIGNMENT" => vba_long(match rt.excel.pages[tab].alignments.get(r.t*16384+r.l) ?? 0 { 1 => -4131, 2 => -4108, 3 => -4152, _ => 1 }),
         "SPECIALCELLS" => {
             let .Some(t) = vba_arg(args,0,"TYPE") else { fail vba_fail(449) }
             let kind_code = vba_xl_long(prog,mut rt,t)?
@@ -366,7 +368,21 @@ priv fn vba_xl_range_set(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,arg
                 for y in r.t..=r.b { let _ = if hide { rt.excel.pages[tab].data.manual_hidden.insert(y) } else { rt.excel.pages[tab].data.manual_hidden.remove(y) } }
             } else { fail vba_xl_error(1004,"Unable to set the Hidden property of the Range class") }
         },
-        "COLUMNWIDTH" | "ROWHEIGHT" | "WRAPTEXT" | "HORIZONTALALIGNMENT" | "VERTICALALIGNMENT" | "MERGECELLS" | "LOCKED" => {},
+        "HORIZONTALALIGNMENT" => {
+            let alignment: u64 = match vba_xl_long(prog,mut rt,value)? { -4131 => 1, -4108 => 2, -4152 => 3, 1 => 0, _ => fail vba_xl_error(1004,"Unable to set the HorizontalAlignment property of the Range class") }
+            for a in vba_xl_all_areas(rt,h) {
+                if (a.r-a.l+1)*(a.b-a.t+1)>4000000 { fail vba_fail(7) }
+                for y in a.t..=a.b {
+                    for c in a.l..=a.r {
+                        let look = look_at(rt.excel.pages[tab],y*16384+c)
+                        look.alignment = alignment
+                        look.change_alignment = true
+                        assign_look(mut rt.excel.pages[tab],y*16384+c,look)
+                    }
+                }
+            }
+        },
+        "COLUMNWIDTH" | "ROWHEIGHT" | "WRAPTEXT" | "VERTICALALIGNMENT" | "MERGECELLS" | "LOCKED" => {},
         _ => fail vba_fail(438),
     }
 }
@@ -618,26 +634,71 @@ priv fn vba_xl_replace_all(text: str,needle: str,replacement: str,case: bool) ->
     out
 }
 
-// Borders draw as the grid's thin cell box: any line style turns it on,
-// xlNone turns it off. Weight, color and single edges are not kept apart.
-priv fn vba_xl_set_borders(mut rt: VbaRuntime,tab: u64,r: Rect,on: bool) fails { VbaError } {
+// Borders(index) with the grid's edge weights (1 thin, 2 medium, 3 thick,
+// 4 double): 0 is every edge of every cell, 7..10 the outside edges,
+// 11 and 12 the inside lines. Diagonals are not drawn. Colors are not kept.
+priv fn vba_xl_border_sides(index: u64,r: Rect,y: u64,c: u64) -> Vec<bool> {
+    match index {
+        0 => [true,true,true,true],
+        7 => [c==r.l,false,false,false],
+        10 => [false,c==r.r,false,false],
+        8 => [false,false,y==r.t,false],
+        9 => [false,false,false,y==r.b],
+        11 => [c>r.l,c<r.r,false,false],
+        12 => [false,false,y>r.t,y<r.b],
+        _ => [false,false,false,false],
+    }
+}
+
+priv fn vba_xl_weight(n: i64) -> u64 { if n== -4138 { 2 } else if n==4 { 3 } else { 1 } }
+
+priv fn vba_xl_style_weight(style: i64) -> u64 { if style== -4142 { 0 } else if style== -4119 { 4 } else { 1 } }
+
+// Set the edges Borders(index) covers to `weight`, 0 removing them.
+priv fn vba_xl_set_borders(mut rt: VbaRuntime,tab: u64,r: Rect,index: u64,weight: u64) fails { VbaError } {
     if (r.r-r.l+1)*(r.b-r.t+1)>4000000 { fail vba_fail(7) }
     for y in r.t..=r.b {
         for c in r.l..=r.r {
+            let sides = vba_xl_border_sides(index,r,y,c)
+            if !sides[0] && !sides[1] && !sides[2] && !sides[3] { continue }
             let k = y*16384+c
             let look = look_at(rt.excel.pages[tab],k)
-            look.border = on
+            let edges = look.edges
+            let unit: u64 = 1
+            for i in 0..4 {
+                if sides[i] {
+                    edges.visible = edges.visible-edges.visible/unit%5*unit+weight*unit
+                    edges.edits = edges.edits-edges.edits/unit%5*unit+weight*unit
+                }
+                unit *= 5
+            }
+            if edges.visible==0 { edges = CellEdges {} }
+            look.border = edges.visible!=0
+            look.edges = edges
             look.change_border = true
             assign_look(mut rt.excel.pages[tab],k,look)
         }
     }
 }
 
+// The weight of the first edge Borders(index) covers.
+priv fn vba_xl_border_weight(p: Page,index: u64,r: Rect) -> u64 {
+    let (y,c,side): (u64,u64,u64) = match index {
+        7 => (r.t,r.l,0), 10 => (r.t,r.r,1), 8 => (r.t,r.l,2), 9 => (r.b,r.l,3),
+        11 => (r.t,r.l+std.num.min(1,r.r-r.l),0), 12 => (r.t+std.num.min(1,r.b-r.t),r.l,2),
+        _ => (r.t,r.l,4),
+    }
+    let k = y*16384+c
+    if side==4 { return if p.bordered.contains(k) { 1 } else { 0 } }
+    let unit: u64 = [1u64,5,25,125][side]
+    (p.edges.get(k) ?? CellEdges {}).visible/unit%5
+}
+
 priv fn vba_xl_borders_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
     let o = rt.objects[h].clone()
     let tab = vba_xl_tab_of(rt,o.host.sheet)?
     let r = vba_xl_host_rect(o.host)
-    let on = rt.excel.pages[tab].bordered.contains(r.t*16384+r.l)
+    let weight = vba_xl_border_weight(rt.excel.pages[tab],o.module,r)
     match key {
         "" | "ITEM" => {
             let .Some(v) = vba_arg(args,0,"INDEX") else { return vba_object(h) }
@@ -645,8 +706,8 @@ priv fn vba_xl_borders_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: st
             if index<1 || index>12 { fail vba_xl_error(1004,"Unable to get the Item property of the Borders class") }
             vba_xl_object(mut rt,"BORDERS",index.to_u64(),o.host)?
         },
-        "LINESTYLE" => vba_long(if on { 1 } else { -4142 }),
-        "WEIGHT" => vba_long(2),
+        "LINESTYLE" => vba_long(if weight==0 { -4142 } else if weight==4 { -4119 } else { 1 }),
+        "WEIGHT" => vba_long(if weight==2 { -4138 } else if weight==3 { 4 } else { 2 }),
         "COLOR" => vba_double(0.0),
         "COLORINDEX" => vba_long(-4105),
         "COUNT" => vba_long(6),
@@ -660,9 +721,12 @@ priv fn vba_xl_borders_set(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,m
     let r = vba_xl_host_rect(o.host)
     let v = vba_xl_scalar(prog,mut rt,value)?
     match key {
-        "LINESTYLE" => vba_xl_set_borders(mut rt,tab,r,vba_to_tag(v,.Long)?.i!= -4142)?,
-        // Setting a weight or color draws the line, as in Excel.
-        "WEIGHT" | "COLOR" | "COLORINDEX" | "THEMECOLOR" | "TINTANDSHADE" => vba_xl_set_borders(mut rt,tab,r,true)?,
+        "LINESTYLE" => vba_xl_set_borders(mut rt,tab,r,o.module,vba_xl_style_weight(vba_to_tag(v,.Long)?.i))?,
+        "WEIGHT" => vba_xl_set_borders(mut rt,tab,r,o.module,vba_xl_weight(vba_to_tag(v,.Long)?.i))?,
+        // Setting a color draws the line, as in Excel.
+        "COLOR" | "COLORINDEX" | "THEMECOLOR" | "TINTANDSHADE" => {
+            if vba_xl_border_weight(rt.excel.pages[tab],o.module,r)==0 { vba_xl_set_borders(mut rt,tab,r,o.module,1)? }
+        },
         _ => fail vba_fail(438),
     }
 }
@@ -778,7 +842,10 @@ priv fn vba_xl_style_set(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,mov
                         look.face.family = if name=="times new roman" { 2 } else if name=="courier new" { 3 } else if name=="arial" { 1 } else { 0 }
                         look.face.set_family = true
                     },
-                    "COLORINDEX" => {},
+                    "COLORINDEX" => {
+                        if vba_to_tag(v,.Long)?.i== -4105 { look.face.ink = .None
+                            look.face.set_ink = true }
+                    },
                     _ => fail vba_fail(438),
                 }
             } else {
