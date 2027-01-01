@@ -1,0 +1,159 @@
+namespace sheets
+
+priv fn matrix_numbers(g: Grid) -> Vec<f64> fails { Fault } {
+    if g.width==0 || g.items.is_empty() || g.items.len()%g.width!=0 { fail .Value }
+    let out: Vec<f64> = []
+    for a in g.items {
+        let .Num(v) = a else { fail .Value }
+        if !v.is_finite() { fail .Num }
+        out.push(v)
+    }
+    out
+}
+
+priv fn matrix_grid(data: Vec<f64>,width: u64) -> Grid fails { Fault } {
+    let items: Vec<Atom> = []
+    for x in data {
+        if !x.is_finite() { fail .Num }
+        items.push(.Num(x))
+    }
+    Grid { width, items }
+}
+
+priv fn matrix_unit(size: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(size*size,0.0)
+    for j in 0..size { out[j*size+j] = 1.0 }
+    out
+}
+
+priv fn matrix_product(mut sh: Sheet,left: Grid,right: Grid) -> Grid fails { Fault } {
+    let a = matrix_numbers(left)?
+    let b = matrix_numbers(right)?
+    let k = left.width
+    let rows = a.len()/k
+    let cols = right.width
+    if k!=b.len()/cols { fail .Value }
+    if cols>16384 || rows*cols>200000 { fail .Limit }
+    charge(mut sh,rows*cols*k)?
+    let out: Vec<f64> = Vec.filled(rows*cols,0.0)
+    for row in 0..rows {
+        for j in 0..k {
+            let factor = a[row*k+j]
+            for col in 0..cols {
+                out[row*cols+col] += factor*b[j*cols+col]
+            }
+        }
+    }
+    matrix_grid(out,cols)?
+}
+
+// Eliminate with partial pivoting. Determinants need only the pivots and
+// the swap parity. For an inverse, apply each row operation to the identity.
+priv fn square_matrix(mut sh: Sheet,g: Grid,inverse: bool) -> Grid fails { Fault } {
+    let n = g.width
+    if n==0 || n*n!=g.items.len() { fail .Value }
+    charge(mut sh,n*n*n)?
+    let a = matrix_numbers(g)?
+    let result = if inverse { matrix_unit(n) } else { [] }
+    let determinant: f64 = 1.0
+    for i in 0..n {
+        let best = i
+        for row in i+1..n {
+            if a[row*n+i].abs()>a[best*n+i].abs() { best = row }
+        }
+        let pivot = a[best*n+i]
+        if pivot==0.0 {
+            if inverse { fail .Num }
+            return scalar(.Num(0.0))
+        }
+        if best!=i {
+            for j in 0..n {
+                let t = a[i*n+j]
+                a[i*n+j] = a[best*n+j]
+                a[best*n+j] = t
+                if inverse {
+                    let x = result[i*n+j]
+                    result[i*n+j] = result[best*n+j]
+                    result[best*n+j] = x
+                }
+            }
+            determinant = -determinant
+        }
+        if inverse {
+            for j in 0..n { result[i*n+j] /= pivot }
+        } else { determinant *= pivot }
+        for j in i+1..n { a[i*n+j] /= pivot }
+        let first = if inverse { 0 } else { i+1 }
+        for row in first..n {
+            if row==i { continue }
+            let factor = a[row*n+i]
+            if factor==0.0 { continue }
+            for j in i+1..n { a[row*n+j] -= factor*a[i*n+j] }
+            if inverse {
+                for j in 0..n { result[row*n+j] -= factor*result[i*n+j] }
+            }
+        }
+    }
+    if inverse { return matrix_grid(result,n)? }
+    if !determinant.is_finite() { fail .Num }
+    scalar(.Num(determinant))
+}
+
+priv fn matrix_call(mut sh: Sheet,name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+    if name=="MMULT" {
+        if args.len()!=2 { fail .Syntax }
+        return matrix_product(mut sh,args[0],args[1])?
+    }
+    if args.len()!=1 { fail .Syntax }
+    if name=="MUNIT" {
+        let size = std.f64.trunc(numeric(args[0])?)
+        if !size.is_finite() || size<1.0 { fail .Value }
+        if size>447.0 { fail .Limit }
+        let n = size.to_u64()
+        charge(mut sh,n*n)?
+        return matrix_grid(matrix_unit(n),n)?
+    }
+    square_matrix(mut sh,args[0],name=="MINVERSE")?
+}
+
+priv fn probability_range(args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()<2 || args.len()>4 { fail .Syntax }
+    let x = matrix_numbers(args[0])?
+    let p = matrix_numbers(args[1])?
+    if x.len()!=p.len() { fail .Missing }
+    let lo = text_option(args,2,0.0)?
+    let hi = text_option(args,3,lo)?
+    let total: f64 = 0.0
+    let selected: f64 = 0.0
+    for i in 0..x.len() {
+        // Excel checks the sum even when a component falls outside [0,1].
+        total += p[i]
+        if x[i]>=lo && x[i]<=hi { selected += p[i] }
+    }
+    if (total-1.0).abs()>1.0e-12 { fail .Num }
+    scalar(.Num(selected))
+}
+
+priv fn check_matrix_extra() -> bool {
+    let p = page("Matrix")
+    let cases: Vec<Vec<str>> = [
+        ["=MDETERM({0,2;1,3})","-2"],
+        ["=SUM(MUNIT(3))","3"],
+        ["=INDEX(MINVERSE({2,0;0,4}),1,1)","0.5"],
+        ["=MMULT({1,2},{3;4})","11"],
+        ["=PROB({1,2},{0.75,0.25},2)","0.25"],
+        ["=ROUND(INDEX(LINEST({2;5;6;9;12},{0,0;1,0;0,1;1,1;2,1}),1,1),5)","4"],
+        ["=ROUND(INDEX(LOGEST({6,12,24,48}),1,2),5)","3"],
+        ["=ROUND(TREND({3,5,7,9},,5),5)","11"],
+        ["=ROUND(GROWTH({2,4,8},,4),5)","16"],
+    ]
+    for i in 0..cases.len() { put(mut p,i*16384,cases[i][0]) }
+    recalc(mut p)
+    for i in 0..cases.len() { if shown(p,i*16384)!=cases[i][1] { return false } }
+    true
+}
+
+test "Matrix and regression compatibility" {
+    provide { std.sys.Host } { check_cases("tests/matrix.tsv",340)? }
+    assert check_matrix_extra()
+}

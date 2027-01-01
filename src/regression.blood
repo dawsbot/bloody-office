@@ -1,0 +1,226 @@
+namespace sheets
+
+// Each input column holds one predictor, independent of the orientation
+// of the response vector in the worksheet.
+priv struct RegressionData {
+    y: Vec<f64>,
+    predictors: Vec<Vec<f64>>,
+    horizontal: bool,
+    width: u64,
+}
+
+priv struct LinearFit {
+    slopes: Vec<f64>,
+    intercept: f64,
+    means: Vec<f64>,
+    y_mean: f64,
+    retained: Vec<u64>,
+    triangular: Vec<Vec<f64>>,
+}
+
+priv fn predictor_columns(g: Grid,n: u64,horizontal: bool) -> Vec<Vec<f64>> fails { Fault } {
+    let x = matrix_numbers(g)?
+    let rows = x.len()/g.width
+    if horizontal && g.width!=n || !horizontal && rows!=n { fail .Ref }
+    let count = if horizontal { rows } else { g.width }
+    let columns: Vec<Vec<f64>> = []
+    for j in 0..count {
+        let column: Vec<f64> = []
+        for i in 0..n { column.push(x[if horizontal { j*n+i } else { i*count+j }]) }
+        columns.push(move column)
+    }
+    columns
+}
+
+priv fn regression_input(args: Vec<Grid>,logarithmic: bool) -> RegressionData fails { Fault } {
+    let y = matrix_numbers(args[0])?
+    let n = y.len()
+    let width = args[0].width
+    let horizontal = width==n
+    if logarithmic {
+        for i in 0..n {
+            if y[i]<=0.0 { fail .Num }
+            y[i] = std.f64.ln(y[i])
+        }
+    }
+    let predictors: Vec<Vec<f64>> = []
+    if args.len()<2 || args[1].items.is_empty() {
+        let series: Vec<f64> = []
+        for i in 1..=n { series.push(i.to_f64()) }
+        predictors.push(move series)
+    } else if args[1].items.len()==n && args[1].width==width {
+        predictors.push(matrix_numbers(args[1])?)
+    } else {
+        if !horizontal && width!=1 { fail .Ref }
+        predictors = predictor_columns(args[1],n,horizontal)?
+    }
+    RegressionData { y, predictors, horizontal, width }
+}
+
+priv fn fit_mean(xs: Vec<f64>) -> f64 {
+    let mean: f64 = 0.0
+    for i in 0..xs.len() { mean += (xs[i]-mean)/(i+1).to_f64() }
+    mean
+}
+
+priv fn fit_dot(xs: Vec<f64>,ys: Vec<f64>) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..xs.len() { sum += xs[i]*ys[i] }
+    sum
+}
+
+// R is stored by columns. Solve Rb = Q'y by back substitution.
+priv fn fit_solve(r: Vec<Vec<f64>>,rhs: Vec<f64>) -> Vec<f64> {
+    let out = rhs.clone()
+    let j = r.len()
+    while j>0 {
+        j -= 1
+        out[j] /= r[j][j]
+        for k in 0..j { out[k] -= out[j]*r[j][k] }
+    }
+    out
+}
+
+// Center only for a fitted intercept. Twice-orthogonalized Gram-Schmidt
+// avoids squaring the condition number and removes redundant predictors.
+priv fn linear_fit(mut sh: Sheet,d: RegressionData,constant: bool) -> LinearFit fails { Fault } {
+    let n = d.y.len()
+    let p = d.predictors.len()
+    if p>256 { fail .Limit }
+    charge(mut sh,n*p*p)?
+    let y_mean = if constant { fit_mean(d.y) } else { 0.0 }
+    let y = d.y.clone()
+    for i in 0..n { y[i] -= y_mean }
+    let means: Vec<f64> = []
+    let basis: Vec<Vec<f64>> = []
+    let triangular: Vec<Vec<f64>> = []
+    let retained: Vec<u64> = []
+    let rhs: Vec<f64> = []
+    for j in 0..p {
+        let column = d.predictors[j].clone()
+        let mean = if constant { fit_mean(column) } else { 0.0 }
+        means.push(mean)
+        for i in 0..n { column[i] -= mean }
+        let scale = std.f64.sqrt(fit_dot(column,column))
+        if !scale.is_finite() { fail .Num }
+        let r: Vec<f64> = Vec.filled(basis.len(),0.0)
+        for pass in 0..2 {
+            for k in 0..basis.len() {
+                let v = fit_dot(basis[k],column)
+                r[k] += v
+                for i in 0..n { column[i] -= v*basis[k][i] }
+            }
+        }
+        let norm = std.f64.sqrt(fit_dot(column,column))
+        if norm<=scale*std.f64.EPSILON*std.num.max(n,p).to_f64() { continue }
+        for i in 0..n { column[i] /= norm }
+        r.push(norm)
+        rhs.push(fit_dot(column,y))
+        basis.push(move column)
+        triangular.push(move r)
+        retained.push(j)
+    }
+    let coefficients = fit_solve(triangular,rhs)
+    let slopes: Vec<f64> = Vec.filled(p,0.0)
+    let intercept = y_mean
+    for j in 0..retained.len() {
+        slopes[retained[j]] = coefficients[j]
+        intercept -= coefficients[j]*means[retained[j]]
+    }
+    LinearFit { slopes, intercept, means, y_mean, retained, triangular }
+}
+
+priv fn fit_value(fit: LinearFit,columns: Vec<Vec<f64>>,i: u64) -> f64 {
+    let y = fit.y_mean
+    for j in 0..columns.len() { y += fit.slopes[j]*(columns[j][i]-fit.means[j]) }
+    y
+}
+
+priv fn predict(fit: LinearFit,columns: Vec<Vec<f64>>,width: u64,logarithmic: bool) -> Grid fails { Fault } {
+    if columns.len()!=fit.slopes.len() || columns.is_empty() { fail .Ref }
+    let out: Vec<f64> = []
+    for i in 0..columns[0].len() {
+        let value = fit_value(fit,columns,i)
+        out.push(if logarithmic { std.f64.exp(value) } else { value })
+    }
+    matrix_grid(out,width)?
+}
+
+priv fn regression_prediction(fit: LinearFit,d: RegressionData,args: Vec<Grid>,logarithmic: bool) -> Grid fails { Fault } {
+    if args.len()<3 || args[2].items.is_empty() { return predict(fit,d.predictors,d.width,logarithmic)? }
+    let g = args[2]
+    if d.predictors.len()==1 { return predict(fit,[matrix_numbers(g)?],g.width,logarithmic)? }
+    let n = if d.horizontal { g.width } else { g.items.len()/g.width }
+    let columns = predictor_columns(g,n,d.horizontal)?
+    predict(fit,columns,if d.horizontal { n } else { 1 },logarithmic)?
+}
+
+priv fn regression_stats(mut items: Vec<Atom>,d: RegressionData,fit: LinearFit,constant: bool) {
+    let n = d.y.len()
+    let p = d.predictors.len()
+    let rank = fit.retained.len()
+    let df = n.to_f64()-rank.to_f64()-(if constant { 1.0 } else { 0.0 })
+    let ssreg: f64 = 0.0
+    let residual: f64 = 0.0
+    for i in 0..n {
+        let computed = fit_value(fit,d.predictors,i)
+        let difference = computed-fit.y_mean
+        let error = d.y[i]-computed
+        ssreg += difference*difference
+        residual += error*error
+    }
+    if residual<ssreg*std.f64.EPSILON*std.f64.EPSILON*n.to_f64() { residual = 0.0 }
+    let variance = if df>0.0 { residual/df } else { 0.0 }
+    // The diagonal of inv(R) * transpose(inv(R)) gives coefficient
+    // variances before multiplying by the estimated residual variance.
+    let variances: Vec<f64> = Vec.filled(p,0.0)
+    let intercept_factor: f64 = 1.0/n.to_f64()
+    for k in 0..rank {
+        let unit: Vec<f64> = Vec.filled(rank,0.0)
+        unit[k] = 1.0
+        let col = fit_solve(fit.triangular,unit)
+        let term: f64 = 0.0
+        for j in 0..rank {
+            let slot = fit.retained[j]
+            variances[slot] += col[j]*col[j]
+            term += fit.means[slot]*col[j]
+        }
+        intercept_factor += term*term
+    }
+    for j in 0..p { items.push(.Num(std.f64.sqrt(variance*variances[p-1-j]))) }
+    // #N/A placeholders for disabled intercept and unused statistic columns.
+    items.push(if constant { .Num(std.f64.sqrt(variance*intercept_factor)) } else { .Error(.Missing) })
+    let total = ssreg+residual
+    // Undefined R squared needs a per-cell #NUM! error.
+    items.push(if total>0.0 { .Num(ssreg/total) } else { .Error(.Num) })
+    items.push(.Num(std.f64.sqrt(variance)))
+    for j in 1..p { items.push(.Error(.Missing)) }
+    // Undefined F statistic needs a per-cell #NUM! error.
+    items.push(if rank>0 && variance>0.0 { .Num(ssreg/rank.to_f64()/variance) } else { .Error(.Num) })
+    items.push(.Num(df))
+    for j in 1..p { items.push(.Error(.Missing)) }
+    items.push(.Num(ssreg))
+    items.push(.Num(residual))
+    for j in 1..p { items.push(.Error(.Missing)) }
+}
+
+priv fn regression_call(mut sh: Sheet,name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()>4 { fail .Syntax }
+    let predict_values = name=="TREND" || name=="GROWTH"
+    let logarithmic = name=="LOGEST" || name=="GROWTH"
+    let constant = text_option(args,if predict_values { 3 } else { 2 },1.0)?!=0.0
+    let d = regression_input(args,logarithmic)?
+    let fit = linear_fit(mut sh,d,constant)?
+    if predict_values { return regression_prediction(fit,d,args,logarithmic)? }
+    let p = fit.slopes.len()
+    let items: Vec<Atom> = []
+    // Excel reports the last predictor first, then the intercept.
+    for j in 0..=p {
+        let x = if j==p { fit.intercept } else { fit.slopes[p-1-j] }
+        let value = if logarithmic { std.f64.exp(x) } else { x }
+        if !value.is_finite() { fail .Num }
+        items.push(.Num(value))
+    }
+    if text_option(args,3,0.0)?!=0.0 { regression_stats(mut items,d,fit,constant) }
+    Grid { width: p+1,items }
+}

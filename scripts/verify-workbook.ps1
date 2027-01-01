@@ -27,6 +27,10 @@ try {
             if (!$metric.HasFormula -or [math]::Abs($metric.Value2-$stats[$j]) -gt 1e-9) { throw "Statistics $($metric.Formula2) got $($metric.Text)" }
         }
         Write-Output 'Verified sample and population variance and standard deviation'
+        if (!$data.Range('BO1').HasSpill -or $data.Range('BO2').Value2 -ne 2 -or $data.Range('BP2').Text -ne '#N/A' -or
+            $data.Range('BQ1').Value2 -ne 99 -or !$data.Range('BR1').HasSpill -or $data.Range('BR2').Value2 -ne 'c' -or
+            $data.Range('BS2').Text -ne '#N/A') { throw 'Jagged array padding or IFNA failed' }
+        Write-Output 'Verified HSTACK and TEXTSPLIT spills with error padding'
         $clockCell = $data.Range("BJ1")
         if (!$clockCell.HasFormula -or $clockCell.Text -ne '13:05:09') { throw "Unexpected TIME display $($clockCell.Text)" }
         Write-Output 'Verified formatted TIME formula'

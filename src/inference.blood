@@ -1,0 +1,194 @@
+namespace sheets
+
+// The smaller ratio is evaluated directly, including for observations near
+// the mean where df / (df + x*x) can round to exactly 1.
+priv fn student_two_tail(x: f64,df: f64) -> f64 fails { Fault } {
+    let t = x*x
+    if t<df { return beta_tail(0.5,df*0.5,t/(df+t),true)? }
+    beta_tail(df*0.5,0.5,df/(df+t),false)?
+}
+
+priv fn student_critical(p: f64,df: f64) -> f64 fails { Fault } {
+    if p<=0.0 || p>1.0 || df<1.0 { fail .Num }
+    if p==1.0 { return 0.0 }
+    if p>0.5 {
+        let r = beta_quantile(0.5,df*0.5,1.0-p)?
+        return std.f64.sqrt(df*r/(1.0-r))
+    }
+    let r = beta_quantile(df*0.5,0.5,p)?
+    if r==0.0 { fail .Num }
+    std.f64.sqrt(df*(1.0-r)/r)
+}
+
+priv fn student_value(name: str,v: Vec<f64>) -> f64 fails { Fault } {
+    let x = v[0]
+    if name=="CONFIDENCE.T" {
+        let n = std.f64.trunc(v[2])
+        if n<1.0 || v[1]<=0.0 || x<=0.0 || x>=1.0 { fail .Num }
+        if n==1.0 { fail .DivZero }
+        return student_critical(x,n-1.0)?*v[1]/std.f64.sqrt(n)
+    }
+    let df = std.f64.trunc(v[1])
+    if df<1.0 { fail .Num }
+    if name=="TINV" || name=="T.INV.2T" { return student_critical(x,df)? }
+    if name=="T.INV" {
+        if x<=0.0 || x>=1.0 { fail .Num }
+        if x==0.5 { return 0.0 }
+        return if x<0.5 { -student_critical(2.0*x,df)? } else { student_critical(2.0*(1.0-x),df)? }
+    }
+    if name=="T.DIST" && v[2]==0.0 {
+        let norm = 0.5*std.f64.ln(df)+log_beta_positive(df*0.5,0.5)
+        return std.f64.exp(-norm-0.5*(df+1.0)*std.f64.log1p(x*x/df))
+    }
+    if x<0.0 && (name=="TDIST" || name=="T.DIST.2T") { fail .Num }
+    let p = student_two_tail(x,df)?
+    if name=="T.DIST.2T" { return p }
+    if name=="TDIST" {
+        let tails = std.f64.trunc(v[2])
+        if tails!=1.0 && tails!=2.0 { fail .Num }
+        return p*tails*0.5
+    }
+    if (x<0.0)==(name=="T.DIST") { p*0.5 } else { 1.0-p*0.5 }
+}
+
+priv fn f_tail(x: f64,d1: f64,d2: f64,right: bool) -> f64 fails { Fault } {
+    let ratio = d1*x/d2
+    if ratio<=1.0 { return beta_tail(d1*0.5,d2*0.5,ratio/(1.0+ratio),right)? }
+    beta_tail(d2*0.5,d1*0.5,1.0/(1.0+ratio),!right)?
+}
+
+priv fn f_value(name: str,v: Vec<f64>) -> f64 fails { Fault } {
+    let x = v[0]
+    let d1 = std.f64.trunc(v[1])
+    let d2 = std.f64.trunc(v[2])
+    if d1<1.0 || d2<1.0 || x<0.0 { fail .Num }
+    let a = d1*0.5
+    let b = d2*0.5
+    if name.contains("INV") {
+        if x>1.0 { fail .Num }
+        let right = name!="F.INV"
+        if (x<=0.5)!=right {
+            let r = beta_quantile(a,b,if right { 1.0-x } else { x })?
+            if r>=1.0 { fail .Num }
+            return d2/d1*r/(1.0-r)
+        }
+        let r = beta_quantile(b,a,if right { x } else { 1.0-x })?
+        if r==0.0 { fail .Num }
+        return d2/d1*(1.0-r)/r
+    }
+    if name=="F.DIST" && v[3]==0.0 {
+        if x==0.0 {
+            if d1==1.0 { fail .DivZero }
+            return if d1==2.0 { 1.0 } else { 0.0 }
+        }
+        let ratio = d1/d2
+        let log_pdf = a*std.f64.ln(ratio)+(a-1.0)*std.f64.ln(x)-(a+b)*std.f64.log1p(x*ratio)-log_beta_positive(a,b)
+        return std.f64.exp(log_pdf)
+    }
+    f_tail(x,d1,d2,name!="F.DIST")?
+}
+
+// Return count, mean and sample variance. In a paired test, omit the pair
+// when either reference is blank, text or logical.
+priv fn sample_center(a: Grid,b: Grid,paired: bool) -> (f64,f64,f64) fails { Fault } {
+    if paired && a.items.len()!=b.items.len() { fail .Missing }
+    let n: f64 = 0.0
+    let mean: f64 = 0.0
+    let sum: f64 = 0.0
+    for i in 0..a.items.len() {
+        let .Num(x) = a.items[i] else { continue }
+        if paired {
+            let .Num(y) = b.items[i] else { continue }
+            x -= y
+        }
+        n += 1.0
+        let delta = x-mean
+        mean += delta/n
+        sum += delta*(x-mean)
+    }
+    (n,mean,if n<2.0 { 0.0 } else { sum/(n-1.0) })
+}
+
+priv fn z_test(args: Vec<Grid>) -> f64 fails { Fault } {
+    if args.len()<2 || args.len()>3 { fail .Syntax }
+    let (n,mean,variance) = sample_center(args[0],args[0],false)?
+    if n==0.0 { fail .Missing }
+    let x = numeric(args[1])?
+    let sigma = if args.len()==3 { numeric(args[2])? } else { std.f64.sqrt(variance) }
+    if sigma==0.0 { fail .DivZero }
+    if sigma<0.0 { fail .Num }
+    normal_cdf((x-mean)*std.f64.sqrt(n)/sigma)
+}
+
+priv fn t_test(args: Vec<Grid>) -> f64 fails { Fault } {
+    if args.len()!=4 { fail .Syntax }
+    let tails = std.f64.trunc(numeric(args[2])?)
+    let kind = std.f64.trunc(numeric(args[3])?)
+    if tails<1.0 || tails>2.0 || kind<1.0 || kind>3.0 { fail .Num }
+    let (n,x,vx) = sample_center(args[0],args[1],kind==1.0)?
+    if n<2.0 { fail .DivZero }
+    let delta = x
+    let df = n-1.0
+    let err = vx/n
+    if kind!=1.0 {
+        let (m,y,vy) = sample_center(args[1],args[1],false)?
+        if m<2.0 { fail .DivZero }
+        delta -= y
+        if kind==2.0 {
+            df = n+m-2.0
+            err = ((n-1.0)*vx+(m-1.0)*vy)/df*(1.0/n+1.0/m)
+        } else {
+            // Welch-Satterthwaite uses a fractional degree of freedom.
+            let a = vx/n
+            let b = vy/m
+            err = a+b
+            if err==0.0 { fail .DivZero }
+            df = err*err/(a*a/(n-1.0)+b*b/(m-1.0))
+        }
+    }
+    if err==0.0 { fail .DivZero }
+    student_two_tail(delta/std.f64.sqrt(err),df)?*0.5*tails
+}
+
+priv fn f_test(args: Vec<Grid>) -> f64 fails { Fault } {
+    if args.len()!=2 { fail .Syntax }
+    let (n,_,vx) = sample_center(args[0],args[0],false)?
+    let (m,_,vy) = sample_center(args[1],args[1],false)?
+    if n<2.0 || m<2.0 || vx==0.0 || vy==0.0 { fail .DivZero }
+    let p = f_tail(vx/vy,n-1.0,m-1.0,true)?
+    2.0*std.f64.min(p,1.0-p)
+}
+
+priv fn chi_test(args: Vec<Grid>) -> f64 fails { Fault } {
+    if args.len()!=2 { fail .Syntax }
+    let a = args[0]
+    let b = args[1]
+    if !aligned(a,b) || a.items.len()<2 || a.width==0 { fail .Missing }
+    let rows = a.items.len()/a.width
+    let df = if a.width==1 || rows==1 { a.items.len()-1 } else { (a.width-1)*(rows-1) }
+    let sum: f64 = 0.0
+    for i in 0..a.items.len() {
+        let .Num(x) = a.items[i] else { continue }
+        let .Num(y) = b.items[i] else { continue }
+        if y==0.0 { fail .DivZero }
+        let diff = x-y
+        sum += diff*diff/y
+    }
+    gamma_tail(df.to_f64()*0.5,sum*0.5,true)?
+}
+
+priv fn check_inference() -> bool {
+    let p = page("Inference")
+    put(mut p,0,"=ROUND(T.INV.2T(0.05,10),5)")
+    put(mut p,1,"=ROUND(F.DIST(1,4,4,1),5)")
+    put(mut p,2,"=ROUND(T.TEST({1,2,3},{3,2,1},2,1),5)")
+    put(mut p,3,"=Z.TEST({1,2,3},2)")
+    put(mut p,4,"=CHISQ.TEST({5,4},{5,4})")
+    recalc(mut p)
+    shown(p,0)=="2.22814" && shown(p,1)=="0.5" && shown(p,2)=="1" &&
+        shown(p,3)=="0.5" && shown(p,4)=="1"
+}
+
+test "hypothesis test smoke" { assert check_inference() }
+
+test "Inference formula compatibility" { provide { std.sys.Host } { check_cases("tests/inference.tsv",337)? } }

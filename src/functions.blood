@@ -26,6 +26,9 @@ priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec
         let items: Vec<Atom> = []
         for a in g.items {
             items.push(.Bool(match name {
+                "ISERROR" => a is .Error(_),
+                "ISERR" => a is .Error(_) && !(a is .Error(.Missing)),
+                "ISNA" => a is .Error(.Missing),
                 "ISBLANK" => a is .Blank,
                 "ISLOGICAL" => a is .Bool(_),
                 "ISNUMBER" => a is .Num(_),
@@ -44,6 +47,7 @@ priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec
         return expr(mut sh,parts[2],depth,mut env)?
     }
     if name=="OFFSET" || name=="INDIRECT" { return dynamic_ref(mut sh,name,parts,depth,mut env)? }
+    if name=="AGGREGATE" { return aggregate_options(mut sh,parts,depth,mut env)? }
     if name=="SUBTOTAL" {
         if parts.len()<2 { fail .Syntax }
         let code = numeric(expr(mut sh,parts[0],depth,mut env)?)?
@@ -53,13 +57,8 @@ priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec
         if !parts.is_empty() { fail .Syntax }
         return scalar(.Num(sh.today))
     }
-    if name=="IFNA" {
-        if parts.len()!=2 { fail .Syntax }
-        return match (try expr(mut sh,parts[0],depth,mut env)) {
-            .Ok(v) => v.clone(),
-            .Err(.Missing) => expr(mut sh,parts[1],depth,mut env)?,
-            .Err(e) => fail e,
-        }
+    if name=="IFNA" || name=="IFERROR" {
+        return catch_grid(mut sh,name=="IFNA",parts,depth,mut env)?
     }
     if name=="IFS" || name=="SWITCH" {
         let switching = name=="SWITCH"
@@ -74,15 +73,6 @@ priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec
         }
         if i<parts.len() { return expr(mut sh,parts[i],depth,mut env)? }
         fail .Missing
-    }
-    if name == "IFERROR" {
-        if parts.len()!=2 { fail .Syntax }
-        return match (try expr(mut sh,parts[0],depth,mut env)) {
-            .Ok(v) => v.clone(),
-            .Err(.Limit) => fail .Limit,
-            .Err(.Cycle) => fail .Cycle,
-            .Err(_) => expr(mut sh,parts[1],depth,mut env)?,
-        }
     }
     if name == "LET" {
         if parts.len()<3 || parts.len()%2==0 { fail .Syntax }
@@ -136,11 +126,21 @@ priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec
             args.push(scalar(.Blank))
             continue
         }
+        if (name=="LINEST" || name=="LOGEST" || name=="TREND" || name=="GROWTH" || name=="PROB") && part.is_empty() && !args.is_empty() {
+            args.push(Grid { width: 1, items: [] })
+            continue
+        }
         if (name=="NETWORKDAYS.INTL" || name=="WORKDAY.INTL") && part.is_empty() && args.len()==2 {
             args.push(Grid { width: 1, items: [] })
             continue
         }
         if (name=="TEXTBEFORE" || name=="TEXTAFTER" || name=="TEXTSPLIT") && part.is_empty() {
+            args.push(Grid { width: 1, items: [] })
+            continue
+        }
+        if part.is_empty() && !args.is_empty() && (name=="EXPAND" || name=="TOCOL" || name=="TOROW" ||
+            name=="TRIMRANGE" || name=="SORTBY" && args.len()%2==0 ||
+            (name=="WRAPROWS" || name=="WRAPCOLS") && args.len()==2) {
             args.push(Grid { width: 1, items: [] })
             continue
         }
@@ -155,6 +155,11 @@ priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec
         else if (name=="TAKE" || name=="DROP") && part.is_empty() && !args.is_empty() { args.push(Grid { width: 1, items: [] }) }
         else if name == "SEQUENCE" && part.is_empty() { args.push(scalar(.Num(1.0))) }
         else { args.push(expr(mut sh,part,depth,mut env)?) }
+    }
+    if !accepts_errors(name) {
+        for g in args {
+            for a in g.items { if a is .Error(e) { fail e } }
+        }
     }
     if stats { return dispersion_grid(name,args)? }
     match name {
@@ -231,6 +236,30 @@ priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec
         "NORM.S.DIST" => probability_grid(args,2,2,{ v => try normal_value(name,v) })?,
         "NORM.DIST" | "NORMDIST" | "LOGNORM.DIST" | "WEIBULL" | "WEIBULL.DIST" => probability_grid(args,4,4,{ v => try normal_value(name,v) })?,
         "STANDARDIZE" | "LOGNORMDIST" | "NORM.INV" | "NORMINV" | "LOGNORM.INV" | "LOGINV" | "CONFIDENCE" | "CONFIDENCE.NORM" | "EXPON.DIST" | "EXPONDIST" => probability_grid(args,3,3,{ v => try normal_value(name,v) })?,
+        "HSTACK" | "VSTACK" => stack_arrays(mut sh,name=="HSTACK",args)?,
+        "EXPAND" => expand_array(mut sh,args)?,
+        "TOCOL" | "TOROW" => flatten_array(mut sh,name=="TOROW",args)?,
+        "WRAPROWS" | "WRAPCOLS" => wrap_array(mut sh,name=="WRAPROWS",args)?,
+        "SORTBY" => sortby_array(mut sh,args)?,
+        "TRIMRANGE" => trim_array(mut sh,args)?,
+        "MDETERM" | "MUNIT" | "MINVERSE" | "MMULT" => matrix_call(mut sh,name,args)?,
+        "PROB" => probability_range(args)?,
+        "LINEST" | "LOGEST" | "TREND" | "GROWTH" => regression_call(mut sh,name,args)?,
+        "GAMMA" | "GAMMALN" | "GAMMALN.PRECISE" => probability_grid(args,1,1,{ v => try gamma_value(name,v) })?,
+        "GAMMA.DIST" | "GAMMADIST" => probability_grid(args,4,4,{ v => try gamma_value(name,v) })?,
+        "GAMMA.INV" | "GAMMAINV" | "CHISQ.DIST" | "POISSON" | "POISSON.DIST" => probability_grid(args,3,3,{ v => try gamma_value(name,v) })?,
+        "BETA.DIST" => probability_grid(args,4,6,{ v => try gamma_value(name,v) })?,
+        "BETADIST" | "BETAINV" | "BETA.INV" => probability_grid(args,3,5,{ v => try gamma_value(name,v) })?,
+        "CHIDIST" | "CHISQ.DIST.RT" | "CHIINV" | "CHISQ.INV" | "CHISQ.INV.RT" => probability_grid(args,2,2,{ v => try gamma_value(name,v) })?,
+        "PERCENTOF" => percent_of(args)?,
+        "T.DIST" | "TDIST" | "CONFIDENCE.T" => probability_grid(args,3,3,{ v => try student_value(name,v) })?,
+        "T.DIST.2T" | "T.DIST.RT" | "T.INV" | "T.INV.2T" | "TINV" => probability_grid(args,2,2,{ v => try student_value(name,v) })?,
+        "F.DIST" => probability_grid(args,4,4,{ v => try f_value(name,v) })?,
+        "F.DIST.RT" | "FDIST" | "F.INV" | "F.INV.RT" | "FINV" => probability_grid(args,3,3,{ v => try f_value(name,v) })?,
+        "T.TEST" | "TTEST" => scalar(.Num(t_test(args)?)),
+        "F.TEST" | "FTEST" => scalar(.Num(f_test(args)?)),
+        "CHISQ.TEST" | "CHITEST" => scalar(.Num(chi_test(args)?)),
+        "Z.TEST" | "ZTEST" => scalar(.Num(z_test(args)?)),
         "NOT" => {
             if args.len()!=1 { fail .Syntax }
             scalar(.Bool(numeric(args[0])?==0.0))
