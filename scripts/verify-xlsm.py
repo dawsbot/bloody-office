@@ -2,8 +2,10 @@
 
 Excel writes the fixture from scripted, trusted source (--regenerate), Sheets
 opens and saves it, rebuilds its VBA project with new module text and saves
-a macro-free copy, then Excel opens all three, checks for repairs, reads the
-modules through VBProject and runs the macros. Files travel base64 over the
+a macro-free copy. Through its Visual Basic view Sheets then edits, inserts,
+renames and removes modules in the fixture and gives a new workbook its first
+project. Excel opens all six files, checks for repairs, reads the modules
+through VBProject and runs the macros. Files travel base64 over the
 SSH session and the Windows side removes its temporary folder.
 """
 import argparse
@@ -49,11 +51,13 @@ if args.regenerate or not fixture.exists():
     print(f'Excel wrote {fixture.relative_to(root)} ({fixture.stat().st_size} bytes)')
 
 with tempfile.TemporaryDirectory() as work:
-    outputs = {'saved.xlsm': 'SHEETS_XLSM_OUT', 'edited.xlsm': 'SHEETS_XLSM_EDIT_OUT', 'plain.xlsx': 'SHEETS_XLSM_PLAIN_OUT'}
+    outputs = {'saved.xlsm': 'SHEETS_XLSM_OUT', 'edited.xlsm': 'SHEETS_XLSM_EDIT_OUT', 'plain.xlsx': 'SHEETS_XLSM_PLAIN_OUT',
+               'added.xlsm': 'SHEETS_VBE_ADDED_OUT', 'removed.xlsm': 'SHEETS_VBE_REMOVED_OUT', 'fresh.xlsm': 'SHEETS_VBE_FRESH_OUT'}
     env = dict(os.environ, BLOOD_NO_VERDICT_CACHE='1', SHEETS_XLSM_IN=str(fixture))
     for name, key in outputs.items():
         env[key] = str(Path(work) / name)
-    subprocess.run(['blood', 'test', '-k', 'Excel xlsm round trip'], cwd=root, env=env, check=True)
+    for test in ('Excel xlsm round trip', 'Excel VBA editor round trip'):
+        subprocess.run(['blood', 'test', '-k', test], cwd=root, env=env, check=True)
     before = fixture.read_bytes()
     entries = [f"'{name}' = '{base64.b64encode((Path(work) / name).read_bytes()).decode()}'" for name in outputs]
     output = excel(["$mode = 'check'", '$payloads = @{ ' + '; '.join(entries) + ' }'])

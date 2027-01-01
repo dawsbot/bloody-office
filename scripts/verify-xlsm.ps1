@@ -157,6 +157,52 @@ try {
             $book.Close($false)
             $book = $null
         }
+        # Files Sheets wrote after edits in its Visual Basic view.
+        foreach ($name in 'added.xlsm', 'removed.xlsm', 'fresh.xlsm') {
+            if (-not $payloads.ContainsKey($name)) { continue }
+            $file = Join-Path $dir $name
+            [IO.File]::WriteAllBytes($file, [Convert]::FromBase64String($payloads[$name]))
+            $book = Open-Checked $file
+            Expect "$name HasVBProject" $book.HasVBProject $true
+            $prefix = "'$($book.Name)'!"
+            $components = @($book.VBProject.VBComponents | ForEach-Object { "$($_.Name):$($_.Type)" })
+            $sheet = $book.Worksheets.Item(1)
+            if ($name -eq 'fresh.xlsm') {
+                $expected = 'ThisWorkbook:100', 'Sheet1:100', 'Sheet2:100', 'Class1:2', 'Module1:1'
+                $absent = @()
+                Expect "$name A1" $sheet.Range('A1').Value2 'Fresh'
+                Expect "$name sheet code name" $sheet.CodeName 'Sheet1'
+                Expect "$name Answer" $excel.Run("${prefix}Module1.Answer") 42
+                Expect "$name UseClass" $excel.Run("${prefix}Module1.UseClass") 2
+                Expect "$name sheet macro" (Invoke-Document $sheet 'SheetAnswer') 'Sheet1:Fresh'
+                Expect "$name workbook macro" (Invoke-Document $book 'BookAnswer') 'ThisWorkbook 2'
+            } else {
+                Expect "$name A5" $sheet.Range('A5').Value2 'Saved by Sheets'
+                Expect "$name Answer" $excel.Run("${prefix}Module1.Answer") 44
+                Expect "$name CountTo" $excel.Run("${prefix}Module1.CountTo", 3) 3
+                Expect "$name sheet macro" (Invoke-Document $sheet 'SheetAnswer') 'Sheet1:Fixture'
+                if ($name -eq 'added.xlsm') {
+                    $expected = 'ThisWorkbook:100', 'Sheet1:100', 'Module1:1', 'Counter:2', 'Picker:3', 'Extra:1', 'Tally:2'
+                    $absent = @()
+                    Expect "$name Triple" $excel.Run("${prefix}Extra.Triple", 5) 15
+                    Expect "$name Tallied" $excel.Run("${prefix}Extra.Tallied", 4) 8
+                } else {
+                    $expected = 'ThisWorkbook:100', 'Sheet1:100', 'Module1:1', 'Counter:2', 'Picker:3', 'Renamed:1'
+                    $absent = 'Extra', 'Tally'
+                    Expect "$name Triple" $excel.Run("${prefix}Renamed.Triple", 5) 150
+                }
+            }
+            foreach ($part in $expected) {
+                if ($components -notcontains $part) { throw "$name is missing component $part ($($components -join ','))" }
+            }
+            Expect "$name component count" $components.Count $expected.Count
+            foreach ($gone in $absent) {
+                if (@($components | Where-Object { $_.StartsWith("${gone}:") }).Count -gt 0) { throw "$name still has $gone" }
+            }
+            Write-Output "Verified $name opens without repair, lists $($components -join ',') and runs its macros"
+            $book.Close($false)
+            $book = $null
+        }
         Write-Output 'XLSM VERIFIED'
     }
 } finally {
