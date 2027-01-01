@@ -137,3 +137,89 @@ test "replacing module source inside an xlsm removes stale signatures" {
     let saved = xml_part(archive,"[Content_Types].xml")?
     assert !saved.contains("vbaProjectSignature") && saved.contains("vnd.ms-office.vbaProject")
 }
+
+priv fn vba_test_stream(bin: Vec<u8>,name: str) -> str fails { VbaImportError } {
+    let cf = vba_container(bin)?
+    std.text.from_utf8_lossy(vba_stream(mut cf,bin,name)?.view_of())
+}
+
+test "project updates add, remove and rename standard and class modules" {
+    let bin = vba_test_project()
+    let sheet = vba_project_sources(bin)?[1].clone()
+    let added = VbaSource { name: "Added",text: "Attribute VB_Name = \"Added\"\r\nPublic Function Seven() As Long\r\n    Seven = 7\r\nEnd Function\r\n" }
+    let class = VbaSource { name: "Thing",text: "${vba_module_header("Thing",.Class,"")}Public Value As Long\r\n",class_module: true }
+    let out = vba_project_update(bin,[sheet.clone(),added.clone(),class.clone()])?
+    let after = vba_project_sources(out)?
+    assert after.len()==3
+    assert after[0].name=="Sheet1" && after[0].text==sheet.text
+    assert after[1].name=="Added" && !after[1].class_module && after[1].text==added.text
+    assert after[2].name=="Thing" && after[2].class_module && after[2].text.contains("Public Value As Long")
+    let project = vba_test_stream(out,"PROJECT")?
+    assert !project.contains("Module=Example") && project.contains("Module=Added\r\n") && project.contains("Class=Thing\r\n")
+    assert project.contains("Document=Sheet1/&H00000000")
+    let map = vba_test_stream(out,"PROJECTwm")?
+    assert map.contains("Sheet1") && map.contains("Added") && !map.contains("Example")
+    let cf = vba_container(out)?
+    assert (try vba_stream(mut cf,out,"VBA/Example")) is .Err(_)
+    assert vba_stream(mut cf,out,"VBA/_VBA_PROJECT")?==vba_stale_project()
+    // A rename is a removal and an addition; text follows the new name.
+    let renamed = vba_project_update(out,[sheet.clone(),VbaSource { name: "Better",text: "Attribute VB_Name = \"Better\"\r\nSub Go()\r\nEnd Sub\r\n" },class.clone()])?
+    let names: Vec<str> = []
+    for s in vba_project_sources(renamed)? { names.push(s.name.clone()) }
+    assert names==["Sheet1","Thing","Better"]
+    assert vba_test_stream(renamed,"PROJECT")?.contains("Module=Better")
+    // Document modules stay bound to their sheets.
+    assert (try vba_project_update(bin,[added.clone()])) is .Err(.Unsupported)
+    let document = VbaSource { name: "Sheet9",text: vba_module_header("Sheet9",.Document,VBA_BASE_SHEET),class_module: true }
+    assert (try vba_project_update(bin,[sheet.clone(),document])) is .Err(.Unsupported)
+    assert (try vba_project_update(bin,[sheet.clone(),added.clone(),added.clone()])) is .Err(.Malformed)
+}
+
+test "new projects read back with document, standard and class modules" {
+    let sources: Vec<VbaSource> = [
+        vba_document("ThisWorkbook",VBA_BASE_WORKBOOK),vba_document("Sheet1",VBA_BASE_SHEET),
+        VbaSource { name: "Module1",text: "Attribute VB_Name = \"Module1\"\r\nPublic Function Answer() As Long\r\n    Answer = 42\r\nEnd Function\r\n" },
+        VbaSource { name: "Class1",text: vba_module_header("Class1",.Class,""),class_module: true },
+    ]
+    let bin = vba_project_new(sources,12345)?
+    let back = vba_project_sources(bin)?
+    assert back.len()==4
+    for i in 0..4 {
+        assert back[i].name==sources[i].name && back[i].class_module==sources[i].class_module
+        assert back[i].text==sources[i].text
+    }
+    assert vba_source_kind(back[0])==.Document && vba_source_kind(back[3])==.Class && vba_source_kind(back[2])==.Standard
+    let project = vba_test_stream(bin,"PROJECT")?
+    assert project.starts_with("ID=\"{") && project.contains("\r\nDocument=ThisWorkbook/&H00000000\r\nDocument=Sheet1/&H00000000\r\nModule=Module1\r\nClass=Class1\r\nName=\"VBAProject\"")
+    // Every seed gives public markers the reader accepts.
+    for seed in [0u64,1,6,255,70000,std.u64.MAX] { assert vba_project_sources(vba_project_new(sources,seed)?)?.len()==4 }
+    let update = vba_project_update(bin,[sources[0].clone(),sources[1].clone(),sources[3].clone()])?
+    assert vba_project_sources(update)?.len()==3
+}
+
+test "macro-enabled packages gain a project bound to the workbook and its sheets" {
+    let b = Book { pages: [page("Data"),page("More")] }
+    let plain = macro_package(workbook_bytes(b)?,true)?
+    let module = VbaSource { name: "Module1",text: "Attribute VB_Name = \"Module1\"\r\nPublic Function Answer() As Long\r\n    Answer = 42\r\nEnd Function\r\n" }
+    let out = xlsm_write_project(plain,[module.clone()],9)?
+    let sources = vba_sources(out)?
+    let names: Vec<str> = []
+    for s in sources { names.push(s.name.clone()) }
+    assert names==["ThisWorkbook","Sheet1","Sheet2","Module1"]
+    let z = zip.Archive.from_bytes(out)?
+    assert xml_part(z,"xl/workbook.xml")?.contains("codeName=\"ThisWorkbook\"")
+    assert xml_part(z,"xl/worksheets/sheet2.xml")?.contains("<sheetPr codeName=\"Sheet2\"")
+    assert xml_part(z,"[Content_Types].xml")?.contains("application/vnd.ms-office.vbaProject")
+    assert package_has_vba(out.view_of())
+    assert unpack(out)?.len()==2
+    // A kept document module keeps its name and code on the next save.
+    let edited = vba_document("Sheet1",VBA_BASE_SHEET)
+    edited.text.push("Sub Hello()\r\nEnd Sub\r\n")
+    let again = xlsm_write_project(plain,[edited.clone(),module.clone()],9)?
+    let back = vba_sources(again)?
+    assert back[1].name=="Sheet1" && back[1].text.contains("Sub Hello()")
+    // Updating an existing project removes a module.
+    let next = xlsm_write_project(out,[sources[0].clone(),sources[1].clone(),sources[2].clone()],9)?
+    assert vba_sources(next)?.len()==3
+    assert xlsm_write_project(plain,[],9)?==plain
+}

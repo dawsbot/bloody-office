@@ -1,8 +1,25 @@
-# Inspect and run VBA
+# Edit, inspect and run VBA
 
 Open **Developer → Visual Basic** or press **Alt+F11** on Windows or **Option+F11** on Mac. Pick a module or project. Select a procedure to jump to its source or a diagnostic to locate an issue. Press **Ctrl+F** on Windows or **Cmd+F** on Mac to find text in the current module. Use **Enter** or **F3** to advance, and hold **Shift** to go back. **Ctrl+G** or **Cmd+G** jumps to a line. **Esc** closes the search panel first, then returns to the worksheet.
 
-The viewer is read-only. Opening it never invokes a macro, executes a declared library routine or evaluates compiler directives. When the open workbook has a VBA project, Visual Basic shows that project; otherwise it asks for a file. A successful parse does not establish that a project compiles, works in Excel, or is safe to run.
+Opening Visual Basic never invokes a macro, executes a declared library routine or evaluates compiler directives. When the open workbook has a VBA project, Visual Basic shows that project for editing. A workbook without one gets a new project with ThisWorkbook and one document module per sheet, as in Excel. A file opened with **Inspect VBA Project** is shown read-only. A successful parse does not establish that a project compiles, works in Excel, or is safe to run.
+
+## Edit code
+
+Click in the code to place the caret, or drag to select. Double-click selects a word and triple-click a line. Type to insert text.
+
+- **Enter** splits the line and keeps its indentation. **Tab** indents by four spaces and **Shift+Tab** outdents; with several lines selected they indent or outdent together.
+- Arrows, **Home** (first non-blank character, then column 1), **End**, **Page Up** and **Page Down** move the caret, and **Shift** extends the selection. Ctrl+Arrow on Windows or Option+Arrow on Mac moves by word. Ctrl+Home and Ctrl+End, or Command+Up and Command+Down on Mac, go to the start and end of the module.
+- **Ctrl+A**, **Ctrl+C**, **Ctrl+X** and **Ctrl+V** (Command on Mac) select all, copy, cut and paste through the system clipboard. **Ctrl+Z** undoes and **Ctrl+Y** or **Ctrl+Shift+Z** redoes (Command+Z and Command+Shift+Z on Mac). Each module keeps its own undo history of up to 500 steps while Visual Basic stays open. Typing in a row is one step.
+- When the caret leaves a line, Sheets lists it the way the Visual Basic Editor does: keywords get their standard case (`end sub` becomes `End Sub`), common library names such as `Debug.Print` and `MsgBox` are cased, and names declared in the module take the case of their declaration. Strings and comments are left alone.
+- Procedures and diagnostics update as you type. Modules over 64 KB are re-parsed when you leave the line or run code instead.
+- The `Attribute` lines at the top of a module are shown in gray and can't be edited.
+
+**Find and Replace.** Press **Ctrl+H** on Windows or **Command+Option+F** on Mac, or choose **Replace**, to open the Replace row under the search field. **Replace** changes the current match and moves to the next one. **Replace All** changes every match in the module as one undo step.
+
+**Modules.** Under the module list, **Module** inserts a standard module (Module1, Module2, and so on), **Class** inserts a class module, and **Remove** deletes the selected standard or class module after you confirm. To rename a standard or class module, type a new name in the field above the code and press Enter. Names follow VBA rules: up to 31 letters, digits and underscores, starting with a letter, not a keyword, and not already used. ThisWorkbook, sheet modules and forms can't be removed or renamed.
+
+Macro runs from the Macros dialog, **F5** and the Immediate Window use the code as edited, before you save. Editing marks the workbook unsaved.
 
 ## Run macros
 
@@ -15,7 +32,7 @@ Open a macro-enabled workbook (.xlsm or .xltm) with File → Open. Sheets opens 
 - Runs are synchronous. MsgBox and InputBox do not wait for an answer: MsgBox returns its default button (OK, or Yes for Yes/No prompts) and InputBox returns its default text. After the run, each MsgBox prompt is shown in order, then any error.
 - A run stops after 5,000,000 statements with run-time error 18 and a note to check for an endless loop. Esc and Ctrl+Break cannot interrupt a run. Call depth is limited to 512.
 - Cell changes from a macro apply to the workbook, mark it unsaved and undo as one step on each sheet they changed. Formatting changes are not part of that undo step. Changes made before a run-time error are kept, as in Excel.
-- A macro-enabled workbook is saved as .xlsm with its VBA project. Sheets does not write changes back into the project.
+- A macro-enabled workbook is saved as .xlsm with its VBA project, including edits made in Visual Basic.
 - Workbook_Open, Auto_Open and other event procedures never run when a workbook opens, and enabling content does not run them either.
 
 ### Immediate Window
@@ -44,11 +61,13 @@ The interpreter covers the core VBA language, Collection, Dictionary and class m
 
 ## Macro-enabled workbooks
 
-Open an .xlsm, .xltm or .xlam file and it opens as a workbook. **Developer → Visual Basic** then shows its project. Save As offers .xlsm first for a workbook with a VBA project. The project is saved unchanged, byte for byte, as `xl/vbaProject.bin`. The save also keeps its relationship, any signature parts, the `codeName` attributes that bind ThisWorkbook and the sheet modules, customUI ribbons and ActiveX control parts. Templates and add-ins are saved as macro-enabled workbooks.
+Open an .xlsm, .xltm or .xlam file and it opens as a workbook. **Developer → Visual Basic** then shows its project. Save As offers .xlsm first for a workbook with a VBA project. If you haven't edited the code, the project is saved unchanged, byte for byte, as `xl/vbaProject.bin`. The save also keeps its relationship, any signature parts, the `codeName` attributes that bind ThisWorkbook and the sheet modules, customUI ribbons and ActiveX control parts. Templates and add-ins are saved as macro-enabled workbooks.
 
 If you save such a workbook as .xlsx, Sheets shows Excel's warning first: "The following features cannot be saved in macro-free workbooks". Choose No to keep the project, then pick .xlsm. Choose Yes to write the file without its project and signatures. Save a Copy keeps the project in the open workbook. Sheets refuses to save Excel 4.0 macro sheets as .xlsx.
 
-The project writer in `src/vba_writer.blood` rebuilds a project from new module text with `vba_project_replace_sources`. It keeps the references, module list, PROJECT properties and designer storages. It stores each module as source compressed per MS-OVBA 2.4.1 in a new compound file, drops the SRP caches and writes `_VBA_PROJECT` with version 0xFFFF, so Excel recompiles the modules instead of running stale p-code. Replacing module text inside an .xlsm also removes the project signature, which no longer matches. The editor doesn't use this writer yet.
+After you edit the code, the save writes the project with the writer in `src/vba_writer.blood`. `vba_project_update` takes the full module list. It keeps the references, PROJECT properties and designer storages, writes changed text, adds and removes standard and class modules in the dir stream, the PROJECT stream and PROJECTwm, and renames them. Each module is stored as source compressed per MS-OVBA 2.4.1 in a new compound file. The SRP caches are dropped and `_VBA_PROJECT` is written with version 0xFFFF, so Excel recompiles the modules instead of running stale p-code. Changing the project inside an .xlsm also removes its signature, which no longer matches.
+
+A workbook that had no project gets one from `vba_project_new`: PROJECT, PROJECTwm, `VBA/dir` with references to stdole and the Office library, `VBA/_VBA_PROJECT` and one stream per module. The save adds the `vbaProject.bin` part, its relationship and content type, and the `codeName` attributes that bind ThisWorkbook and each sheet to its document module. New projects use code page 1252, so code with characters outside Windows-1252 can't be saved into them.
 
 ## Command line
 
