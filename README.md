@@ -301,7 +301,8 @@ In implementation order. Each box covers the full item.
 - [x] [Debug VBA macros](docs/VBA.md#debug-macros) with breakpoints, stepping, locals, watches and the call stack, and answer MsgBox and InputBox while a macro runs.
 - [x] Run [workbook and worksheet events](docs/VBA.md#events) (Workbook_Open, Worksheet_Change, Worksheet_SelectionChange, Workbook_BeforeSave) after content is enabled.
 - [x] Show [UserForms](docs/VBA.md#userforms) from macros with their designer controls and events, and keep form designers byte for byte on save.
-- [ ] Support the Excel object model in macros.
+- [x] Match desktop Excel on the VBA language and library: 3,656 of 3,659 language cases and 1,714 of 1,717 library expressions recorded from desktop Excel match. [Known gaps](tests/vba_run/known-gaps.txt).
+- [ ] Match the Excel object model in macros. Range, Cells, Worksheets, Application, Selection, formulas, formatting and sheet operations run, but only 4 of 120 object-model cases and none of the 15 [business macros](tests/vba_real/README.md) have been checked against desktop Excel yet.
 - [ ] Support Power Query. Sheets keeps query parts intact, shows queries in **Data → Queries & Connections**, and refreshes a subset of M in a sandbox. See [Get & Transform](docs/EXTERNAL_DATA.md#get--transform-power-query) for what works. Not yet verified against desktop Excel.
 
 ### Working so far

@@ -1,0 +1,94 @@
+namespace sheets
+
+priv fn spark_book() -> Book {
+    let b = Book { pages: [page("Data"),page("Other")] }
+    for k in [0u64,1,2,16384,16385,16386] { put(mut b.pages[0],k,"${k%16384+1}") }
+    put(mut b.pages[0],16385,"-2")
+    recalc(mut b.pages[0])
+    navigate(mut b,"A1:C2")
+    assert sparkline_command(mut b,"spark:line")
+    b
+}
+
+priv fn spark_summary(p: Page) -> str {
+    let out = ""
+    for s in p.sparklines {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${label(s.cell)}=${if s.sheet.is_empty() { "" } else { "${s.sheet}!" }}${area_text(s.source)}")
+    }
+    out
+}
+
+test "Insert and Clear Sparklines undo and redo as one step each" {
+    let b = spark_book()
+    assert spark_summary(b.pages[0])=="D1=A1:C1 D2=A2:C2"
+    navigate(mut b,"D1")
+    assert sparkline_command(mut b,"spark:clear") && spark_summary(b.pages[0])=="D2=A2:C2"
+    assert replay(mut b.pages[0],true) && spark_summary(b.pages[0])=="D1=A1:C1 D2=A2:C2"
+    assert replay(mut b.pages[0],true) && b.pages[0].sparklines.is_empty() && !b.pages[0].sparklines_changed
+    assert replay(mut b.pages[0],false) && spark_summary(b.pages[0])=="D1=A1:C1 D2=A2:C2" && b.pages[0].sparklines_changed
+}
+
+test "Row and column inserts and deletes move sparklines and their data" {
+    let b = spark_book()
+    navigate(mut b,"A1")
+    grid_tool(mut b,.InsertRow)
+    assert spark_summary(b.pages[0])=="D2=A2:C2 D3=A3:C3"
+    navigate(mut b,"B1")
+    grid_tool(mut b,.InsertCol)
+    assert spark_summary(b.pages[0])=="E2=A2:D2 E3=A3:D3"
+    navigate(mut b,"A2")
+    grid_tool(mut b,.RemoveRow)
+    assert spark_summary(b.pages[0])=="E2=A2:D2"
+    assert replay(mut b.pages[0],true) && spark_summary(b.pages[0])=="E2=A2:D2 E3=A3:D3"
+    assert replay(mut b.pages[0],true) && spark_summary(b.pages[0])=="D2=A2:C2 D3=A3:C3"
+}
+
+test "Insert and Delete Cells shift sparklines only inside the band" {
+    let b = spark_book()
+    // Shift D1 down: only column D moves; the data in A:C stays.
+    navigate(mut b,"D1")
+    shift_cells(mut b,"shiftDown")
+    assert spark_summary(b.pages[0])=="D2=A1:C1 D3=A2:C2"
+    navigate(mut b,"A1:C1")
+    shift_cells(mut b,"shiftDown")
+    assert spark_summary(b.pages[0])=="D2=A2:C2 D3=A3:C3"
+    navigate(mut b,"D1")
+    shift_cells(mut b,"shiftUp")
+    assert spark_summary(b.pages[0])=="D1=A2:C2 D2=A3:C3"
+}
+
+test "Cut and paste carries sparklines and data ranges, even to another sheet" {
+    let b = spark_book()
+    assert cut_cells(mut b,"D1:D2","F5")
+    assert spark_summary(b.pages[0])=="F5=A1:C1 F6=A2:C2"
+    assert cut_cells(mut b,"A1:C2","A11")
+    assert spark_summary(b.pages[0])=="F5=A11:C11 F6=A12:C12"
+    assert cut_cells(mut b,"F5","Other!B2")
+    assert spark_summary(b.pages[0])=="F6=A12:C12" && spark_summary(b.pages[1])=="B2=Data!A11:C11"
+    // A range only partly cut stays where it was.
+    assert cut_cells(mut b,"Data!A12:B12","Data!A20")
+    assert spark_summary(b.pages[0])=="F6=A12:C12"
+}
+
+test "Sparklines draw data from another sheet and keep markers and axis" {
+    let b = Book { pages: [page("Chart"),page("Data Sheet")] }
+    for k in [0u64,1,2] { put(mut b.pages[1],k,"${k+1}") }
+    recalc(mut b.pages[1])
+    let frame = "<worksheet><extLst><ext uri=\"{05C60535-1F16-4fd2-B633-F4F36F0B64E0}\"><x14:sparklineGroups><x14:sparklineGroup type=\"column\" high=\"1\" markers=\"true\" displayXAxis=\"1\"><x14:colorSeries rgb=\"FF00B050\"/><x14:colorHigh theme=\"4\"/><x14:sparklines><x14:sparkline><xm:f>'Data Sheet'!A1:C1</xm:f><xm:sqref>B2</xm:sqref></x14:sparkline></x14:sparklines></x14:sparklineGroup></x14:sparklineGroups></ext></extLst></worksheet>"
+    read_sparklines(mut b.pages[0],frame)
+    let s = b.pages[0].sparklines[0]
+    assert s.sheet=="Data Sheet" && s.look.high && s.look.markers && s.look.axis && !s.look.low && s.look.series==0x00b050 && s.look.high_ink==0xd00000
+    assert spark_data_page(b,b.pages[0],s)==.Some(1u64)
+    let values = spark_values(b.pages[1],s)
+    assert values.len()==3 && values[2]==.Some(3.0)
+    assert spark_point_ink(s.look,values,2,1.0,3.0)==.Some(0xd00000u32) && spark_point_ink(s.look,values,0,1.0,3.0)==.Some(0xd00000u32)
+    let plain = SparkLook { first: true,last: true,first_ink: 1,last_ink: 2 }
+    assert spark_point_ink(plain,[.None,.Some(1.0),.Some(2.0),.None],1,1.0,2.0)==.Some(1u32)
+    assert spark_point_ink(plain,[.None,.Some(1.0),.Some(2.0),.None],2,1.0,2.0)==.Some(2u32)
+    let out = sparkline_groups_xml(b.pages[0])
+    assert out.contains("markers=\"1\" high=\"1\" displayXAxis=\"1\"") && out.contains("<x14:colorSeries rgb=\"FF00B050\"/>") && out.contains("'Data Sheet'!A1:C1")
+    let back = page("Chart")
+    read_sparklines(mut back,"<worksheet><extLst>$out</extLst></worksheet>")
+    assert back.sparklines==b.pages[0].sparklines
+}
