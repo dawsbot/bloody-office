@@ -21,7 +21,7 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 87 | 25 | 31 |
+| Ribbon commands (below) | 87 | 27 | 29 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
 
@@ -50,6 +50,9 @@ Before it the ribbon counts were 85 / 21 / 34.
 A later change added the Review Comments commands and Split. The Window
 row was split, so the totals differ. Before it the ribbon counts were
 87 / 23 / 32.
+
+A later change added Record Macro and Use Relative References. Before it
+the ribbon counts were 87 / 25 / 31.
 
 ## File (Backstage)
 
@@ -219,7 +222,7 @@ row was split, so the totals differ. Before it the ribbon counts were
 | Window | Split | partial | Splits above and left of the active cell and toggles off; replaces Freeze Panes and the reverse. The top and left panes keep their rows and columns but do not scroll on their own, and the split is not saved |
 | Window | New Window, Arrange All, Hide, View Side by Side | missing | |
 | Macros | View Macros | yes | |
-| Macros | Record Macro | missing | |
+| Macros | Record Macro | partial | Records selecting cells, typing values and formulas (as R1C1), Bold, Fill Color, Number Format, Clear Contents and switching sheets into a Sub in a standard module; other commands, such as fonts, borders, fill series, sorting and inserting rows, are not recorded yet. The status bar shows Recording and stops it. The Macros button opens the Macros dialog |
 
 ## Developer
 
@@ -227,7 +230,7 @@ row was split, so the totals differ. Before it the ribbon counts were
 |---|---|---|---|
 | Code | Visual Basic | yes | Edit, run and debug VBA in a sandbox |
 | Code | Macros | yes | |
-| Code | Record Macro, Use Relative References | missing | |
+| Code | Record Macro, Use Relative References | partial | Records selecting cells, typing values and formulas (as R1C1), Bold, Fill Color, Number Format, Clear Contents and switching sheets into a Sub in a standard module; other commands, such as fonts, borders, fill series, sorting and inserting rows, are not recorded yet. The status bar shows Recording and stops it. Use Relative References records `ActiveCell.Offset(1, 0).Range("A1").Select` and can be turned on or off while recording |
 | Code | Macro Security | yes | Trust Center settings |
 | Add-ins | Add-ins, Excel Add-ins, COM Add-ins | missing | |
 | Controls | Insert, Design Mode, Properties, View Code, Run Dialog | missing | UserForms are in progress separately |

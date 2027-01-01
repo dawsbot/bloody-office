@@ -21,6 +21,17 @@ Click in the code to place the caret, or drag to select. Double-click selects a 
 
 Macro runs from the Macros dialog, **F5** and the Immediate Window use the code as edited, before you save. Editing marks the workbook unsaved.
 
+## Record macros
+
+**Developer → Record Macro** (or **View → Record Macro**) asks for a macro name, Macro1 by default, and an optional description. While recording, the status bar shows **Recording** (click it, or **Stop Recording** on the ribbon, to stop) and Sheets writes what you do as Excel's recorder does:
+
+- Selecting cells becomes `Range("B2").Select`. With **Use Relative References** on it becomes `ActiveCell.Offset(1, 0).Range("A1").Select`, an offset from the active cell. The toggle can change while recording. A run of selections with nothing in between keeps only the last.
+- Typing a value or formula becomes `ActiveCell.FormulaR1C1 = "..."`, with formulas in R1C1 notation. An edit that changes several cells sets each one.
+- Bold, Fill Color and Number Format become `Selection.Font.Bold`, `Selection.Interior.Color` and `Selection.NumberFormat`. Clearing a range becomes `Selection.ClearContents`.
+- Switching sheets becomes `Sheets("Sheet2").Select`.
+
+Other commands, such as fonts, borders, sorting and inserting rows, are not recorded yet. Stop Recording adds `Sub MacroN()` ... `End Sub` to a new standard module (Module1 when the workbook has none), creating the VBA project if needed. Later recordings in the session go to the same module. The macro then appears in the Macros dialog and Visual Basic and is saved with the workbook as .xlsm.
+
 ## Run macros
 
 Open a macro-enabled workbook (.xlsm or .xltm) with File → Open. Sheets opens the grid and reads the VBA project, but runs nothing. With the default Trust Center setting a yellow bar reads **SECURITY WARNING Macros have been disabled.** Choose **Enable Content** to allow macros in this workbook until you close it or open another.
