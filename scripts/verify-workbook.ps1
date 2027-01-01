@@ -119,6 +119,17 @@ try {
             $data.Range("AX25").Value2 -ne 'January' -or $data.Range("AX26").Value2 -ne 'February') { throw 'Merge Across or Merge and Center' }
         Write-Output 'Verified Merge Across and Merge and Center'
         if ($data.Range("D4").MergeArea.Address() -ne '$D$4:$E$4' -or $data.Range("D4").Value2 -ne 'Summary') { throw 'Merge' }
+        $orders = $data.ListObjects.Item("Orders")
+        $amounts = $data.Range('B2:B4')
+        [void]$orders.Range.AutoFilter(1,'West')
+        if ($excel.WorksheetFunction.Subtotal(109,$amounts) -ne 20) { throw 'West filter' }
+        [void]$orders.Range.AutoFilter(2,'=8.00')
+        if ($excel.WorksheetFunction.Subtotal(109,$amounts) -ne 8) { throw "Intersecting filters got $($excel.WorksheetFunction.Subtotal(109,$amounts)) B4 $($data.Range('B4').Text)" }
+        [void]$orders.Range.AutoFilter(2)
+        if ($excel.WorksheetFunction.Subtotal(109,$amounts) -ne 20) { throw 'Clearing one filter' }
+        $orders.AutoFilter.ShowAllData()
+        if ($excel.WorksheetFunction.Subtotal(109,$amounts) -ne 37) { throw 'Clearing all filters' }
+        Write-Output 'Verified intersecting column filters and subtotals 37 -> 20 -> 8 -> 20 -> 37'
         $window = $excel.ActiveWindow
         if (!$window.FreezePanes -or $window.SplitRow -ne 1 -or $window.SplitColumn -ne 1) { throw 'Freeze panes' }
         if ($data.Range("B3").FormatConditions.Count -ne 1 -or $data.Range("B3").DisplayFormat.Interior.Color -ne 13551615) { throw 'Conditional format' }
