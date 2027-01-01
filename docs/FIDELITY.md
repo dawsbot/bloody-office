@@ -46,7 +46,8 @@ the Excel column says whether desktop Excel has confirmed it.
 | [x] | Hidden items, report filter selection, ascending and descending item order | Unverified |
 | [x] | GETPIVOTDATA against imported reports, including subtotals and grand totals | Unverified |
 | [x] | Refresh from the source range, with undo; Save writes new records and items and sets refresh on load | Unverified (`--native-pivots`) |
-| [ ] | Field list UI to move fields between rows, columns, values and filters | Not started |
+| [x] | Field list operations: move fields between rows, columns and filters, add, remove and change value fields, Show Values As and layout, with undo; Save rewrites the axes | Unverified |
+| [ ] | A field list pane in the ribbon; the operations are reachable only through `edit_native_pivot` commands so far | Not started |
 | [ ] | Calculated fields and items, OLAP and Data Model caches, external sources | Left opaque |
 | [ ] | Several subtotal functions per field, custom subtotal captions, "show items with no data" for grouped fields | Not started |
 | [ ] | Report filter rows above the table are not redrawn on Refresh | Not started |

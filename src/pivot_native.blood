@@ -3,7 +3,7 @@ namespace sheets
 // A PivotTable from another producer. The original parts stay in the
 // archive; after Refresh, Sheets rewrites the cache records, shared items and
 // the table's item lists, and asks Excel to refresh on load.
-priv struct NativePivot { model: PivotModel, refreshed: bool = false }
+priv struct NativePivot { model: PivotModel, refreshed: bool = false, reshaped: bool = false }
 
 // GETPIVOTDATA index for one report. Keys are the value field index followed
 // by sorted FIELD=ITEM pairs in upper case. Area is local to the report tab.
@@ -237,6 +237,39 @@ priv fn refresh_model(mut m: PivotModel, source: Page, area: Rect) fails { Inval
     }
 }
 
+// Lay out the report at its location and record the cell edits for undo.
+// Returns a message when the report cannot be placed.
+priv fn place_native(mut p: Page, mut m: PivotModel) -> str {
+    let .Ok(r) = try render_pivot(m) else { return "Sheets cannot lay out this PivotTable" }
+    let old = m.location
+    let top = old.t*16384+old.l
+    let fresh = Rect { l: old.l, t: old.t, r: old.l+std.num.max(r.width,1)-1, b: old.t+std.num.max(r.height,1)-1 }
+    for y in fresh.t..=fresh.b {
+        for x in fresh.l..=fresh.r {
+            let id = y*16384+x
+            if contains_cell(old,id) { continue }
+            if p.data.raw.contains(id) || p.data.spills.contains(id) { return "Move cells outside the expanded PivotTable before refreshing" }
+        }
+    }
+    for y in old.t..=std.num.max(old.b,fresh.b) {
+        for x in old.l..=std.num.max(old.r,fresh.r) {
+            let id = y*16384+x
+            if !contains_cell(old,id) && !contains_cell(fresh,id) { continue }
+            let text = r.cells.get(id-top) ?? ""
+            let look = look_at(p,id)
+            let mask = if r.percent.contains(id-top) { "0.00%" } else if look.mask=="0.00%" { "" } else { look.mask.clone() }
+            if mask!=look.mask {
+                look.mask = mask
+                move_cell(mut p,id,text,look)
+            } else { record_edit(mut p,id,text) }
+        }
+    }
+    m.location = fresh
+    m.first_data_row = r.first_data_row
+    m.first_data_col = r.first_data_col
+    ""
+}
+
 // Returns false when the tab has no native PivotTable.
 priv fn refresh_native_pivots(mut b: Book) -> bool {
     let i = b.tab
@@ -251,38 +284,11 @@ priv fn refresh_native_pivots(mut b: Book) -> bool {
             return true }
         if (try refresh_model(mut m,b.pages[tab],area)).is_err() { b.info = "Source fields changed. Refresh this PivotTable in Excel"
             return true }
-        let .Ok(r) = try render_pivot(m) else { b.info = "Sheets cannot lay out this PivotTable"
+        let problem = place_native(mut b.pages[i],mut m)
+        if !problem.is_empty() { b.info = problem
             return true }
-        let old = m.location
-        let top = old.t*16384+old.l
-        let fresh = Rect { l: old.l, t: old.t, r: old.l+std.num.max(r.width,1)-1, b: old.t+std.num.max(r.height,1)-1 }
-        for y in fresh.t..=fresh.b {
-            for x in fresh.l..=fresh.r {
-                let id = y*16384+x
-                if contains_cell(old,id) { continue }
-                if b.pages[i].data.raw.contains(id) || b.pages[i].data.spills.contains(id) {
-                    b.info = "Move cells outside the expanded PivotTable before refreshing"
-                    return true
-                }
-            }
-        }
-        for y in old.t..=std.num.max(old.b,fresh.b) {
-            for x in old.l..=std.num.max(old.r,fresh.r) {
-                let id = y*16384+x
-                if !contains_cell(old,id) && !contains_cell(fresh,id) { continue }
-                let text = r.cells.get(id-top) ?? ""
-                let look = look_at(b.pages[i],id)
-                let mask = if r.percent.contains(id-top) { "0.00%" } else { look.mask.clone() }
-                if mask!=look.mask {
-                    look.mask = mask
-                    move_cell(mut b.pages[i],id,text,look)
-                } else { record_edit(mut b.pages[i],id,text) }
-            }
-        }
-        m.location = fresh
-        m.first_data_row = r.first_data_row
-        m.first_data_col = r.first_data_col
-        b.pages[i].native_pivots[k] = NativePivot { model: m, refreshed: true }
+        let reshaped = b.pages[i].native_pivots[k].reshaped
+        b.pages[i].native_pivots[k] = NativePivot { model: m, refreshed: true, reshaped }
         done += 1
     }
     index_native(mut b.pages[i])
@@ -462,7 +468,9 @@ priv fn save_native_pivots(mut z: zip.Archive, pages: Vec<Page>) fails { Invalid
             let m = n.model
             store_part(mut z,m.records_path,native_records_xml(xml_part(z,m.records_path)?,m)?)?
             store_part(mut z,m.cache_path,native_cache_xml(xml_part(z,m.cache_path)?,m)?)?
-            store_part(mut z,m.table_path,native_table_xml(xml_part(z,m.table_path)?,m)?)?
+            let table = xml_part(z,m.table_path)?
+            if n.reshaped { table = reshape_table_xml(table,m)? }
+            store_part(mut z,m.table_path,native_table_xml(table,m)?)?
         }
     }
 }
