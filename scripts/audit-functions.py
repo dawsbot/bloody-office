@@ -20,7 +20,17 @@ implemented = set(re.findall(r'"([A-Z][A-Z0-9.]*)"',source))
 hints = (root/"src/editing.blood").read_text().split("priv fn function_names()")[1].split('"')[1].split()
 if implemented!=set(hints):
     raise ValueError(f"Completion mismatch {implemented.symmetric_difference(hints)}")
+# Dot methods have a distinct parser and are not standalone functions.
+methods = {n[1:-2].upper(): n for n in catalog if n.startswith(".") and n.endswith("()")}
+dispatch = (root/"src/entity_methods.blood").read_text().split("priv fn entity_method(")[0]
+implemented.update(methods[k] for k in dispatch.split(chr(34))[1].split())
+native_only = set((root/"tests/native-only.txt").read_text().splitlines())
+fixtures = (root/"tests/formulas.txt").read_text().splitlines()
+if native_only - set(fixtures):
+    raise ValueError("Unknown native fixture")
 cases = Counter()
+desktop = Counter()
+compared = 0
 formulas = set()
 for fixture in (root/"tests/formulas.txt").read_text().splitlines():
     for line in (root/f"tests/{fixture}.tsv").read_text().splitlines():
@@ -28,16 +38,24 @@ for fixture in (root/"tests/formulas.txt").read_text().splitlines():
         if formula in formulas:
             raise ValueError(f"Duplicate {formula}")
         formulas.add(formula)
-        cases.update(set(re.findall(r'\b([A-Z][A-Z0-9.]*)\(',re.sub(r'"[^"]*"','',formula))))
+        text = re.sub(r'"[^"]*"','',formula)
+        calls = set(re.findall(r'(?<![\w.])([A-Z][A-Z0-9.]*)\(',text))
+        calls.update(methods[k] for k in re.findall(r'\.([A-Z]+)\(',text.upper()) if k in methods)
+        cases.update(calls)
+        if fixture not in native_only:
+            desktop.update(calls)
+            compared += 1
 print(len(catalog), len(implemented), len(cases), len(formulas), implemented-catalog, cases.keys()-implemented)
+if cases.keys()-implemented or implemented-catalog:
+    raise ValueError("Unknown fixture or catalog entries")
 if implemented-set(cases):
     raise ValueError(f"Missing fixture calls: {implemented-set(cases)}")
 out = ["# Excel function coverage","",
-       f"[Microsoft alphabetical index]({url}) covers {len(catalog)} entries including aliases and entity methods. The dispatcher recognizes {len(implemented)} functions. {len(cases)} appear in the {len(formulas):,} formula fixtures.",
+       f"[Microsoft alphabetical index]({url}) covers {len(catalog)} entries including aliases and entity methods. Sheets recognizes {len(implemented)} entries. {len(cases)} appear in {len(formulas):,} native formula cases. Of these, {len(desktop)} entries appear in {compared:,} formulas in the Windows Excel comparison suite.",
        "", "Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.",
        "", "Regenerate with `python3 scripts/audit-functions.py`.", "",
-       "| Function | Dispatcher | Fixture formulas |","|---|---|---:|"]
+       "| Function | Dispatcher | Native cases | Excel cases |","|---|---|---:|---:|"]
 for name in sorted(catalog|implemented):
     status = "Implemented" if name in implemented else "Missing"
-    out.append(f"| `{name}` | {status} | {cases[name]} |")
+    out.append(f"| `{name}` | {status} | {cases[name]} | {desktop[name]} |")
 (root/"tests/functions.md").write_text("\n".join(out)+"\n")

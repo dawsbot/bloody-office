@@ -1,0 +1,174 @@
+namespace sheets
+
+priv fn entity_methods() -> str {
+    "GETFIELDS GETFIELDNAMES GETFIELDVALUES HASFIELD REMOVEFIELDS SETENTITYTEXT SETFIELDS SETICON SETNUMBERFORMAT"
+}
+
+priv fn entity_method_name(name: str) -> bool {
+    for method in entity_methods().split(" ") {
+        if method==name { return true }
+    }
+    false
+}
+
+priv fn entity_method(mut sh: Sheet,source: str,suffix: str,depth: u64,mut env: Vec<Binding>) -> Option<Grid> fails { Fault } {
+    if !suffix.ends_with(")") { return .None }
+    let .Ok(at) = try suffix.find("(") else { return .None }
+    let name = std.text.ascii_upper_str(suffix[0..at].trim())
+    if !entity_method_name(name) { return .None }
+    let parts = split_args(suffix[at+1..suffix.len()-1].trim(),44)?
+    let args: Vec<Grid> = []
+    args.push(expr(mut sh,source,depth+1,mut env)?)
+    for part in parts {
+        let value = expr(mut sh,part,depth+1,mut env)?
+        if name=="SETFIELDS" && args.len()%2==0 { entity_source_format(sh,part,mut value) }
+        args.push(move value)
+    }
+    if name=="SETICON" { return .Some(set_value_icon(args)?) }
+    if name=="SETNUMBERFORMAT" { return .Some(preferred_numbers(mut sh,args)?) }
+    if name=="HASFIELD" { return .Some(has_entity_field(args)?) }
+    if name=="GETFIELDNAMES" || name=="GETFIELDVALUES" || name=="GETFIELDS" {
+        return .Some(list_fields(name,args)?)
+    }
+    .Some(edit_fields(mut sh,name,args)?)
+}
+
+priv fn value_fields(g: Grid,i: u64) -> Vec<EntityField> fails { Fault } {
+    if g.items[i] is .Error(e) { fail e }
+    if g.items[i] is .Entity { fields, .. } { return fields.clone() }
+    let .Some(fields) = g.metadata.lookup(i) else { fail .Value }
+    fields
+}
+
+priv fn field_names(args: Vec<Grid>) -> Vec<str> fails { Fault } {
+    let names: Vec<str> = []
+    for i in 1..args.len() {
+        for value in args[i].items { names.push(entity_field_name(value)?) }
+    }
+    names
+}
+
+priv fn has_entity_field(args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()!=2 { fail .Syntax }
+    let values = args[0]
+    let names = args[1]
+    if values.items.len()!=1 && names.items.len()!=1 && !aligned(values,names) { fail .Value }
+    let items: Vec<Atom> = []
+    for i in 0..std.num.max(values.items.len(),names.items.len()) {
+        let key = entity_field_name(names.items[i%names.items.len()])?
+        let k = i%values.items.len()
+        if values.items[k] is .Entity { fields, .. } { items.push(.Bool(field_index(fields,key).is_some())) }
+        else if values.metadata.lookup(k) is .Some(fields) { items.push(.Bool(field_index(fields,key).is_some())) }
+        else if values.items[k] is .Error(e) { items.push(.Error(e)) }
+        else { items.push(.Error(.Value)) }
+    }
+    Grid { width: std.num.max(values.width,names.width),items }
+}
+
+priv fn list_fields(name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+    if name=="GETFIELDNAMES" && args.len()!=1 { fail .Syntax }
+    let names = field_names(args)?
+    if args[0].items.len()!=1 {
+        if name=="GETFIELDVALUES" && names.len()==1 { return field_values(args[0],scalar(.Text(names[0].clone())))? }
+        fail .Empty
+    }
+    let fields = value_fields(args[0],0)?
+    if fields.is_empty() { fail .Field }
+    if names.is_empty() {
+        for field in fields { names.push(field.name.clone()) }
+    }
+    let out = Grid { width: if name=="GETFIELDS" { 2 } else { 1 }, items: [] }
+    for key in names {
+        let .Some(i) = field_index(fields,key) else { fail .Field }
+        if name!="GETFIELDVALUES" { out.items.push(.Text(key.clone())) }
+        if name!="GETFIELDNAMES" {
+            if name=="GETFIELDVALUES" && names.len()==1 { return fields[i].data.clone() }
+            append_entity_cell(mut out,fields[i].data)
+        }
+    }
+    out
+}
+
+priv fn edit_fields(mut sh: Sheet,name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+    let result = args[0].clone()
+    if name=="SETENTITYTEXT" {
+        if args.len()!=2 { fail .Syntax }
+        if args[1].items.len()!=1 && !aligned(result,args[1]) { fail .Value }
+    }
+    let remove = std.Set.new()
+    if name=="REMOVEFIELDS" {
+        if args.len()==1 { fail .Syntax }
+        for key in field_names(args)? { let _ = remove.insert(std.text.upper(key)) }
+    }
+    for i in 0..result.items.len() {
+        if result.items[i] is .Error(_) { continue }
+        let fields = if result.items[i] is .Entity { fields: f, .. } { f.clone() }
+            else { result.metadata.lookup(i) ?? [] }
+        if name=="SETFIELDS" { fields = entity_fields(mut sh,fields,args,1)? }
+        if name=="REMOVEFIELDS" {
+            let kept: Vec<EntityField> = []
+            for field in fields {
+                if !remove.contains(std.text.upper(field.name)) { kept.push(field.clone()) }
+            }
+            fields = move kept
+        }
+        if result.items[i] is .Entity { title, .. } {
+            let label = if name=="SETENTITYTEXT" { entity_title(args[1].items[i%args[1].items.len()])? } else { title.clone() }
+            result.items[i] = .Entity { title: label,fields }
+        } else if name=="SETENTITYTEXT" { result.items[i] = .Error(.Value) }
+        else if fields.is_empty() { let _ = result.metadata.remove(i) }
+        else { result.metadata.insert(i,fields) }
+    }
+    result
+}
+
+priv fn entity_title(value: Atom) -> str fails { Fault } {
+    if value is .Error(e) { fail e }
+    as_text(value)
+}
+
+priv fn metadata_at(sh: Sheet,id: u64) -> Option<Vec<EntityField>> {
+    if !sh.spills.contains(id) && sh.previous.contains(id) { return sh.previous_metadata.lookup(id) }
+    sh.metadata.lookup(id)
+}
+
+priv fn check_entity_methods() -> bool {
+    let p = page("Metadata")
+    put(mut p,0,"=(30).SetFields(\"Unit\",\"g\",\"Qty\",2).SetNumberFormat(\"0.00\")")
+    put(mut p,1,"=A1.Unit")
+    put(mut p,2,"=A1+1")
+    put(mut p,3,"=A1.SetFields(\"UNIT\",\"kg\").Unit")
+    put(mut p,4,"=A1.GetFields()")
+    put(mut p,6,"=C1.Unit")
+    put(mut p,7,"=A1.RemoveFields(\"Qty\").HasField(\"Qty\")")
+    recalc(mut p)
+    if formatted(p,0)!="30.00" || shown(p,1)!="g" || shown(p,2)!="31" || shown(p,3)!="kg" { return false }
+    if shown(p,4)!="Qty" || shown(p,5)!="2" || shown(p,16388)!="Unit" || shown(p,16389)!="g" { return false }
+    if shown(p,6)!="#FIELD!" || shown(p,7)!="FALSE" { return false }
+    p.selected = 0
+    edit(mut p,"15")
+    shown(p,1)=="#FIELD!" && shown(p,2)=="16"
+}
+
+test "Dot method metadata survives linked sheets, spill references and numeric formatting" {
+    assert check_entity_methods()
+    let p = page("Source")
+    put(mut p,0,"=D2.Unit")
+    put(mut p,2,"=({1,2;3,4}).SetFields(\"Unit\",\"kg\")")
+    put(mut p,5,"=C1#.Unit")
+    let q = page("Report")
+    put(mut q,0,"=Source!C1")
+    put(mut q,1,"=A1.Unit")
+    let pages = unpack(pack([p,q])?)?
+    assert shown(pages[0],0)=="kg" && shown(pages[0],16390)=="kg"
+    assert shown(pages[1],1)=="kg"
+}
+
+test "Entity method completion preserves receivers and dotted functions" {
+    assert formula_tip("=A1.SetF")=="A1.SETFIELDS"
+    assert formula_tip("=(42).SetN")==".SETNUMBERFORMAT"
+    assert formula_tip("=NORM.S.D")=="NORM.S.DIST"
+    assert active_hint("=A1.SetFields(\"Team\",")=="field_value"
+    assert active_hint("=A1.SetIcon(")=="[icon_index]"
+    for name in entity_methods().split(" ") { assert !function_hint("=A1.$name(").is_empty() }
+}

@@ -1,0 +1,170 @@
+namespace sheets
+
+@derive(Copy)
+priv struct EtsPoint { x: f64, y: f64 }
+
+priv struct EtsTimeline {
+    data: Vec<f64>,
+    step: f64,
+    last: f64,
+    monthly: bool,
+    last_date: f64,
+    reported_step: f64,
+}
+
+priv fn ets_points(values: Grid,timeline: Grid,aggregation: u64) -> Vec<EtsPoint> fails { Fault } {
+    if values.items.len()!=timeline.items.len() { fail .Missing }
+    if aggregation<1 || aggregation>7 { fail .Num }
+    let points: Vec<EtsPoint> = []
+    for i in 0..values.items.len() {
+        let x = number(timeline.items[i])?
+        let y = number(values.items[i])?
+        if !x.is_finite() || !y.is_finite() { fail .Num }
+        points.push(EtsPoint { x,y })
+    }
+    points.sort_by { a,b => if a.x<b.x { .Less } else if a.x>b.x { .Greater } else { .Equal } }
+    let unique: Vec<EtsPoint> = []
+    let i: u64 = 0
+    while i<points.len() {
+        let x = points[i].x
+        let start = i
+        let sum: f64 = 0.0
+        let largest = points[i].y
+        let smallest = points[i].y
+        let sorted: Vec<f64> = []
+        while i<points.len() && points[i].x==x {
+            let y = points[i].y
+            sum += y
+            if y<smallest { smallest = y }
+            if y>largest { largest = y }
+            if aggregation==5 { sorted.push(y) }
+            i += 1
+        }
+        let n = (i-start).to_f64()
+        let y = match aggregation {
+            2 | 3 => n,
+            4 => largest,
+            5 => {
+                sorted.sort_by { a,b => if a<b { .Less } else if a>b { .Greater } else { .Equal } }
+                std.perf.stats.median_sorted(sorted.view_of())
+            },
+            6 => smallest,
+            7 => sum,
+            _ => sum/n,
+        }
+        if !y.is_finite() { fail .Num }
+        unique.push(EtsPoint { x,y })
+    }
+    if unique.len()<2 { fail .DivZero }
+    unique
+}
+
+// Calendar months can differ by three days. If every observation falls
+// on the same day of month or on month-end, use a month ordinal instead.
+priv fn ets_month(serial: f64) -> (f64,std.time.Day,bool) fails { Fault } {
+    if serial<61.0 || serial>=2958466.0 { fail .Num }
+    let d = std.time.civil_from_days(serial.to_i64()-25569)
+    let month = d.year.to_f64()*12.0+d.month.to_f64()
+    (month,d.day,d.day==std.time.days_in_month(d.year,d.month))
+}
+
+priv fn ets_month_points(mut points: Vec<EtsPoint>) -> bool {
+    if points.len()<3 { return false }
+    let .Ok((first,day,last)) = try ets_month(points[0].x) else { return false }
+    let month = first
+    let same = true
+    let ends = last
+    let ordinals: Vec<f64> = [first]
+    for i in 1..points.len() {
+        let .Ok((next,d,end)) = try ets_month(points[i].x) else { return false }
+        if next<=month { return false }
+        if d!=day { same = false }
+        if !end { ends = false }
+        if !same && !ends { return false }
+        month = next
+        ordinals.push(next)
+    }
+    for i in 0..points.len() { points[i].x = ordinals[i] }
+    true
+}
+
+priv fn ets_timeline(values: Grid,times: Grid,fill: bool,aggregation: u64) -> EtsTimeline fails { Fault } {
+    let points = ets_points(values,times,aggregation)?
+    let last_date = points[points.len()-1].x
+    let first_gap = points[1].x-points[0].x
+    let monthly = ets_month_points(mut points)
+    let first = points[0].x
+    let last = points[points.len()-1].x
+    let step = last-first
+    for i in 1..points.len() { step = std.f64.min(step,points[i].x-points[i-1].x) }
+    if step<=0.0 || !step.is_finite() { fail .Num }
+    let slots = std.f64.round((last-first)/step)+1.0
+    if !slots.is_finite() || slots>200000.0 || slots*0.7>points.len().to_f64()+1e-10 { fail .Num }
+    let data: Vec<f64> = [points[0].y]
+    for i in 1..points.len() {
+        let distance = (points[i].x-points[i-1].x)/step
+        let rounded = std.f64.round(distance)
+        if (distance-rounded).abs()>1e-6 || rounded<1.0 || rounded>slots { fail .Num }
+        let before = points[i-1].y
+        let after = points[i].y
+        for j in 1..rounded.to_u64() {
+            data.push(if fill { before+(after-before)*j.to_f64()/rounded } else { 0.0 })
+        }
+        data.push(after)
+    }
+    let reported_step = if !monthly { step } else if step<=2.0 { std.f64.ceil(step*365.25/12.0) } else { first_gap }
+    EtsTimeline { data,step,last,monthly,last_date,reported_step }
+}
+
+priv fn ets_date_at(time: EtsTimeline,offset: f64) -> f64 {
+    let last = std.time.civil_from_days(time.last_date.to_i64()-25569)
+    let base = std.time.Date { year: last.year,month: last.month,day: 1 }
+    let next = std.time.add_months(base,(offset*time.step).to_i64())
+    let days = std.time.days_in_month(next.year,next.month)
+    let end = last.day==std.time.days_in_month(last.year,last.month)
+    let day = if end || last.day>days { days.to_i64() } else { last.day.to_i64() }
+    (std.time.days_from_civil(next)+25568+day).to_f64()
+}
+
+priv fn ets_horizon(time: EtsTimeline,target: f64) -> f64 fails { Fault } {
+    if !target.is_finite() { fail .Num }
+    let horizon = (target-time.last)/time.step
+    if time.monthly {
+        let (m,_,_) = ets_month(target)?
+        let offset = std.f64.floor((m-time.last)/time.step)
+        let start = ets_date_at(time,offset)
+        if target<start { offset -= 1.0 }
+        let a = ets_date_at(time,offset)
+        let b = ets_date_at(time,offset+1.0)
+        horizon = offset+(target-a)/(b-a)
+    }
+    if !horizon.is_finite() || horizon>10000000.0 || horizon<= -time.data.len().to_f64() { fail .Num }
+    horizon
+}
+
+priv fn ets_numbers(values: Vec<f64>) -> Grid {
+    let items: Vec<Atom> = []
+    for x in values { items.push(.Num(x)) }
+    Grid { width: 1, items }
+}
+
+test "forecast timelines sort aggregate and interpolate" {
+    let dates = ets_numbers([8.0,1.0,5.0,3.0,3.0,4.0,7.0])
+    let values = ets_numbers([80.0,10.0,50.0,25.0,35.0,40.0,70.0])
+    let time = ets_timeline(values,dates,true,1)?
+    assert time.data==[10.0,20.0,30.0,40.0,50.0,60.0,70.0,80.0]
+    assert time.step==1.0 && !time.monthly
+    assert ets_horizon(time,10.0)?==2.0
+    let sum = ets_timeline(values,dates,false,7)?
+    assert sum.data==[10.0,0.0,60.0,40.0,50.0,0.0,70.0,80.0]
+    assert (try ets_timeline(values,ets_numbers([1.0,2.0]),true,1)).is_err()
+    assert (try ets_timeline(ets_numbers([10.0,20.0,30.0]),ets_numbers([1.0,2.0,20.0]),true,1)).is_err()
+}
+
+test "forecast timeline accounts for variable month lengths" {
+    let values = ets_numbers([1.0,2.0,3.0,4.0])
+    let dates = ets_numbers([45292.0,45323.0,45352.0,45383.0])
+    let t = ets_timeline(values,dates,true,1)?
+    assert t.monthly && t.step==1.0 && t.data.len()==4
+    assert ets_horizon(t,45413.0)?==1.0
+}

@@ -1,0 +1,147 @@
+namespace sheets
+
+// Workbook-local market history. No formula can send a ticker or dates to
+// an external provider. A StockPrices table supplies the daily observations.
+@derive(Copy)
+priv struct Quote {
+    period: i64, day: i64, close: f64, open: f64, high: f64, low: f64, volume: f64,
+}
+
+priv fn quote_period(day: i64,interval: u64) -> i64 {
+    if interval==1 { return day-(day+5)%7 }
+    if interval==2 { return day+1-serial_date(day).day.to_i64() }
+    day
+}
+
+priv fn price_source(mut sh: Sheet,depth: u64) -> (Grid,Vec<u64>) fails { Fault } {
+    for table in sh.tables {
+        if table.name!="STOCKPRICES" { continue }
+        let area = table.area
+        if area.b-area.t+1<=table.headers+table.totals { fail .Missing }
+        area.t += table.headers
+        area.b -= table.totals
+        let fields: Vec<u64> = []
+        for key in ["SYMBOL","DATE","CLOSE","OPEN","HIGH","LOW","VOLUME"] {
+            let .Some(x) = table.columns.lookup(key) else { fail .Value }
+            if x<area.l || x>area.r { fail .Ref }
+            fields.push(x-area.l)
+        }
+        return (read_area(mut sh,area,depth)?,fields)
+    }
+    fail .Missing
+}
+
+priv fn stock_option(args: Vec<Grid>,i: u64,fallback: u64,max: u64) -> u64 fails { Fault } {
+    if i>=args.len() || args[i].items.is_empty() { return fallback }
+    let n = numeric(args[i])?
+    if n<0.0 || n>max.to_f64() || n!=std.f64.trunc(n) { fail .Value }
+    n.to_u64()
+}
+
+priv fn stock_history(mut sh: Sheet,args: Vec<Grid>,depth: u64) -> Grid fails { Fault } {
+    if args.len()<2 || args.len()>11 { fail .Value }
+    let symbol = std.text.upper(as_text(one(args[0])?).trim())
+    if symbol.is_empty() { fail .Value }
+    let first = day_argument(one(args[1])?,sh.today)?
+    let last = if args.len()>2 && !args[2].items.is_empty() { day_argument(one(args[2])?,sh.today)? } else { first }
+    if last<first { fail .Value }
+    let interval = stock_option(args,3,0,2)?
+    let headers = stock_option(args,4,1,2)?
+    let props: Vec<u64> = []
+    if args.len()<=5 { props.push(0)
+        props.push(1) }
+    else { for i in 5..args.len() { props.push(stock_option(args,i,0,5)?) } }
+    let (prices,fields) = price_source(mut sh,depth)?
+    let data: Vec<Quote> = []
+    let start = quote_period(first,interval)
+    let end = quote_period(last,interval)
+    for i in 0..prices.items.len()/prices.width {
+        let base = i*prices.width
+        if std.text.upper(as_text(prices.items[base+fields[0]]).trim())!=symbol { continue }
+        let day = day_argument(prices.items[base+fields[1]],sh.today)?
+        let period = quote_period(day,interval)
+        if period<start || period>end { continue }
+        for j in 2..7 {
+            if prices.items[base+fields[j]] is .Blank { fail .Value }
+        }
+        data.push(Quote { period, day, close: number(prices.items[base+fields[2]])?,
+            open: number(prices.items[base+fields[3]])?, high: number(prices.items[base+fields[4]])?,
+            low: number(prices.items[base+fields[5]])?, volume: number(prices.items[base+fields[6]])? })
+    }
+    if data.is_empty() { fail .Missing }
+    data.sort_by { a,b => if a.day<b.day { .Less } else if a.day>b.day { .Greater } else { .Equal } }
+    let buckets: Vec<Quote> = []
+    for i in 0..data.len() {
+        if i>0 && data[i].day==data[i-1].day { fail .Value }
+        if i==0 || data[i].period!=data[i-1].period { buckets.push(data[i])
+            continue }
+        let j = buckets.len()-1
+        buckets[j].close = data[i].close
+        buckets[j].high = std.f64.max(buckets[j].high,data[i].high)
+        buckets[j].low = std.f64.min(buckets[j].low,data[i].low)
+        buckets[j].volume += data[i].volume
+    }
+    reshape_charge(mut sh,props.len(),buckets.len()+headers)?
+    let result = Grid { width: props.len(), items: [] }
+    let labels = ["Date","Close","Open","High","Low","Volume"]
+    if headers==2 {
+        result.items.push(.Text(symbol))
+        for i in 1..props.len() { result.items.push(.Text("")) }
+    }
+    if headers>0 {
+        for p in props { result.items.push(.Text(labels[p].clone())) }
+    }
+    for q in buckets {
+        let day = if interval==2 { q.period } else { q.day }
+        let values = [day.to_f64(),q.close,q.open,q.high,q.low,q.volume]
+        for p in props {
+            if p==0 { result.preferred.insert(result.items.len(),"m/d/yy") }
+            result.items.push(.Num(values[p]))
+        }
+    }
+    result
+}
+
+priv fn sample_prices(mut sh: Sheet) {
+    let rows = [
+        ["Symbol","Date","Close","Open","High","Low","Volume"],
+        ["DEMO","45295","12","11","14","10","300"],
+        ["DEMO","45293","9","8","10","7","100"],
+        ["OTHER","45293","20","20","21","18","600"],
+        ["DEMO","45294","11","9","12","8","200"],
+        ["DEMO","45299","15","14","16","13","400"],
+        ["DEMO","45324","17","15","18","14","500"],
+    ]
+    let columns: Map<str,u64> = Map.new()
+    for i in 0..7 {
+        columns.insert(std.text.upper(rows[0][i]),i+10)
+        for j in 0..rows.len() { sh.raw.insert(j*16384+i+10,rows[j][i].clone()) }
+    }
+    sh.tables.push(TableRef { name: "STOCKPRICES", title: "StockPrices", edited: true, columns, headers: 1, totals: 0, area: rect(10,6*16384+16) })
+}
+
+priv fn check_price_history() -> bool {
+    let p = page("Prices")
+    sample_prices(mut p.data)
+    put(mut p,0,"=STOCKHISTORY(\"DEMO\",45293,45299,1,1,0,2,3,4,1,5)")
+    recalc(mut p)
+    shown(p,0)=="Date" && shown(p,16384)=="45293" && shown(p,16385)=="8" &&
+        shown(p,16386)=="14" && shown(p,16387)=="7" && shown(p,16388)=="12" &&
+        shown(p,16389)=="600" && shown(p,32773)=="400"
+}
+
+test "local price aggregation with a workbook table" {
+    assert check_price_history()
+    let p = page("History")
+    sample_prices(mut p.data)
+    put(mut p,0,"=STOCKHISTORY(\"DEMO\",45293,45299,1,0,1)")
+    let pages = unpack(pack([p])?)?
+    assert shown(pages[0],0)=="12"
+    assert shown(pages[0],16384)=="15"
+    pages[0].selected = 16396
+    edit(mut pages[0],"13")
+    recalc_links(mut pages,false)
+    assert shown(pages[0],0)=="13"
+}
+
+test "stock history native cases" { provide { std.sys.Host } { check_cases("tests/prices.tsv",16)? } }

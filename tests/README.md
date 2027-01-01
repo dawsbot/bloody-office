@@ -1,6 +1,6 @@
 # Formula compatibility
 
-Run `blood test -k compatibility --show-output` from the repository root. The fixtures contain 12,910 distinct formulas. They compare scalar results with an absolute numeric tolerance of 1e-9 and exact text or error codes. These counts measure targeted examples, not the percentage of Excel functionality implemented.
+Run `blood test -k compatibility --show-output` from the repository root. The fixtures contain 13,206 distinct formulas. They compare scalar results with an absolute numeric tolerance of 1e-9 and exact text or error codes. These counts measure targeted examples, not the percentage of Excel functionality implemented.
 
 | Fixture | Cases | Source of expected results |
 |---|---:|---|
@@ -40,6 +40,8 @@ Run `blood test -k compatibility --show-output` from the repository root. The fi
 | [width.tsv](width.tsv) | 29 | Width examples |
 | [lambda.tsv](lambda.tsv) | 37 | Lambda examples |
 | [volatile.tsv](volatile.tsv) | 46 | Volatile examples |
+| [ets.tsv](ets.tsv) | 289 | Ets examples |
+| [cube.tsv](cube.tsv) | 7 | Cube examples |
 
 All fixtures use A1:D5 from [formula_fixtures.blood](../src/formula_fixtures.blood). The independent fixture adds ascending keys 1, 4, 7, 10 and their tenfold values in I1:J4 and K1:N2. Cases vary range boundaries, criteria, wildcard patterns, text positions, conditional branches, rounding, dates and lookups. Separate Blood tests exercise spills, grid operations and XLSX round trips.
 
@@ -67,7 +69,7 @@ Run `dist/Sheets.app/Contents/MacOS/BloodySheets --verify-formulas` from the rep
 
 ### Verify all fixtures in Microsoft Excel
 
-Sheets and Excel for Windows 16.0.20729.20116 matched on 12,906 of 12,910 formulas with 4 known differences. The check covers formula outputs. The [native-only list](native-only.txt) records fixtures that run in both Sheets executables and are excluded from these Excel totals. It includes the 50 [EUROCONVERT examples](euroconvert.tsv) because the lab has no active Euro Currency Tools add-in. It also includes four [FORMATNUMBER value tests](preferred.tsv) because the lab returns `#NAME?` for this function. Japanese width conversion is checked locally. The US Excel checks use the lab’s language settings. Random functions are tested for shape, bounds and integer behavior. All 503 recognized functions appear at least once. The TODAY case checks for a whole date serial after 2020. These comparisons do not test every argument combination or Excel’s rendering of exported workbooks.
+Sheets and Excel for Windows 16.0.20729.20116 matched on 13,202 of 13,206 formulas with 4 known differences. The check covers formula outputs. The [native-only list](native-only.txt) records fixtures that run in both Sheets executables and are excluded from these Excel totals. It includes the 50 [EUROCONVERT examples](euroconvert.tsv) because the lab has no active Euro Currency Tools add-in. It also includes four [FORMATNUMBER value tests](preferred.tsv) because the lab returns `#NAME?` for this function. Japanese width conversion is checked locally. The US Excel checks use the lab’s language settings. Random functions are tested for shape, bounds and integer behavior. The [inventory](functions.md) counts each function or method separately and distinguishes native from Excel comparisons. The TODAY case checks for a whole date serial after 2020. These comparisons do not test every argument combination or Excel’s rendering of exported workbooks.
 
 Run `./scripts/verify-excel.sh` from the repository root to run the local Blood checks and all fixtures in desktop Excel over SSH. The runner needs Python 3, an online Windows host with activated Excel, and a trusted SSH connection with key authentication. Configure each clone once with `git config --local sheets.excelHost user@host` or set `EXCEL_SSH_HOST` for one run. Do not commit the host or credentials.
 
@@ -90,3 +92,12 @@ Run `python3 scripts/check-corpus.py --samples` for ten pinned [Microsoft Power 
 Add `--excel` after `--samples` to send edited public samples to the lab. Excel opens them with events, macros and link updates disabled, saves copies, reopens them and checks sheet counts and the added formula. This checks package integrity. It does not refresh queries or verify every chart, formula or data model.
 
 To check a local directory offline, run `python3 scripts/check-corpus.py /path/to/workbooks`. Local user workbooks stay on the machine.
+
+
+## Forecast comparison
+
+The 289 [selected examples](ets.tsv) check the four FORECAST.ETS functions. Separately, the [broader benchmark](ets_benchmark.tsv) retains all 94 Excel results, including mismatches. Run `blood test -k "ETS forecast benchmark" --show-output` to see individual differences. At a tolerance of 1e-9, 20 of 40 seasonal and 32 of 54 nonseasonal predictions agreed. Across all 94 series, the mean absolute error was 1.9453 and the largest was 51.6717. The benchmark is excluded from the passing fixture totals. Parameter fitting and short series can produce substantially different forecasts.
+
+## Local data sources
+
+The [entity method tests](entities_native.tsv) and [synthetic market history](prices.tsv) run in both Sheets executables. The seven [CUBE examples](cube.tsv) cover missing connections only. Successful table queries, ranks, changes to source values and workbook reopening are tested separately with the [local CUBE adapter](../docs/LOCAL_CUBES.md).

@@ -1,543 +1,543 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 503 functions. 503 appear in the 12,964 formula fixtures.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. Sheets recognizes 526 entries. 526 appear in 13,344 native formula cases. Of these, 512 entries appear in 13,206 formulas in the Windows Excel comparison suite.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.
 
 Regenerate with `python3 scripts/audit-functions.py`.
 
-| Function | Dispatcher | Fixture formulas |
-|---|---|---:|
-| `.GetFieldNames()` | Missing | 0 |
-| `.GetFieldValues()` | Missing | 0 |
-| `.GetFields()` | Missing | 0 |
-| `.HasField()` | Missing | 0 |
-| `.RemoveFields()` | Missing | 0 |
-| `.SetEntityText()` | Missing | 0 |
-| `.SetFields()` | Missing | 0 |
-| `.SetIcon()` | Missing | 0 |
-| `.SetNumberFormat()` | Missing | 0 |
-| `ABS` | Implemented | 20 |
-| `ACCRINT` | Implemented | 10 |
-| `ACCRINTM` | Implemented | 11 |
-| `ACOS` | Implemented | 51 |
-| `ACOSH` | Implemented | 7 |
-| `ACOT` | Implemented | 7 |
-| `ACOTH` | Implemented | 7 |
-| `ADDRESS` | Implemented | 15 |
-| `AGGREGATE` | Implemented | 161 |
-| `AMORDEGRC` | Implemented | 5 |
-| `AMORLINC` | Implemented | 7 |
-| `AND` | Implemented | 187 |
-| `ARABIC` | Implemented | 27 |
-| `AREAS` | Implemented | 2 |
-| `ARRAYTOTEXT` | Implemented | 5 |
-| `ASC` | Implemented | 11 |
-| `ASIN` | Implemented | 51 |
-| `ASINH` | Implemented | 7 |
-| `ATAN` | Implemented | 50 |
-| `ATAN2` | Implemented | 52 |
-| `ATANH` | Implemented | 7 |
-| `AVEDEV` | Implemented | 4 |
-| `AVERAGE` | Implemented | 213 |
-| `AVERAGEA` | Implemented | 6 |
-| `AVERAGEIF` | Implemented | 3 |
-| `AVERAGEIFS` | Implemented | 1 |
-| `BAHTTEXT` | Implemented | 4 |
-| `BASE` | Implemented | 20 |
-| `BESSELI` | Implemented | 20 |
-| `BESSELJ` | Implemented | 23 |
-| `BESSELK` | Implemented | 21 |
-| `BESSELY` | Implemented | 19 |
-| `BETA.DIST` | Implemented | 22 |
-| `BETA.INV` | Implemented | 15 |
-| `BETADIST` | Implemented | 7 |
-| `BETAINV` | Implemented | 15 |
-| `BIN2DEC` | Implemented | 10 |
-| `BIN2HEX` | Implemented | 14 |
-| `BIN2OCT` | Implemented | 14 |
-| `BINOM.DIST` | Implemented | 63 |
-| `BINOM.DIST.RANGE` | Implemented | 63 |
-| `BINOM.INV` | Implemented | 29 |
-| `BINOMDIST` | Implemented | 63 |
-| `BITAND` | Implemented | 7 |
-| `BITLSHIFT` | Implemented | 11 |
-| `BITOR` | Implemented | 7 |
-| `BITRSHIFT` | Implemented | 11 |
-| `BITXOR` | Implemented | 7 |
-| `BYCOL` | Implemented | 3 |
-| `BYROW` | Implemented | 2 |
-| `CALL` | Missing | 0 |
-| `CEILING` | Implemented | 18 |
-| `CEILING.MATH` | Implemented | 37 |
-| `CEILING.PRECISE` | Implemented | 19 |
-| `CELL` | Implemented | 15 |
-| `CHAR` | Implemented | 5 |
-| `CHIDIST` | Implemented | 9 |
-| `CHIINV` | Implemented | 8 |
-| `CHISQ.DIST` | Implemented | 17 |
-| `CHISQ.DIST.RT` | Implemented | 9 |
-| `CHISQ.INV` | Implemented | 8 |
-| `CHISQ.INV.RT` | Implemented | 8 |
-| `CHISQ.TEST` | Implemented | 4 |
-| `CHITEST` | Implemented | 4 |
-| `CHOOSE` | Implemented | 25 |
-| `CHOOSECOLS` | Implemented | 100 |
-| `CHOOSEROWS` | Implemented | 100 |
-| `CLEAN` | Implemented | 12 |
-| `CODE` | Implemented | 3 |
-| `COLUMN` | Implemented | 3 |
-| `COLUMNS` | Implemented | 76 |
-| `COMBIN` | Implemented | 9 |
-| `COMBINA` | Implemented | 9 |
-| `COMPLEX` | Implemented | 17 |
-| `CONCAT` | Implemented | 1 |
-| `CONCATENATE` | Implemented | 1 |
-| `CONFIDENCE` | Implemented | 11 |
-| `CONFIDENCE.NORM` | Implemented | 11 |
-| `CONFIDENCE.T` | Implemented | 8 |
-| `CONVERT` | Implemented | 62 |
-| `CORREL` | Implemented | 4 |
-| `COS` | Implemented | 50 |
-| `COSH` | Implemented | 50 |
-| `COT` | Implemented | 7 |
-| `COTH` | Implemented | 7 |
-| `COUNT` | Implemented | 19 |
-| `COUNTA` | Implemented | 15 |
-| `COUNTBLANK` | Implemented | 12 |
-| `COUNTIF` | Implemented | 196 |
-| `COUNTIFS` | Implemented | 16 |
-| `COUPDAYBS` | Implemented | 22 |
-| `COUPDAYS` | Implemented | 22 |
-| `COUPDAYSNC` | Implemented | 22 |
-| `COUPNCD` | Implemented | 22 |
-| `COUPNUM` | Implemented | 22 |
-| `COUPPCD` | Implemented | 22 |
-| `COVAR` | Implemented | 3 |
-| `COVARIANCE.P` | Implemented | 3 |
-| `COVARIANCE.S` | Implemented | 3 |
-| `CRITBINOM` | Implemented | 29 |
-| `CSC` | Implemented | 7 |
-| `CSCH` | Implemented | 7 |
-| `CUBEKPIMEMBER` | Missing | 0 |
-| `CUBEMEMBER` | Missing | 0 |
-| `CUBEMEMBERPROPERTY` | Missing | 0 |
-| `CUBERANKEDMEMBER` | Missing | 0 |
-| `CUBESET` | Missing | 0 |
-| `CUBESETCOUNT` | Missing | 0 |
-| `CUBEVALUE` | Missing | 0 |
-| `CUMIPMT` | Implemented | 2 |
-| `CUMPRINC` | Implemented | 3 |
-| `DATE` | Implemented | 517 |
-| `DATEDIF` | Implemented | 26 |
-| `DATEVALUE` | Implemented | 13 |
-| `DAVERAGE` | Implemented | 13 |
-| `DAY` | Implemented | 15 |
-| `DAYS` | Implemented | 6 |
-| `DAYS360` | Implemented | 10 |
-| `DB` | Implemented | 12 |
-| `DBCS` | Implemented | 12 |
-| `DCOUNT` | Implemented | 25 |
-| `DCOUNTA` | Implemented | 18 |
-| `DDB` | Implemented | 7 |
-| `DEC2BIN` | Implemented | 15 |
-| `DEC2HEX` | Implemented | 17 |
-| `DEC2OCT` | Implemented | 17 |
-| `DECIMAL` | Implemented | 11 |
-| `DEGREES` | Implemented | 50 |
-| `DELTA` | Implemented | 24 |
-| `DETECTLANGUAGE` | Missing | 0 |
-| `DEVSQ` | Implemented | 4 |
-| `DGET` | Implemented | 9 |
-| `DISC` | Implemented | 11 |
-| `DMAX` | Implemented | 13 |
-| `DMIN` | Implemented | 12 |
-| `DOLLAR` | Implemented | 3 |
-| `DOLLARDE` | Implemented | 5 |
-| `DOLLARFR` | Implemented | 5 |
-| `DPRODUCT` | Implemented | 12 |
-| `DROP` | Implemented | 100 |
-| `DSTDEV` | Implemented | 12 |
-| `DSTDEVP` | Implemented | 12 |
-| `DSUM` | Implemented | 14 |
-| `DURATION` | Implemented | 11 |
-| `DVAR` | Implemented | 12 |
-| `DVARP` | Implemented | 12 |
-| `EDATE` | Implemented | 67 |
-| `EFFECT` | Implemented | 4 |
-| `ENCODEURL` | Implemented | 9 |
-| `ENTITY` | Missing | 0 |
-| `EOMONTH` | Implemented | 67 |
-| `ERF` | Implemented | 20 |
-| `ERF.PRECISE` | Implemented | 13 |
-| `ERFC` | Implemented | 13 |
-| `ERFC.PRECISE` | Implemented | 13 |
-| `ERROR.TYPE` | Implemented | 5 |
-| `EUROCONVERT` | Implemented | 50 |
-| `EVEN` | Implemented | 50 |
-| `EXACT` | Implemented | 12 |
-| `EXP` | Implemented | 50 |
-| `EXPAND` | Implemented | 27 |
-| `EXPON.DIST` | Implemented | 19 |
-| `EXPONDIST` | Implemented | 19 |
-| `F.DIST` | Implemented | 16 |
-| `F.DIST.RT` | Implemented | 9 |
-| `F.INV` | Implemented | 32 |
-| `F.INV.RT` | Implemented | 33 |
-| `F.TEST` | Implemented | 5 |
-| `FACT` | Implemented | 8 |
-| `FACTDOUBLE` | Implemented | 8 |
-| `FALSE` | Implemented | 102 |
-| `FDIST` | Implemented | 9 |
-| `FIELDVALUE` | Missing | 0 |
-| `FILTER` | Implemented | 1 |
-| `FILTERXML` | Implemented | 36 |
-| `FIND` | Implemented | 6 |
-| `FINDB` | Implemented | 2 |
-| `FINV` | Implemented | 33 |
-| `FISHER` | Implemented | 9 |
-| `FISHERINV` | Implemented | 9 |
-| `FIXED` | Implemented | 3 |
-| `FLOOR` | Implemented | 18 |
-| `FLOOR.MATH` | Implemented | 37 |
-| `FLOOR.PRECISE` | Implemented | 19 |
-| `FORECAST` | Implemented | 3 |
-| `FORECAST.ETS` | Missing | 0 |
-| `FORECAST.ETS.CONFINT` | Missing | 0 |
-| `FORECAST.ETS.SEASONALITY` | Missing | 0 |
-| `FORECAST.ETS.STAT` | Missing | 0 |
-| `FORECAST.LINEAR` | Implemented | 3 |
-| `FORMATNUMBER` | Implemented | 4 |
-| `FORMULATEXT` | Implemented | 1 |
-| `FREQUENCY` | Implemented | 4 |
-| `FTEST` | Implemented | 5 |
-| `FV` | Implemented | 6 |
-| `FVSCHEDULE` | Implemented | 2 |
-| `GAMMA` | Implemented | 13 |
-| `GAMMA.DIST` | Implemented | 17 |
-| `GAMMA.INV` | Implemented | 8 |
-| `GAMMADIST` | Implemented | 17 |
-| `GAMMAINV` | Implemented | 8 |
-| `GAMMALN` | Implemented | 13 |
-| `GAMMALN.PRECISE` | Implemented | 13 |
-| `GAUSS` | Implemented | 9 |
-| `GCD` | Implemented | 6 |
-| `GEOMEAN` | Implemented | 5 |
-| `GESTEP` | Implemented | 24 |
-| `GETPIVOTDATA` | Implemented | 3 |
-| `GROUPBY` | Implemented | 55 |
-| `GROWTH` | Implemented | 30 |
-| `HARMEAN` | Implemented | 5 |
-| `HEX2BIN` | Implemented | 14 |
-| `HEX2DEC` | Implemented | 10 |
-| `HEX2OCT` | Implemented | 14 |
-| `HLOOKUP` | Implemented | 10 |
-| `HOUR` | Implemented | 76 |
-| `HSTACK` | Implemented | 27 |
-| `HYPERLINK` | Implemented | 10 |
-| `HYPGEOM.DIST` | Implemented | 43 |
-| `HYPGEOMDIST` | Implemented | 26 |
-| `IF` | Implemented | 535 |
-| `IFERROR` | Implemented | 220 |
-| `IFNA` | Implemented | 36 |
-| `IFS` | Implemented | 25 |
-| `IMABS` | Implemented | 10 |
-| `IMAGE` | Missing | 0 |
-| `IMAGINARY` | Implemented | 142 |
-| `IMARGUMENT` | Implemented | 11 |
-| `IMCONJUGATE` | Implemented | 10 |
-| `IMCOS` | Implemented | 10 |
-| `IMCOSH` | Implemented | 15 |
-| `IMCOT` | Implemented | 15 |
-| `IMCSC` | Implemented | 15 |
-| `IMCSCH` | Implemented | 15 |
-| `IMDIV` | Implemented | 12 |
-| `IMEXP` | Implemented | 10 |
-| `IMLN` | Implemented | 10 |
-| `IMLOG10` | Implemented | 10 |
-| `IMLOG2` | Implemented | 10 |
-| `IMPOWER` | Implemented | 40 |
-| `IMPRODUCT` | Implemented | 12 |
-| `IMREAL` | Implemented | 143 |
-| `IMSEC` | Implemented | 15 |
-| `IMSECH` | Implemented | 15 |
-| `IMSIN` | Implemented | 10 |
-| `IMSINH` | Implemented | 15 |
-| `IMSQRT` | Implemented | 10 |
-| `IMSUB` | Implemented | 11 |
-| `IMSUM` | Implemented | 12 |
-| `IMTAN` | Implemented | 15 |
-| `INDEX` | Implemented | 813 |
-| `INDIRECT` | Implemented | 2 |
-| `INFO` | Implemented | 10 |
-| `INT` | Implemented | 194 |
-| `INTERCEPT` | Implemented | 3 |
-| `INTRATE` | Implemented | 11 |
-| `IPMT` | Implemented | 16 |
-| `IRR` | Implemented | 4 |
-| `ISBLANK` | Implemented | 12 |
-| `ISERR` | Implemented | 13 |
-| `ISERROR` | Implemented | 13 |
-| `ISEVEN` | Implemented | 3 |
-| `ISFORMULA` | Implemented | 1 |
-| `ISLOGICAL` | Implemented | 12 |
-| `ISNA` | Implemented | 13 |
-| `ISNONTEXT` | Implemented | 12 |
-| `ISNUMBER` | Implemented | 14 |
-| `ISO.CEILING` | Implemented | 19 |
-| `ISODD` | Implemented | 3 |
-| `ISOMITTED` | Implemented | 5 |
-| `ISOWEEKNUM` | Implemented | 7 |
-| `ISPMT` | Implemented | 3 |
-| `ISREF` | Implemented | 6 |
-| `ISTEXT` | Implemented | 15 |
-| `JIS` | Implemented | 6 |
-| `KURT` | Implemented | 5 |
-| `LAMBDA` | Implemented | 35 |
-| `LARGE` | Implemented | 182 |
-| `LCM` | Implemented | 6 |
-| `LEFT` | Implemented | 206 |
-| `LEFTB` | Implemented | 3 |
-| `LEN` | Implemented | 9 |
-| `LENB` | Implemented | 2 |
-| `LET` | Implemented | 189 |
-| `LINEST` | Implemented | 81 |
-| `LN` | Implemented | 51 |
-| `LOG` | Implemented | 53 |
-| `LOG10` | Implemented | 51 |
-| `LOGEST` | Implemented | 81 |
-| `LOGINV` | Implemented | 11 |
-| `LOGNORM.DIST` | Implemented | 18 |
-| `LOGNORM.INV` | Implemented | 11 |
-| `LOGNORMDIST` | Implemented | 9 |
-| `LOOKUP` | Implemented | 86 |
-| `LOWER` | Implemented | 186 |
-| `MAKEARRAY` | Implemented | 3 |
-| `MAP` | Implemented | 8 |
-| `MATCH` | Implemented | 31 |
-| `MAX` | Implemented | 206 |
-| `MAXA` | Implemented | 6 |
-| `MAXIFS` | Implemented | 1 |
-| `MDETERM` | Implemented | 9 |
-| `MDURATION` | Implemented | 11 |
-| `MEDIAN` | Implemented | 196 |
-| `MID` | Implemented | 206 |
-| `MIDB` | Implemented | 2 |
-| `MIN` | Implemented | 205 |
-| `MINA` | Implemented | 6 |
-| `MINIFS` | Implemented | 1 |
-| `MINUTE` | Implemented | 75 |
-| `MINVERSE` | Implemented | 32 |
-| `MIRR` | Implemented | 3 |
-| `MMULT` | Implemented | 36 |
-| `MOD` | Implemented | 180 |
-| `MODE` | Implemented | 2 |
-| `MODE.MULT` | Implemented | 2 |
-| `MODE.SNGL` | Implemented | 2 |
-| `MONTH` | Implemented | 15 |
-| `MROUND` | Implemented | 18 |
-| `MULTINOMIAL` | Implemented | 6 |
-| `MUNIT` | Implemented | 35 |
-| `N` | Implemented | 5 |
-| `NA` | Implemented | 44 |
-| `NEGBINOM.DIST` | Implemented | 17 |
-| `NEGBINOMDIST` | Implemented | 9 |
-| `NETWORKDAYS` | Implemented | 4 |
-| `NETWORKDAYS.INTL` | Implemented | 54 |
-| `NOMINAL` | Implemented | 4 |
-| `NORM.DIST` | Implemented | 19 |
-| `NORM.INV` | Implemented | 11 |
-| `NORM.S.DIST` | Implemented | 18 |
-| `NORM.S.INV` | Implemented | 10 |
-| `NORMDIST` | Implemented | 19 |
-| `NORMINV` | Implemented | 11 |
-| `NORMSDIST` | Implemented | 9 |
-| `NORMSINV` | Implemented | 10 |
-| `NOT` | Implemented | 12 |
-| `NOW` | Implemented | 6 |
-| `NPER` | Implemented | 5 |
-| `NPV` | Implemented | 5 |
-| `NUMBERVALUE` | Implemented | 6 |
-| `OCT2BIN` | Implemented | 14 |
-| `OCT2DEC` | Implemented | 10 |
-| `OCT2HEX` | Implemented | 14 |
-| `ODD` | Implemented | 50 |
-| `ODDFPRICE` | Implemented | 6 |
-| `ODDFYIELD` | Implemented | 6 |
-| `ODDLPRICE` | Implemented | 6 |
-| `ODDLYIELD` | Implemented | 6 |
-| `OFFSET` | Implemented | 2 |
-| `OR` | Implemented | 181 |
-| `PDURATION` | Implemented | 3 |
-| `PEARSON` | Implemented | 3 |
-| `PERCENTILE` | Implemented | 5 |
-| `PERCENTILE.EXC` | Implemented | 5 |
-| `PERCENTILE.INC` | Implemented | 5 |
-| `PERCENTOF` | Implemented | 6 |
-| `PERCENTRANK` | Implemented | 6 |
-| `PERCENTRANK.EXC` | Implemented | 6 |
-| `PERCENTRANK.INC` | Implemented | 6 |
-| `PERMUT` | Implemented | 9 |
-| `PERMUTATIONA` | Implemented | 9 |
-| `PHI` | Implemented | 9 |
-| `PHONETIC` | Implemented | 3 |
-| `PI` | Implemented | 50 |
-| `PIVOTBY` | Implemented | 25 |
-| `PMT` | Implemented | 16 |
-| `POISSON` | Implemented | 19 |
-| `POISSON.DIST` | Implemented | 19 |
-| `POWER` | Implemented | 161 |
-| `PPMT` | Implemented | 16 |
-| `PRICE` | Implemented | 12 |
-| `PRICEDISC` | Implemented | 11 |
-| `PRICEMAT` | Implemented | 9 |
-| `PROB` | Implemented | 25 |
-| `PRODUCT` | Implemented | 181 |
-| `PROPER` | Implemented | 3 |
-| `PV` | Implemented | 6 |
-| `QUARTILE` | Implemented | 5 |
-| `QUARTILE.EXC` | Implemented | 5 |
-| `QUARTILE.INC` | Implemented | 5 |
-| `QUOTIENT` | Implemented | 180 |
-| `RADIANS` | Implemented | 50 |
-| `RAND` | Implemented | 3 |
-| `RANDARRAY` | Implemented | 19 |
-| `RANDBETWEEN` | Implemented | 8 |
-| `RANK` | Implemented | 10 |
-| `RANK.AVG` | Implemented | 10 |
-| `RANK.EQ` | Implemented | 10 |
-| `RATE` | Implemented | 3 |
-| `RECEIVED` | Implemented | 11 |
-| `REDUCE` | Implemented | 4 |
-| `REGEXEXTRACT` | Implemented | 10 |
-| `REGEXREPLACE` | Implemented | 12 |
-| `REGEXTEST` | Implemented | 10 |
-| `REGISTER.ID` | Missing | 0 |
-| `REPLACE` | Implemented | 6 |
-| `REPLACEB` | Implemented | 2 |
-| `REPT` | Implemented | 13 |
-| `RIGHT` | Implemented | 206 |
-| `RIGHTB` | Implemented | 3 |
-| `ROMAN` | Implemented | 27 |
-| `ROUND` | Implemented | 125 |
-| `ROUNDDOWN` | Implemented | 180 |
-| `ROUNDUP` | Implemented | 121 |
-| `ROW` | Implemented | 3 |
-| `ROWS` | Implemented | 90 |
-| `RRI` | Implemented | 3 |
-| `RSQ` | Implemented | 3 |
-| `RTD` | Missing | 0 |
-| `SCAN` | Implemented | 3 |
-| `SEARCH` | Implemented | 8 |
-| `SEARCHB` | Implemented | 2 |
-| `SEC` | Implemented | 7 |
-| `SECH` | Implemented | 7 |
-| `SECOND` | Implemented | 75 |
-| `SEQUENCE` | Implemented | 728 |
-| `SERIESSUM` | Implemented | 4 |
-| `SHEET` | Implemented | 2 |
-| `SHEETS` | Implemented | 2 |
-| `SIGN` | Implemented | 10 |
-| `SIN` | Implemented | 50 |
-| `SINH` | Implemented | 50 |
-| `SKEW` | Implemented | 5 |
-| `SKEW.P` | Implemented | 4 |
-| `SLN` | Implemented | 3 |
-| `SLOPE` | Implemented | 4 |
-| `SMALL` | Implemented | 12 |
-| `SORT` | Implemented | 1 |
-| `SORTBY` | Implemented | 41 |
-| `SQRT` | Implemented | 11 |
-| `SQRTPI` | Implemented | 51 |
-| `STANDARDIZE` | Implemented | 10 |
-| `STDEV` | Implemented | 32 |
-| `STDEV.P` | Implemented | 32 |
-| `STDEV.S` | Implemented | 32 |
-| `STDEVA` | Implemented | 7 |
-| `STDEVP` | Implemented | 32 |
-| `STDEVPA` | Implemented | 6 |
-| `STEYX` | Implemented | 3 |
-| `STOCKHISTORY` | Missing | 0 |
-| `SUBSTITUTE` | Implemented | 12 |
-| `SUBTOTAL` | Implemented | 23 |
-| `SUM` | Implemented | 822 |
-| `SUMIF` | Implemented | 195 |
-| `SUMIFS` | Implemented | 25 |
-| `SUMPRODUCT` | Implemented | 24 |
-| `SUMSQ` | Implemented | 196 |
-| `SUMX2MY2` | Implemented | 3 |
-| `SUMX2PY2` | Implemented | 3 |
-| `SUMXMY2` | Implemented | 3 |
-| `SWITCH` | Implemented | 25 |
-| `SYD` | Implemented | 4 |
-| `T` | Implemented | 3 |
-| `T.DIST` | Implemented | 26 |
-| `T.DIST.2T` | Implemented | 8 |
-| `T.DIST.RT` | Implemented | 13 |
-| `T.INV` | Implemented | 7 |
-| `T.INV.2T` | Implemented | 7 |
-| `T.TEST` | Implemented | 24 |
-| `TAKE` | Implemented | 100 |
-| `TAN` | Implemented | 50 |
-| `TANH` | Implemented | 50 |
-| `TBILLEQ` | Implemented | 5 |
-| `TBILLPRICE` | Implemented | 4 |
-| `TBILLYIELD` | Implemented | 4 |
-| `TDIST` | Implemented | 15 |
-| `TEXT` | Implemented | 41 |
-| `TEXTAFTER` | Implemented | 9 |
-| `TEXTBEFORE` | Implemented | 11 |
-| `TEXTJOIN` | Implemented | 60 |
-| `TEXTSPLIT` | Implemented | 12 |
-| `TIME` | Implemented | 54 |
-| `TIMEVALUE` | Implemented | 24 |
-| `TINV` | Implemented | 7 |
-| `TOCOL` | Implemented | 38 |
-| `TODAY` | Implemented | 4 |
-| `TOROW` | Implemented | 37 |
-| `TRANSLATE` | Missing | 0 |
-| `TRANSPOSE` | Implemented | 100 |
-| `TREND` | Implemented | 30 |
-| `TRIM` | Implemented | 12 |
-| `TRIMMEAN` | Implemented | 5 |
-| `TRIMRANGE` | Implemented | 44 |
-| `TRUE` | Implemented | 109 |
-| `TRUNC` | Implemented | 25 |
-| `TTEST` | Implemented | 24 |
-| `TYPE` | Implemented | 16 |
-| `UNICHAR` | Implemented | 4 |
-| `UNICODE` | Implemented | 3 |
-| `UNIQUE` | Implemented | 1 |
-| `UPPER` | Implemented | 186 |
-| `VALUE` | Implemented | 6 |
-| `VALUETOTEXT` | Implemented | 5 |
-| `VAR` | Implemented | 32 |
-| `VAR.P` | Implemented | 32 |
-| `VAR.S` | Implemented | 32 |
-| `VARA` | Implemented | 7 |
-| `VARP` | Implemented | 32 |
-| `VARPA` | Implemented | 6 |
-| `VDB` | Implemented | 9 |
-| `VLOOKUP` | Implemented | 31 |
-| `VSTACK` | Implemented | 24 |
-| `WEBSERVICE` | Missing | 0 |
-| `WEEKDAY` | Implemented | 93 |
-| `WEEKNUM` | Implemented | 70 |
-| `WEIBULL` | Implemented | 19 |
-| `WEIBULL.DIST` | Implemented | 19 |
-| `WORKDAY` | Implemented | 8 |
-| `WORKDAY.INTL` | Implemented | 88 |
-| `WRAPCOLS` | Implemented | 25 |
-| `WRAPROWS` | Implemented | 27 |
-| `XIRR` | Implemented | 5 |
-| `XLOOKUP` | Implemented | 1 |
-| `XMATCH` | Implemented | 1 |
-| `XNPV` | Implemented | 5 |
-| `XOR` | Implemented | 5 |
-| `YEAR` | Implemented | 16 |
-| `YEARFRAC` | Implemented | 14 |
-| `YIELD` | Implemented | 12 |
-| `YIELDDISC` | Implemented | 11 |
-| `YIELDMAT` | Implemented | 9 |
-| `Z.TEST` | Implemented | 24 |
-| `ZTEST` | Implemented | 24 |
+| Function | Dispatcher | Native cases | Excel cases |
+|---|---|---:|---:|
+| `.GetFieldNames()` | Implemented | 5 | 0 |
+| `.GetFieldValues()` | Implemented | 5 | 0 |
+| `.GetFields()` | Implemented | 4 | 0 |
+| `.HasField()` | Implemented | 5 | 0 |
+| `.RemoveFields()` | Implemented | 7 | 0 |
+| `.SetEntityText()` | Implemented | 4 | 0 |
+| `.SetFields()` | Implemented | 18 | 0 |
+| `.SetIcon()` | Implemented | 6 | 0 |
+| `.SetNumberFormat()` | Implemented | 2 | 0 |
+| `ABS` | Implemented | 20 | 20 |
+| `ACCRINT` | Implemented | 10 | 10 |
+| `ACCRINTM` | Implemented | 11 | 11 |
+| `ACOS` | Implemented | 51 | 51 |
+| `ACOSH` | Implemented | 7 | 7 |
+| `ACOT` | Implemented | 7 | 7 |
+| `ACOTH` | Implemented | 7 | 7 |
+| `ADDRESS` | Implemented | 15 | 15 |
+| `AGGREGATE` | Implemented | 161 | 161 |
+| `AMORDEGRC` | Implemented | 5 | 5 |
+| `AMORLINC` | Implemented | 7 | 7 |
+| `AND` | Implemented | 187 | 187 |
+| `ARABIC` | Implemented | 27 | 27 |
+| `AREAS` | Implemented | 2 | 2 |
+| `ARRAYTOTEXT` | Implemented | 5 | 5 |
+| `ASC` | Implemented | 11 | 11 |
+| `ASIN` | Implemented | 51 | 51 |
+| `ASINH` | Implemented | 7 | 7 |
+| `ATAN` | Implemented | 50 | 50 |
+| `ATAN2` | Implemented | 52 | 52 |
+| `ATANH` | Implemented | 7 | 7 |
+| `AVEDEV` | Implemented | 4 | 4 |
+| `AVERAGE` | Implemented | 213 | 213 |
+| `AVERAGEA` | Implemented | 6 | 6 |
+| `AVERAGEIF` | Implemented | 3 | 3 |
+| `AVERAGEIFS` | Implemented | 1 | 1 |
+| `BAHTTEXT` | Implemented | 4 | 4 |
+| `BASE` | Implemented | 20 | 20 |
+| `BESSELI` | Implemented | 20 | 20 |
+| `BESSELJ` | Implemented | 23 | 23 |
+| `BESSELK` | Implemented | 21 | 21 |
+| `BESSELY` | Implemented | 19 | 19 |
+| `BETA.DIST` | Implemented | 22 | 22 |
+| `BETA.INV` | Implemented | 15 | 15 |
+| `BETADIST` | Implemented | 7 | 7 |
+| `BETAINV` | Implemented | 15 | 15 |
+| `BIN2DEC` | Implemented | 10 | 10 |
+| `BIN2HEX` | Implemented | 14 | 14 |
+| `BIN2OCT` | Implemented | 14 | 14 |
+| `BINOM.DIST` | Implemented | 63 | 63 |
+| `BINOM.DIST.RANGE` | Implemented | 63 | 63 |
+| `BINOM.INV` | Implemented | 29 | 29 |
+| `BINOMDIST` | Implemented | 63 | 63 |
+| `BITAND` | Implemented | 7 | 7 |
+| `BITLSHIFT` | Implemented | 11 | 11 |
+| `BITOR` | Implemented | 7 | 7 |
+| `BITRSHIFT` | Implemented | 11 | 11 |
+| `BITXOR` | Implemented | 7 | 7 |
+| `BYCOL` | Implemented | 3 | 3 |
+| `BYROW` | Implemented | 2 | 2 |
+| `CALL` | Missing | 0 | 0 |
+| `CEILING` | Implemented | 18 | 18 |
+| `CEILING.MATH` | Implemented | 37 | 37 |
+| `CEILING.PRECISE` | Implemented | 19 | 19 |
+| `CELL` | Implemented | 15 | 15 |
+| `CHAR` | Implemented | 5 | 5 |
+| `CHIDIST` | Implemented | 9 | 9 |
+| `CHIINV` | Implemented | 8 | 8 |
+| `CHISQ.DIST` | Implemented | 17 | 17 |
+| `CHISQ.DIST.RT` | Implemented | 9 | 9 |
+| `CHISQ.INV` | Implemented | 8 | 8 |
+| `CHISQ.INV.RT` | Implemented | 8 | 8 |
+| `CHISQ.TEST` | Implemented | 4 | 4 |
+| `CHITEST` | Implemented | 4 | 4 |
+| `CHOOSE` | Implemented | 25 | 25 |
+| `CHOOSECOLS` | Implemented | 100 | 100 |
+| `CHOOSEROWS` | Implemented | 100 | 100 |
+| `CLEAN` | Implemented | 12 | 12 |
+| `CODE` | Implemented | 3 | 3 |
+| `COLUMN` | Implemented | 3 | 3 |
+| `COLUMNS` | Implemented | 77 | 76 |
+| `COMBIN` | Implemented | 9 | 9 |
+| `COMBINA` | Implemented | 9 | 9 |
+| `COMPLEX` | Implemented | 17 | 17 |
+| `CONCAT` | Implemented | 1 | 1 |
+| `CONCATENATE` | Implemented | 1 | 1 |
+| `CONFIDENCE` | Implemented | 11 | 11 |
+| `CONFIDENCE.NORM` | Implemented | 11 | 11 |
+| `CONFIDENCE.T` | Implemented | 8 | 8 |
+| `CONVERT` | Implemented | 62 | 62 |
+| `CORREL` | Implemented | 4 | 4 |
+| `COS` | Implemented | 50 | 50 |
+| `COSH` | Implemented | 50 | 50 |
+| `COT` | Implemented | 7 | 7 |
+| `COTH` | Implemented | 7 | 7 |
+| `COUNT` | Implemented | 19 | 19 |
+| `COUNTA` | Implemented | 15 | 15 |
+| `COUNTBLANK` | Implemented | 12 | 12 |
+| `COUNTIF` | Implemented | 196 | 196 |
+| `COUNTIFS` | Implemented | 16 | 16 |
+| `COUPDAYBS` | Implemented | 22 | 22 |
+| `COUPDAYS` | Implemented | 22 | 22 |
+| `COUPDAYSNC` | Implemented | 22 | 22 |
+| `COUPNCD` | Implemented | 22 | 22 |
+| `COUPNUM` | Implemented | 22 | 22 |
+| `COUPPCD` | Implemented | 22 | 22 |
+| `COVAR` | Implemented | 3 | 3 |
+| `COVARIANCE.P` | Implemented | 3 | 3 |
+| `COVARIANCE.S` | Implemented | 3 | 3 |
+| `CRITBINOM` | Implemented | 29 | 29 |
+| `CSC` | Implemented | 7 | 7 |
+| `CSCH` | Implemented | 7 | 7 |
+| `CUBEKPIMEMBER` | Implemented | 1 | 1 |
+| `CUBEMEMBER` | Implemented | 1 | 1 |
+| `CUBEMEMBERPROPERTY` | Implemented | 1 | 1 |
+| `CUBERANKEDMEMBER` | Implemented | 1 | 1 |
+| `CUBESET` | Implemented | 2 | 2 |
+| `CUBESETCOUNT` | Implemented | 1 | 1 |
+| `CUBEVALUE` | Implemented | 1 | 1 |
+| `CUMIPMT` | Implemented | 2 | 2 |
+| `CUMPRINC` | Implemented | 3 | 3 |
+| `DATE` | Implemented | 518 | 517 |
+| `DATEDIF` | Implemented | 26 | 26 |
+| `DATEVALUE` | Implemented | 13 | 13 |
+| `DAVERAGE` | Implemented | 13 | 13 |
+| `DAY` | Implemented | 15 | 15 |
+| `DAYS` | Implemented | 6 | 6 |
+| `DAYS360` | Implemented | 10 | 10 |
+| `DB` | Implemented | 12 | 12 |
+| `DBCS` | Implemented | 12 | 12 |
+| `DCOUNT` | Implemented | 25 | 25 |
+| `DCOUNTA` | Implemented | 18 | 18 |
+| `DDB` | Implemented | 7 | 7 |
+| `DEC2BIN` | Implemented | 15 | 15 |
+| `DEC2HEX` | Implemented | 17 | 17 |
+| `DEC2OCT` | Implemented | 17 | 17 |
+| `DECIMAL` | Implemented | 11 | 11 |
+| `DEGREES` | Implemented | 50 | 50 |
+| `DELTA` | Implemented | 24 | 24 |
+| `DETECTLANGUAGE` | Missing | 0 | 0 |
+| `DEVSQ` | Implemented | 4 | 4 |
+| `DGET` | Implemented | 9 | 9 |
+| `DISC` | Implemented | 11 | 11 |
+| `DMAX` | Implemented | 13 | 13 |
+| `DMIN` | Implemented | 12 | 12 |
+| `DOLLAR` | Implemented | 3 | 3 |
+| `DOLLARDE` | Implemented | 5 | 5 |
+| `DOLLARFR` | Implemented | 5 | 5 |
+| `DPRODUCT` | Implemented | 12 | 12 |
+| `DROP` | Implemented | 100 | 100 |
+| `DSTDEV` | Implemented | 12 | 12 |
+| `DSTDEVP` | Implemented | 12 | 12 |
+| `DSUM` | Implemented | 14 | 14 |
+| `DURATION` | Implemented | 11 | 11 |
+| `DVAR` | Implemented | 12 | 12 |
+| `DVARP` | Implemented | 12 | 12 |
+| `EDATE` | Implemented | 67 | 67 |
+| `EFFECT` | Implemented | 4 | 4 |
+| `ENCODEURL` | Implemented | 9 | 9 |
+| `ENTITY` | Implemented | 49 | 0 |
+| `EOMONTH` | Implemented | 67 | 67 |
+| `ERF` | Implemented | 20 | 20 |
+| `ERF.PRECISE` | Implemented | 13 | 13 |
+| `ERFC` | Implemented | 13 | 13 |
+| `ERFC.PRECISE` | Implemented | 13 | 13 |
+| `ERROR.TYPE` | Implemented | 5 | 5 |
+| `EUROCONVERT` | Implemented | 50 | 0 |
+| `EVEN` | Implemented | 50 | 50 |
+| `EXACT` | Implemented | 12 | 12 |
+| `EXP` | Implemented | 50 | 50 |
+| `EXPAND` | Implemented | 27 | 27 |
+| `EXPON.DIST` | Implemented | 19 | 19 |
+| `EXPONDIST` | Implemented | 19 | 19 |
+| `F.DIST` | Implemented | 16 | 16 |
+| `F.DIST.RT` | Implemented | 9 | 9 |
+| `F.INV` | Implemented | 32 | 32 |
+| `F.INV.RT` | Implemented | 33 | 33 |
+| `F.TEST` | Implemented | 5 | 5 |
+| `FACT` | Implemented | 8 | 8 |
+| `FACTDOUBLE` | Implemented | 8 | 8 |
+| `FALSE` | Implemented | 102 | 102 |
+| `FDIST` | Implemented | 9 | 9 |
+| `FIELDVALUE` | Implemented | 3 | 0 |
+| `FILTER` | Implemented | 1 | 1 |
+| `FILTERXML` | Implemented | 36 | 36 |
+| `FIND` | Implemented | 6 | 6 |
+| `FINDB` | Implemented | 2 | 2 |
+| `FINV` | Implemented | 33 | 33 |
+| `FISHER` | Implemented | 9 | 9 |
+| `FISHERINV` | Implemented | 9 | 9 |
+| `FIXED` | Implemented | 3 | 3 |
+| `FLOOR` | Implemented | 18 | 18 |
+| `FLOOR.MATH` | Implemented | 37 | 37 |
+| `FLOOR.PRECISE` | Implemented | 19 | 19 |
+| `FORECAST` | Implemented | 3 | 3 |
+| `FORECAST.ETS` | Implemented | 99 | 99 |
+| `FORECAST.ETS.CONFINT` | Implemented | 52 | 52 |
+| `FORECAST.ETS.SEASONALITY` | Implemented | 20 | 20 |
+| `FORECAST.ETS.STAT` | Implemented | 118 | 118 |
+| `FORECAST.LINEAR` | Implemented | 3 | 3 |
+| `FORMATNUMBER` | Implemented | 4 | 0 |
+| `FORMULATEXT` | Implemented | 1 | 1 |
+| `FREQUENCY` | Implemented | 4 | 4 |
+| `FTEST` | Implemented | 5 | 5 |
+| `FV` | Implemented | 6 | 6 |
+| `FVSCHEDULE` | Implemented | 2 | 2 |
+| `GAMMA` | Implemented | 13 | 13 |
+| `GAMMA.DIST` | Implemented | 17 | 17 |
+| `GAMMA.INV` | Implemented | 8 | 8 |
+| `GAMMADIST` | Implemented | 17 | 17 |
+| `GAMMAINV` | Implemented | 8 | 8 |
+| `GAMMALN` | Implemented | 13 | 13 |
+| `GAMMALN.PRECISE` | Implemented | 13 | 13 |
+| `GAUSS` | Implemented | 9 | 9 |
+| `GCD` | Implemented | 6 | 6 |
+| `GEOMEAN` | Implemented | 5 | 5 |
+| `GESTEP` | Implemented | 24 | 24 |
+| `GETPIVOTDATA` | Implemented | 3 | 3 |
+| `GROUPBY` | Implemented | 55 | 55 |
+| `GROWTH` | Implemented | 30 | 30 |
+| `HARMEAN` | Implemented | 5 | 5 |
+| `HEX2BIN` | Implemented | 14 | 14 |
+| `HEX2DEC` | Implemented | 10 | 10 |
+| `HEX2OCT` | Implemented | 14 | 14 |
+| `HLOOKUP` | Implemented | 10 | 10 |
+| `HOUR` | Implemented | 76 | 76 |
+| `HSTACK` | Implemented | 27 | 27 |
+| `HYPERLINK` | Implemented | 10 | 10 |
+| `HYPGEOM.DIST` | Implemented | 43 | 43 |
+| `HYPGEOMDIST` | Implemented | 26 | 26 |
+| `IF` | Implemented | 535 | 535 |
+| `IFERROR` | Implemented | 221 | 220 |
+| `IFNA` | Implemented | 36 | 36 |
+| `IFS` | Implemented | 25 | 25 |
+| `IMABS` | Implemented | 10 | 10 |
+| `IMAGE` | Missing | 0 | 0 |
+| `IMAGINARY` | Implemented | 142 | 142 |
+| `IMARGUMENT` | Implemented | 11 | 11 |
+| `IMCONJUGATE` | Implemented | 10 | 10 |
+| `IMCOS` | Implemented | 10 | 10 |
+| `IMCOSH` | Implemented | 15 | 15 |
+| `IMCOT` | Implemented | 15 | 15 |
+| `IMCSC` | Implemented | 15 | 15 |
+| `IMCSCH` | Implemented | 15 | 15 |
+| `IMDIV` | Implemented | 12 | 12 |
+| `IMEXP` | Implemented | 10 | 10 |
+| `IMLN` | Implemented | 10 | 10 |
+| `IMLOG10` | Implemented | 10 | 10 |
+| `IMLOG2` | Implemented | 10 | 10 |
+| `IMPOWER` | Implemented | 40 | 40 |
+| `IMPRODUCT` | Implemented | 12 | 12 |
+| `IMREAL` | Implemented | 143 | 143 |
+| `IMSEC` | Implemented | 15 | 15 |
+| `IMSECH` | Implemented | 15 | 15 |
+| `IMSIN` | Implemented | 10 | 10 |
+| `IMSINH` | Implemented | 15 | 15 |
+| `IMSQRT` | Implemented | 10 | 10 |
+| `IMSUB` | Implemented | 11 | 11 |
+| `IMSUM` | Implemented | 12 | 12 |
+| `IMTAN` | Implemented | 15 | 15 |
+| `INDEX` | Implemented | 821 | 813 |
+| `INDIRECT` | Implemented | 2 | 2 |
+| `INFO` | Implemented | 10 | 10 |
+| `INT` | Implemented | 194 | 194 |
+| `INTERCEPT` | Implemented | 3 | 3 |
+| `INTRATE` | Implemented | 11 | 11 |
+| `IPMT` | Implemented | 16 | 16 |
+| `IRR` | Implemented | 4 | 4 |
+| `ISBLANK` | Implemented | 13 | 12 |
+| `ISERR` | Implemented | 13 | 13 |
+| `ISERROR` | Implemented | 13 | 13 |
+| `ISEVEN` | Implemented | 3 | 3 |
+| `ISFORMULA` | Implemented | 1 | 1 |
+| `ISLOGICAL` | Implemented | 12 | 12 |
+| `ISNA` | Implemented | 13 | 13 |
+| `ISNONTEXT` | Implemented | 12 | 12 |
+| `ISNUMBER` | Implemented | 15 | 14 |
+| `ISO.CEILING` | Implemented | 19 | 19 |
+| `ISODD` | Implemented | 3 | 3 |
+| `ISOMITTED` | Implemented | 5 | 5 |
+| `ISOWEEKNUM` | Implemented | 7 | 7 |
+| `ISPMT` | Implemented | 3 | 3 |
+| `ISREF` | Implemented | 6 | 6 |
+| `ISTEXT` | Implemented | 16 | 15 |
+| `JIS` | Implemented | 6 | 6 |
+| `KURT` | Implemented | 5 | 5 |
+| `LAMBDA` | Implemented | 35 | 35 |
+| `LARGE` | Implemented | 182 | 182 |
+| `LCM` | Implemented | 6 | 6 |
+| `LEFT` | Implemented | 206 | 206 |
+| `LEFTB` | Implemented | 3 | 3 |
+| `LEN` | Implemented | 9 | 9 |
+| `LENB` | Implemented | 2 | 2 |
+| `LET` | Implemented | 192 | 189 |
+| `LINEST` | Implemented | 81 | 81 |
+| `LN` | Implemented | 51 | 51 |
+| `LOG` | Implemented | 53 | 53 |
+| `LOG10` | Implemented | 51 | 51 |
+| `LOGEST` | Implemented | 81 | 81 |
+| `LOGINV` | Implemented | 11 | 11 |
+| `LOGNORM.DIST` | Implemented | 18 | 18 |
+| `LOGNORM.INV` | Implemented | 11 | 11 |
+| `LOGNORMDIST` | Implemented | 9 | 9 |
+| `LOOKUP` | Implemented | 86 | 86 |
+| `LOWER` | Implemented | 186 | 186 |
+| `MAKEARRAY` | Implemented | 3 | 3 |
+| `MAP` | Implemented | 8 | 8 |
+| `MATCH` | Implemented | 31 | 31 |
+| `MAX` | Implemented | 206 | 206 |
+| `MAXA` | Implemented | 6 | 6 |
+| `MAXIFS` | Implemented | 1 | 1 |
+| `MDETERM` | Implemented | 9 | 9 |
+| `MDURATION` | Implemented | 11 | 11 |
+| `MEDIAN` | Implemented | 196 | 196 |
+| `MID` | Implemented | 206 | 206 |
+| `MIDB` | Implemented | 2 | 2 |
+| `MIN` | Implemented | 205 | 205 |
+| `MINA` | Implemented | 6 | 6 |
+| `MINIFS` | Implemented | 1 | 1 |
+| `MINUTE` | Implemented | 75 | 75 |
+| `MINVERSE` | Implemented | 32 | 32 |
+| `MIRR` | Implemented | 3 | 3 |
+| `MMULT` | Implemented | 36 | 36 |
+| `MOD` | Implemented | 180 | 180 |
+| `MODE` | Implemented | 2 | 2 |
+| `MODE.MULT` | Implemented | 2 | 2 |
+| `MODE.SNGL` | Implemented | 2 | 2 |
+| `MONTH` | Implemented | 15 | 15 |
+| `MROUND` | Implemented | 18 | 18 |
+| `MULTINOMIAL` | Implemented | 6 | 6 |
+| `MUNIT` | Implemented | 35 | 35 |
+| `N` | Implemented | 5 | 5 |
+| `NA` | Implemented | 44 | 44 |
+| `NEGBINOM.DIST` | Implemented | 17 | 17 |
+| `NEGBINOMDIST` | Implemented | 9 | 9 |
+| `NETWORKDAYS` | Implemented | 4 | 4 |
+| `NETWORKDAYS.INTL` | Implemented | 54 | 54 |
+| `NOMINAL` | Implemented | 4 | 4 |
+| `NORM.DIST` | Implemented | 19 | 19 |
+| `NORM.INV` | Implemented | 11 | 11 |
+| `NORM.S.DIST` | Implemented | 18 | 18 |
+| `NORM.S.INV` | Implemented | 10 | 10 |
+| `NORMDIST` | Implemented | 19 | 19 |
+| `NORMINV` | Implemented | 11 | 11 |
+| `NORMSDIST` | Implemented | 9 | 9 |
+| `NORMSINV` | Implemented | 10 | 10 |
+| `NOT` | Implemented | 12 | 12 |
+| `NOW` | Implemented | 6 | 6 |
+| `NPER` | Implemented | 5 | 5 |
+| `NPV` | Implemented | 5 | 5 |
+| `NUMBERVALUE` | Implemented | 6 | 6 |
+| `OCT2BIN` | Implemented | 14 | 14 |
+| `OCT2DEC` | Implemented | 10 | 10 |
+| `OCT2HEX` | Implemented | 14 | 14 |
+| `ODD` | Implemented | 50 | 50 |
+| `ODDFPRICE` | Implemented | 6 | 6 |
+| `ODDFYIELD` | Implemented | 6 | 6 |
+| `ODDLPRICE` | Implemented | 6 | 6 |
+| `ODDLYIELD` | Implemented | 6 | 6 |
+| `OFFSET` | Implemented | 2 | 2 |
+| `OR` | Implemented | 181 | 181 |
+| `PDURATION` | Implemented | 3 | 3 |
+| `PEARSON` | Implemented | 3 | 3 |
+| `PERCENTILE` | Implemented | 5 | 5 |
+| `PERCENTILE.EXC` | Implemented | 5 | 5 |
+| `PERCENTILE.INC` | Implemented | 5 | 5 |
+| `PERCENTOF` | Implemented | 6 | 6 |
+| `PERCENTRANK` | Implemented | 6 | 6 |
+| `PERCENTRANK.EXC` | Implemented | 6 | 6 |
+| `PERCENTRANK.INC` | Implemented | 6 | 6 |
+| `PERMUT` | Implemented | 9 | 9 |
+| `PERMUTATIONA` | Implemented | 9 | 9 |
+| `PHI` | Implemented | 9 | 9 |
+| `PHONETIC` | Implemented | 3 | 3 |
+| `PI` | Implemented | 50 | 50 |
+| `PIVOTBY` | Implemented | 25 | 25 |
+| `PMT` | Implemented | 16 | 16 |
+| `POISSON` | Implemented | 19 | 19 |
+| `POISSON.DIST` | Implemented | 19 | 19 |
+| `POWER` | Implemented | 161 | 161 |
+| `PPMT` | Implemented | 16 | 16 |
+| `PRICE` | Implemented | 12 | 12 |
+| `PRICEDISC` | Implemented | 11 | 11 |
+| `PRICEMAT` | Implemented | 9 | 9 |
+| `PROB` | Implemented | 25 | 25 |
+| `PRODUCT` | Implemented | 181 | 181 |
+| `PROPER` | Implemented | 3 | 3 |
+| `PV` | Implemented | 6 | 6 |
+| `QUARTILE` | Implemented | 5 | 5 |
+| `QUARTILE.EXC` | Implemented | 5 | 5 |
+| `QUARTILE.INC` | Implemented | 5 | 5 |
+| `QUOTIENT` | Implemented | 180 | 180 |
+| `RADIANS` | Implemented | 50 | 50 |
+| `RAND` | Implemented | 3 | 3 |
+| `RANDARRAY` | Implemented | 19 | 19 |
+| `RANDBETWEEN` | Implemented | 8 | 8 |
+| `RANK` | Implemented | 10 | 10 |
+| `RANK.AVG` | Implemented | 10 | 10 |
+| `RANK.EQ` | Implemented | 10 | 10 |
+| `RATE` | Implemented | 3 | 3 |
+| `RECEIVED` | Implemented | 11 | 11 |
+| `REDUCE` | Implemented | 4 | 4 |
+| `REGEXEXTRACT` | Implemented | 10 | 10 |
+| `REGEXREPLACE` | Implemented | 12 | 12 |
+| `REGEXTEST` | Implemented | 10 | 10 |
+| `REGISTER.ID` | Missing | 0 | 0 |
+| `REPLACE` | Implemented | 6 | 6 |
+| `REPLACEB` | Implemented | 2 | 2 |
+| `REPT` | Implemented | 14 | 13 |
+| `RIGHT` | Implemented | 206 | 206 |
+| `RIGHTB` | Implemented | 3 | 3 |
+| `ROMAN` | Implemented | 27 | 27 |
+| `ROUND` | Implemented | 125 | 125 |
+| `ROUNDDOWN` | Implemented | 180 | 180 |
+| `ROUNDUP` | Implemented | 121 | 121 |
+| `ROW` | Implemented | 3 | 3 |
+| `ROWS` | Implemented | 94 | 90 |
+| `RRI` | Implemented | 3 | 3 |
+| `RSQ` | Implemented | 3 | 3 |
+| `RTD` | Missing | 0 | 0 |
+| `SCAN` | Implemented | 3 | 3 |
+| `SEARCH` | Implemented | 8 | 8 |
+| `SEARCHB` | Implemented | 2 | 2 |
+| `SEC` | Implemented | 7 | 7 |
+| `SECH` | Implemented | 7 | 7 |
+| `SECOND` | Implemented | 75 | 75 |
+| `SEQUENCE` | Implemented | 728 | 728 |
+| `SERIESSUM` | Implemented | 4 | 4 |
+| `SHEET` | Implemented | 2 | 2 |
+| `SHEETS` | Implemented | 2 | 2 |
+| `SIGN` | Implemented | 10 | 10 |
+| `SIN` | Implemented | 50 | 50 |
+| `SINH` | Implemented | 50 | 50 |
+| `SKEW` | Implemented | 5 | 5 |
+| `SKEW.P` | Implemented | 4 | 4 |
+| `SLN` | Implemented | 3 | 3 |
+| `SLOPE` | Implemented | 4 | 4 |
+| `SMALL` | Implemented | 12 | 12 |
+| `SORT` | Implemented | 1 | 1 |
+| `SORTBY` | Implemented | 41 | 41 |
+| `SQRT` | Implemented | 11 | 11 |
+| `SQRTPI` | Implemented | 51 | 51 |
+| `STANDARDIZE` | Implemented | 10 | 10 |
+| `STDEV` | Implemented | 32 | 32 |
+| `STDEV.P` | Implemented | 32 | 32 |
+| `STDEV.S` | Implemented | 32 | 32 |
+| `STDEVA` | Implemented | 7 | 7 |
+| `STDEVP` | Implemented | 32 | 32 |
+| `STDEVPA` | Implemented | 6 | 6 |
+| `STEYX` | Implemented | 3 | 3 |
+| `STOCKHISTORY` | Implemented | 16 | 0 |
+| `SUBSTITUTE` | Implemented | 12 | 12 |
+| `SUBTOTAL` | Implemented | 23 | 23 |
+| `SUM` | Implemented | 827 | 821 |
+| `SUMIF` | Implemented | 195 | 195 |
+| `SUMIFS` | Implemented | 25 | 25 |
+| `SUMPRODUCT` | Implemented | 24 | 24 |
+| `SUMSQ` | Implemented | 196 | 196 |
+| `SUMX2MY2` | Implemented | 3 | 3 |
+| `SUMX2PY2` | Implemented | 3 | 3 |
+| `SUMXMY2` | Implemented | 3 | 3 |
+| `SWITCH` | Implemented | 25 | 25 |
+| `SYD` | Implemented | 4 | 4 |
+| `T` | Implemented | 3 | 3 |
+| `T.DIST` | Implemented | 26 | 26 |
+| `T.DIST.2T` | Implemented | 8 | 8 |
+| `T.DIST.RT` | Implemented | 13 | 13 |
+| `T.INV` | Implemented | 7 | 7 |
+| `T.INV.2T` | Implemented | 7 | 7 |
+| `T.TEST` | Implemented | 24 | 24 |
+| `TAKE` | Implemented | 100 | 100 |
+| `TAN` | Implemented | 50 | 50 |
+| `TANH` | Implemented | 50 | 50 |
+| `TBILLEQ` | Implemented | 5 | 5 |
+| `TBILLPRICE` | Implemented | 4 | 4 |
+| `TBILLYIELD` | Implemented | 4 | 4 |
+| `TDIST` | Implemented | 15 | 15 |
+| `TEXT` | Implemented | 41 | 41 |
+| `TEXTAFTER` | Implemented | 9 | 9 |
+| `TEXTBEFORE` | Implemented | 11 | 11 |
+| `TEXTJOIN` | Implemented | 66 | 60 |
+| `TEXTSPLIT` | Implemented | 12 | 12 |
+| `TIME` | Implemented | 54 | 54 |
+| `TIMEVALUE` | Implemented | 24 | 24 |
+| `TINV` | Implemented | 7 | 7 |
+| `TOCOL` | Implemented | 38 | 38 |
+| `TODAY` | Implemented | 4 | 4 |
+| `TOROW` | Implemented | 37 | 37 |
+| `TRANSLATE` | Missing | 0 | 0 |
+| `TRANSPOSE` | Implemented | 100 | 100 |
+| `TREND` | Implemented | 30 | 30 |
+| `TRIM` | Implemented | 12 | 12 |
+| `TRIMMEAN` | Implemented | 5 | 5 |
+| `TRIMRANGE` | Implemented | 44 | 44 |
+| `TRUE` | Implemented | 109 | 109 |
+| `TRUNC` | Implemented | 25 | 25 |
+| `TTEST` | Implemented | 24 | 24 |
+| `TYPE` | Implemented | 17 | 15 |
+| `UNICHAR` | Implemented | 4 | 4 |
+| `UNICODE` | Implemented | 3 | 3 |
+| `UNIQUE` | Implemented | 1 | 1 |
+| `UPPER` | Implemented | 186 | 186 |
+| `VALUE` | Implemented | 6 | 6 |
+| `VALUETOTEXT` | Implemented | 6 | 5 |
+| `VAR` | Implemented | 32 | 32 |
+| `VAR.P` | Implemented | 32 | 32 |
+| `VAR.S` | Implemented | 32 | 32 |
+| `VARA` | Implemented | 7 | 7 |
+| `VARP` | Implemented | 32 | 32 |
+| `VARPA` | Implemented | 6 | 6 |
+| `VDB` | Implemented | 9 | 9 |
+| `VLOOKUP` | Implemented | 31 | 31 |
+| `VSTACK` | Implemented | 24 | 24 |
+| `WEBSERVICE` | Missing | 0 | 0 |
+| `WEEKDAY` | Implemented | 93 | 93 |
+| `WEEKNUM` | Implemented | 70 | 70 |
+| `WEIBULL` | Implemented | 19 | 19 |
+| `WEIBULL.DIST` | Implemented | 19 | 19 |
+| `WORKDAY` | Implemented | 8 | 8 |
+| `WORKDAY.INTL` | Implemented | 88 | 88 |
+| `WRAPCOLS` | Implemented | 25 | 25 |
+| `WRAPROWS` | Implemented | 27 | 27 |
+| `XIRR` | Implemented | 5 | 5 |
+| `XLOOKUP` | Implemented | 1 | 1 |
+| `XMATCH` | Implemented | 1 | 1 |
+| `XNPV` | Implemented | 5 | 5 |
+| `XOR` | Implemented | 5 | 5 |
+| `YEAR` | Implemented | 16 | 16 |
+| `YEARFRAC` | Implemented | 14 | 14 |
+| `YIELD` | Implemented | 12 | 12 |
+| `YIELDDISC` | Implemented | 11 | 11 |
+| `YIELDMAT` | Implemented | 9 | 9 |
+| `Z.TEST` | Implemented | 24 | 24 |
+| `ZTEST` | Implemented | 24 | 24 |

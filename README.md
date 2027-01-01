@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[12,910 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
+**[13,206 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
 
 - **Edit** with F2. Type `=SU` and click the SUM suggestion. The current argument turns bold green as you type at the end of a formula, including inside nested functions. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. The formula preview and grid use matching colors. F4 cycles the trailing cell or both ends of a range through absolute and mixed references. It also toggles anchors on whole rows, columns and spill references.
 - **Select** by dragging. Drag the right edge of a column header or the bottom edge of a row header to resize. Drag across column letters or row numbers to select whole columns or rows. When a formula expects a reference, the same gesture inserts a range like `B:D` or `3:5`. Clear visits only populated cells, even for whole columns. Clear, Bold and Fill each undo in one step across all selected ranges. The limit is 200,000 populated cells for Clear and 200,000 selected cells for copy and formatting. Shift extends a selection. Command-click or Ctrl-click adds another rectangle for Bold, Highlight or Clear. Right-click shows cell actions in the toolbar. Drag the lower-right handle down or right to fill. Scrolling moves the viewport independently of the selection.
@@ -99,6 +99,12 @@ For a **PivotTable**, select a category column and up to 12 numeric columns with
 For a **chart**, select labels and a numeric series, then choose **Insert → Charts**. Scatter needs numeric X values. Combo needs two numeric series after the labels. Change a new single-series chart's type on its chart tab. Charts and pivots use fixed ranges of up to 10,000 data rows. The preview shows up to 12 points.
 
 For **Goal Seek**, select a formula cell, open **Data → What-If Analysis**, enter the address of one numeric input, set lower and upper bounds and enter a target. A failed search leaves the inputs untouched. **Minimize** and **Maximize** accept up to eight comma-separated input cells with shared bounds. They use a local coordinate search and can miss a global optimum.
+
+**Forecasting is approximate.** `FORECAST.ETS` and its confidence, seasonality and statistics helpers use additive smoothing. See the [forecast comparison](tests/README.md#forecast-comparison) before relying on the results.
+
+[ENTITY, FIELDVALUE and the nine dot methods](docs/ENTITIES.md) operate on typed values. The icon choices use approximate symbols. [CUBE formulas](docs/LOCAL_CUBES.md) query local workbook tables. Excel needs its own model connection to refresh them.
+
+`STOCKHISTORY` reads a workbook table named `StockPrices` with Symbol, Date, Close, Open, High, Low and Volume columns. Supply one row per symbol and trading date. For example, `=STOCKHISTORY("DEMO",DATE(2024,1,2),DATE(2024,1,8),1,1,0,2,3,4,1,5)` groups the data by week. Daily and monthly intervals are also supported. This uses [Microsoft's property order](https://support.microsoft.com/en-us/excel/functions/stockhistory-function) and requires local data. It does not retrieve prices from Microsoft.
 
 `LAMBDA` supports immediate invocation, local functions in `LET`, omitted arguments, `MAP`, `BYROW`, `BYCOL`, `SCAN`, `REDUCE` and `MAKEARRAY`. Workbook-defined recursive functions remain unsupported. `NOW` and random functions use a calculation snapshot. `INFO` reports the Sheets version and a subset of workbook properties.
 
@@ -162,7 +168,7 @@ In implementation order. Each box covers the full item.
 
 ### Check against desktop Excel
 
-Run `./scripts/verify-excel.sh` for the 12,910 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run `./scripts/verify-excel.sh` for the 13,206 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 

@@ -1,0 +1,179 @@
+namespace sheets
+
+// Entity fields contain typed grids rather than formulas or serialized text.
+// This keeps nested values and arrays local to the workbook and lets spills,
+// recalculation and cross-sheet references carry them as ordinary Atoms.
+priv fn entity_field_name(a: Atom) -> str fails { Fault } {
+    if a is .Error(e) { fail e }
+    if a is .Entity { .. } { fail .Value }
+    let name = as_text(a)
+    if name.is_empty() || std.text.char_count(name)>255 { fail .Value }
+    name
+}
+
+priv fn entity_cell(g: Grid,i: u64) -> Grid {
+    let result = scalar(g.items[i].clone())
+    if g.icons.lookup(i) is .Some(icon) { result.icons.insert(0,icon) }
+    if g.preferred.lookup(i) is .Some(pattern) { result.preferred.insert(0,pattern) }
+    if g.metadata.lookup(i) is .Some(fields) { result.metadata.insert(0,fields) }
+    result
+}
+
+priv fn append_entity_cell(mut out: Grid,cell_value: Grid) {
+    if cell_value.items.len()!=1 {
+        out.items.push(.Error(.Empty))
+        return
+    }
+    let k = out.items.len()
+    if cell_value.icons.lookup(0) is .Some(icon) { out.icons.insert(k,icon) }
+    if cell_value.preferred.lookup(0) is .Some(pattern) { out.preferred.insert(k,pattern) }
+    if cell_value.metadata.lookup(0) is .Some(fields) { out.metadata.insert(k,fields) }
+    out.items.push(cell_value.items[0].clone())
+}
+
+// Charge for nested payloads before duplicating them into an entity.
+priv fn charge_fields(mut sh: Sheet,fields: Vec<EntityField>,depth: u64) fails { Fault } {
+    if depth>32 { fail .Limit }
+    for field in fields {
+        charge(mut sh,field.data.items.len()+field.name.len()+1)?
+        for item in field.data.items {
+            if item is .Entity { fields: children, .. } { charge_fields(mut sh,children,depth+1)? }
+            if item is .Text(s) { charge(mut sh,s.len())? }
+        }
+        for k in field.data.metadata.keys_view() {
+            if field.data.metadata.lookup(k) is .Some(children) { charge_fields(mut sh,children,depth+1)? }
+        }
+    }
+}
+
+priv fn entity_fields(mut sh: Sheet,base: Vec<EntityField>,args: Vec<Grid>,start: u64) -> Vec<EntityField> fails { Fault } {
+    if args.len()<=start || (args.len()-start)%2!=0 || args.len()-start>252 { fail .Syntax }
+    let fields = base.clone()
+    let index: Map<str,u64> = Map.new()
+    for i in 0..fields.len() { index.insert(std.text.upper(fields[i].name),i) }
+    let at = start
+    while at<args.len() {
+        let names = args[at]
+        let values = args[at+1]
+        if names.items.len()!=1 && !aligned(names,values) { fail .Value }
+        for i in 0..names.items.len() {
+            let name = entity_field_name(names.items[i])?
+            let key = std.text.upper(name)
+            let data = if names.items.len()==1 { values.clone() } else { entity_cell(values,i) }
+            let field = EntityField { name, data }
+            if index.lookup(key) is .Some(k) { fields[k] = move field }
+            else {
+                index.insert(key,fields.len())
+                fields.push(move field)
+            }
+        }
+        at += 2
+    }
+    charge_fields(mut sh,fields,0)?
+    fields.sort_by { a,b => std.text.cmp(std.text.upper(a.name),std.text.upper(b.name)) }
+    fields
+}
+
+priv fn make_entity(mut sh: Sheet,args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()<3 { fail .Syntax }
+    let title = as_text(one(args[0])?)
+    let fields = entity_fields(mut sh,[],args,1)?
+    scalar(.Entity { title, fields })
+}
+
+priv fn field_index(fields: Vec<EntityField>,name: str) -> Option<u64> {
+    let key = std.text.upper(name)
+    let lo: u64 = 0
+    let hi = fields.len()
+    while lo<hi {
+        let mid = (lo+hi)/2
+        let order = std.text.cmp(std.text.upper(fields[mid].name),key)
+        if order==.Equal { return .Some(mid) }
+        if order==.Less { lo = mid+1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn read_entity_field(fields: Vec<EntityField>,name: str) -> Grid {
+    let .Some(index) = field_index(fields,name) else { return scalar(.Error(.Field)) }
+    fields[index].data.clone()
+}
+
+priv fn read_entity_value(g: Grid,i: u64,name: str) -> Grid {
+    if g.items[i] is .Error(e) { return scalar(.Error(e)) }
+    if g.items[i] is .Entity { fields, .. } { return read_entity_field(fields,name) }
+    if g.metadata.lookup(i) is .Some(fields) { return read_entity_field(fields,name) }
+    scalar(.Error(.Field))
+}
+
+priv fn field_values(g: Grid,names: Grid) -> Grid fails { Fault } {
+    if g.items.len()!=1 && names.items.len()!=1 && !aligned(g,names) { fail .Value }
+    let count = std.num.max(g.items.len(),names.items.len())
+    let out = Grid { width: std.num.max(g.width,names.width),items: [] }
+    for i in 0..count {
+        let name = entity_field_name(names.items[i%names.items.len()])?
+        let data = read_entity_value(g,i%g.items.len(),name)
+        if count==1 { return data }
+        append_entity_cell(mut out,data)
+    }
+    out
+}
+
+priv fn field_value_call(args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()!=2 { fail .Syntax }
+    field_values(args[0],args[1])?
+}
+
+// Only split dots outside parentheses, structured references and strings.
+// Dotted worksheet functions (e.g. NORM.S.DIST) keep their ordinary parser.
+priv fn dot_expression(mut sh: Sheet,s: str,depth: u64,mut env: Vec<Binding>) -> Option<Grid> fails { Fault } {
+    let token = std.text.ascii_upper_str(s).replace("_XLPM.","")
+    if !token.contains(".") { return .None }
+    for binding in env { if binding.name==token { return .None } }
+    let pieces = split_args(s,46)?
+    if pieces.len()<2 { return .None }
+    let suffix = pieces[pieces.len()-1]
+    if suffix.is_empty() { return .None }
+    let head = s[0..s.len()-suffix.len()].trim()
+    if head.len()<2 || !head.ends_with(".") { return .None }
+    let source = head[0..head.len()-1].trim()
+    if (try std.num.parse_f64(source)) is .Ok(_) { return .None }
+    if suffix.contains("(") { return entity_method(mut sh,source,suffix,depth,mut env)? }
+    if suffix.contains("!") { return .None }
+    if sh.names.len()>0 && (try subtotal_area(sh,s)) is .Ok(_) { return .None }
+    let name = if suffix.starts_with("[") && suffix.ends_with("]") {
+        suffix[1..suffix.len()-1].clone()
+    } else {
+        if suffix.contains("[") || suffix.contains(":") { return .None }
+        suffix.clone()
+    }
+    let value = expr(mut sh,source,depth+1,mut env)?
+    .Some(field_values(value,scalar(.Text(name)))?)
+}
+
+priv fn check_entities() -> bool {
+    let p = page("Data")
+    put(mut p,0,"=ENTITY(\"Ada\",\"Team\",\"Design\",\"Hours\",B1,\"Lead\",ENTITY(\"Bob\",\"Team\",\"Sales\"))")
+    put(mut p,1,"12.5")
+    put(mut p,2,"=A1.Hours*2")
+    put(mut p,3,"=A1.Lead.Team")
+    put(mut p,4,"=FIELDVALUE(A1,\"team\")")
+    recalc(mut p)
+    if shown(p,0)!="Ada" || shown(p,2)!="25" || shown(p,3)!="Sales" || shown(p,4)!="Design" { return false }
+    p.selected = 1
+    edit(mut p,"6")
+    shown(p,2)=="12"
+}
+
+test "ENTITY typed field references, arrays and nested values" {
+    assert check_entities()
+    provide { std.sys.Host } { check_cases("tests/entities_native.tsv",0)? }
+    let p = page("Staff")
+    put(mut p,0,"=ENTITY(\"Ada\",\"Role\",\"Manager\",\"Rate\",FORMATNUMBER(33,\"0.00\"))")
+    let q = page("Report")
+    put(mut q,0,"=Staff!A1.Role")
+    put(mut q,1,"=Staff!A1.Rate")
+    let pages = unpack(pack([p,q])?)?
+    assert shown(pages[1],0)=="Manager"
+    assert formatted(pages[1],1)=="33.00"
+}

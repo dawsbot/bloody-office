@@ -1,0 +1,118 @@
+namespace sheets
+
+// A grid's optional handle survives direct references, LET bindings and
+// nested CUBE calls. Normal arithmetic and display still see the caption.
+priv fn cube_display(mut sh: Sheet,move choice: CubeChoice,caption: str) -> Grid {
+    let g = scalar(.Text(caption.clone()))
+    g.cube = .Some(sh.cubes.len())
+    sh.cubes.push(move choice)
+    g
+}
+
+priv fn cube_caption(tuple: CubeTuple) -> str {
+    tuple.terms[tuple.terms.len()-1].caption.clone()
+}
+
+priv fn cube_text(mut sh: Sheet,part: str,depth: u64,mut env: Vec<Binding>) -> str fails { Fault } {
+    display(one(expr(mut sh,part,depth,mut env)?)?)
+}
+
+priv fn cube_input(mut sh: Sheet,model: CubeModel,part: str,as_set: bool,depth: u64,mut env: Vec<Binding>) -> CubeChoice fails { Fault } {
+    let g = expr(mut sh,part,depth,mut env)?
+    let range: Option<Rect> = if g.items.len()>1 { try subtotal_area(sh,part) } else { .None }
+    let result = CubeChoice { name: model.name.clone(), set: as_set }
+    let tuple = CubeTuple {}
+    for i in 0..g.items.len() {
+        let handle = g.cube
+        if range is .Some(r) {
+            let id = (r.t+i/g.width)*16384+r.l+i%g.width
+            handle = sh.cube_refs.lookup(id)
+        }
+        let selection = if handle is .Some(index) {
+            if sh.cubes[index].name!=model.name { fail .Missing }
+            charge(mut sh,sh.cubes[index].tuples.len())?
+            sh.cubes[index].clone()
+        } else {
+            if g.items[i] is .Error(e) { fail e }
+            cube_parse(mut sh,model,display(g.items[i]))?
+        }
+        if !as_set && selection.set {
+            if g.items.len()!=1 { fail .Missing }
+            return selection
+        }
+        if as_set {
+            for entry in selection.tuples { result.tuples.push(entry.clone()) }
+        } else {
+            for term in selection.tuples[0].terms { tuple.terms.push(term.clone()) }
+        }
+    }
+    if !as_set { result.tuples.push(move tuple) }
+    cube_validate(result)?
+    result
+}
+
+priv fn cube_kpi(model: CubeModel,name: str,code: f64) -> CubeChoice fails { Fault } {
+    if code<1.0 || code>6.0 || code!=std.f64.trunc(code) { fail .Missing }
+    let suffix: Vec<str> = [""," Goal"," Status"," Trend"," Weight"," Time"]
+    let ops: Vec<u64> = [9,9,1,1,1,4]
+    let i = code.to_u64()-1
+    let _ = cube_column(model,name)?
+    let x = cube_column(model,"$name${suffix[i]}")?
+    let term = CubeTerm { column: x, caption: model.fields[x].clone(), op: ops[i] }
+    CubeChoice { name: model.name.clone(), tuples: [CubeTuple { terms: [term] }] }
+}
+
+priv fn cube_call(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    if name=="CUBESETCOUNT" {
+        if parts.len()!=1 { fail .Syntax }
+        let g = expr(mut sh,parts[0],depth,mut env)?
+        let .Some(index) = g.cube else { fail .Value }
+        if !sh.cubes[index].set { fail .Value }
+        return scalar(.Num(sh.cubes[index].tuples.len().to_f64()))
+    }
+    if parts.is_empty() { fail .Syntax }
+    let connection = cube_text(mut sh,parts[0],depth,mut env)?
+    let model = cube_model(mut sh,connection,depth)?
+    if name=="CUBEVALUE" {
+        let choices: Vec<CubeChoice> = []
+        for i in 1..parts.len() { choices.push(cube_input(mut sh,model,parts[i],false,depth,mut env)?) }
+        return scalar(cube_total(mut sh,model,choices)?)
+    }
+    let set = name=="CUBESET"
+    let ranked = name=="CUBERANKEDMEMBER"
+    let kpi = name=="CUBEKPIMEMBER"
+    let property = name=="CUBEMEMBERPROPERTY"
+    let caption_at: u64 = if ranked || kpi { 3 } else { 2 }
+    if parts.len()<caption_at || property && parts.len()!=3 || parts.len()>(if set { 5 } else { caption_at+1 }) { fail .Syntax }
+    let selection = if kpi {
+        let label = cube_text(mut sh,parts[1],depth,mut env)?
+        let code = numeric(expr(mut sh,parts[2],depth,mut env)?)?
+        cube_kpi(model,label,code)?
+    } else { cube_input(mut sh,model,parts[1],set || ranked,depth,mut env)? }
+    if property {
+        if selection.set || selection.tuples[0].terms.len()!=1 { fail .Missing }
+        let key = cube_text(mut sh,parts[2],depth,mut env)?
+        return scalar(cube_property(mut sh,model,selection.tuples[0].terms[0],key)?)
+    }
+    if ranked {
+        let rank = numeric(expr(mut sh,parts[2],depth,mut env)?)?
+        if rank<1.0 || rank>selection.tuples.len().to_f64() || rank!=std.f64.trunc(rank) { fail .Missing }
+        let tuple = selection.tuples[rank.to_u64()-1].clone()
+        selection = CubeChoice { name: model.name.clone(), tuples: [tuple] }
+    } else if set {
+        if parts.len()>3 && !parts[3].is_empty() {
+            let mode = numeric(expr(mut sh,parts[3],depth,mut env)?)?
+            if mode<0.0 || mode>6.0 || mode!=std.f64.trunc(mode) { fail .Value }
+            let by: Option<CubeChoice> = .None
+            if mode==1.0 || mode==2.0 {
+                if parts.len()<5 || parts[4].is_empty() { fail .Value }
+                by = .Some(cube_input(mut sh,model,parts[4],false,depth,mut env)?)
+            }
+            cube_sort(mut sh,model,mut selection,mode.to_u64(),by)?
+        }
+    } else if selection.set { fail .Missing }
+    let caption = if parts.len()>caption_at && !parts[caption_at].is_empty() {
+        cube_text(mut sh,parts[caption_at],depth,mut env)?
+    } else if set { "" } else { cube_caption(selection.tuples[0]) }
+    cube_display(mut sh,move selection,caption)
+}

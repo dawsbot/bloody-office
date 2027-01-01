@@ -1,0 +1,161 @@
+namespace sheets
+
+// One lookup per slicer per row. Length-prefix composite keys so labels
+// containing delimiters cannot cause accidental tuple matches.
+priv struct CubeFilter { columns: Vec<u64> = [], keys: std.Set<str> = std.Set.new() }
+
+priv fn cube_key(mut key: str,label: str) {
+    let text = std.text.upper(label)
+    key.push("${text.len()}:$text")
+}
+
+priv fn cube_matches(model: CubeModel,filters: Vec<CubeFilter>,offset: u64) -> bool {
+    for filter in filters {
+        let key = ""
+        for x in filter.columns { cube_key(mut key,cube_label(model.data.items[offset+x])) }
+        if !filter.keys.contains(key) { return false }
+    }
+    true
+}
+
+priv fn cube_total(mut sh: Sheet,model: CubeModel,choices: Vec<CubeChoice>) -> Atom fails { Fault } {
+    let axes = std.Set.new()
+    let filters: Vec<CubeFilter> = []
+    let measure: Option<CubeTerm> = .None
+    for choice in choices {
+        if choice.tuples.is_empty() { return .Text("") }
+        let filter = CubeFilter {}
+        for term in choice.tuples[0].terms {
+            if !axes.insert(cube_axis(term)) { fail .Missing }
+            if term.op==0 { filter.columns.push(term.column) }
+            else {
+                if choice.tuples.len()!=1 { fail .Missing }
+                measure = .Some(term.clone())
+            }
+        }
+        if filter.columns.is_empty() { continue }
+        charge(mut sh,filter.columns.len()*choice.tuples.len())?
+        for tuple in choice.tuples {
+            let key = ""
+            for term in tuple.terms { if term.op==0 { cube_key(mut key,term.caption) } }
+            let _ = filter.keys.insert(key)
+        }
+        filters.push(move filter)
+    }
+    let width = model.data.width
+    let n = model.data.items.len()/width
+    if measure.is_none() {
+        charge(mut sh,model.data.items.len())?
+        for x in 0..width {
+            for y in 0..n {
+                if model.data.items[y*width+x] is .Num(_) {
+                    measure = .Some(CubeTerm { column: x, caption: model.fields[x].clone(), op: 9 })
+                    break
+                }
+            }
+            if measure.is_some() { break }
+        }
+    }
+    let .Some(metric) = measure else { fail .Missing }
+    charge(mut sh,n*(axes.len()+1))?
+    let total = Rollup { op: metric.op }
+    let matches: u64 = 0
+    for y in 0..n {
+        if !cube_matches(model,filters,y*width) { continue }
+        let item = model.data.items[y*width+metric.column]
+        if item is .Error(e) { fail e }
+        rollup_add(mut total,item)
+        matches += 1
+    }
+    if matches==0 || total.numbers==0 && metric.op!=3 { return .Text("") }
+    .Num(rollup_number(mut total)?)
+}
+
+// Sort-by-measure is common for large sets. Accumulate one statistic per
+// key in a single scan instead of querying the whole table for each member.
+priv fn cube_scores(mut sh: Sheet,model: CubeModel,choice: CubeChoice,metric: CubeTerm) -> Vec<Atom> fails { Fault } {
+    let width = model.data.width
+    let n = model.data.items.len()/width
+    let terms = choice.tuples[0].terms
+    charge(mut sh,(n+choice.tuples.len())*terms.len())?
+    let index: Map<str,u64> = Map.new()
+    let keys: Vec<u64> = []
+    let totals: Vec<Rollup> = []
+    for tuple in choice.tuples {
+        let key = ""
+        for t in tuple.terms {
+            if t.op!=0 { fail .Missing }
+            cube_key(mut key,t.caption)
+        }
+        let id = index.get(key) ?? totals.len()
+        if id==totals.len() {
+            index.insert(key,id)
+            totals.push(Rollup { op: metric.op })
+        }
+        keys.push(id)
+    }
+    for y in 0..n {
+        let key = ""
+        for t in terms { cube_key(mut key,cube_label(model.data.items[y*width+t.column])) }
+        let .Some(id) = index.lookup(key) else { continue }
+        let value = model.data.items[y*width+metric.column]
+        if value is .Error(e) { fail e }
+        rollup_add(mut totals[id],value)
+    }
+    let values: Vec<Atom> = []
+    for id in keys {
+        if totals[id].numbers==0 && metric.op!=3 { values.push(.Text("")) }
+        else { values.push(.Num(rollup_number(mut totals[id])?)) }
+    }
+    values
+}
+
+priv fn cube_sort(mut sh: Sheet,model: CubeModel,mut choice: CubeChoice,mode: u64,by: Option<CubeChoice>) fails { Fault } {
+    if mode==0 || choice.tuples.is_empty() { return }
+    let order: Vec<u64> = []
+    let keys: Vec<Atom> = []
+    if mode<=2 {
+        let .Some(metric) = by else { fail .Value }
+        if metric.tuples.len()!=1 || metric.tuples[0].terms.len()!=1 || metric.tuples[0].terms[0].op==0 { fail .Value }
+        keys = cube_scores(mut sh,model,choice,metric.tuples[0].terms[0])?
+    }
+    for i in 0..choice.tuples.len() {
+        let tuple = choice.tuples[i]
+        order.push(i)
+        let last = tuple.terms[tuple.terms.len()-1]
+        if mode==3 || mode==4 { keys.push(.Text(last.caption.clone())) }
+        else if mode>=5 { keys.push(.Num(last.ordinal.to_f64())) }
+    }
+    order.sort_by { i,j =>
+        let cmp = compare(keys[i],keys[j])
+        if cmp==.Equal { if i<j { .Less } else if i>j { .Greater } else { .Equal } }
+        else if mode%2==0 { cmp.reverse() } else { cmp }
+    }
+    let sorted: Vec<CubeTuple> = []
+    for i in order { sorted.push(choice.tuples[i].clone()) }
+    choice.tuples = move sorted
+}
+
+priv fn cube_property(mut sh: Sheet,model: CubeModel,term: CubeTerm,property: str) -> Atom fails { Fault } {
+    let key = std.text.upper(property)
+    let field = if term.op==0 { model.fields[term.column].clone() } else { "Measures" }
+    let dimension = "[${field.replace("]","]]")}]"
+    let label = "[${term.caption.replace("]","]]")}]"
+    if key=="MEMBER_UNIQUE_NAME" { return .Text(if term.op==0 { "$dimension.&$label" } else { "$dimension.$label" }) }
+    if key=="DIMENSION_UNIQUE_NAME" || key=="HIERARCHY_UNIQUE_NAME" || key=="LEVEL_UNIQUE_NAME" { return .Text(dimension) }
+    if key=="MEMBER_CAPTION" || key=="MEMBER_NAME" || key=="NAME" || key=="CAPTION" { return .Text(term.caption.clone()) }
+    if key=="CHILDREN_CARDINALITY" { return .Num(0.0) }
+    if term.op!=0 { fail .Missing }
+    let width = model.data.width
+    if key=="MEMBER_KEY" || key=="KEY0" { return model.data.items[term.ordinal*width+term.column].clone() }
+    // A column is a member property only if its value is unambiguous for
+    // every record of that member.
+    let x = cube_column(model,property)?
+    let first = model.data.items[term.ordinal*width+x]
+    charge(mut sh,model.data.items.len()/width)?
+    for y in 0..model.data.items.len()/width {
+        let caption = cube_label(model.data.items[y*width+term.column])
+        if std.text.upper(caption)==std.text.upper(term.caption) && model.data.items[y*width+x]!=first { fail .Missing }
+    }
+    first.clone()
+}

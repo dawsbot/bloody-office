@@ -1,0 +1,122 @@
+namespace sheets
+
+// Detect repetitions using Pearson correlation at successive lags. Compare
+// the first peak with the preceding trough to reject weak cycles and trends.
+priv fn ets_correlation(y: Vec<f64>,lag: u64) -> f64 {
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let xx: f64 = 0.0
+    let yy: f64 = 0.0
+    let xy: f64 = 0.0
+    for i in 0..y.len()-lag {
+        let x = y[i]-y[0]
+        let z = y[i+lag]-y[lag]
+        sx += x
+        sy += z
+        xx += x*x
+        yy += z*z
+        xy += x*z
+    }
+    let n = (y.len()-lag).to_f64()
+    let vx = xx-sx*sx/n
+    let vy = yy-sy*sy/n
+    if vx<=0.0 || vy<=0.0 { return 0.0 }
+    (xy-sx*sy/n)/(std.f64.sqrt(vx)*std.f64.sqrt(vy))
+}
+
+priv fn ets_period(mut sh: Sheet,y: Vec<f64>) -> u64 fails { Fault } {
+    if y.len()<5 { return 0 }
+    let span = y.len()*2/5
+    let limit = if span>8760 { 8760 } else { span }
+    let trough = ets_correlation(y,1)
+    let previous = trough
+    let rising = false
+    for lag in 2..limit+2 {
+        charge(mut sh,y.len()-lag)?
+        let next = if lag>limit { -1.0 } else { ets_correlation(y,lag) }
+        if rising && next<previous-1e-10 && previous>0.1 {
+            if previous-trough>=0.2 || previous>0.99999 && previous-trough>1e-8 { return lag-1 }
+            return 0
+        }
+        rising = next>previous+1e-10
+        trough = std.f64.min(trough,next)
+        previous = next
+    }
+    0
+}
+
+priv fn ets_option(args: Vec<Grid>,idx: u64,fallback: f64) -> f64 fails { Fault } {
+    if idx>=args.len() { return fallback }
+    let arg = one(args[idx])?
+    if arg is .Blank { return fallback }
+    let value = number(arg)?
+    if !value.is_finite() { fail .Num }
+    value
+}
+
+priv fn ets_integer(args: Vec<Grid>,idx: u64,limit: u64) -> u64 fails { Fault } {
+    let value = ets_option(args,idx,1.0)?
+    if value<0.0 || value>limit.to_f64() || value!=std.f64.floor(value) { fail .Num }
+    value.to_u64()
+}
+
+priv fn ets_stat(fit: EtsFit,kind: u64) -> f64 fails { Fault } {
+    match kind {
+        1 => fit.params.alpha,
+        2 => fit.params.beta,
+        3 => fit.params.gamma,
+        4 => fit.mase,
+        5 => fit.smape,
+        6 => fit.mae,
+        7 => fit.rmse,
+        _ => fail .Num,
+    }
+}
+
+priv fn ets_function(mut sh: Sheet,name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+    let automatic = name=="FORECAST.ETS.SEASONALITY"
+    let stat = name=="FORECAST.ETS.STAT"
+    let interval = name=="FORECAST.ETS.CONFINT"
+    let start: u64 = if stat || automatic { 0 } else { 1 }
+    let required: u64 = if automatic { 2 } else { 3 }
+    let options: u64 = if automatic { 2 } else if interval { 5 } else { 4 }
+    if args.len()<required || args.len()>options+2 { fail .Syntax }
+    let fill = ets_integer(args,options,1)?
+    let agg = ets_integer(args,options+1,7)?
+    let time = ets_timeline(args[start],args[start+1],fill==1,agg)?
+    let kind: u64 = if stat { ets_integer(args,2,8)? } else { 0 }
+    if kind==8 { return scalar(.Num(time.reported_step)) }
+    let period: u64 = if automatic { 1 } else { ets_integer(args,options-1,8760)? }
+    if period==1 { period = ets_period(mut sh,time.data)? }
+    if automatic { return scalar(.Num(period.to_f64())) }
+    let z: f64 = 0.0
+    if interval {
+        let confidence = ets_option(args,3,0.95)?
+        if confidence<0.0 || confidence>=1.0 { fail .Num }
+        z = -normal_quantile(0.5*(1.0-confidence))?
+    }
+    let fit = ets_fit(mut sh,time.data,period)?
+    if stat { return scalar(.Num(ets_stat(fit,kind)?)) }
+    let items: Vec<Atom> = []
+    for target in args[0].items {
+        let h = ets_horizon(time,number(target)?)?
+        let result = if interval { ets_interval(fit,h,z)? } else { ets_prediction(fit.state,time.data.len(),h) }
+        if !result.is_finite() { fail .Num }
+        items.push(.Num(result))
+    }
+    Grid { width: args[0].width,items }
+}
+
+priv fn check_ets() -> bool {
+    let p = page("Forecast")
+    put(mut p,0,"=FORECAST.ETS(6,{2,4,6,8,10},{1,2,3,4,5})")
+    put(mut p,1,"=FORECAST.ETS.SEASONALITY({5,9,5,9,5,9,5,9},{1,2,3,4,5,6,7,8})")
+    put(mut p,2,"=FORECAST.ETS.STAT({10,12,14,16},{1,3,5,7},8)")
+    put(mut p,3,"=ROUND(FORECAST.ETS.CONFINT(9,{10,12,15,13,18,19,17,22},{1,2,3,4,5,6,7,8},0.95,0),5)")
+    recalc(mut p)
+    shown(p,0)=="12" && shown(p,1)=="2" && shown(p,2)=="2" && shown(p,3)=="3.01903"
+}
+
+test "additive forecasting smoke" { assert check_ets() }
+
+test "Ets formula compatibility" { provide { std.sys.Host } { check_cases("tests/ets.tsv",289)? } }

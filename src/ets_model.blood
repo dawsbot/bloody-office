@@ -1,0 +1,214 @@
+namespace sheets
+
+@derive(Copy)
+priv struct EtsParams { alpha: f64, beta: f64, gamma: f64 }
+
+priv struct EtsSeed { level: f64, trend: f64, offsets: Vec<f64> }
+
+priv struct EtsFit {
+    state: EtsSeed,
+    params: EtsParams,
+    residual: f64,
+    rmse: f64,
+    mae: f64,
+    smape: f64,
+    mase: f64,
+}
+
+priv fn ets_slope(data: Vec<f64>) -> f64 {
+    if data.len()<2 { return 0.0 }
+    let n = data.len().to_f64()
+    let center = 0.5*(n-1.0)
+    let cross: f64 = 0.0
+    for i in 0..data.len() { cross += (i.to_f64()-center)*(data[i]-data[0]) }
+    12.0*cross/(n*(n*n-1.0))
+}
+
+priv fn ets_seed(y: Vec<f64>,period: u64) -> EtsSeed {
+    if period<2 || period*2>y.len() {
+        return EtsSeed { level: y[0], trend: ets_slope(y), offsets: [] }
+    }
+    // Average the departures from a moving two-cycle baseline by phase.
+    // The initial window uses at most three cycles of departures. With
+    // little history, extend the baseline using mean cycle-to-cycle drift.
+    let history = y.clone()
+    if y.len()<4*period-1 {
+        let drift: f64 = 0.0
+        for i in period..y.len() { drift += y[i]-y[i-period] }
+        drift /= (y.len()-period).to_f64()
+        while history.len()<4*period-1 {
+            let next = history[history.len()-period]+drift
+            history.push(next)
+        }
+    }
+    let offsets: Vec<f64> = Vec.filled(period,0.0)
+    let counts: Vec<f64> = Vec.filled(period,0.0)
+    let sum: f64 = 0.0
+    let width = period*2
+    for i in 0..width { sum += history[i] }
+    for i in 0..history.len()-width {
+        if i>=3*period { break }
+        let phase = i+period/2-1
+        offsets[phase%period] += history[phase]-sum/width.to_f64()
+        counts[phase%period] += 1.0
+        sum += history[i+width]-history[i]
+    }
+    for j in 0..period { offsets[j] /= counts[j] }
+    let adjusted: Vec<f64> = []
+    for i in 0..y.len() { adjusted.push(y[i]-offsets[i%period]) }
+    EtsSeed { level: adjusted[0], trend: ets_slope(adjusted), offsets }
+}
+
+// For longer histories Excel reports accuracy on a trailing validation
+// window, while the forecast interval uses the full innovation variance.
+priv fn ets_validation(n: u64,period: u64) -> u64 {
+    if n<=10 { return n }
+    let count = n*2/5
+    let cap = if period>5 { period*2 } else { 10 }
+    if count<cap { count } else { cap }
+}
+
+// Additive errors, trend and seasonality. The trend coefficient multiplies
+// the one-step innovation directly, as in the ETS state-space formulation.
+priv fn ets_evaluate(y: Vec<f64>,seed: EtsSeed,params: EtsParams,details: bool) -> EtsFit {
+    let state = seed.clone()
+    let period = state.offsets.len()
+    let start = y.len()-ets_validation(y.len(),period)
+    let sse: f64 = 0.0
+    let validation: f64 = 0.0
+    let absolute: f64 = 0.0
+    let relative: f64 = 0.0
+    let scale: f64 = 0.0
+    for i in 1..y.len() {
+        let base = state.level+state.trend
+        let forecast = if period==0 { base } else { base+state.offsets[i%period] }
+        let error = y[i]-forecast
+        sse += error*error
+        if details && (start==0 || i<start) { scale += (y[i]-y[i-1]).abs() }
+        if details && i>=start {
+            validation += error*error
+            absolute += error.abs()
+            let magnitude = y[i].abs()+forecast.abs()
+            if magnitude!=0.0 { relative += 2.0*error.abs()/magnitude }
+        }
+        state.level = base+params.alpha*error
+        state.trend += params.beta*error
+        if period>0 { state.offsets[i%period] += params.gamma*error }
+    }
+    let n = (y.len()-start).to_f64()
+    let training = if start==0 { n } else { start.to_f64() }
+    let mae = absolute/n
+    let mase = if scale==0.0 { 0.0 } else { mae*(training-1.0)/scale }
+    let residual = std.f64.sqrt(sse/y.len().to_f64())
+    EtsFit { state, params, residual, rmse: std.f64.sqrt(validation/n), mae, smape: relative/n, mase }
+}
+
+// Search a bounded set of smoothing coefficients in the additive model's
+// admissible region. This approximates Excel's proprietary optimization.
+// Include both persistent level changes and slowly evolving seasonal effects.
+priv fn ets_candidates(seasonal: bool) -> Vec<EtsParams> {
+    let trials: Vec<EtsParams> = []
+    if seasonal {
+        for a in [0.751f64,0.126,0.251,0.501] {
+            trials.push(EtsParams { alpha: a,beta: 0.001,gamma: 0.001 })
+        }
+        for g in [0.125f64,0.25,0.5,0.75] {
+            trials.push(EtsParams { alpha: 0.002,beta: 0.001,gamma: g })
+        }
+        for a in [0.25f64,0.5,0.75,0.9] {
+            trials.push(EtsParams { alpha: a,beta: 0.001,gamma: 0.999-a })
+        }
+        trials.push(EtsParams { alpha: 0.998,beta: 0.099,gamma: 0.001 })
+        for a in [0.5f64,0.75] {
+            trials.push(EtsParams { alpha: a,beta: a-0.001,gamma: 0.999-a })
+        }
+    } else {
+        for a in [0.9f64,0.002,0.1,0.126,0.25,0.5,0.75] {
+            trials.push(EtsParams { alpha: a,beta: 0.001,gamma: 0.0 })
+        }
+        for a in [0.25f64,0.5,0.75] {
+            trials.push(EtsParams { alpha: a,beta: a-0.001,gamma: 0.0 })
+        }
+        trials.push(EtsParams { alpha: 0.998,beta: 0.899,gamma: 0.0 })
+        trials.push(EtsParams { alpha: 0.666667,beta: 0.5,gamma: 0.0 })
+        trials.push(EtsParams { alpha: 0.166667,beta: 0.0833333,gamma: 0.0 })
+    }
+    trials
+}
+
+priv fn ets_fit(mut sh: Sheet,y: Vec<f64>,period: u64) -> EtsFit fails { Fault } {
+    let seed = ets_seed(y,period)
+    let trials = ets_candidates(!seed.offsets.is_empty())
+    let params = trials[0]
+    let best: f64 = 0.0
+    for i in 0..trials.len() {
+        charge(mut sh,y.len())?
+        let loss = ets_evaluate(y,seed,trials[i],false).residual
+        if i==0 || loss<best {
+            params = trials[i]
+            best = loss
+            if best==0.0 { break }
+        }
+    }
+    if !best.is_finite() { fail .Num }
+    ets_evaluate(y,seed,params,true)
+}
+
+priv fn ets_prediction(state: EtsSeed,n: u64,horizon: f64) -> f64 {
+    let base = state.level+horizon*state.trend
+    let p = state.offsets.len()
+    if p==0 { return base }
+    let whole = std.f64.trunc(horizon)
+    let i = (n.to_f64()+whole-1.0+p.to_f64()).to_u64()%p
+    let weight = horizon-whole
+    base+state.offsets[i]*(1.0-weight)+state.offsets[(i+1)%p]*weight
+}
+
+// Forecast variance factor at an integer horizon. Sum (alpha+j*beta)^2
+// for j=1..h-1, including gamma on whole-cycle lags, in closed form.
+priv fn ets_variance(params: EtsParams,p: u64,h: f64) -> f64 {
+    if h<=0.0 { return 0.0 }
+    let m = h-1.0
+    let a = params.alpha
+    let b = params.beta
+    let g = params.gamma
+    let variance = 1.0+m*a*a+a*b*m*h+b*b*m*h*(2.0*m+1.0)/6.0
+    if p==0 { return variance }
+    let k = std.f64.floor(m/p.to_f64())
+    variance+k*g*(2.0*a+g+b*p.to_f64()*(k+1.0))
+}
+
+priv fn ets_interval(fit: EtsFit,h: f64,z: f64) -> f64 fails { Fault } {
+    if h<=0.0 { fail .Num }
+    let k = std.f64.floor(h)
+    let p = fit.state.offsets.len()
+    let left = ets_variance(fit.params,p,k)
+    let right = ets_variance(fit.params,p,k+1.0)
+    z*fit.residual*std.f64.sqrt(left+(h-k)*(right-left))
+}
+
+test "additive seasonal initialization and forecast variance" {
+    let y: Vec<f64> = [10.0,15.0,9.0,12.0,14.0,19.0,12.0,17.0,18.0,24.0,17.0,20.0,22.0,27.0,21.0,24.0]
+    let seed = ets_seed(y,4)
+    assert (seed.trend-2721.0/2720.0).abs()<1e-10
+    assert (seed.offsets[1]-seed.offsets[0]-4.125).abs()<1e-10
+    let params = EtsParams { alpha: 0.002,beta: 0.001,gamma: 0.125 }
+    let fit = ets_evaluate(y,seed,params,true)
+    assert (fit.residual-0.42667164460908924).abs()<1e-10
+    assert (fit.rmse-0.3861406525612662).abs()<1e-10
+    let sum: f64 = 1.0
+    for k in 1..128 {
+        let extra = if k%4==0 { params.gamma } else { 0.0 }
+        let effect = params.alpha+k.to_f64()*params.beta+extra
+        sum += effect*effect
+        assert (ets_variance(params,4,k.to_f64()+1.0)-sum).abs()<1e-10
+    }
+}
+
+test "forecast arrays and omitted confidence level" {
+    let p = page("Intervals")
+    put(mut p,0,"=SUM(FORECAST.ETS({7,8,9},{2,4,6,8,10,12},{1,2,3,4,5,6},0))")
+    put(mut p,1,"=ROUND(FORECAST.ETS.CONFINT(9,{10,12,15,13,18,19,17,22},{1,2,3,4,5,6,7,8},,0),5)")
+    recalc(mut p)
+    assert shown(p,0)=="48" && shown(p,1)=="3.01903"
+}
