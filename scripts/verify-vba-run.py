@@ -153,38 +153,44 @@ def encode(data):
 
 POWERSHELL = r'''
 $ErrorActionPreference = 'Stop'
-$excel = $null
-try {
-    $excel = New-Object -ComObject Excel.Application
-    $excel.Visible = $false
-    $excel.DisplayAlerts = $false
-    Write-Output "EXCEL $($excel.Version) $($excel.Build)"
-    foreach ($fixture in $fixtures) {
+Add-Type -Namespace VbaRun -Name Win32 -MemberDefinition '[DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr hwnd, out int pid);'
+foreach ($fixture in $fixtures) {
+    # One Excel instance per fixture. A compile error or modal prompt would
+    # block Application.Run, so a watchdog ends this instance, and only this
+    # one, after the time limit.
+    $excel = $null
+    $book = $null
+    $watchdog = $null
+    try {
+        $excel = New-Object -ComObject Excel.Application
+        $excel.Visible = $false
+        $excel.DisplayAlerts = $false
+        Write-Output "EXCEL $($excel.Version) $($excel.Build)"
+        $excelPid = 0
+        [void][VbaRun.Win32]::GetWindowThreadProcessId([IntPtr]$excel.Hwnd, [ref]$excelPid)
+        $watchdog = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile', '-Command', "Wait-Process -Id $excelPid -Timeout $limit -ErrorAction SilentlyContinue; Stop-Process -Id $excelPid -Force -ErrorAction SilentlyContinue")
         $book = $excel.Workbooks.Add()
-        try {
-            $components = $book.VBProject.VBComponents
-            foreach ($module in $fixture.Modules) {
-                $path = Join-Path $env:TEMP ([Guid]::NewGuid().ToString('N') + $module.Ext)
-                try {
-                    [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($module.Data))
-                    [void]$components.Import($path)
-                } finally {
-                    Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-                }
+        $components = $book.VBProject.VBComponents
+        foreach ($module in $fixture.Modules) {
+            $path = Join-Path $env:TEMP ([Guid]::NewGuid().ToString('N') + $module.Ext)
+            try {
+                [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($module.Data))
+                [void]$components.Import($path)
+            } finally {
+                Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
             }
-            $result = $excel.Run("'" + $book.Name + "'!ConformanceRunner.RunAll")
-            Write-Output ("RESULT " + $fixture.Name + " " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$result)))
-        } catch {
-            Write-Output ("FAILED " + $fixture.Name + " " + $_.Exception.Message)
-        } finally {
-            $book.Close($false)
-            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($book)
         }
-    }
-} finally {
-    if ($excel) {
-        $excel.Quit()
-        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($excel)
+        Write-Output ("RUNNING " + $fixture.Name)
+        $result = $excel.Run("'" + $book.Name + "'!ConformanceRunner.RunAll")
+        Write-Output ("RESULT " + $fixture.Name + " " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$result)))
+    } catch {
+        Write-Output ("FAILED " + $fixture.Name + " " + $_.Exception.Message)
+    } finally {
+        try { if ($book) { $book.Close($false) } } catch {}
+        try { if ($excel) { $excel.Quit() } } catch {}
+        if ($book) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($book) }
+        if ($excel) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($excel) }
+        if ($watchdog -and !$watchdog.HasExited) { Stop-Process -Id $watchdog.Id -Force -ErrorAction SilentlyContinue }
     }
 }
 '''
@@ -202,7 +208,7 @@ def main():
         sys.exit('Configure the Windows lab with git config --local sheets.excelHost user@host')
     support = sorted(FIXTURES.glob('*.cls')) + sorted(FIXTURES.glob('support_*.bas'))
     names = opts.names or sorted(p.stem for p in FIXTURES.glob('*.bas') if not p.stem.startswith('support_'))
-    lines = ['& {', 'try {', '$fixtures = @()']
+    lines = ['& {', 'try {', '$fixtures = @()', '$limit = 25']
     cases = {}
     for name in names:
         if not name.isidentifier():
@@ -256,6 +262,8 @@ def main():
                 body += [f'{k}\t{got[k]}' for k in cases[name]]
                 tsv.write_text('\n'.join(body) + '\n')
                 print(f'{name}: {len(records)} cases written to {tsv.relative_to(ROOT)}')
+        elif line.startswith('RUNNING '):
+            print(line, flush=True)
         elif line.strip() and line != 'VBA run verification complete':
             print(line)
     if result.returncode or 'VBA run verification complete' not in output.splitlines() or failed or seen != set(names):
