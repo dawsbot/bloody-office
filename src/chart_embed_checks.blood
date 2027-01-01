@@ -1,0 +1,133 @@
+namespace sheets
+
+priv fn embedded_example() -> Book fails { Invalid } {
+    let b = Book { pages: [grouped_charts().pages[0].clone()] }
+    navigate(mut b,"A1:D5")
+    add_embedded(mut b,5)
+    if b.pages[0].charts.len()!=1 { fail .File }
+    b.chart_title = "Output"
+    edit_chart(mut b,"chartTitle")
+    b.frame_target = "F2:L14"
+    edit_chart(mut b,"chartFrameApply")
+    b
+}
+
+priv fn extend_embedded(mut b: Book) fails { Invalid } {
+    select_design(mut b,0)
+    b.frame_target = "G3:M15"
+    edit_chart(mut b,"chartFrameApply")
+    navigate(mut b,"A1:C5")
+    add_embedded(mut b,1)
+    if b.pages[0].charts.len()!=2 { fail .File }
+    b.chart_title = "Trend"
+    edit_chart(mut b,"chartTitle")
+    b.frame_target = "A9:F20"
+    edit_chart(mut b,"chartFrameApply")
+}
+
+priv fn check_embedded_charts() -> bool {
+    let .Ok(b) = try embedded_example() else { return false }
+    let .Ok(data) = try workbook_bytes(b) else { return false }
+    let .Ok(pages) = try unpack(data) else { return false }
+    if pages.len()!=1 || pages[0].charts.len()!=1 || pages[0].charts[0].title!="Output" { return false }
+    let book = Book { pages,original_xlsx: data }
+    if (try extend_embedded(mut book)).is_err() { return false }
+    let .Ok(saved) = try workbook_bytes(book) else { return false }
+    let .Ok(after) = try unpack(saved) else { return false }
+    let p = after[0]
+    if p.charts.len()!=2 || p.charts[0].frame.id==p.charts[1].frame.id || p.charts[1].title!="Trend" { return false }
+    if area_text(p.charts[0].frame.area)!="G3:M15" || area_text(p.charts[1].frame.area)!="A9:F20" { return false }
+    for _ in 0..3 { if !replay(mut book.pages[0],true) { return false } }
+    if book.pages[0].charts.len()!=1 { return false }
+    replay(mut book.pages[0],false) && book.pages[0].charts.len()==2
+}
+
+test "Excel embedded charts round trip" {
+    let bytes = workbook_bytes(embedded_example()?)?
+    let edited = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+        edited = std.sys.Env.var("SHEETS_EDITED").is_some()
+    }
+    let pages = unpack(bytes)?
+    assert pages.len()==1 && pages[0].charts.len()==(if edited { 2 } else { 1 })
+    for c in pages[0].charts {
+        assert c.title=="Output" || edited && c.title=="Trend"
+        assert c.series[0].linked && c.series[0].name=="Paris" && c.series[0].values.contains("Production")
+    }
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_EDIT_OUT") is .Some(path) {
+            let book = Book { pages,original_xlsx: bytes }
+            extend_embedded(mut book)?
+            std.sys.Fs.write_atomic(path,workbook_bytes(book)?)?
+        }
+    }
+}
+
+test "Embedded charts coexist with drawing objects, media and unrelated relationship IDs" {
+    assert check_embedded_charts()
+    let bytes = workbook_bytes(embedded_example()?)?
+    let z = zip.Archive.from_bytes(bytes)?
+    let path = "xl/drawings/drawing1.xml"
+    let rel = "xl/drawings/_rels/drawing1.xml.rels"
+    let shape = "<xdr:absoluteAnchor><xdr:pic><xdr:nvPicPr><xdr:cNvPr id='3' name='Chart 4'/></xdr:nvPicPr></xdr:pic></xdr:absoluteAnchor>"
+    let image = "<Relationship Id='rId2' Type='$DOC_REL/image' Target='../media/image1.png'/>"
+    let original = xml_part(z,"xl/charts/chart1.xml")?
+    let sheet = xml_part(z,"xl/worksheets/sheet1.xml")?
+    store_part(mut z,path,add_chart_child(xml_part(z,path)?,"wsDr",shape)?)?
+    store_part(mut z,rel,add_chart_child(xml_part(z,rel)?,"Relationships",image)?)?
+    store_part(mut z,"xl/media/image1.png","image bytes")?
+    let raw = z.to_bytes()
+    let b = Book { pages: unpack(raw)?,original_xlsx: raw }
+    extend_embedded(mut b)?
+    let after = zip.Archive.from_bytes(workbook_bytes(b)?)?
+    let updated = xml_part(after,path)?
+    let links = xml_part(after,rel)?
+    assert updated.contains(shape) && updated.contains("id='5' name='Chart 5'")
+    assert links.contains(image) && links.contains("Id='rId3'")
+    assert xml_part(after,"xl/media/image1.png")?=="image bytes"
+    assert xml_part(after,"xl/charts/chart1.xml")?==original
+    assert xml_part(after,"xl/worksheets/sheet1.xml")?==sheet
+}
+
+test "Embedded chart creation supports standard types and updates sheet names through undo" {
+    for mode in [0u64,1,2,3,5,6,7,8,9] {
+        let b = Book { pages: [grouped_charts().pages[0].clone()] }
+        navigate(mut b,if mode==2 || mode==7 { "A1:B5" } else { "A1:C5" })
+        add_embedded(mut b,mode)
+        assert b.pages[0].charts.len()==1 && replay(mut b.pages[0],true)
+        assert b.pages[0].charts.is_empty() && rename_worksheet(mut b,"Plant & Week")
+        assert replay(mut b.pages[0],false)
+        let pages = unpack(workbook_bytes(b)?)?
+        let c = pages[0].charts[0]
+        assert c.preview_mode==(if mode==5 { 0 } else { mode })
+        assert c.series[0].categories.contains("Plant & Week")
+    }
+}
+
+test "Place on This Sheet creates a chart over the source grid using native pointer events" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [grouped_charts().pages[0].clone()],ribbon: "Charts" }
+            navigate(mut b,"A1:D5")
+            let scene = ui.Scene.new<Msg>(1470.0,780.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let tools = ui.key("root").child("tools")
+            for key in ["embedChart","embed5"] {
+                let events = menu_click(scene,tools.child(key),1470.0)
+                assert !events.is_empty()
+                for ev in events {
+                    scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                            move cmds })
+                    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                }
+            }
+            assert b.ribbon=="Chart Design" && b.tab==0 && b.pages.len()==1 && chart_family(b.pages[0].charts[0])=="Column"
+            assert scene.rect_of(ui.key("root").child("grid").child("anchor0").child("object")).is_some()
+        }
+    }
+}

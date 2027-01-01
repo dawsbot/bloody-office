@@ -1,0 +1,114 @@
+namespace sheets
+
+priv fn duplicate_example() -> Book fails { Invalid } {
+    let b = embedded_example()?
+    choose_paint(mut b,1)
+    edit_chart(mut b,"chartPaint7030A0")
+    edit_chart(mut b,"chartDuplicate")
+    if b.pages[0].charts.len()!=2 { fail .File }
+    b.chart_title = "Copy"
+    edit_chart(mut b,"chartTitle")
+    b.frame_target = "A9:E20"
+    edit_chart(mut b,"chartFrameApply")
+    b
+}
+
+priv fn duplicate_again(mut b: Book) fails { Invalid } {
+    let index = for i in 0..b.pages[0].charts.len() {
+        if b.pages[0].charts[i].title=="Copy" { break i }
+    } else { fail .File }
+    select_design(mut b,index)
+    edit_chart(mut b,"chartDuplicate")
+    if b.pages[0].charts.len()!=3 { fail .File }
+    b.chart_title = "Third"
+    edit_chart(mut b,"chartTitle")
+    b.frame_target = "F16:L26"
+    edit_chart(mut b,"chartFrameApply")
+    choose_paint(mut b,1)
+    edit_chart(mut b,"chartPaint0070C0")
+}
+
+priv fn check_duplicate_chart() -> bool {
+    let .Ok(b) = try duplicate_example() else { return false }
+    let .Ok(bytes) = try workbook_bytes(b) else { return false }
+    let .Ok(pages) = try unpack(bytes) else { return false }
+    let book = Book { pages,original_xlsx: bytes }
+    if (try duplicate_again(mut book)).is_err() { return false }
+    let .Ok(raw) = try workbook_bytes(book) else { return false }
+    let .Ok(result) = try unpack(raw) else { return false }
+    let charts = result[0].charts
+    if charts.len()!=3 || charts[2].title!="Third" || charts[1].title!="Copy" { return false }
+    if series_ink(charts[1],1)!=0x7030a0 || series_ink(charts[2],1)!=0x0070c0 { return false }
+    for _ in 0..4 { if !replay(mut book.pages[0],true) { return false } }
+    book.pages[0].charts.len()==2 && replay(mut book.pages[0],false) && book.pages[0].charts.len()==3
+}
+
+test "Excel duplicate chart round trip" {
+    let bytes = workbook_bytes(duplicate_example()?)?
+    let edited = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+        edited = std.sys.Env.var("SHEETS_EDITED").is_some()
+    }
+    let pages = unpack(bytes)?
+    assert pages.len()==1 && pages[0].charts.len()==(if edited { 3 } else { 2 })
+    for c in pages[0].charts {
+        assert series_ink(c,1)==(if c.title=="Third" { 0x0070c0 } else { 0x7030a0 })
+        assert !c.frame.id.is_empty() && c.series.len()==3 && c.series[0].linked && c.series[0].name=="Paris"
+    }
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_EDIT_OUT") is .Some(path) {
+            let b = Book { pages,original_xlsx: bytes }
+            duplicate_again(mut b)?
+            std.sys.Fs.write_atomic(path,workbook_bytes(b)?)?
+        }
+    }
+}
+
+test "Duplicate chart copies series and formatting while maintaining independent edits and undo" {
+    assert check_duplicate_chart()
+    let b = grouped_charts()
+    b.tab = 5
+    select_design(mut b,0)
+    edit_chart(mut b,"chartDuplicate")
+    assert b.pages[5].charts.len()==2
+    let pages = unpack(workbook_bytes(b)?)?
+    assert pages[5].charts.len()==2 && pages[5].charts[1].series[0].values==pages[5].charts[0].series[0].values
+    let c = duplicate_example()?
+    assert rename_worksheet(mut c,"New & Improved")
+    let renamed = unpack(workbook_bytes(c)?)?
+    assert renamed[0].charts[1].series[1].values.contains("New & Improved")
+    c.pages[0].locked = true
+    edit_chart(mut c,"chartDuplicate")
+    assert c.pages[0].charts.len()==2
+}
+
+test "Click chart and duplicate via desktop shortcut" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let bytes = workbook_bytes(grouped_charts())?
+            let b = Book { pages: unpack(bytes)?,original_xlsx: bytes,tab: 1,ribbon: "Home" }
+            let scene = ui.Scene.new<Msg>(1640.0,1000.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let grid = ui.key("root").child("grid")
+            let chart = grid.child("anchor0").child("object")
+            let assert .Some(box) = scene.rect_of(chart)
+            let assert .Some(cell) = scene.rect_of(grid.child("cells").child("r1").child("c3"))
+            assert (box.x-cell.x).abs()<2.0 && (box.y-cell.y).abs()<2.0
+            let x = box.x+30.0
+            let y = box.y+12.0
+            let events: Vec<ui.Input> = [.Down { x,y },.Up { x,y },.Key { key: .Char('d'),mods: ui.Mods { cmd: true } }]
+            for ev in events {
+                scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                    { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                        move cmds })
+                let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            }
+            assert b.chart_index==1 && b.pages[1].charts.len()==2 && b.pages[1].undo.len()==1
+            assert scene.rect_of(grid.child("anchor1").child("object")).is_some()
+        }
+    }
+}

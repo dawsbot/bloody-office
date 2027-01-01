@@ -1,0 +1,64 @@
+namespace sheets
+
+// Retain exact chart XML in duplicates, including unsupported presentation
+// settings. Only read-only, internal style and image parts may be shared.
+priv struct ChartSnapshot { xml: str,links: str = "" }
+
+priv fn chart_snapshot(b: Book,c: ChartDetails) -> ChartSnapshot fails { Invalid } {
+    let p = b.pages[b.tab]
+    if c.embedded {
+        let links = if c.snapshot is .Some(s) { s.links.clone() } else { "" }
+        return ChartSnapshot { xml: embedded_chart_xml(c,b.pages)?,links }
+    }
+    if report_chart(c) {
+        let .Some(spec) = p.report else { fail .File }
+        if !spec.chart { fail .File }
+        return ChartSnapshot { xml: report_plot_xml(p,spec.range.b-spec.range.t,spec.mode)? }
+    }
+    let .Ok(z) = try zip.Archive.from_bytes_with(b.original_xlsx,xlsx_limits()) else { fail .File }
+    let xml = store_series(apply_chart_details(xml_part(z,c.path)?,c)?,c,b.pages)?
+    if xml.len()>16777216 || xml.contains("pivotSource") || xml.contains("externalData") || xml.contains("userShapes") { fail .File }
+    let rel = drawing_rels_path(c.path)
+    if z.find(rel).is_none() { return ChartSnapshot { xml } }
+    let links = xml_part(z,rel)?
+    if (std.path.parent_in(.Posix,c.path) ?? "")!="xl/charts" || links.len()>1048576 { fail .File }
+    for node in elements(links,"Relationship")? {
+        let kind = attr(node.tag,links,"Type")
+        if !(kind.ends_with("/chartStyle") || kind.ends_with("/chartColorStyle") || kind=="$DOC_REL/image") { fail .File }
+        if attr(node.tag,links,"TargetMode")=="External" { fail .File }
+        let target = attr(node.tag,links,"Target")
+        let path = if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"xl/charts/$target") }
+        if !(path.starts_with("xl/charts/") || path.starts_with("xl/media/")) || path.contains("..") || z.find(path).is_none() { fail .File }
+    }
+    ChartSnapshot { xml,links }
+}
+
+priv fn copied_chart(b: Book,n: u64) -> ChartDetails fails { Invalid } {
+    let p = b.pages[b.tab]
+    if p.locked || n>=p.charts.len() || p.charts.len()>=128 { fail .File }
+    let c = p.charts[n]
+    if c.frame.id.is_empty() { fail .File }
+    let snapshot = chart_snapshot(b,c)?
+    let next = chart_details(snapshot.xml,"")?
+    let old = c.frame.area
+    let l = if old.r<16382 { old.l+1 } else if old.l>0 { old.l-1 } else { old.l }
+    let t = if old.b<1048573 { old.t+2 } else if old.t>1 { old.t-2 } else { old.t }
+    let area = Rect { l,t,r: l+(old.r-old.l),b: t+(old.b-old.t) }
+    next.frame = ChartFrame { id: "copy${p.charts.len()}",drawing: "",area,..c.frame.clone() }
+    next.snapshot = .Some(move snapshot)
+    next.embedded = true
+    if !p.worksheet_path.is_empty() {
+        let .Ok(z) = try zip.Archive.from_bytes_with(b.original_xlsx,xlsx_limits()) else { fail .File }
+        append_embedded(mut z,p.worksheet_path,next,b.pages)?
+    }
+    next
+}
+
+priv fn duplicate_chart(mut b: Book) {
+    let .Ok(chart) = try copied_chart(b,b.chart_index) else {
+        b.info = "Cannot duplicate protected charts or charts with unsupported relationships"
+        return
+    }
+    place_chart(mut b,move chart)
+    b.info = "Chart duplicated"
+}

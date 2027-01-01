@@ -1,0 +1,122 @@
+namespace sheets
+
+priv fn embedded_chart_xml(c: ChartDetails,pages: Vec<Page>) -> str fails { Invalid } {
+    if c.snapshot is .Some(s) {
+        let source = apply_chart_details(s.xml,c)?
+        return store_series(source,c,pages)?
+    }
+    if !c.embedded || c.series.is_empty() || c.series.len()>255 { fail .File }
+    let list = std.bytes.Bytes.new()
+    for i in 0..c.series.len() {
+        let trace = c.series[i].clone()
+        trace.changed = true
+        if trace.linked { trace.name_changed = true }
+        let item = series_template(trace)
+        for tag in ["idx","order"] { item = set_attr(item,element(item,tag)?.tag,"val",i) }
+        list.push_str(write_series_trace(item,trace,pages)?)
+        if list.len()>16000000 { fail .File }
+    }
+    let .Ok(series) = try list.to_str() else { fail .File }
+    let mode = if c.preview_mode==0 && c.bars.direction=="col" { 5 } else { c.preview_mode }
+    let chart = chart_document(mode,series,"")
+    apply_chart_details(chart,ChartDetails { type_changed: false,..c.clone() })?
+}
+
+priv fn drawing_rels_path(path: str) -> str {
+    let dir = std.path.parent_in(.Posix,path) ?? ""
+    let file = std.path.file_name_in(.Posix,path) ?? ""
+    "$dir/_rels/$file.rels"
+}
+
+priv fn add_chart_child(text: str,parent: str,content: str) -> str fails { Invalid } {
+    let root = element(text,parent)?
+    if root.tag.kind is .EmptyTag {
+        let name = text[root.tag.name_start..root.tag.name_end]
+        return splice(text,root.close,root.end,">$content</$name>")
+    }
+    splice(text,root.close,root.close,content)
+}
+
+// Relationship IDs are scoped to the parent part. Never assume rId1 is
+// available: existing links, comments or pictures commonly occupy it.
+priv fn link_chart_part(mut z: zip.Archive,parent: str,kind: str,path: str) -> str fails { Invalid } {
+    let rel = drawing_rels_path(parent)
+    let ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    let text = if z.find(rel).is_some() { xml_part(z,rel)? } else { "<Relationships xmlns='$ns'/>" }
+    let ids = std.Set.new<str>()
+    for e in elements(text,"Relationship")? {
+        let id = attr(e.tag,text,"Id")
+        if id.is_empty() || !ids.insert(id) { fail .File }
+    }
+    let i: u64 = 1
+    while ids.contains("rId$i") { i += 1 }
+    let row = "<Relationship xmlns='$ns' Id='rId$i' Type='$DOC_REL/$kind' Target='/${escaped_attr(path)}'/>"
+    store_part(mut z,rel,add_chart_child(text,"Relationships",row)?)?
+    "rId$i"
+}
+
+priv fn new_chart_part(mut z: zip.Archive,kind: str,content: str) -> str fails { Invalid } {
+    let types = xml_part(z,"[Content_Types].xml")?
+    let i: u64 = 1
+    let path = "xl/${kind}s/$kind$i.xml"
+    while z.find(path).is_some() || z.find(drawing_rels_path(path)).is_some() || types.contains("/$path") {
+        i += 1
+        if i>65535 { fail .File }
+        path = "xl/${kind}s/$kind$i.xml"
+    }
+    let suffix = if kind=="drawing" { "drawing" } else { "drawingml.chart" }
+    let node = "<Override xmlns='http://schemas.openxmlformats.org/package/2006/content-types' PartName='/$path' ContentType='application/vnd.openxmlformats-officedocument.$suffix+xml'/>"
+    store_part(mut z,path,content)?
+    store_part(mut z,"[Content_Types].xml",add_chart_child(types,"Types",node)?)?
+    path
+}
+
+priv fn worksheet_drawing(mut z: zip.Archive,path: str) -> str fails { Invalid } {
+    let text = xml_part(z,path)?
+    let list = elements(text,"drawing")?
+    if list.len()>1 { fail .File }
+    if list.len()==1 {
+        let id = attr(list[0].tag,text,"id")
+        if id.is_empty() { fail .File }
+        for part in chart_relationships(z,path,"drawing")? {
+            if part.id==id && z.find(part.path).is_some() { return part.path.clone() }
+        }
+        fail .File
+    }
+    let empty = "<xdr:wsDr xmlns:xdr='http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing'/>"
+    let drawing = new_chart_part(mut z,"drawing",empty)?
+    let rid = link_chart_part(mut z,path,"drawing",drawing)?
+    let item = "<drawing xmlns='$MAIN_XML' xmlns:r='$DOC_REL' r:id='$rid'/>"
+    let next = insert_xml(text,"worksheet",["legacyDrawing","legacyDrawingHF","drawingHF","picture","oleObjects","controls","webPublishItems","tableParts","extLst"],item)?
+    store_part(mut z,path,next)?
+    drawing
+}
+
+priv fn append_embedded(mut z: zip.Archive,sheet: str,c: ChartDetails,pages: Vec<Page>) fails { Invalid } {
+    let drawing = worksheet_drawing(mut z,sheet)?
+    let text = xml_part(z,drawing)?
+    let ids = std.Set.new<u64>()
+    let names = std.Set.new<str>()
+    for node in elements(text,"cNvPr")? {
+        let _ = ids.insert(std.num.parse_u64(attr(node.tag,text,"id")) ?? 0)
+        let _ = names.insert(std.text.upper(attr(node.tag,text,"name")))
+    }
+    let next: u64 = 2
+    while ids.contains(next) || names.contains("CHART $next") { next += 1 }
+    let path = new_chart_part(mut z,"chart",embedded_chart_xml(c,pages)?)?
+    if c.snapshot is .Some(s) && !s.links.is_empty() {
+        store_part(mut z,drawing_rels_path(path),s.links)?
+    }
+    let rid = link_chart_part(mut z,drawing,"chart",path)?
+    let frame = ChartFrame { id: rid.clone(),changed: true,..c.frame.clone() }
+    let anchor = write_anchor(chart_anchor_xml(next,next,rid),frame)?
+    store_part(mut z,drawing,add_chart_child(text,"wsDr",anchor)?)?
+}
+
+priv fn save_embedded_charts(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
+    for i in 0..pages.len() {
+        for c in pages[i].charts {
+            if c.embedded { append_embedded(mut z,paths[i],c,pages)? }
+        }
+    }
+}
