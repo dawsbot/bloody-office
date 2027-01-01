@@ -1,6 +1,6 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. Sheets recognizes 526 entries. 526 appear in 13,344 native formula cases. Of these, 512 entries appear in 13,206 formulas in the Windows Excel comparison suite.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. Sheets recognizes 533 entries. 533 appear in 13,483 native formula cases. Of these, 512 entries appear in 13,206 formulas in the Windows Excel comparison suite.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.
 
@@ -67,7 +67,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `BITXOR` | Implemented | 7 | 7 |
 | `BYCOL` | Implemented | 3 | 3 |
 | `BYROW` | Implemented | 2 | 2 |
-| `CALL` | Missing | 0 | 0 |
+| `CALL` | Implemented | 24 | 0 |
 | `CEILING` | Implemented | 18 | 18 |
 | `CEILING.MATH` | Implemented | 37 | 37 |
 | `CEILING.PRECISE` | Implemented | 19 | 19 |
@@ -146,7 +146,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `DECIMAL` | Implemented | 11 | 11 |
 | `DEGREES` | Implemented | 50 | 50 |
 | `DELTA` | Implemented | 24 | 24 |
-| `DETECTLANGUAGE` | Missing | 0 | 0 |
+| `DETECTLANGUAGE` | Implemented | 88 | 0 |
 | `DEVSQ` | Implemented | 4 | 4 |
 | `DGET` | Implemented | 9 | 9 |
 | `DISC` | Implemented | 11 | 11 |
@@ -191,7 +191,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `FDIST` | Implemented | 9 | 9 |
 | `FIELDVALUE` | Implemented | 3 | 0 |
 | `FILTER` | Implemented | 1 | 1 |
-| `FILTERXML` | Implemented | 36 | 36 |
+| `FILTERXML` | Implemented | 37 | 36 |
 | `FIND` | Implemented | 6 | 6 |
 | `FINDB` | Implemented | 2 | 2 |
 | `FINV` | Implemented | 33 | 33 |
@@ -238,11 +238,11 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `HYPGEOM.DIST` | Implemented | 43 | 43 |
 | `HYPGEOMDIST` | Implemented | 26 | 26 |
 | `IF` | Implemented | 535 | 535 |
-| `IFERROR` | Implemented | 221 | 220 |
+| `IFERROR` | Implemented | 222 | 220 |
 | `IFNA` | Implemented | 36 | 36 |
 | `IFS` | Implemented | 25 | 25 |
 | `IMABS` | Implemented | 10 | 10 |
-| `IMAGE` | Missing | 0 | 0 |
+| `IMAGE` | Implemented | 7 | 0 |
 | `IMAGINARY` | Implemented | 142 | 142 |
 | `IMARGUMENT` | Implemented | 11 | 11 |
 | `IMCONJUGATE` | Implemented | 10 | 10 |
@@ -412,10 +412,10 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `REGEXEXTRACT` | Implemented | 10 | 10 |
 | `REGEXREPLACE` | Implemented | 12 | 12 |
 | `REGEXTEST` | Implemented | 10 | 10 |
-| `REGISTER.ID` | Missing | 0 | 0 |
+| `REGISTER.ID` | Implemented | 6 | 0 |
 | `REPLACE` | Implemented | 6 | 6 |
 | `REPLACEB` | Implemented | 2 | 2 |
-| `REPT` | Implemented | 14 | 13 |
+| `REPT` | Implemented | 15 | 13 |
 | `RIGHT` | Implemented | 206 | 206 |
 | `RIGHTB` | Implemented | 3 | 3 |
 | `ROMAN` | Implemented | 27 | 27 |
@@ -426,7 +426,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `ROWS` | Implemented | 94 | 90 |
 | `RRI` | Implemented | 3 | 3 |
 | `RSQ` | Implemented | 3 | 3 |
-| `RTD` | Missing | 0 | 0 |
+| `RTD` | Implemented | 7 | 0 |
 | `SCAN` | Implemented | 3 | 3 |
 | `SEARCH` | Implemented | 8 | 8 |
 | `SEARCHB` | Implemented | 2 | 2 |
@@ -460,7 +460,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `STOCKHISTORY` | Implemented | 16 | 0 |
 | `SUBSTITUTE` | Implemented | 12 | 12 |
 | `SUBTOTAL` | Implemented | 23 | 23 |
-| `SUM` | Implemented | 827 | 821 |
+| `SUM` | Implemented | 828 | 821 |
 | `SUMIF` | Implemented | 195 | 195 |
 | `SUMIFS` | Implemented | 25 | 25 |
 | `SUMPRODUCT` | Implemented | 24 | 24 |
@@ -495,7 +495,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `TOCOL` | Implemented | 38 | 38 |
 | `TODAY` | Implemented | 4 | 4 |
 | `TOROW` | Implemented | 37 | 37 |
-| `TRANSLATE` | Missing | 0 | 0 |
+| `TRANSLATE` | Implemented | 4 | 0 |
 | `TRANSPOSE` | Implemented | 100 | 100 |
 | `TREND` | Implemented | 30 | 30 |
 | `TRIM` | Implemented | 12 | 12 |
@@ -520,7 +520,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `VDB` | Implemented | 9 | 9 |
 | `VLOOKUP` | Implemented | 31 | 31 |
 | `VSTACK` | Implemented | 24 | 24 |
-| `WEBSERVICE` | Missing | 0 | 0 |
+| `WEBSERVICE` | Implemented | 6 | 0 |
 | `WEEKDAY` | Implemented | 93 | 93 |
 | `WEEKNUM` | Implemented | 70 | 70 |
 | `WEIBULL` | Implemented | 19 | 19 |

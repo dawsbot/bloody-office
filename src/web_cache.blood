@@ -1,0 +1,77 @@
+namespace sheets
+
+// Only the host reads a user-configured file. The calculation engine cannot
+// issue requests, access a path or authorize a new resource from a formula.
+priv fn web_assets(bytes: [u8]) -> Map<str,Vec<u8>> fails { Invalid } {
+    let limits = zip.Options { max_entry_bytes: 8388608, max_inflate_bytes: 33554432 }
+    let .Ok(z) = try zip.Archive.from_bytes_with(bytes,limits) else { fail .File }
+    let .Ok(index) = try z.bytes("urls.txt",limits) else { fail .File }
+    if index.len()>262272 { fail .File }
+    let .Ok(text) = try std.text.from_utf8(index) else { fail .File }
+    let assets: Map<str,Vec<u8>> = Map.new()
+    let total: u64 = 0
+    for url in text.lines() {
+        if assets.len()>=128 || url.len()>2048 || !url.starts_with("https://") || assets.contains(url) { fail .File }
+        let .Ok(payload) = try z.bytes("${assets.len()}.bin",limits) else { fail .File }
+        total += payload.len()
+        if total>33554432 { fail .File }
+        assets.insert(url.clone(),move payload)
+    }
+    if assets.is_empty() { fail .File }
+    assets
+}
+
+priv fn load_web_cache(mut b: Book) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = std.sys.Env.var("SHEETS_WEB_CACHE") else { return }
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded(path,34603008) else {
+        b.info = "Unable to read web cache"
+        return
+    }
+    let .Ok(assets) = try web_assets(data.view_of()) else {
+        b.info = "Invalid web cache"
+        return
+    }
+    b.pages[0].data.assets = move assets
+    recalc_links(mut b.pages,false)
+}
+
+priv fn web_service(mut sh: Sheet,args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()!=1 { fail .Syntax }
+    let url = as_text(one(args[0])?)
+    if url.len()>2048 || !url.starts_with("https://") { fail .Value }
+    let .Some(body) = sh.assets.lookup(url) else { fail .Blocked }
+    if body.len()>131068 { fail .Value }
+    charge(mut sh,body.len())?
+    let .Ok(text) = try std.text.from_utf8(body) else { fail .Value }
+    if std.text.char_count(text)>32767 { fail .Value }
+    scalar(.Text(text))
+}
+
+priv fn web_example() -> Map<str,Vec<u8>> {
+    let assets: Map<str,Vec<u8>> = Map.new()
+    let data = std.bytes.Bytes.new()
+    data.push_str("<root><v>23</v><v>5</v></root>")
+    assets.insert("https://example.org/values",data.into_vec())
+    assets
+}
+
+test "web cache rejects duplicate URLs, loads linked formulas and skips unapproved paths" {
+    let z = zip.Archive.new()
+    store_part(mut z,"urls.txt","https://example.org/list")?
+    store_part(mut z,"0.bin","Hello")?
+    let pages: Vec<Page> = [page("A"),page("B")]
+    pages[0].data.assets = web_assets(z.to_bytes())?
+    put(mut pages[1],0,"=WEBSERVICE(\"https://example.org/list\")")
+    put(mut pages[1],1,"=WEBSERVICE(\"https://example.org/list?value=4\")")
+    recalc(mut pages[1])
+    recalc_links(mut pages,false)
+    assert shown(pages[1],0)=="Hello"
+    assert shown(pages[1],1)=="#BLOCKED!"
+    store_part(mut z,"urls.txt","https://example.org/list\nhttps://example.org/list")?
+    store_part(mut z,"1.bin","Other")?
+    assert (try web_assets(z.to_bytes())).is_err()
+}
+
+test "local web service responses" {
+    provide { std.sys.Host } { check_cases("tests/web.tsv",6)? }
+}

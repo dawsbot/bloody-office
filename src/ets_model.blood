@@ -24,23 +24,40 @@ priv fn ets_slope(data: Vec<f64>) -> f64 {
     12.0*cross/(n*(n*n-1.0))
 }
 
-priv fn ets_seed(y: Vec<f64>,period: u64) -> EtsSeed {
-    if period<2 || period*2>y.len() {
-        return EtsSeed { level: y[0], trend: ets_slope(y), offsets: [] }
-    }
-    // Average the departures from a moving two-cycle baseline by phase.
-    // The initial window uses at most three cycles of departures. With
-    // little history, extend the baseline using mean cycle-to-cycle drift.
+// Short series need extra history to compute the initial slope and
+// moving averages. Extend each phase using the average least-squares
+// drift across phases. Only the original data enters the final update pass.
+priv fn ets_history(y: Vec<f64>,period: u64) -> Vec<f64> {
+    let p: u64 = if period<2 { 2 } else { period }
+    let minimum = 4*p-p/2
     let history = y.clone()
-    if y.len()<4*period-1 {
-        let drift: f64 = 0.0
-        for i in period..y.len() { drift += y[i]-y[i-period] }
-        drift /= (y.len()-period).to_f64()
-        while history.len()<4*period-1 {
-            let next = history[history.len()-period]+drift
-            history.push(next)
+    if history.len()>=minimum { return history }
+    let drift: f64 = 0.0
+    if period<2 { drift = 2.0*ets_slope(y) }
+    else {
+        for phase in 0..p {
+            let sample: Vec<f64> = []
+            let index = phase
+            while index<y.len() {
+                sample.push(y[index])
+                index += p
+            }
+            drift += ets_slope(sample)/p.to_f64()
         }
     }
+    while history.len()<minimum {
+        let i = history.len()
+        history.push(y[i%p]+(i/p).to_f64()*drift)
+    }
+    history
+}
+
+priv fn ets_seed(history: Vec<f64>,period: u64) -> EtsSeed {
+    if period<2 {
+        return EtsSeed { level: history[0], trend: ets_slope(history), offsets: [] }
+    }
+    // Average departures from a two-cycle moving baseline by phase.
+    // The initial window uses at most three cycles of departures.
     let offsets: Vec<f64> = Vec.filled(period,0.0)
     let counts: Vec<f64> = Vec.filled(period,0.0)
     let sum: f64 = 0.0
@@ -55,7 +72,7 @@ priv fn ets_seed(y: Vec<f64>,period: u64) -> EtsSeed {
     }
     for j in 0..period { offsets[j] /= counts[j] }
     let adjusted: Vec<f64> = []
-    for i in 0..y.len() { adjusted.push(y[i]-offsets[i%period]) }
+    for i in 0..history.len() { adjusted.push(history[i]-offsets[i%period]) }
     EtsSeed { level: adjusted[0], trend: ets_slope(adjusted), offsets }
 }
 
@@ -84,6 +101,13 @@ priv fn ets_evaluate(y: Vec<f64>,seed: EtsSeed,params: EtsParams,details: bool) 
         let forecast = if period==0 { base } else { base+state.offsets[i%period] }
         let error = y[i]-forecast
         sse += error*error
+        // Score candidate coefficients with a fixed forecast origin at
+        // the end of the training segment. Do not feed validation errors
+        // into the model until refitting on all actual observations.
+        if !details && start>0 && i>=start {
+            state.level = base
+            continue
+        }
         if details && (start==0 || i<start) { scale += (y[i]-y[i-1]).abs() }
         if details && i>=start {
             validation += error*error
@@ -119,17 +143,18 @@ priv fn ets_candidates(seasonal: bool) -> Vec<EtsParams> {
             trials.push(EtsParams { alpha: a,beta: 0.001,gamma: 0.999-a })
         }
         trials.push(EtsParams { alpha: 0.998,beta: 0.099,gamma: 0.001 })
-        for a in [0.5f64,0.75] {
+        for a in [0.5f64,0.75,0.9] {
             trials.push(EtsParams { alpha: a,beta: a-0.001,gamma: 0.999-a })
         }
     } else {
         for a in [0.9f64,0.002,0.1,0.126,0.25,0.5,0.75] {
             trials.push(EtsParams { alpha: a,beta: 0.001,gamma: 0.0 })
         }
-        for a in [0.25f64,0.5,0.75] {
+        for a in [0.1f64,0.25,0.5,0.75] {
             trials.push(EtsParams { alpha: a,beta: a-0.001,gamma: 0.0 })
         }
         trials.push(EtsParams { alpha: 0.998,beta: 0.899,gamma: 0.0 })
+        trials.push(EtsParams { alpha: 0.998,beta: 0.249,gamma: 0.0 })
         trials.push(EtsParams { alpha: 0.666667,beta: 0.5,gamma: 0.0 })
         trials.push(EtsParams { alpha: 0.166667,beta: 0.0833333,gamma: 0.0 })
     }
@@ -137,13 +162,15 @@ priv fn ets_candidates(seasonal: bool) -> Vec<EtsParams> {
 }
 
 priv fn ets_fit(mut sh: Sheet,y: Vec<f64>,period: u64) -> EtsFit fails { Fault } {
-    let seed = ets_seed(y,period)
+    let p: u64 = if period*2>y.len() { 0 } else { period }
+    let history = ets_history(y,p)
+    let seed = ets_seed(history,p)
     let trials = ets_candidates(!seed.offsets.is_empty())
     let params = trials[0]
     let best: f64 = 0.0
     for i in 0..trials.len() {
-        charge(mut sh,y.len())?
-        let loss = ets_evaluate(y,seed,trials[i],false).residual
+        charge(mut sh,history.len())?
+        let loss = ets_evaluate(history,seed,trials[i],false).residual
         if i==0 || loss<best {
             params = trials[i]
             best = loss
@@ -211,4 +238,16 @@ test "forecast arrays and omitted confidence level" {
     put(mut p,1,"=ROUND(FORECAST.ETS.CONFINT(9,{10,12,15,13,18,19,17,22},{1,2,3,4,5,6,7,8},,0),5)")
     recalc(mut p)
     assert shown(p,0)=="48" && shown(p,1)=="3.01903"
+}
+
+test "short forecast histories extend by phase for initialization and scoring" {
+    let y: Vec<f64> = [10.0,12.0,15.0,13.0,18.0,19.0,17.0,22.0]
+    let s = ets_seed(ets_history(y,3),3)
+    assert (s.trend-609.0/440.0).abs()<1e-10
+    assert (s.offsets[1]-s.offsets[0]-2.125).abs()<1e-10
+    assert (s.offsets[2]-s.offsets[0]-25.0/9.0).abs()<1e-10
+    let plain = ets_seed(ets_history([10.0,12.0,15.0,13.0],0),0)
+    assert (plain.trend-31.0/28.0).abs()<1e-10
+    let linear = ets_seed(ets_history([1.0,5.0,9.0,13.0],0),0)
+    assert linear.trend==4.0
 }

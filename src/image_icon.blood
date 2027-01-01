@@ -1,0 +1,107 @@
+namespace sheets
+
+// ICO wraps a bounded directory of raster frames. The frame dimensions
+// are one byte each, with zero encoding 256. Decode only the largest.
+priv fn icon_raster(bytes: [u8]) -> image.Image fails { Fault } {
+    if bytes.len()<22 || std.bytes.load_u32_le(bytes,0)!=65536 { fail .Value }
+    let count = std.bytes.load_u16_le(bytes,4).to_u64()
+    if count==0 || count>128 || 6+16*count>bytes.len() { fail .Value }
+    let offset: u64 = 0
+    let length: u64 = 0
+    let width: u64 = 0
+    let height: u64 = 0
+    let best: u64 = 0
+    for i in 0..count {
+        let at = 6+16*i
+        let w = if bytes[at]==0 { 256 } else { bytes[at].to_u64() }
+        let h = if bytes[at+1]==0 { 256 } else { bytes[at+1].to_u64() }
+        let depth = std.bytes.load_u16_le(bytes,at+6).to_u64()
+        let n = std.bytes.load_u32_le(bytes,at+8).to_u64()
+        let begin = std.bytes.load_u32_le(bytes,at+12).to_u64()
+        if n<8 || begin<6+16*count || begin+n>bytes.len() { fail .Value }
+        let score = w*h*65536+depth
+        if score<=best { continue }
+        best = score
+        width = w
+        height = h
+        offset = begin
+        length = n
+    }
+    let frame = bytes[offset..offset+length]
+    if frame[0]==137 {
+        let caps = image.Caps { max_pixels: width*height,max_chunks: 1024 }
+        let .Ok(png) = try image.png_decode(frame,caps,.Libpng) else { fail .Value }
+        if png.w.to_u64()!=width || png.h.to_u64()!=height { fail .Value }
+        return png.clone()
+    }
+    icon_bitmap(frame,width,height)?
+}
+
+// Windows DIB icon rows are bottom-up with a separate one-bit transparency
+// mask. A meaningful alpha channel in a 32-bit frame overrides this mask.
+priv fn icon_bitmap(frame: [u8],w: u64,h: u64) -> image.Image fails { Fault } {
+    if frame.len()<40 || std.bytes.load_u32_le(frame,0)!=40 { fail .Value }
+    if std.bytes.load_u32_le(frame,4).to_u64()!=w || std.bytes.load_u32_le(frame,8).to_u64()!=h*2 { fail .Value }
+    if std.bytes.load_u16_le(frame,12)!=1 || std.bytes.load_u32_le(frame,16)!=0 { fail .Value }
+    let bits = std.bytes.load_u16_le(frame,14).to_u64()
+    if bits!=1 && bits!=4 && bits!=8 && bits!=24 && bits!=32 { fail .Value }
+    let colors = std.bytes.load_u32_le(frame,32).to_u64()
+    if bits<=8 && colors==0 { colors = 1u64<<bits }
+    if colors>256 { fail .Value }
+    let start = 40+colors*4
+    let stride = ((w*bits+31)/32)*4
+    let mask = start+stride*h
+    let mask_stride = ((w+31)/32)*4
+    if mask>frame.len() { fail .Value }
+    let alpha = false
+    if bits==32 {
+        for i in 0..w*h {
+            if frame[start+i*4+3]!=0 { alpha = true
+                break }
+        }
+    }
+    if !alpha && mask+mask_stride*h>frame.len() { fail .Value }
+    let pixels: Vec<u8> = Vec.with_capacity(w*h*4)
+    for row in 0..h {
+        let y = h-row-1
+        for x in 0..w {
+            let p = start+stride*y+x*bits/8
+            if bits<=8 {
+                let shift = 8-bits-x*bits%8
+                let entry = (frame[p].to_u64()>>shift)&((1u64<<bits)-1)
+                if entry>=colors { fail .Value }
+                p = 40+entry*4
+            }
+            pixels.push(frame[p+2])
+            pixels.push(frame[p+1])
+            pixels.push(frame[p])
+            if alpha { pixels.push(frame[p+3]) }
+            else {
+                let byte = frame[mask+y*mask_stride+x/8]
+                pixels.push(if (byte.to_u64()>>(7-x%8))&1==0 { 255 } else { 0 })
+            }
+        }
+    }
+    image.Image { w: w.to_u32(),h: h.to_u32(),pixels }
+}
+
+test "ICO reads PNG and bitmap frames and rejects truncated directories and rasters" {
+    let pixels: Vec<u8> = [255,0,0,255,0,0,255,255]
+    let png = image.png_encode(image.Image { w: 2,h: 1,pixels: pixels.clone() })?
+    let icon: Vec<u8> = [0,0,1,0,1,0,2,1,0,0,1,0,32,0]
+    icon.push_u32_le(png.len().to_u32())
+    icon.push_u32_le(22)
+    let raster = icon.clone()
+    icon.push_bytes(png)
+    assert icon_raster(icon)?.pixels==pixels
+    raster.put_u32_le(14,52)
+    for n in [40u32,2u32,2u32,2097153u32,0u32,8u32,0u32,0u32,0u32,0u32] { raster.push_u32_le(n) }
+    raster.push_u32_le(16711680)
+    raster.push_u32_le(255)
+    raster.push_u32_le(64)
+    let expected: Vec<u8> = [255,0,0,255,0,0,255,0]
+    assert icon_raster(raster)?.pixels==expected
+    for n in 0..raster.len() { assert (try icon_raster(raster[0..n])).is_err() }
+    raster.put_u32_le(18,4294967295)
+    assert (try icon_raster(raster)).is_err()
+}

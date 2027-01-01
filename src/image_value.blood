@@ -1,0 +1,215 @@
+namespace sheets
+
+// Keep pixel buffers in the cache. A copied formula result contains only
+// the immutable URL and layout information, even inside an entity or spill.
+@derive(Eq)
+priv struct CellPicture {
+    url: str,
+    alt: str,
+    mode: u64,
+    width: f32,
+    height: f32,
+}
+
+@derive(Default)
+priv struct PictureCache {
+    pixels: u64 = 0,
+    entries: Map<str,image.Image> = Map.new(),
+    invalid: std.Set<str> = std.Set.new(),
+}
+
+priv fn approved_picture(mut sh: Sheet,url: str) -> (u64,u64) fails { Fault } {
+    if !url.starts_with("https://") || url.len()<=8 { fail .Value }
+    if !sh.assets.contains(url) { fail .Blocked }
+    if sh.pictures.invalid.contains(url) { fail .Value }
+    if sh.pictures.entries.get_view(url) is .Some(p) {
+        return (p.w.to_u64(),p.h.to_u64())
+    }
+    if sh.pictures.entries.len()>=64 || sh.pictures.pixels>=16777216 { fail .Limit }
+    let .Some(bytes) = sh.assets.get_view(url) else { fail .Blocked }
+    let _ = sh.pictures.invalid.insert(url.clone())
+    if bytes.is_empty() || bytes.len()>8388608 { fail .Value }
+    if bytes.len()>=4 && std.bytes.load_u32_le(bytes[0..bytes.len()],0)==65536 {
+        let icon = icon_raster(bytes[0..bytes.len()])?
+        let width = icon.w.to_u64()
+        let height = icon.h.to_u64()
+        let _ = sh.pictures.invalid.remove(url)
+        if sh.pictures.pixels+width*height>16777216 { fail .Limit }
+        sh.pictures.pixels += width*height
+        sh.pictures.entries.insert(url.clone(),move icon)
+        return (width,height)
+    }
+    let caps = image.Caps { max_pixels: 4194304, max_chunks: 4096 }
+    let .Ok(info) = try image.inspect(bytes[0..bytes.len()],caps) else { fail .Value }
+    if !(info.format is .Png | .Jpeg | .Gif | .Webp | .Tiff | .Bmp) { fail .Value }
+    let w = info.w.to_u64()
+    let h = info.h.to_u64()
+    if w==0 || h==0 || w>8192 || h>8192 || w*h>4194304 { fail .Value }
+    if sh.pictures.pixels+w*h>16777216 {
+        let _ = sh.pictures.invalid.remove(url)
+        fail .Limit
+    }
+    let .Ok(pic) = try image.decode(bytes[0..bytes.len()],caps) else { fail .Value }
+    if pic.w!=info.w || pic.h!=info.h || pic.pixels.len()!=w*h*4 { fail .Value }
+    let _ = sh.pictures.invalid.remove(url)
+    sh.pictures.pixels += w*h
+    sh.pictures.entries.insert(url.clone(),pic.clone())
+    (w,h)
+}
+
+priv fn picture_dimension(args: Vec<Grid>,index: u64) -> f32 fails { Fault } {
+    if args.len()<=index || args[index].items[0] is .Blank { return 0.0 }
+    let n = numeric(args[index])?
+    if !n.is_finite() || n<1.0 || n>65535.0 { fail .Value }
+    n.to_f32()
+}
+
+priv fn image_value(mut sh: Sheet,args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.is_empty() || args.len()>5 { fail .Syntax }
+    let .Text(url) = one(args[0])? else { fail .Value }
+    let alt = if args.len()<2 { "" } else {
+        match one(args[1])? {
+            .Text(s) => s.clone(),
+            .Blank => "",
+            _ => fail .Value,
+        }
+    }
+    let n = if args.len()<3 { 0.0 } else { numeric(args[2])? }
+    if !n.is_finite() || n<0.0 || n>3.0 || std.f64.trunc(n)!=n { fail .Value }
+    let mode = n.to_u64()
+    let height = picture_dimension(args,3)?
+    let width = picture_dimension(args,4)?
+    if (mode==3)!=(width>0.0 || height>0.0) { fail .Value }
+    let (w,h) = approved_picture(mut sh,url)?
+    if mode!=3 {
+        width = w.to_f32()
+        height = h.to_f32()
+    } else if width==0.0 { width = height*w.to_f32()/h.to_f32() }
+    else if height==0.0 { height = width*h.to_f32()/w.to_f32() }
+    if width>65535.0 || height>65535.0 { fail .Value }
+    scalar(.Picture(CellPicture { url: url.clone(),alt,mode,width,height }))
+}
+
+priv fn picture_size(pic: CellPicture,cell_w: f32,cell_h: f32,scale: f32) -> ui.Size {
+    if pic.mode==1 { return ui.Size { w: cell_w,h: cell_h } }
+    let ratio = if pic.mode==0 { std.num.min(cell_w/pic.width,cell_h/pic.height) } else { scale }
+    ui.Size { w: pic.width*ratio,h: pic.height*ratio }
+}
+
+priv fn cell_picture(p: Page,id: u64,hidden: bool) -> Option<CellPicture> {
+    if hidden { return .None }
+    if p.data.cache.get_view(id) is .Some(.Picture(pic)) { return .Some(pic.clone()) }
+    if p.data.spills.get_view(id) is .Some(.Picture(pic)) { return .Some(pic.clone()) }
+    .None
+}
+
+// Upload each immutable image exactly once per window, outside frame drawing.
+// An unavailable texture falls back to alt text without repeated upload work.
+priv fn sync_pictures(mut runner: ui.app.Runner<ui.app.Main,Msg>,mut b: Book) needs { ui.WindowHost } {
+    if b.pages.is_empty() { return }
+    upload_pictures(mut runner,b.pages[0].data.pictures.entries,mut b.textures)
+}
+
+priv fn upload_pictures(mut runner: ui.app.Runner<ui.app.Main,Msg>,entries: Map<str,image.Image>,mut textures: Map<str,ui.ImageId>) needs { ui.WindowHost } {
+    let pending = for url in entries.keys_view() {
+        if !textures.contains(url) { break true }
+    } else { false }
+    if !pending && entries.len()==textures.len() { return }
+    let uploaded = runner.with_window(ui.app.MAIN) { mut window =>
+        let retired: Vec<str> = []
+        for url in textures.keys_view() {
+            if !entries.contains(url) { retired.push(url.clone()) }
+        }
+        for url in retired {
+            if textures.remove(url) is .Some(id) { window.release_image(id) }
+        }
+        for url in entries.keys_view() {
+            if textures.contains(url) { continue }
+            if entries.get_view(url) is .Some(pic) {
+                let id = window.upload_image(pic.pixels,pic.w.to_u64(),pic.h.to_u64())
+                textures.insert(url.clone(),id)
+            }
+        }
+    }
+    if uploaded { runner.invalidate(ui.app.MAIN) }
+}
+
+priv fn check_cell_pictures() -> bool {
+    let p = page("Assets")
+    let url = "https://example.invalid/pixel.png"
+    let pixels: Vec<u8> = [255,0,0,255,0,0,255,255]
+    let .Ok(png) = try image.png_encode(image.Image { w: 2,h: 1,pixels: pixels.clone() }) else { return false }
+    p.data.assets.insert(url.clone(),png.clone())
+    p.data.assets.insert("https://example.invalid/broken.png",[0,1,2,3])
+    put(mut p,0,url)
+    put(mut p,1,"=IMAGE(A1,\"Two pixels\")")
+    put(mut p,2,"=IMAGE(A1,,1)")
+    put(mut p,3,"=IMAGE(A1,,2)")
+    put(mut p,4,"=IMAGE(A1,,3,12)")
+    put(mut p,5,"=IMAGE(A1,,3,,8)")
+    put(mut p,6,"=IMAGE(A1,,3,15,25)")
+    put(mut p,7,"=IMAGE(A1,,3)")
+    put(mut p,8,"=IMAGE(A1,,1,5)")
+    put(mut p,9,"=IMAGE(A1,,4)")
+    put(mut p,10,"=IMAGE(\"https://example.invalid/absent\")")
+    put(mut p,11,"=IMAGE(\"https://example.invalid/broken.png\")")
+    put(mut p,12,"=IMAGE(\"file:///tmp/file.png\")")
+    put(mut p,13,"=TYPE(B1)")
+    put(mut p,14,"=ENTITY(\"Test\",\"Photo\",B1).Photo")
+    recalc(mut p)
+    if shown(p,1)!="Two pixels" || p.data.pictures.entries.len()!=1 || p.data.pictures.pixels!=2 { return false }
+    let .Some(bitmap) = p.data.pictures.entries.get_view(url) else { return false }
+    if bitmap.pixels!=pixels { return false }
+    let dims: Vec<Vec<f32>> = [[40.0,20.0],[80.0,20.0],[2.0,1.0],[24.0,12.0],[8.0,4.0],[25.0,15.0]]
+    for i in 0..dims.len() {
+        let .Some(pic) = cell_picture(p,i+1,false) else { return false }
+        let size = picture_size(pic,80.0,20.0,1.0)
+        if size.w!=dims[i][0] || size.h!=dims[i][1] { return false }
+    }
+    for i in 7..13 {
+        if shown(p,i)!=(if i==10 { "#BLOCKED!" } else { "#VALUE!" }) { return false }
+    }
+    if shown(p,13)!="128" || cell_picture(p,14,false).is_none() || cell_picture(p,1,true).is_some() { return false }
+    let q = page("Links")
+    put(mut q,0,"=Assets!B1")
+    put(mut q,1,"=IMAGE(Assets!A1,\"Cross-tab\")")
+    recalc(mut q)
+    let pages: Vec<Page> = [p,q]
+    recalc_links(mut pages,false)
+    if pages[0].data.pictures.entries.len()!=1 || cell_picture(pages[1],0,false).is_none() { return false }
+    shown(pages[1],1)=="Cross-tab" && cell_picture(pages[1],1,false).is_some()
+}
+
+test "IMAGE uses approved pixels, validates dimensions and keeps typed references" {
+    assert check_cell_pictures()
+}
+
+test "IMAGE clips a raster node to the cell and switches back to formula text" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let p = page("Grid")
+            let url = "https://example.invalid/test.png"
+            let png = image.png_encode(image.Image { w: 1,h: 1,pixels: [255,0,0,255] })?
+            p.data.assets.insert(url.clone(),png.clone())
+            put(mut p,0,"=IMAGE(\"$url\",\"Red\",3,10,15)")
+            put(mut p,1,"=IMAGE(\"$url\",2)")
+            recalc(mut p)
+            assert shown(p,1)=="#VALUE!"
+            let b = Book { pages: [p] }
+            b.textures.insert(url.clone(),ui.ImageId { raw: 1 })
+            let scene = ui.Scene.new<Msg>(1180.0,760.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let key = ui.key("root").child("grid").child("r0").child("c0")
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book, mut view => draw(book,mut view) })
+            let assert .Some(r) = scene.rect_of(key.child("photo").child("pixels"))
+            assert r.w==15.0 && r.h==10.0
+            b.show_formulas = true
+            scene.invalidate()
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book, mut view => draw(book,mut view) })
+            assert scene.rect_of(key.child("photo").child("pixels")).is_none()
+            assert scene.rect_of(key.child("value")).is_some()
+        }
+    }
+}
+test "offline image formulas" { provide { std.sys.Host } { check_cases("tests/images.tsv",7)? } }

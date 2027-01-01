@@ -1,0 +1,80 @@
+namespace sheets
+
+// A local producer publishes a bounded UTF-8 snapshot by atomic rename.
+// The workbook provides topic keys only. Payloads are always data, never
+// executable expressions or file names.
+priv fn topic_value(raw: str) -> Atom {
+    if raw=="TRUE" || raw=="FALSE" { return .Bool(raw=="TRUE") }
+    if raw.starts_with("'") { return .Text(raw[1..raw.len()].clone()) }
+    if (try std.num.parse_f64(raw.trim())) is .Ok(n) && n.is_finite() { return .Num(n) }
+    .Text(raw.clone())
+}
+
+priv fn topic_feed(text: str) -> Map<str,Atom> fails { Invalid } {
+    let result: Map<str,Atom> = Map.new()
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let fields = line.split("\t")
+        if fields.len()<4 || fields.len()>256 || fields[0].is_empty() || result.len()>=10000 { fail .File }
+        let value = fields[fields.len()-1]
+        if std.text.char_count(value)>32767 { fail .File }
+        let key = line[0..line.len()-value.len()-1].clone()
+        if result.contains(key) { fail .File }
+        result.insert(key,topic_value(value))
+    }
+    result
+}
+
+priv fn live_data(sh: Sheet,args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()<3 || args.len()>255 { fail .Value }
+    let words: Vec<str> = []
+    for g in args {
+        let part = as_text(one(g)?)
+        if part.contains("\t") || part.contains("\n") || part.contains("\r") { fail .Value }
+        words.push(part)
+    }
+    let .Some(value) = sh.topics.lookup(std.text.join(words,"\t")) else { fail .Missing }
+    scalar(value)
+}
+
+priv fn read_topics(path: str) -> Map<str,Atom> needs { std.sys.Fs } {
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded(path,1048576) else { return Map.new() }
+    let .Ok(text) = try data.into_str() else { return Map.new() }
+    topic_feed(text) ?? Map.new()
+}
+
+priv fn update_topics(mut pages: Vec<Page>,move values: Map<str,Atom>) {
+    if pages.is_empty() { return }
+    let same = values.len()==pages[0].data.topics.len()
+    if same {
+        for k in values.keys_view() {
+            if values.lookup(k)!=pages[0].data.topics.lookup(k) { same = false
+                break }
+        }
+    }
+    if same { return }
+    pages[0].data.topics = move values
+    recalc_links(mut pages,false)
+}
+
+priv fn check_realtime() -> bool {
+    let pages: Vec<Page> = [page("Producer"),page("Report")]
+    put(mut pages[1],0,"=RTD(\"Quotes\",,\"DEMO\",\"last\")")
+    put(mut pages[1],1,"=A1*2")
+    recalc(mut pages[1])
+    let .Ok(first) = try topic_feed("Quotes\t\tDEMO\tlast\t5") else { return false }
+    update_topics(mut pages,move first)
+    if shown(pages[1],1)!="10" { return false }
+    let .Ok(second) = try topic_feed("Quotes\t\tDEMO\tlast\t9") else { return false }
+    update_topics(mut pages,move second)
+    if shown(pages[1],1)!="18" { return false }
+    update_topics(mut pages,Map.new())
+    shown(pages[1],0)=="#N/A"
+}
+
+test "live data changes propagate and stale values clear on disconnect" {
+    assert check_realtime()
+    assert (try topic_feed("bad line")).is_err()
+    assert (try topic_feed("A\t\tkey\t1\nA\t\tkey\t2")).is_err()
+    provide { std.sys.Host } { check_cases("tests/live.tsv",7)? }
+}

@@ -100,6 +100,8 @@ For a **chart**, select labels and a numeric series, then choose **Insert → Ch
 
 For **Goal Seek**, select a formula cell, open **Data → What-If Analysis**, enter the address of one numeric input, set lower and upper bounds and enter a target. A failed search leaves the inputs untouched. **Minimize** and **Maximize** accept up to eight comma-separated input cells with shared bounds. They use a local coordinate search and can miss a global optimum.
 
+The [function inventory](tests/functions.md) covers all 533 entries, including aliases and dot methods. Coverage includes partial implementations. See [external data and registered math](docs/EXTERNAL_DATA.md) for the HTTPS cache, image support, live TSV feeds and restricted calls. [Offline language tools](docs/OFFLINE_LANGUAGE.md) use language profiles and a workbook translation table.
+
 **Forecasting is approximate.** `FORECAST.ETS` and its confidence, seasonality and statistics helpers use additive smoothing. See the [forecast comparison](tests/README.md#forecast-comparison) before relying on the results.
 
 [ENTITY, FIELDVALUE and the nine dot methods](docs/ENTITIES.md) operate on typed values. The icon choices use approximate symbols. [CUBE formulas](docs/LOCAL_CUBES.md) query local workbook tables. Excel needs its own model connection to refresh them.

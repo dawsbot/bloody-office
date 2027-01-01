@@ -1,0 +1,127 @@
+namespace sheets
+
+priv struct TranslationMemory {
+    phrases: Map<str,Atom> = Map.new(),
+    sources: Map<str,str> = Map.new(),
+}
+
+priv fn language_code(text: str) -> str fails { Fault } {
+    let code = std.text.ascii_lower_str(text.trim()).replace("_","-")
+    let parts = code.split("-")
+    if parts.is_empty() || parts.len()>3 || parts[0].len()<2 || parts[0].len()>3 { fail .Value }
+    for part in parts {
+        if part.len()<2 || part.len()>4 { fail .Value }
+        for j in 0..part.len() { if !std.text.is_ascii_alpha(part.byte(j)) { fail .Value } }
+    }
+    if code=="zh" || code=="zh-cn" || code=="zh-sg" { return "zh-hans" }
+    if code=="zh-tw" || code=="zh-hk" { return "zh-hant" }
+    code
+}
+
+priv fn language_locale(text: str) -> str {
+    let locale = text.split(".")[0].clone()
+    let code = language_code(locale) ?? "en"
+    if code=="zh-hans" || code=="zh-hant" { return code }
+    code.split("-")[0].clone()
+}
+
+// The workbook is the only translation provider. Matching is exact, with
+// ambiguous translations explicitly marked so row order cannot pick one.
+priv fn translations(mut sh: Sheet,depth: u64) -> TranslationMemory fails { Fault } {
+    let memory = TranslationMemory {}
+    let .Ok(area) = try table_area(sh,"TRANSLATIONS") else { return memory }
+    let columns: Vec<u64> = []
+    for field in ["Source","Target","Text","Translation"] {
+        let .Ok(column) = try table_area(sh,"TRANSLATIONS[$field]") else { return memory }
+        columns.push(column.l)
+        if sh.evaluating is .Some(owner) { sh.inputs.push_entry(owner,column) }
+    }
+    charge(mut sh,(area.b-area.t+1)*4)?
+    for row in area.t..=area.b {
+        let fields: Vec<Atom> = []
+        for x in columns {
+            match (try cell(mut sh,row*16384+x,depth)) {
+                .Ok(item) => fields.push(item.clone()),
+                .Err(e) => {
+                    if e is .Limit | .Cycle { fail e }
+                    fields.push(.Error(e))
+                },
+            }
+        }
+        let .Text(a) = fields[0] else { continue }
+        let .Text(b) = fields[1] else { continue }
+        let .Text(text) = fields[2] else { continue }
+        let .Ok(source) = try language_code(a) else { continue }
+        let .Ok(target) = try language_code(b) else { continue }
+        let result = fields[3]
+        if !(result is .Text(_) | .Error(_)) { continue }
+        charge(mut sh,text.len()+source.len()+target.len())?
+        let phrase = "$target:$text"
+        let key = "$source:$phrase"
+        if memory.phrases.lookup(key) is .Some(old) && old!=result {
+            memory.phrases.insert(key,.Error(.Missing))
+        } else { memory.phrases.insert(key,result.clone()) }
+        if memory.sources.lookup(phrase) is .Some(previous) && previous!=source {
+            memory.sources.insert(phrase,"")
+        } else { memory.sources.insert(phrase,source) }
+    }
+    memory
+}
+
+priv fn language_option(a: Atom,fallback: str) -> str fails { Fault } {
+    if a is .Error(e) { fail e }
+    if a is .Blank || a==.Text("") { return fallback.clone() }
+    let .Text(text) = a else { fail .Value }
+    language_code(text)?
+}
+
+priv fn language_item(mut sh: Sheet,detect: bool,memory: TranslationMemory,item: Atom,from: Atom,to: Atom) -> Atom fails { Fault } {
+    if item is .Error(e) { fail e }
+    let .Text(text) = item else { fail .Value }
+    if text.is_empty() || std.text.char_count(text)>5000 { fail .Value }
+    if detect { return .Text(language_detect(mut sh,text)?) }
+    let target = language_option(to,sh.language)?
+    let source = language_option(from,"")?
+    let phrase = "$target:$text"
+    if source.is_empty() {
+        source = memory.sources.get(phrase) ?? ""
+        if source.is_empty() { source = language_code(language_detect(mut sh,text)?)? }
+    }
+    if source==target { return .Text(text.clone()) }
+    let .Some(translated) = memory.phrases.lookup("$source:$phrase") else { fail .Missing }
+    translated
+}
+
+priv fn language_call(mut sh: Sheet,detect: bool,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    if parts.is_empty() || parts.len()>3 || detect && parts.len()!=1 { fail .Syntax }
+    let args: Vec<Grid> = []
+    let n: u64 = 1
+    let width: u64 = 1
+    for i in 0..3 {
+        let g = if i>=parts.len() || parts[i].is_empty() { scalar(.Blank) }
+            else { expr(mut sh,parts[i],depth,mut env)? }
+        if g.items.is_empty() { fail .Empty }
+        if g.items.len()>1 {
+            if n>1 && (n!=g.items.len() || width!=g.width) { fail .Value }
+            n = g.items.len()
+            width = g.width
+        }
+        args.push(move g)
+    }
+    charge(mut sh,n)?
+    let memory = if detect { TranslationMemory {} } else { translations(mut sh,depth)? }
+    let items: Vec<Atom> = []
+    for i in 0..n {
+        let text = args[0].items[i%args[0].items.len()]
+        let from = args[1].items[i%args[1].items.len()]
+        let to = args[2].items[i%args[2].items.len()]
+        match (try language_item(mut sh,detect,memory,text,from,to)) {
+            .Ok(a) => items.push(a.clone()),
+            .Err(e) => {
+                if e is .Limit | .Cycle { fail e }
+                items.push(.Error(e))
+            },
+        }
+    }
+    Grid { width, items }
+}

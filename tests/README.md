@@ -96,8 +96,10 @@ To check a local directory offline, run `python3 scripts/check-corpus.py /path/t
 
 ## Forecast comparison
 
-The 289 [selected examples](ets.tsv) check the four FORECAST.ETS functions. Separately, the [broader benchmark](ets_benchmark.tsv) retains all 94 Excel results, including mismatches. Run `blood test -k "ETS forecast benchmark" --show-output` to see individual differences. At a tolerance of 1e-9, 20 of 40 seasonal and 32 of 54 nonseasonal predictions agreed. Across all 94 series, the mean absolute error was 1.9453 and the largest was 51.6717. The benchmark is excluded from the passing fixture totals. Parameter fitting and short series can produce substantially different forecasts.
+The 289 [selected examples](ets.tsv) check the four FORECAST.ETS functions. Separately, the [broader benchmark](ets_benchmark.tsv) retains all 94 Excel results, including mismatches. Run `blood test -k "ETS forecast benchmark" --show-output` to see individual differences. At a tolerance of 1e-9, 40 of 40 seasonal and 52 of 54 nonseasonal predictions agreed. Across all 94 series, the mean absolute error was 0.00830 and the largest was 0.39531. The benchmark is excluded from the passing fixture totals. Parameter fitting and short series can produce substantially different forecasts.
 
 ## Local data sources
 
 The [entity method tests](entities_native.tsv) and [synthetic market history](prices.tsv) run in both Sheets executables. The seven [CUBE examples](cube.tsv) cover missing connections only. Successful table queries, ranks, changes to source values and workbook reopening are tested separately with the [local CUBE adapter](../docs/LOCAL_CUBES.md).
+
+The [web](web.tsv), [image](images.tsv), [live feed](live.tsv), [registration](registered.tsv) and [language](language.tsv) fixtures are also native-only. These adapters use offline data or restricted math operations.
