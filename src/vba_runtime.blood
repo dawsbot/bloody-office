@@ -1,0 +1,349 @@
+namespace sheets
+
+// Storage for variables. Stack slots belong to procedure frames and are
+// released when a call returns. Heap slots hold module variables, Static
+// locals and class instance fields. Elements alias one array entry.
+@derive(Copy, Eq)
+priv enum VbaPlace { Stack(u64), Heap(u64), Element { array: u64, index: u64 } }
+
+// `decl` is the upper-case declared type; empty means Variant. A fixed
+// String * n keeps its length in `fixed`.
+priv struct VbaSlot { value: VbaValue = VbaValue {}, decl: str = "", fixed: u64 = 0, constant: bool = false }
+
+// Arrays are stored row-major by their first dimension varying slowest,
+// matching the subscript order. Array variables own their handle, so
+// assignment copies and procedure exit releases it.
+priv struct VbaArray { decl: str = "", lower: Vec<i64> = [], upper: Vec<i64> = [], items: Vec<VbaValue> = [], fixed: bool = false, live: bool = true }
+
+// One object for every reference type: user class instances, Collection,
+// Dictionary, the Err object and host objects (Excel) identified by `class`.
+priv struct VbaObject {
+    class: str, module: u64 = 0,
+    fields: Map<str,u64> = Map.new(),
+    keys: Vec<str> = [], items: Vec<VbaValue> = [], text_keys: bool = true,
+    host: VbaHostRef = VbaHostRef {},
+}
+
+// Excel objects address a sheet and a rectangular area (one-based rows and
+// columns). `name` carries a member name for collection-like objects.
+@derive(Copy)
+priv struct VbaHostRef { book: u64 = 0, sheet: u64 = 0, row: u64 = 0, col: u64 = 0, rows: u64 = 0, cols: u64 = 0 }
+
+@derive(Copy)
+priv struct VbaProc { module: u64, stmt: u64 }
+
+// Precomputed control flow per module: labels per procedure, the next
+// branch of each If or Select Case arm, the owner of each closer and the
+// end of single-line If statements.
+priv struct VbaPlan {
+    next_branch: Map<u64,u64> = Map.new(),
+    inline_end: Map<u64,u64> = Map.new(),
+    labels: Map<str,u64> = Map.new(),
+    active: Vec<bool> = [],
+    locals: Map<u64,Vec<u64>> = Map.new(),
+}
+
+// Capabilities a macro may use. Every flag defaults to off, so file, process,
+// network and native library access fail with Permission denied.
+@derive(Copy)
+priv struct VbaPermissions { files: bool = false, processes: bool = false, network: bool = false, native: bool = false }
+
+priv struct VbaLoopState { limit: VbaValue = VbaValue {}, step: VbaValue = VbaValue {}, items: Vec<VbaValue> = [], index: u64 = 0 }
+
+@derive(Copy, Eq)
+priv enum VbaOnError { Off, ResumeNext, Handler(u64) }
+
+priv struct VbaFrame {
+    module: u64, proc: u64, name: str = "",
+    locals: Map<str,VbaPlace> = Map.new(),
+    base: u64 = 0, me: u64 = 0,
+    result: Option<VbaPlace> = .None,
+    with: Vec<VbaValue> = [],
+    loops: Map<u64,VbaLoopState> = Map.new(),
+    selects: Map<u64,VbaValue> = Map.new(),
+    gosub: Vec<u64> = [],
+    on_error: VbaOnError = .Off,
+    handling: bool = false, resume_at: u64 = 0,
+    line: u64 = 0,
+}
+
+// The parsed project and its control-flow plans. It is read-only while
+// macros run, so evaluation can borrow syntax trees without copying.
+priv struct VbaProgram {
+    modules: Vec<VbaModule> = [],
+    plans: Vec<VbaPlan> = [],
+    procs: Map<str,Vec<VbaProc>> = Map.new(),
+    module_index: Map<str,u64> = Map.new(),
+    compare_text: Vec<bool> = [],
+    option_base: Vec<i64> = [],
+}
+
+priv struct VbaRuntime {
+    public_vars: Map<str,VbaPlace> = Map.new(),
+    module_vars: Vec<Map<str,VbaPlace>> = [],
+    constants: Map<str,VbaValue> = Map.new(),
+    statics: Map<str,u64> = Map.new(),
+    stack: Vec<VbaSlot> = [], heap: Vec<VbaSlot> = [],
+    arrays: Vec<VbaArray> = [], free_arrays: Vec<u64> = [], temps: Vec<u64> = [],
+    objects: Vec<VbaObject> = [],
+    output: Vec<str> = [], pending: str = "",
+    dialogs: Vec<str> = [], inputs: Vec<str> = [],
+    err_number: i64 = 0, err_description: str = "", err_source: str = "", err_line: u64 = 0,
+    steps: u64 = 0, step_limit: u64 = 50000000, depth: u64 = 0, depth_limit: u64 = 512,
+    permissions: VbaPermissions = VbaPermissions {},
+    now: f64 = 46388.5, timer: f64 = 43200.0, seed: u64 = 327680, last_rnd: f64 = 0.0,
+    excel: VbaExcel = VbaExcel {},
+    halted: bool = false,
+    err_object: u64 = 0,
+}
+
+priv fn vba_key_of(name: str) -> str {
+    let u = std.text.ascii_upper_str(name)
+    // Remove the type declaration character: x$, n%, total&.
+    if u.len()>1 {
+        let c = u.byte(u.len()-1)
+        if c==36 || c==37 || c==38 || c==33 || c==35 || c==64 || c==94 { return u[0..u.len()-1].clone() }
+    }
+    if u.len()>2 && u.starts_with("[") && u.ends_with("]") { return u[1..u.len()-1].clone() }
+    u
+}
+
+priv fn vba_slot_get(rt: VbaRuntime,p: VbaPlace) -> VbaValue {
+    match p {
+        .Stack(i) => rt.stack[i].value.clone(),
+        .Heap(i) => rt.heap[i].value.clone(),
+        .Element { array, index } => rt.arrays[array].items[index].clone(),
+    }
+}
+
+priv fn vba_slot_decl(rt: VbaRuntime,p: VbaPlace) -> str {
+    match p {
+        .Stack(i) => rt.stack[i].decl.clone(),
+        .Heap(i) => rt.heap[i].decl.clone(),
+        .Element { array, index } => rt.arrays[array].decl.clone(),
+    }
+}
+
+priv fn vba_slot_fixed(rt: VbaRuntime,p: VbaPlace) -> u64 {
+    match p {
+        .Stack(i) => rt.stack[i].fixed,
+        .Heap(i) => rt.heap[i].fixed,
+        .Element { .. } => 0,
+    }
+}
+
+priv fn vba_release(mut rt: VbaRuntime,v: VbaValue) {
+    if v.tag!=.Array || v.i<0 { return }
+    let h = v.i.to_u64()
+    if h>=rt.arrays.len() || !rt.arrays[h].live { return }
+    let items = std.mem.take(mut rt.arrays[h].items)
+    rt.arrays[h].live = false
+    rt.arrays[h].lower.clear()
+    rt.arrays[h].upper.clear()
+    rt.free_arrays.push(h)
+    for item in items { vba_release(mut rt,item) }
+}
+
+// Store without coercion. The previous array value is released unless it
+// is the same array.
+priv fn vba_slot_put(mut rt: VbaRuntime,p: VbaPlace,move v: VbaValue) {
+    let old = vba_slot_get(rt,p)
+    if old.tag==.Array && !(v.tag==.Array && v.i==old.i) { vba_release(mut rt,old) }
+    match p {
+        .Stack(i) => { rt.stack[i].value = v },
+        .Heap(i) => { rt.heap[i].value = v },
+        .Element { array, index } => { rt.arrays[array].items[index] = v },
+    }
+}
+
+priv fn vba_new_array(mut rt: VbaRuntime,move a: VbaArray) -> u64 fails { VbaError } {
+    if rt.free_arrays.len()>0 {
+        let h = rt.free_arrays.pop() ?? 0
+        rt.arrays[h] = a
+        return h
+    }
+    if rt.arrays.len()>=4000000 { fail vba_fail(7) }
+    rt.arrays.push(move a)
+    rt.arrays.len()-1
+}
+
+// Temporary arrays from Array(), Split() and function results are adopted
+// by the first assignment and otherwise released after the statement.
+priv fn vba_temp_array(mut rt: VbaRuntime,move a: VbaArray) -> VbaValue fails { VbaError } {
+    let h = vba_new_array(mut rt,move a)?
+    rt.temps.push(h)
+    VbaValue { tag: .Array, i: h.to_i64() }
+}
+
+priv fn vba_copy_array(mut rt: VbaRuntime,h: u64) -> u64 fails { VbaError } {
+    let src = rt.arrays[h].clone()
+    let items: Vec<VbaValue> = Vec.with_capacity(src.items.len())
+    for item in src.items {
+        if item.tag==.Array { items.push(VbaValue { tag: .Array, i: vba_copy_array(mut rt,item.i.to_u64())?.to_i64() }) }
+        else { items.push(item.clone()) }
+    }
+    let copy = VbaArray { decl: src.decl.clone(), lower: src.lower.clone(), upper: src.upper.clone(), items }
+    vba_new_array(mut rt,move copy)?
+}
+
+// Take ownership of an array value for storage: temporaries move, other
+// arrays are copied, as VBA array assignment copies.
+priv fn vba_adopt(mut rt: VbaRuntime,move v: VbaValue) -> VbaValue fails { VbaError } {
+    if v.tag!=.Array { return v }
+    let h = v.i.to_u64()
+    for k in 0..rt.temps.len() {
+        if rt.temps[k]==h {
+            let _ = try rt.temps.swap_remove(k)
+            return v
+        }
+    }
+    VbaValue { tag: .Array, i: vba_copy_array(mut rt,h)?.to_i64() }
+}
+
+priv fn vba_release_temps(mut rt: VbaRuntime) {
+    let temps = std.mem.take(mut rt.temps)
+    for h in temps { vba_release(mut rt,VbaValue { tag: .Array, i: h.to_i64() }) }
+}
+
+priv fn vba_new_object(mut rt: VbaRuntime,move o: VbaObject) -> VbaValue fails { VbaError } {
+    if rt.objects.is_empty() { rt.objects.push(VbaObject { class: "NOTHING" }) }
+    if rt.objects.len()>=4000000 { fail vba_fail(7) }
+    rt.objects.push(move o)
+    vba_object(rt.objects.len()-1)
+}
+
+priv fn vba_default_of(decl: str) -> VbaValue {
+    match decl {
+        "BOOLEAN" => vba_bool(false),
+        "BYTE" => VbaValue { tag: .Byte },
+        "INTEGER" => vba_int(0),
+        "LONG" => vba_long(0),
+        "LONGLONG" | "LONGPTR" => VbaValue { tag: .LongLong },
+        "SINGLE" => VbaValue { tag: .Single },
+        "DOUBLE" => vba_double(0.0),
+        "CURRENCY" => vba_currency_scaled(0),
+        "DATE" => vba_date(0.0),
+        "STRING" => vba_str(""),
+        "" | "VARIANT" => vba_empty(),
+        _ => vba_nothing(),
+    }
+}
+
+priv fn vba_decl_tag(decl: str) -> Option<VbaTag> {
+    match decl {
+        "BOOLEAN" => .Some(.Boolean), "BYTE" => .Some(.Byte), "INTEGER" => .Some(.Integer),
+        "LONG" => .Some(.Long), "LONGLONG" | "LONGPTR" => .Some(.LongLong), "SINGLE" => .Some(.Single),
+        "DOUBLE" => .Some(.Double), "CURRENCY" => .Some(.Currency), "DATE" => .Some(.Date),
+        "STRING" => .Some(.String),
+        _ => .None,
+    }
+}
+
+priv fn vba_decl_name(type_name: str) -> str {
+    let u = std.text.ascii_upper_str(type_name.trim())
+    if u.starts_with("STRING *") || u.starts_with("STRING*") { return "STRING" }
+    if u.starts_with("VBA.") { return u[4..u.len()].clone() }
+    if u.starts_with("EXCEL.") { return u[6..u.len()].clone() }
+    if u.starts_with("SCRIPTING.") { return u[10..u.len()].clone() }
+    u
+}
+
+priv fn vba_fixed_length(type_name: str) -> u64 {
+    let u = type_name.trim()
+    let .Ok(star) = try u.find("*") else { return 0 }
+    std.num.parse_u64(u[star+1..u.len()].trim()) ?? 0
+}
+
+priv fn vba_is_object_decl(decl: str) -> bool {
+    !decl.is_empty() && decl!="VARIANT" && vba_decl_tag(decl).is_none()
+}
+
+// Coerce a value for assignment to a declared type. Variants keep the
+// value's own subtype.
+priv fn vba_coerce(decl: str,fixed: u64,move v: VbaValue) -> VbaValue fails { VbaError } {
+    if decl.is_empty() || decl=="VARIANT" {
+        v.boxed = false
+        return v
+    }
+    let .Some(tag) = vba_decl_tag(decl) else {
+        if v.tag!=.Object { fail vba_fail(13) }
+        return v
+    }
+    if v.tag==.Array || v.tag==.Object || v.tag==.Missing { fail vba_fail(13) }
+    if v.tag==.Error && tag!=.String { fail vba_fail(13) }
+    if v.tag==.Null { fail vba_fail(94) }
+    let r = vba_to_tag(v,tag)?
+    if fixed>0 {
+        let n = std.text.char_count(r.s)
+        if n>fixed { r.s = vba_substr(r.s,0,fixed) }
+        else if n<fixed { r.s.push(std.text.repeat(" ",fixed-n)) }
+    }
+    r
+}
+
+priv fn vba_alloc_stack(mut rt: VbaRuntime,decl: str,fixed: u64) -> VbaPlace {
+    let value = vba_default_of(decl)
+    if fixed>0 { value.s = std.text.repeat(" ",fixed) }
+    rt.stack.push(VbaSlot { value, decl: decl.clone(), fixed })
+    .Stack(rt.stack.len()-1)
+}
+
+priv fn vba_alloc_heap(mut rt: VbaRuntime,decl: str,fixed: u64) -> VbaPlace {
+    let value = vba_default_of(decl)
+    if fixed>0 { value.s = std.text.repeat(" ",fixed) }
+    rt.heap.push(VbaSlot { value, decl: decl.clone(), fixed })
+    .Heap(rt.heap.len()-1)
+}
+
+priv fn vba_truncate_stack(mut rt: VbaRuntime,base: u64) {
+    while rt.stack.len()>base {
+        let .Some(slot): Option<VbaSlot> = try rt.stack.pop() else { break }
+        if slot.value.tag==.Array { vba_release(mut rt,slot.value) }
+    }
+}
+
+priv fn vba_array_value(decl: str,move lower: Vec<i64>,move upper: Vec<i64>) -> VbaArray fails { VbaError } {
+    let count: u64 = 1
+    for d in 0..lower.len() {
+        if upper[d]<lower[d]-1 { fail vba_fail(9) }
+        let n = (upper[d]-lower[d]+1).to_u64()
+        if n>0 && count>16000000/n { fail vba_fail(7) }
+        count = count*n
+    }
+    if lower.is_empty() { count = 0 }
+    let fill = vba_default_of(decl)
+    let items: Vec<VbaValue> = Vec.with_capacity(count)
+    for _ in 0..count { items.push(fill.clone()) }
+    VbaArray { decl: decl.clone(), lower, upper, items }
+}
+
+// Flatten subscripts. The first dimension varies slowest.
+priv fn vba_array_index(a: VbaArray,subs: Vec<i64>) -> u64 fails { VbaError } {
+    if subs.len()!=a.lower.len() { fail vba_fail(9) }
+    let index: u64 = 0
+    for d in 0..subs.len() {
+        if subs[d]<a.lower[d] || subs[d]>a.upper[d] { fail vba_fail(9) }
+        let size = (a.upper[d]-a.lower[d]+1).to_u64()
+        index = index*size+(subs[d]-a.lower[d]).to_u64()
+    }
+    index
+}
+
+// Output from Debug.Print. An unfinished line stays pending after a
+// trailing separator.
+priv fn vba_print_line(mut rt: VbaRuntime,text: str,newline: bool) {
+    rt.pending.push(text)
+    if newline {
+        rt.output.push(std.mem.take(mut rt.pending))
+        if rt.output.len()>100000 { let _ = try rt.output.remove(0) }
+    }
+}
+
+priv fn vba_immediate(rt: VbaRuntime) -> str {
+    let out = std.text.join(rt.output,"\n")
+    if !rt.pending.is_empty() {
+        if !out.is_empty() { out.push("\n") }
+        out.push(rt.pending)
+    }
+    out
+}

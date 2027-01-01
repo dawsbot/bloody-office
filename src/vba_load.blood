@@ -1,0 +1,270 @@
+namespace sheets
+
+// Compiler constants for conditional compilation in 64-bit desktop Excel
+// on Windows. Mac is False, matching the Windows lab used for comparison.
+priv fn vba_compiler_value(consts: Map<str,VbaValue>,e: VbaExpression,id: u64) -> VbaValue fails { VbaError } {
+    let n = e.nodes[id]
+    match n.kind {
+        .Name => {
+            let key = vba_key_of(n.text)
+            if consts.lookup(key) is .Some(v) { return v }
+            match key {
+                "VBA6" | "VBA7" | "WIN32" | "WIN64" => vba_bool(true),
+                _ => vba_empty(),
+            }
+        },
+        .Number => vba_number_literal(n.text)?,
+        .String => vba_str(n.text),
+        .Constant => match n.text { "TRUE" => vba_bool(true), "FALSE" => vba_bool(false), "NULL" => vba_null(), _ => vba_empty() },
+        .Group => vba_compiler_value(consts,e,n.children[0])?,
+        .Unary => {
+            let v = vba_compiler_value(consts,e,n.children[0])?
+            match n.text { "NOT" => vba_not(v)?, "-" => vba_negate(v)?, _ => v }
+        },
+        .Binary => {
+            let a = vba_compiler_value(consts,e,n.children[0])?
+            let b = vba_compiler_value(consts,e,n.children[1])?
+            vba_binary(n.text,a,b,false)?
+        },
+        _ => vba_empty(),
+    }
+}
+
+// Mark the statements of untaken #If branches inactive.
+priv fn vba_plan_directives(m: VbaModule,mut plan: VbaPlan) {
+    let consts: Map<str,VbaValue> = Map.new()
+    // Each entry: enclosing branch active, a branch already taken, current branch active.
+    let stack: Vec<(bool,bool,bool)> = []
+    let active = true
+    for s in m.statements {
+        if s.kind=="Directive" {
+            match s.name {
+                "#CONST" => {
+                    plan.active.push(false)
+                    if active && s.compiler_constant is .Some(name) && s.expressions.len()>0 {
+                        let v = (try vba_compiler_value(consts,s.expressions[0],s.expressions[0].root)).ok() ?? vba_empty()
+                        consts.insert(vba_key_of(name),v)
+                    }
+                    continue
+                },
+                "#IF" => {
+                    let cond = active && s.expressions.len()>0 &&
+                        ((try vba_truth((try vba_compiler_value(consts,s.expressions[0],s.expressions[0].root)).ok() ?? vba_empty())).ok() ?? false)
+                    stack.push((active,cond,cond))
+                    active = cond
+                },
+                "#ELSEIF" => {
+                    if stack.len()>0 {
+                        let (outer,taken,_) = stack[stack.len()-1]
+                        let cond = outer && !taken && s.expressions.len()>0 &&
+                            ((try vba_truth((try vba_compiler_value(consts,s.expressions[0],s.expressions[0].root)).ok() ?? vba_empty())).ok() ?? false)
+                        stack[stack.len()-1] = (outer,taken || cond,cond)
+                        active = cond
+                    }
+                },
+                "#ELSE" => {
+                    if stack.len()>0 {
+                        let (outer,taken,_) = stack[stack.len()-1]
+                        stack[stack.len()-1] = (outer,true,outer && !taken)
+                        active = outer && !taken
+                    }
+                },
+                _ => {
+                    if stack.len()>0 {
+                        let (outer,_,_) = stack.pop() ?? (true,false,true)
+                        active = outer
+                    }
+                },
+            }
+            plan.active.push(false)
+            continue
+        }
+        plan.active.push(active)
+    }
+}
+
+priv fn vba_is_descendant(m: VbaModule,id: u64,owner: u64) -> bool {
+    let cur = m.statements[id].parent
+    loop {
+        let .Some(p) = cur else { return false }
+        if p==owner { return true }
+        cur = m.statements[p].parent
+    }
+}
+
+priv fn vba_plan(m: VbaModule) -> VbaPlan {
+    let plan = VbaPlan {}
+    vba_plan_directives(m,mut plan)
+    let last_branch: Map<u64,u64> = Map.new()
+    let proc: u64 = 0
+    for id in 0..m.statements.len() {
+        let s = m.statements[id]
+        if !plan.active[id] { continue }
+        if vba_is_proc(s.kind) { proc = id }
+        if s.kind=="Label" {
+            let label = vba_key_of(s.name.replace(":",""))
+            plan.labels.insert("$proc:$label",id)
+        }
+        if s.kind=="Dim" || s.kind=="Const" {
+            if s.parent.is_some() {
+                let list = plan.locals.lookup(proc) ?? []
+                list.push(id)
+                plan.locals.insert(proc,list)
+            }
+        }
+        let .Some(p) = s.parent else { continue }
+        let pk = m.statements[p].kind
+        let branch = (pk=="If" && (s.kind=="ElseIf" || s.kind=="Else" || s.kind=="End If")) ||
+            (pk=="Select Case" && (s.kind=="Case" || s.kind=="Case Else" || s.kind=="End Select")) ||
+            (pk=="Inline If" && s.kind=="Else")
+        if branch {
+            let prev = last_branch.lookup(p) ?? p
+            plan.next_branch.insert(prev,id)
+            last_branch.insert(p,id)
+        }
+    }
+    for id in 0..m.statements.len() {
+        if m.statements[id].kind!="Inline If" { continue }
+        let end = id+1
+        while end<m.statements.len() && vba_is_descendant(m,end,id) { end += 1 }
+        plan.inline_end.insert(id,end)
+    }
+    plan
+}
+
+priv fn vba_proc_key(s: VbaStatement) -> str {
+    let name = vba_key_of(s.name)
+    match s.kind {
+        "Property Get" => "GET:$name",
+        "Property Let" => "LET:$name",
+        "Property Set" => "SET:$name",
+        _ => name,
+    }
+}
+
+priv fn vba_program(sources: Vec<VbaSource>) -> VbaProgram {
+    let prog = VbaProgram {}
+    for source in sources {
+        let m = vba_parse(source.text)
+        m.class_module = source.class_module
+        if m.name.is_empty() {
+            let base = source.name.clone()
+            if (try base.find(".")) is .Ok(dot) { base = base[0..dot].clone() }
+            m.name = base
+        }
+        let index = prog.modules.len()
+        prog.module_index.insert(vba_key_of(m.name),index)
+        let plan = vba_plan(m)
+        let text = false
+        let base: i64 = 0
+        for id in 0..m.statements.len() {
+            let s = m.statements[id]
+            if s.kind=="Option" {
+                if s.name=="COMPARE" && std.text.ascii_upper_str(m.lex.lines[s.logical].tokens[s.end-1].text)=="TEXT" { text = true }
+                if s.name=="BASE" && m.lex.lines[s.logical].tokens[s.end-1].text=="1" { base = 1 }
+            }
+            if !plan.active[id] || !(vba_is_proc(s.kind) || s.kind.starts_with("Declare ")) { continue }
+            let key = vba_proc_key(s)
+            let list = prog.procs.lookup(key) ?? []
+            list.push(VbaProc { module: index, stmt: id })
+            prog.procs.insert(key,list)
+        }
+        prog.compare_text.push(text)
+        prog.option_base.push(base)
+        prog.plans.push(move plan)
+        prog.modules.push(move m)
+    }
+    prog
+}
+
+// Module-level storage: variables, constants and enumerations. Class
+// modules allocate their fields per instance instead.
+priv fn vba_start(prog: VbaProgram) -> VbaRuntime fails { VbaError } {
+    let rt = VbaRuntime {}
+    let errs = vba_new_object(mut rt,VbaObject { class: "ERR" })?
+    rt.err_object = errs.i.to_u64()
+    for index in 0..prog.modules.len() {
+        rt.module_vars.push(Map.new())
+    }
+    for index in 0..prog.modules.len() {
+        let m = prog.modules[index]
+        let plan = prog.plans[index]
+        for id in 0..m.statements.len() {
+            let s = m.statements[id]
+            if !plan.active[id] { continue }
+            if s.kind=="Enum" && s.parent.is_none() {
+                let next: i64 = 0
+                let f = VbaFrame { module: index, proc: 0 }
+                for k in id+1..m.statements.len() {
+                    let member = m.statements[k]
+                    if member.parent!=.Some(id) { break }
+                    if member.kind!="Member" { continue }
+                    for v in member.variables {
+                        if v.default_value is .Some(e) {
+                            next = vba_to_tag(vba_eval(prog,mut rt,mut f,e,e.root)?,.Long)?.i
+                        }
+                        let value = vba_long(next)
+                        rt.constants.insert(vba_key_of(v.name),value.clone())
+                        rt.constants.insert("${vba_key_of(s.name)}.${vba_key_of(v.name)}",value)
+                        next += 1
+                    }
+                }
+            }
+            if m.class_module || s.parent.is_some() { continue }
+            if s.kind=="Dim" || s.kind=="Const" {
+                let f = VbaFrame { module: index, proc: 0 }
+                for v in s.variables {
+                    let place = vba_declare(prog,mut rt,mut f,s,v,true)?
+                    let key = vba_key_of(v.name)
+                    rt.module_vars[index].insert(key.clone(),place)
+                    let public = std.text.ascii_upper_str(s.visibility)
+                    if public=="PUBLIC" || public=="GLOBAL" || (s.kind=="Const" && public=="PUBLIC") {
+                        rt.public_vars.insert(key,place)
+                    }
+                }
+            }
+        }
+    }
+    rt
+}
+
+// Allocate one declared variable, evaluating array bounds and constants.
+priv fn vba_declare(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,s: VbaStatement,v: VbaVariable,heap: bool) -> VbaPlace fails { VbaError } {
+    let decl = vba_decl_name(if v.type_name.is_empty() { vba_suffix_type(v.name) } else { v.type_name })
+    let fixed = vba_fixed_length(v.type_name)
+    let place = if heap { vba_alloc_heap(mut rt,if v.array { "" } else { decl },fixed) } else { vba_alloc_stack(mut rt,if v.array { "" } else { decl },fixed) }
+    if v.array {
+        let lower: Vec<i64> = []
+        let upper: Vec<i64> = []
+        for b in v.bounds {
+            let lo = if b.lower is .Some(e) { vba_to_tag(vba_eval(prog,mut rt,mut f,e,e.root)?,.Long)?.i } else { prog.option_base[f.module] }
+            let hi = vba_to_tag(vba_eval(prog,mut rt,mut f,b.upper,b.upper.root)?,.Long)?.i
+            lower.push(lo)
+            upper.push(hi)
+        }
+        let a = if lower.is_empty() { VbaArray { decl: decl.clone() } } else { vba_array_value(decl,move lower,move upper)? }
+        a.fixed = v.bounds.len()>0
+        let h = vba_new_array(mut rt,move a)?
+        vba_slot_put(mut rt,place,VbaValue { tag: .Array, i: h.to_i64() })
+        return place
+    }
+    if s.kind=="Const" {
+        if v.default_value is .Some(e) {
+            let value = vba_eval_scalar(prog,mut rt,mut f,e,e.root)?
+            let stored = vba_coerce(decl,fixed,value)?
+            vba_slot_put(mut rt,place,stored)
+        }
+        match place {
+            .Stack(i) => { rt.stack[i].constant = true },
+            .Heap(i) => { rt.heap[i].constant = true },
+            _ => {},
+        }
+        return place
+    }
+    if v.as_new {
+        let class = decl.clone()
+        let obj = vba_create(prog,mut rt,class)?
+        vba_slot_put(mut rt,place,obj)
+    }
+    place
+}

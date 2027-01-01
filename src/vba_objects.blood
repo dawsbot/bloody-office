@@ -1,0 +1,346 @@
+namespace sheets
+
+// Member dispatch for built-in and user objects. Host (Excel) objects go
+// to the object model in vba_excel.blood.
+
+priv fn vba_member_call(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u64,key: str,values: Vec<VbaValue>) -> VbaValue fails { VbaError } {
+    let args: Vec<VbaArg> = []
+    for v in values { args.push(VbaArg { value: v.clone(), omitted: v.tag==.Missing }) }
+    vba_member_args(prog,mut rt,mut f,h,key,args)?
+}
+
+priv fn vba_dictionary_key(rt: VbaRuntime,h: u64,k: u64) -> VbaValue {
+    let o = rt.objects[h]
+    if k<o.fields.len() { }
+    if h<rt.objects.len() && k<rt.objects[h].keys.len() {
+        // Keys keep their original Variant; text form is in `keys`, values in the key store.
+        if rt.objects[h].fields.lookup("#KEY$k") is .Some(slot) { return rt.heap[slot].value.clone() }
+        return vba_str(rt.objects[h].keys[k])
+    }
+    vba_empty()
+}
+
+// A comparable key: strings fold case for Collection (and Dictionary in
+// text mode); numbers use their value so 1 and 1.0 match.
+priv fn vba_key_text(v: VbaValue,text: bool) -> str fails { VbaError } {
+    match v.tag {
+        .String => if text { "s:${std.text.lower(v.s)}" } else { "s:${v.s}" },
+        .Object => "o:${v.i}",
+        .Empty => "e:",
+        .Null => fail vba_fail(94),
+        .Array => fail vba_fail(13),
+        _ => "n:${vba_double_text(vba_num(v)?,17)}",
+    }
+}
+
+priv fn vba_find_key(rt: VbaRuntime,h: u64,key: str) -> Option<u64> {
+    let o = rt.objects[h]
+    for k in 0..o.keys.len() { if o.keys[k]==key { return .Some(k) } }
+    .None
+}
+
+priv fn vba_collection_index(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u64,v: VbaValue) -> u64 fails { VbaError } {
+    let v2 = vba_scalar(prog,mut rt,mut f,v.clone())?
+    if v2.tag==.String {
+        let key = vba_key_text(v2,true)?
+        let .Some(k) = vba_find_key(rt,h,key) else { fail vba_fail(5) }
+        return k
+    }
+    let n = vba_to_tag(v2,.Long)?.i
+    if n<1 || n.to_u64()>rt.objects[h].items.len() { fail vba_fail(9) }
+    (n-1).to_u64()
+}
+
+priv fn vba_arg(args: Vec<VbaArg>,k: u64,name: str) -> Option<VbaValue> {
+    for a in args { if !a.name.is_empty() && a.name==name { return .Some(a.value.clone()) } }
+    let positional: u64 = 0
+    for a in args {
+        if !a.name.is_empty() { continue }
+        if positional==k { return if a.omitted { .None } else { .Some(a.value.clone()) } }
+        positional += 1
+    }
+    .None
+}
+
+priv fn vba_collection(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    match key {
+        "COUNT" => vba_long(rt.objects[h].items.len().to_i64()),
+        "ADD" => {
+            let .Some(item) = vba_arg(args,0,"ITEM") else { fail vba_fail(449) }
+            let key_text = ""
+            if vba_arg(args,1,"KEY") is .Some(k) {
+                let kv = vba_scalar(prog,mut rt,mut f,k)?
+                if kv.tag!=.String { fail vba_fail(13) }
+                key_text = vba_key_text(kv,true)?
+                if vba_find_key(rt,h,key_text).is_some() { fail vba_fail(457) }
+            }
+            let count = rt.objects[h].items.len()
+            let at = count
+            if vba_arg(args,2,"BEFORE") is .Some(b) { at = vba_collection_index(prog,mut rt,mut f,h,b)? }
+            else if vba_arg(args,3,"AFTER") is .Some(a) { at = vba_collection_index(prog,mut rt,mut f,h,a)?+1 }
+            let stored = vba_adopt(mut rt,item)?
+            rt.objects[h].items.insert(at,stored) catch { _ => fail vba_fail(5) }
+            rt.objects[h].keys.insert(at,key_text) catch { _ => fail vba_fail(5) }
+            vba_empty()
+        },
+        "ITEM" | "" => {
+            let .Some(i) = vba_arg(args,0,"INDEX") else { fail vba_fail(450) }
+            let k = vba_collection_index(prog,mut rt,mut f,h,i)?
+            let v = rt.objects[h].items[k].clone()
+            v.boxed = true
+            v
+        },
+        "REMOVE" => {
+            let .Some(i) = vba_arg(args,0,"INDEX") else { fail vba_fail(449) }
+            let k = vba_collection_index(prog,mut rt,mut f,h,i)?
+            let old = rt.objects[h].items.remove(k) catch { _ => fail vba_fail(9) }
+            vba_release(mut rt,old)
+            let _ = try rt.objects[h].keys.remove(k)
+            vba_empty()
+        },
+        _ => fail vba_fail(438),
+    }
+}
+
+priv fn vba_dictionary(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let text = rt.objects[h].text_keys
+    match key {
+        "COUNT" => vba_long(rt.objects[h].items.len().to_i64()),
+        "ADD" => {
+            let .Some(k) = vba_arg(args,0,"KEY") else { fail vba_fail(449) }
+            let .Some(item) = vba_arg(args,1,"ITEM") else { fail vba_fail(449) }
+            let kt = vba_key_text(k,text)?
+            if vba_find_key(rt,h,kt).is_some() { fail vba_fail(457) }
+            vba_dictionary_put(mut rt,h,k,kt,item)?
+            vba_empty()
+        },
+        "EXISTS" => {
+            let .Some(k) = vba_arg(args,0,"KEY") else { fail vba_fail(449) }
+            vba_bool(vba_find_key(rt,h,vba_key_text(k,text)?).is_some())
+        },
+        "ITEM" | "" => {
+            let .Some(k) = vba_arg(args,0,"KEY") else { fail vba_fail(450) }
+            let kt = vba_key_text(k,text)?
+            if vba_find_key(rt,h,kt) is .Some(i) {
+                let v = rt.objects[h].items[i].clone()
+                v.boxed = true
+                return v
+            }
+            // Reading a missing key adds it with an Empty item.
+            vba_dictionary_put(mut rt,h,k,kt,vba_empty())?
+            vba_empty()
+        },
+        "KEYS" => {
+            let items: Vec<VbaValue> = []
+            for i in 0..rt.objects[h].items.len() { items.push(vba_dictionary_key(rt,h,i)) }
+            let n = items.len().to_i64()
+            vba_temp_array(mut rt,VbaArray { lower: [0], upper: [n-1], items })?
+        },
+        "ITEMS" => {
+            let items: Vec<VbaValue> = []
+            for v in rt.objects[h].items.clone() {
+                items.push(if v.tag==.Array { VbaValue { tag: .Array, i: vba_copy_array(mut rt,v.i.to_u64())?.to_i64() } } else { v.clone() })
+            }
+            let n = items.len().to_i64()
+            vba_temp_array(mut rt,VbaArray { lower: [0], upper: [n-1], items })?
+        },
+        "REMOVE" => {
+            let .Some(k) = vba_arg(args,0,"KEY") else { fail vba_fail(449) }
+            let .Some(i) = vba_find_key(rt,h,vba_key_text(k,text)?) else { fail vba_fail(32811) }
+            vba_dictionary_remove(mut rt,h,i)
+            vba_empty()
+        },
+        "REMOVEALL" => {
+            while rt.objects[h].items.len()>0 { vba_dictionary_remove(mut rt,h,rt.objects[h].items.len()-1) }
+            vba_empty()
+        },
+        "COMPAREMODE" => vba_long(if text { 1 } else { 0 }),
+        _ => fail vba_fail(438),
+    }
+}
+
+priv fn vba_dictionary_put(mut rt: VbaRuntime,h: u64,key: VbaValue,kt: str,move item: VbaValue) fails { VbaError } {
+    let k = rt.objects[h].keys.len()
+    let stored = vba_adopt(mut rt,item)?
+    rt.objects[h].keys.push(kt.clone())
+    rt.objects[h].items.push(stored)
+    let place = vba_alloc_heap(mut rt,"",0)
+    let .Heap(slot) = place else { return }
+    rt.heap[slot].value = key.clone()
+    rt.objects[h].fields.insert("#KEY$k",slot)
+}
+
+priv fn vba_dictionary_remove(mut rt: VbaRuntime,h: u64,i: u64) {
+    let n = rt.objects[h].items.len()
+    let slots: Vec<u64> = []
+    for k in 0..n { slots.push(rt.objects[h].fields.lookup("#KEY$k") ?? 0) }
+    let .Some(old): Option<VbaValue> = try rt.objects[h].items.remove(i) else { return }
+    vba_release(mut rt,old)
+    let _ = try rt.objects[h].keys.remove(i)
+    let _ = try slots.remove(i)
+    let fields: Map<str,u64> = Map.new()
+    for k in 0..slots.len() { fields.insert("#KEY$k",slots[k]) }
+    rt.objects[h].fields = fields
+}
+
+priv fn vba_dictionary_set(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u64,key: str,args: Vec<VbaArg>,move value: VbaValue) fails { VbaError } {
+    if key=="COMPAREMODE" {
+        if rt.objects[h].items.len()>0 { fail vba_fail(5) }
+        rt.objects[h].text_keys = vba_to_tag(value,.Long)?.i==1
+        return
+    }
+    if key=="ITEM" || key=="" {
+        let .Some(k) = vba_arg(args,0,"KEY") else { fail vba_fail(450) }
+        let kt = vba_key_text(k,rt.objects[h].text_keys)?
+        let stored = vba_adopt(mut rt,value)?
+        if vba_find_key(rt,h,kt) is .Some(i) {
+            let old = std.mem.replace(mut rt.objects[h].items[i],stored)
+            vba_release(mut rt,old)
+            return
+        }
+        vba_dictionary_put(mut rt,h,k,kt,stored)?
+        return
+    }
+    if key=="KEY" {
+        let .Some(k) = vba_arg(args,0,"KEY") else { fail vba_fail(450) }
+        let text = rt.objects[h].text_keys
+        let .Some(i) = vba_find_key(rt,h,vba_key_text(k,text)?) else { fail vba_fail(32811) }
+        let nt = vba_key_text(value,text)?
+        if vba_find_key(rt,h,nt).is_some() { fail vba_fail(457) }
+        rt.objects[h].keys[i] = nt
+        if rt.objects[h].fields.lookup("#KEY$i") is .Some(slot) { rt.heap[slot].value = value }
+        return
+    }
+    fail vba_fail(438)
+}
+
+priv fn vba_err_member(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    match key {
+        "NUMBER" | "" => vba_long(rt.err_number),
+        "DESCRIPTION" => vba_str(rt.err_description),
+        "SOURCE" => vba_str(rt.err_source),
+        "HELPFILE" | "HELPCONTEXT" => if key=="HELPFILE" { vba_str("") } else { vba_long(0) },
+        "LASTDLLERROR" => vba_long(0),
+        "CLEAR" => {
+            rt.err_number = 0
+            rt.err_description = ""
+            rt.err_source = ""
+            vba_empty()
+        },
+        "RAISE" => {
+            let .Some(nv) = vba_arg(args,0,"NUMBER") else { fail vba_fail(449) }
+            let n = vba_to_tag(vba_scalar(prog,mut rt,mut f,nv)?,.Long)?.i
+            let source = if vba_arg(args,1,"SOURCE") is .Some(s) { vba_text(vba_scalar(prog,mut rt,mut f,s)?)? } else { "VBAProject" }
+            let description = if vba_arg(args,2,"DESCRIPTION") is .Some(d) { vba_text(vba_scalar(prog,mut rt,mut f,d)?)? } else { vba_error_text(n) }
+            if n==0 { fail vba_fail(5) }
+            fail VbaError { number: n, description, source }
+        },
+        _ => fail vba_fail(438),
+    }
+}
+
+// User class members: Property Get, Function or Sub, then public fields.
+priv fn vba_class_member(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let module = rt.objects[h].module
+    let name = if key.is_empty() { vba_default_member(prog,module) } else { key.clone() }
+    if name.is_empty() { fail vba_fail(438) }
+    if vba_find_in(prog,module,"GET:$name") is .Some(p) { return vba_invoke(prog,mut rt,p,h,args)? }
+    if vba_find_in(prog,module,name) is .Some(p) {
+        let s = prog.modules[module].statements[p.stmt]
+        if std.text.ascii_upper_str(s.visibility)=="PRIVATE" && f.me!=h { fail vba_fail(438) }
+        return vba_invoke(prog,mut rt,p,h,args)?
+    }
+    if vba_class_field(prog,rt,h,name) is .Some(slot) {
+        let v = rt.heap[slot].value.clone()
+        v.boxed = rt.heap[slot].decl.is_empty()
+        if args.is_empty() { return v }
+        return vba_apply(prog,mut rt,mut f,v,args)?
+    }
+    fail vba_fail(438)
+}
+
+// Public fields of another instance; private ones only from the same class.
+priv fn vba_class_field(prog: VbaProgram,rt: VbaRuntime,h: u64,name: str) -> Option<u64> {
+    let module = rt.objects[h].module
+    let .Some(slot) = rt.objects[h].fields.lookup(name) else { return .None }
+    for s in prog.modules[module].statements {
+        if s.parent.is_some() || s.kind!="Dim" { continue }
+        for v in s.variables {
+            if vba_key_of(v.name)==name {
+                let vis = std.text.ascii_upper_str(s.visibility)
+                if vis=="PUBLIC" || vis=="GLOBAL" { return .Some(slot) }
+            }
+        }
+    }
+    .None
+}
+
+// The procedure marked Attribute X.VB_UserMemId = 0 is the default member.
+priv fn vba_default_member(prog: VbaProgram,module: u64) -> str {
+    for s in prog.modules[module].statements {
+        if s.kind!="Attribute" { continue }
+        let upper = std.text.ascii_upper_str(s.name)
+        if upper.ends_with(".VB_USERMEMID") && s.expressions.len()>0 {
+            let root = s.expressions[0].nodes[s.expressions[0].root]
+            if root.text=="0" { return vba_key_of(s.name[0..s.name.len()-13].clone()) }
+        }
+    }
+    ""
+}
+
+priv fn vba_member_args(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    if h==0 || h>=rt.objects.len() { fail vba_fail(91) }
+    let class = rt.objects[h].class.clone()
+    match class {
+        "COLLECTION" => vba_collection(prog,mut rt,mut f,h,key,args)?,
+        "DICTIONARY" => vba_dictionary(prog,mut rt,mut f,h,key,args)?,
+        "ERR" => vba_err_member(prog,mut rt,mut f,key,args)?,
+        "CLASS" => vba_class_member(prog,mut rt,mut f,h,key,args)?,
+        _ => vba_excel_member(prog,mut rt,h,key,vba_arg_values(args))?,
+    }
+}
+
+priv fn vba_member_set(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u64,key: str,args: Vec<VbaArg>,move value: VbaValue) fails { VbaError } {
+    if h==0 || h>=rt.objects.len() { fail vba_fail(91) }
+    let class = rt.objects[h].class.clone()
+    match class {
+        "DICTIONARY" => vba_dictionary_set(prog,mut rt,mut f,h,key,args,value)?,
+        "ERR" => {
+            match key {
+                "NUMBER" | "" => { rt.err_number = vba_to_tag(vba_scalar(prog,mut rt,mut f,value)?,.Long)?.i
+                    if rt.err_description.is_empty() { rt.err_description = vba_error_text(rt.err_number) } },
+                "DESCRIPTION" => { rt.err_description = vba_text(vba_scalar(prog,mut rt,mut f,value)?)? },
+                "SOURCE" => { rt.err_source = vba_text(vba_scalar(prog,mut rt,mut f,value)?)? },
+                _ => fail vba_fail(438),
+            }
+        },
+        "CLASS" => {
+            let module = rt.objects[h].module
+            let name = if key.is_empty() { vba_default_member(prog,module) } else { key.clone() }
+            let is_object = value.tag==.Object
+            let prop = if is_object { "SET:$name" } else { "LET:$name" }
+            let fallback = if is_object { "LET:$name" } else { "SET:$name" }
+            let p: Option<VbaProc> = if vba_find_in(prog,module,prop) is .Some(x) { .Some(x) } else { vba_find_in(prog,module,fallback) }
+            if p is .Some(proc) {
+                let full = args.clone()
+                full.push(VbaArg { value })
+                let _ = vba_invoke(prog,mut rt,proc,h,full)?
+                return
+            }
+            if vba_class_field(prog,rt,h,name) is .Some(slot) {
+                if args.len()>0 {
+                    let arr = rt.heap[slot].value.clone()
+                    if arr.tag!=.Array { fail vba_fail(13) }
+                    let place = vba_element(prog,mut rt,mut f,arr,vba_arg_values(args))?
+                    vba_store(prog,mut rt,mut f,place,value,is_object)?
+                    return
+                }
+                vba_store(prog,mut rt,mut f,.Heap(slot),value,is_object && vba_is_object_decl(rt.heap[slot].decl) || is_object && rt.heap[slot].decl.is_empty())?
+                return
+            }
+            fail vba_fail(438)
+        },
+        "COLLECTION" => fail vba_fail(if key=="" || key=="ITEM" { 424 } else { 438 }),
+        _ => vba_excel_assign(prog,mut rt,h,key,vba_arg_values(args),value)?,
+    }
+}

@@ -1,0 +1,82 @@
+namespace sheets
+
+// Result of running one macro in the sandbox.
+priv struct VbaOutcome {
+    ok: bool = true,
+    value: VbaValue = VbaValue {},
+    error_number: i64 = 0, error_description: str = "", error_line: u64 = 0,
+    immediate: str = "", dialogs: Vec<str> = [], steps: u64 = 0, ended: bool = false,
+}
+
+// Find a public procedure by name, optionally qualified as Module.Name.
+priv fn vba_macro_proc(prog: VbaProgram,name: str) -> Option<VbaProc> {
+    let key = vba_key_of(name)
+    if (try key.find(".")) is .Ok(dot) {
+        let .Some(m) = prog.module_index.lookup(key[0..dot].clone()) else { return .None }
+        return vba_find_in(prog,m,key[dot+1..key.len()].clone())
+    }
+    let .Some(list) = prog.procs.lookup(key) else { return .None }
+    if list.is_empty() { return .None }
+    .Some(list[0])
+}
+
+priv fn vba_outcome(mut rt: VbaRuntime,move result: Result<VbaValue,VbaError>) -> VbaOutcome {
+    let out = VbaOutcome { steps: rt.steps, dialogs: rt.dialogs.clone(), ended: rt.halted }
+    match move result {
+        .Ok(v) => { out.value = v },
+        .Err(e) => {
+            if e.description=="End" && rt.halted { out.ended = true }
+            else {
+                out.ok = false
+                out.error_number = e.number
+                out.error_description = e.description.clone()
+                out.error_line = e.line
+            }
+        },
+    }
+    out.immediate = vba_immediate(rt)
+    out
+}
+
+// Run a Sub or Function with positional argument values.
+priv fn vba_call_macro(prog: VbaProgram,mut rt: VbaRuntime,name: str,values: Vec<VbaValue>) -> VbaOutcome {
+    let .Some(p) = vba_macro_proc(prog,name) else {
+        return VbaOutcome { ok: false, error_number: 35, error_description: "Cannot run the macro '$name'. The macro may not be available in this workbook." }
+    }
+    let args: Vec<VbaArg> = []
+    for v in values { args.push(VbaArg { value: v.clone() }) }
+    rt.halted = false
+    let r = try vba_invoke(prog,mut rt,p,0,args)
+    vba_release_temps(mut rt)
+    vba_outcome(mut rt,r)
+}
+
+// Parse sources, initialize module state and run one macro.
+priv fn vba_run_source(sources: Vec<VbaSource>,name: str) -> VbaOutcome {
+    let prog = vba_program(sources)
+    let started = try vba_start(prog)
+    let .Ok(rt) = started else {
+        let .Err(e) = started else { return VbaOutcome { ok: false } }
+        return VbaOutcome { ok: false, error_number: e.number, error_description: e.description.clone() }
+    }
+    vba_call_macro(prog,mut rt,name,[])
+}
+
+// A display form of a result value for tests and the comparison harness:
+// TypeName, a colon and the text form. Arrays list their elements.
+priv fn vba_describe(rt: VbaRuntime,v: VbaValue) -> str {
+    if v.tag==.Array {
+        let a = rt.arrays[v.i.to_u64()]
+        let parts: Vec<str> = []
+        for item in a.items { parts.push(vba_describe(rt,item)) }
+        let dims: Vec<str> = []
+        for d in 0..a.lower.len() { dims.push("${a.lower[d]} To ${a.upper[d]}") }
+        return "Array(${std.text.join(dims,", ")})[${std.text.join(parts,"|")}]"
+    }
+    let text = match v.tag {
+        .Null => "Null",
+        .Object => if v.i==0 { "Nothing" } else { "Object" },
+        _ => (try vba_text(v)).ok() ?? "?",
+    }
+    "${vba_typename_of(v)}:$text"
+}

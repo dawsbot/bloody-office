@@ -1,0 +1,871 @@
+namespace sheets
+
+priv const VBA_RETURN: u64 = 18446744073709551615
+
+priv fn vba_statement_line(m: VbaModule,s: VbaStatement) -> u64 {
+    if s.logical<m.lex.lines.len() && s.first<m.lex.lines[s.logical].tokens.len() {
+        return m.lex.lines[s.logical].tokens[s.first].line
+    }
+    0
+}
+
+// Bind arguments and run a procedure. Errors without a local handler
+// propagate to the caller's statement.
+priv fn vba_invoke(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let m = prog.modules[p.module]
+    let s = m.statements[p.stmt]
+    if s.kind.starts_with("Declare") {
+        if !rt.permissions.native { fail VbaError { number: 70, description: "Permission denied: native library calls are disabled for this macro" } }
+        fail vba_fail(453)
+    }
+    if rt.depth>=rt.depth_limit { fail vba_fail(28) }
+    let f = VbaFrame { module: p.module, proc: p.stmt, name: s.name.clone(), base: rt.stack.len(), me }
+    // Positional then named arguments, as in the procedure's parameter list.
+    let positional: u64 = 0
+    for a in args { if a.name.is_empty() { positional += 1 } }
+    let params = s.parameters
+    let variadic = params.len()>0 && params[params.len()-1].variadic
+    let fixed_count = if variadic { params.len()-1 } else { params.len() }
+    if positional>fixed_count && !variadic { fail vba_fail(450) }
+    for k in 0..params.len() {
+        let param = params[k]
+        let key = vba_key_of(param.name)
+        if param.variadic {
+            let items: Vec<VbaValue> = []
+            let j = k
+            while j<args.len() {
+                if args[j].name.is_empty() { items.push(vba_adopt(mut rt,args[j].value.clone())?) }
+                j += 1
+            }
+            let count = items.len().to_i64()
+            let arr = VbaArray { lower: [0], upper: [count-1], items }
+            if count==0 { arr = VbaArray { lower: [0], upper: [-1] } }
+            let h = vba_new_array(mut rt,move arr)?
+            let place = vba_alloc_stack(mut rt,"",0)
+            vba_slot_put(mut rt,place,VbaValue { tag: .Array, i: h.to_i64() })
+            f.locals.insert(key,place)
+            continue
+        }
+        let found: Option<VbaArg> = .None
+        if k<positional {
+            if !args[k].omitted { found = .Some(args[k].clone()) }
+        } else {
+            for a in args { if a.name==key { found = .Some(a.clone()) } }
+        }
+        let decl = vba_decl_name(param.type_name)
+        if param.array { decl = "" }
+        let .Some(arg) = found else {
+            if !param.optional { fail vba_fail(449) }
+            let place = vba_alloc_stack(mut rt,decl,0)
+            if param.default_value is .Some(dv) {
+                let v = vba_eval(prog,mut rt,mut f,dv,dv.root)?
+                vba_slot_put(mut rt,place,vba_coerce(decl,0,v)?)
+            } else if decl.is_empty() || decl=="VARIANT" {
+                vba_slot_put(mut rt,place,vba_missing())
+            }
+            f.locals.insert(key,place)
+            continue
+        }
+        let byref = param.mode!="ByVal"
+        if byref && arg.place is .Some(pl) {
+            f.locals.insert(key,pl)
+            continue
+        }
+        let place = vba_alloc_stack(mut rt,decl,0)
+        let v = arg.value.clone()
+        if v.tag==.Object && !(decl.is_empty() || decl=="VARIANT" || vba_is_object_decl(decl)) {
+            v = vba_scalar(prog,mut rt,mut f,v)?
+        }
+        if param.array && v.tag!=.Array { fail vba_fail(13) }
+        let stored = vba_coerce(decl,0,vba_adopt(mut rt,v)?)?
+        vba_slot_put(mut rt,place,stored)
+        f.locals.insert(key,place)
+    }
+    if s.kind=="Function" || s.kind=="Property Get" {
+        let decl = vba_decl_name(s.type_name)
+        if decl.ends_with("()") { decl = "" }
+        let place = vba_alloc_stack(mut rt,decl,0)
+        f.result = .Some(place)
+        f.locals.insert(vba_key_of(s.name),place)
+    }
+    // Locals exist from procedure entry, wherever their Dim appears.
+    if prog.plans[p.module].locals.lookup(p.stmt) is .Some(list) {
+        for id in list {
+            let d = m.statements[id]
+            let is_static = d.storage=="Static" || s.storage=="Static"
+            for v in d.variables {
+                let key = vba_key_of(v.name)
+                if is_static {
+                    let skey = "${p.module}:${id}:$key"
+                    let slot = if rt.statics.lookup(skey) is .Some(h) { h } else {
+                        let place = vba_declare(prog,mut rt,mut f,d,v,true)?
+                        let h = match place { .Heap(x) => x, _ => 0 }
+                        rt.statics.insert(skey,h)
+                        h
+                    }
+                    f.locals.insert(key,.Heap(slot))
+                    continue
+                }
+                if d.kind=="Const" { continue }
+                let place = vba_declare(prog,mut rt,mut f,d,v,false)?
+                f.locals.insert(key,place)
+            }
+        }
+    }
+    rt.depth += 1
+    let outcome = try vba_run(prog,mut rt,mut f,p.stmt+1,s.mate ?? m.statements.len())
+    rt.depth -= 1
+    let result = if f.result is .Some(rp) {
+        let v = vba_slot_get(rt,rp)
+        if v.tag==.Array {
+            // Move the returned array out of the frame so it survives as a temporary.
+            match rp { .Stack(i) => { rt.stack[i].value = vba_empty() }, _ => {} }
+            rt.temps.push(v.i.to_u64())
+        }
+        v
+    } else { vba_empty() }
+    vba_truncate_stack(mut rt,f.base)
+    match outcome {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+    result
+}
+
+// Handle a run-time error raised by a statement. Returns the next program
+// counter, or fails when no handler applies.
+priv fn vba_trap(mut rt: VbaRuntime,mut f: VbaFrame,move e: VbaError,pc: u64,line: u64) -> u64 fails { VbaError } {
+    if e.fatal { fail e }
+    if f.handling { fail e }
+    match f.on_error {
+        .Off => fail e,
+        .ResumeNext => {
+            rt.err_number = e.number
+            rt.err_description = e.description.clone()
+            rt.err_source = e.source.clone()
+            rt.err_line = line
+            pc+1
+        },
+        .Handler(target) => {
+            rt.err_number = e.number
+            rt.err_description = e.description.clone()
+            rt.err_source = e.source.clone()
+            rt.err_line = line
+            f.handling = true
+            f.resume_at = pc
+            target
+        },
+    }
+}
+
+priv fn vba_run(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,start: u64,end: u64) fails { VbaError } {
+    let m = prog.modules[f.module]
+    let plan = prog.plans[f.module]
+    let pc = start
+    while pc<end {
+        if !plan.active[pc] { pc += 1
+            continue }
+        rt.steps += 1
+        if rt.steps>rt.step_limit {
+            fail VbaError { number: 18, description: "Macro stopped after the statement limit", fatal: true }
+        }
+        f.line = pc
+        let stmt = m.statements[pc]
+        let step = try vba_step(prog,mut rt,mut f,stmt,pc)
+        vba_release_temps(mut rt)
+        pc = match step {
+            .Ok(next) => next,
+            .Err(e) => {
+                if e.line==0 { e.line = vba_statement_line(m,stmt) }
+                if e.source.is_empty() { e.source = "VBAProject" }
+                vba_trap(mut rt,mut f,e,pc,vba_statement_line(m,stmt))?
+            },
+        }
+        if pc==VBA_RETURN { return }
+    }
+}
+
+priv fn vba_label(prog: VbaProgram,f: VbaFrame,name: str) -> u64 fails { VbaError } {
+    let key = vba_key_of(name)
+    let .Some(id) = prog.plans[f.module].labels.lookup("${f.proc}:$key") else { fail vba_compile_error("Label not defined") }
+    id
+}
+
+// Assign to a variable, function result, array element, property or range.
+priv fn vba_assign(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExpression,id: u64,move value: VbaValue,is_set: bool) fails { VbaError } {
+    let n = e.nodes[id]
+    if is_set && value.tag!=.Object { fail vba_fail(424) }
+    if n.kind==.Name {
+        let key = vba_key_of(n.text)
+        let place = vba_scope_find(rt,f,key)
+        if place.is_none() {
+            let prop = if is_set { "SET:$key" } else { "LET:$key" }
+            if vba_find_callable(prog,f,prop,true) is .Some(p) {
+                let _ = vba_invoke(prog,mut rt,p,f.me,[VbaArg { value }])?
+                return
+            }
+            if vba_excel_global(prog,mut rt,key,[])? is .Some(obj) {
+                if obj.tag==.Object && !is_set {
+                    vba_member_set(prog,mut rt,mut f,obj.i.to_u64(),"",[],value)?
+                    return
+                }
+                fail vba_compile_error("Can't assign to this host object")
+            }
+            if vba_explicit(prog,f.module) { fail vba_compile_error("Variable not defined") }
+            let p = vba_alloc_stack(mut rt,"",0)
+            f.locals.insert(key.clone(),p)
+            place = .Some(p)
+        }
+        let .Some(p) = place else { return }
+        vba_store(prog,mut rt,mut f,p,value,is_set)?
+        return
+    }
+    if n.kind==.Call {
+        let callee = e.nodes[n.children[0]]
+        let args = vba_eval_args(prog,mut rt,mut f,e,id)?
+        if callee.kind==.Name {
+            let key = vba_key_of(callee.text)
+            if vba_scope_find(rt,f,key) is .Some(p) {
+                let v = vba_slot_get(rt,p)
+                if v.tag==.Array {
+                    let place = vba_element(prog,mut rt,mut f,v,vba_arg_values(args))?
+                    vba_store(prog,mut rt,mut f,place,value,is_set)?
+                    return
+                }
+                if v.tag==.Object && v.i!=0 {
+                    vba_member_set(prog,mut rt,mut f,v.i.to_u64(),"",args,value)?
+                    return
+                }
+                fail vba_fail(13)
+            }
+            let prop = if is_set { "SET:$key" } else { "LET:$key" }
+            if vba_find_callable(prog,f,prop,true) is .Some(p) {
+                let full = args.clone()
+                full.push(VbaArg { value })
+                let _ = vba_invoke(prog,mut rt,p,f.me,full)?
+                return
+            }
+            if vba_mid_assign(prog,mut rt,mut f,key,args,value.clone())? { return }
+            let values = vba_arg_values(args)
+            if vba_excel_global(prog,mut rt,key,values)? is .Some(obj) {
+                if obj.tag==.Object && obj.i!=0 {
+                    vba_member_set(prog,mut rt,mut f,obj.i.to_u64(),"",[],value)?
+                    return
+                }
+            }
+            fail vba_fail(35)
+        }
+        if callee.kind==.Member {
+            let mn = callee
+            let name = vba_key_of(e.nodes[mn.children[mn.children.len()-1]].text)
+            let target = if mn.children.len()==1 {
+                if f.with.is_empty() { fail vba_compile_error("Invalid or unqualified reference") }
+                f.with[f.with.len()-1].clone()
+            } else { vba_eval(prog,mut rt,mut f,e,mn.children[0])? }
+            if target.tag!=.Object { fail vba_fail(424) }
+            if target.i==0 { fail vba_fail(91) }
+            // A property that returns an array or object may be indexed first.
+            vba_member_set(prog,mut rt,mut f,target.i.to_u64(),name,args,value)?
+            return
+        }
+        let target = vba_eval(prog,mut rt,mut f,e,n.children[0])?
+        if target.tag==.Object && target.i!=0 {
+            vba_member_set(prog,mut rt,mut f,target.i.to_u64(),"",args,value)?
+            return
+        }
+        fail vba_fail(424)
+    }
+    if n.kind==.Member {
+        let name = vba_key_of(e.nodes[n.children[n.children.len()-1]].text)
+        if n.children.len()==2 {
+            if vba_module_ref(prog,rt,f,e,n.children[0]) is .Some(m) {
+                if rt.module_vars[m].lookup(name) is .Some(p) {
+                    vba_store(prog,mut rt,mut f,p,value,is_set)?
+                    return
+                }
+                let prop = if is_set { "SET:$name" } else { "LET:$name" }
+                let .Some(p) = vba_find_in(prog,m,prop) else { fail vba_fail(438) }
+                let _ = vba_invoke(prog,mut rt,p,0,[VbaArg { value }])?
+                return
+            }
+        }
+        let target = if n.children.len()==1 {
+            if f.with.is_empty() { fail vba_compile_error("Invalid or unqualified reference") }
+            f.with[f.with.len()-1].clone()
+        } else { vba_eval(prog,mut rt,mut f,e,n.children[0])? }
+        if target.tag!=.Object { fail vba_fail(424) }
+        if target.i==0 { fail vba_fail(91) }
+        if n.text=="!" {
+            vba_member_set(prog,mut rt,mut f,target.i.to_u64(),"",[VbaArg { value: vba_str(name) }],value)?
+            return
+        }
+        vba_member_set(prog,mut rt,mut f,target.i.to_u64(),name,[],value)?
+        return
+    }
+    fail vba_compile_error("Invalid assignment target")
+}
+
+// Store into a place with Let or Set semantics and the declared type.
+priv fn vba_store(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,p: VbaPlace,move value: VbaValue,is_set: bool) fails { VbaError } {
+    match p {
+        .Stack(i) => { if rt.stack[i].constant { fail vba_compile_error("Assignment to constant not permitted") } },
+        .Heap(i) => { if rt.heap[i].constant { fail vba_compile_error("Assignment to constant not permitted") } },
+        _ => {},
+    }
+    let decl = vba_slot_decl(rt,p)
+    let old = vba_slot_get(rt,p)
+    if is_set {
+        if !(decl.is_empty() || decl=="VARIANT" || vba_is_object_decl(decl)) { fail vba_compile_error("Object required") }
+        vba_slot_put(mut rt,p,VbaValue { tag: .Object, i: value.i })
+        return
+    }
+    // Let on an object variable assigns its default member.
+    if vba_is_object_decl(decl) || (old.tag==.Object && old.i!=0 && (decl.is_empty() || decl=="VARIANT") && false) {
+        if old.tag!=.Object || old.i==0 { fail vba_fail(91) }
+        vba_member_set(prog,mut rt,mut f,old.i.to_u64(),"",[],value)?
+        return
+    }
+    if value.tag==.Object {
+        if decl.is_empty() || decl=="VARIANT" {
+            if value.i==0 { fail vba_fail(91) }
+            value = vba_scalar(prog,mut rt,mut f,value)?
+        } else { value = vba_scalar(prog,mut rt,mut f,value)? }
+    }
+    if value.tag==.Array {
+        if !(decl.is_empty() || decl=="VARIANT") { fail vba_fail(13) }
+        if old.tag==.Array && old.i>=0 && rt.arrays[old.i.to_u64()].fixed && (p is .Stack(_) | .Heap(_)) {
+            fail vba_compile_error("Can't assign to array")
+        }
+        let owned = vba_adopt(mut rt,value)?
+        vba_slot_put(mut rt,p,owned)
+        return
+    }
+    if old.tag==.Array && (p is .Stack(_) | .Heap(_)) && (decl.is_empty() || decl=="VARIANT") && rt.arrays[old.i.to_u64()].decl!="" && false {
+        fail vba_fail(13)
+    }
+    let stored = vba_coerce(decl,vba_slot_fixed(rt,p),value)?
+    vba_slot_put(mut rt,p,stored)
+}
+
+priv fn vba_for_test(counter: VbaValue,limit: VbaValue,step: VbaValue) -> bool fails { VbaError } {
+    let s = vba_num(step)?
+    let c = vba_compare(counter,limit,false)? ?? 0
+    if s>=0.0 { c<=0 } else { c>=0 }
+}
+
+priv fn vba_loop_items(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,v: VbaValue) -> Vec<VbaValue> fails { VbaError } {
+    if v.tag==.Array {
+        return rt.arrays[v.i.to_u64()].items.clone()
+    }
+    if v.tag==.Object {
+        if v.i==0 { fail vba_fail(91) }
+        let o = rt.objects[v.i.to_u64()]
+        if o.class=="COLLECTION" { return o.items.clone() }
+        if o.class=="DICTIONARY" {
+            let keys: Vec<VbaValue> = []
+            for k in 0..o.items.len() { keys.push(vba_dictionary_key(rt,v.i.to_u64(),k)) }
+            return keys
+        }
+        if o.class=="CLASS" {
+            // A class exposing NewEnum through a Collection-valued property is not modelled.
+            fail vba_fail(438)
+        }
+        return vba_excel_items(prog,mut rt,v.i.to_u64())?
+    }
+    fail vba_fail(92)
+}
+
+priv fn vba_case_match(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,s: VbaStatement,subject: VbaValue) -> bool fails { VbaError } {
+    let text = prog.compare_text[f.module]
+    for clause in s.case_clauses {
+        let e = s.expressions[clause.value]
+        let v = vba_eval_scalar(prog,mut rt,mut f,e,e.root)?
+        if clause.kind=="Range" {
+            let .Some(u) = clause.upper else { continue }
+            let ue = s.expressions[u]
+            let hi = vba_eval_scalar(prog,mut rt,mut f,ue,ue.root)?
+            let a = vba_compare(subject,v,text)? ?? 1
+            let b = vba_compare(subject,hi,text)? ?? 1
+            if a>=0 && b<=0 { return true }
+            continue
+        }
+        let op = if clause.kind=="Comparison" { std.text.ascii_upper_str(clause.comparison) } else { "=" }
+        let r = vba_binary(op,subject,v,text)?
+        if r.tag==.Boolean && r.i!=0 { return true }
+    }
+    false
+}
+
+priv fn vba_step(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,s: VbaStatement,pc: u64) -> u64 fails { VbaError } {
+    let m = prog.modules[f.module]
+    let plan = prog.plans[f.module]
+    match s.kind {
+        "Assignment" | "LET" | "SET" => {
+            let is_set = s.kind=="SET"
+            let rhs = s.expressions[1]
+            let value = vba_eval(prog,mut rt,mut f,rhs,rhs.root)?
+            let lhs = s.expressions[0]
+            vba_assign(prog,mut rt,mut f,lhs,lhs.root,value,is_set)?
+            pc+1
+        },
+        "LSET" | "RSET" => {
+            let rhs = s.expressions[1]
+            let lhs = s.expressions[0]
+            let text = vba_text(vba_eval_scalar(prog,mut rt,mut f,rhs,rhs.root)?)?
+            let .Some(p) = vba_place_of(prog,mut rt,mut f,lhs,lhs.root)? else { fail vba_fail(13) }
+            let old = vba_text(vba_slot_get(rt,p))?
+            let width = std.text.char_count(old)
+            let n = std.text.char_count(text)
+            let fitted = if n>=width { vba_substr(text,0,width) } else if s.kind=="LSET" { "$text${std.text.repeat(" ",width-n)}" } else { "${std.text.repeat(" ",width-n)}$text" }
+            vba_slot_put(mut rt,p,vba_str(fitted))
+            pc+1
+        },
+        "Call" => {
+            let e = s.expressions[0]
+            vba_call_statement(prog,mut rt,mut f,e,e.root)?
+            pc+1
+        },
+        "Debug.Print" => {
+            let values: Vec<VbaValue> = []
+            let seps: Vec<str> = []
+            let t = m.lex.lines[s.logical].tokens
+            for e in s.expressions {
+                values.push(vba_eval(prog,mut rt,mut f,e,e.root)?)
+                let after = e.nodes[e.root].end
+                seps.push(if after<s.end { t[after].text.clone() } else { "" })
+            }
+            vba_debug_print(prog,mut rt,mut f,values,seps,false)?
+            pc+1
+        },
+        "Dim" | "Const" | "Label" | "Option" | "Attribute" | "Directive" | "Declare Function" | "Declare Sub" |
+        "Type" | "Enum" | "Member" | "End Type" | "End Enum" | "Designer" | "IMPLEMENTS" | "Event" | "VERSION" | "BEGIN" | "BEGINPROPERTY" | "ENDPROPERTY" => pc+1,
+        "ReDim" => {
+            for v in s.variables {
+                vba_redim(prog,mut rt,mut f,v,s.storage=="Preserve")?
+            }
+            pc+1
+        },
+        "Mid" => {
+            let args: Vec<VbaArg> = []
+            let last = s.expressions.len()-1
+            for k in 0..last {
+                let e = s.expressions[k]
+                if k==0 {
+                    let .Some(p) = vba_place_of(prog,mut rt,mut f,e,e.root)? else { fail vba_fail(13) }
+                    args.push(VbaArg { value: vba_read(rt,p), place: .Some(p) })
+                } else {
+                    args.push(VbaArg { value: vba_eval_scalar(prog,mut rt,mut f,e,e.root)? })
+                }
+            }
+            let rhs = s.expressions[last]
+            let value = vba_eval(prog,mut rt,mut f,rhs,rhs.root)?
+            let _ = vba_mid_assign(prog,mut rt,mut f,"MID",args,value)?
+            pc+1
+        },
+        "ERASE" | "Erase" => {
+            for e in s.expressions {
+                let .Some(p) = vba_place_of(prog,mut rt,mut f,e,e.root)? else { fail vba_fail(13) }
+                let v = vba_slot_get(rt,p)
+                if v.tag!=.Array { fail vba_fail(13) }
+                let h = v.i.to_u64()
+                if rt.arrays[h].fixed {
+                    let fill = vba_default_of(rt.arrays[h].decl)
+                    for k in 0..rt.arrays[h].items.len() {
+                        let old = rt.arrays[h].items[k].clone()
+                        vba_release(mut rt,old)
+                        rt.arrays[h].items[k] = fill.clone()
+                    }
+                } else {
+                    let decl = rt.arrays[h].decl.clone()
+                    let nh = vba_new_array(mut rt,VbaArray { decl })?
+                    vba_slot_put(mut rt,p,VbaValue { tag: .Array, i: nh.to_i64() })
+                }
+            }
+            pc+1
+        },
+        "If" => {
+            let e = s.expressions[0]
+            if vba_condition(prog,mut rt,mut f,e)? { return pc+1 }
+            let b = plan.next_branch.lookup(pc) ?? (s.mate ?? pc)
+            loop {
+                let bs = m.statements[b]
+                if bs.kind=="ElseIf" {
+                    let ce = bs.expressions[0]
+                    if vba_condition(prog,mut rt,mut f,ce)? { return b+1 }
+                    b = plan.next_branch.lookup(b) ?? (s.mate ?? b)
+                    continue
+                }
+                return b+1
+            }
+        },
+        "ElseIf" | "Else" => {
+            let .Some(owner) = s.parent else { return pc+1 }
+            if m.statements[owner].kind=="Inline If" { return plan.inline_end.lookup(owner) ?? pc+1 }
+            (m.statements[owner].mate ?? pc)+1
+        },
+        "End If" | "End Select" => pc+1,
+        "Inline If" => {
+            let e = s.expressions[0]
+            if vba_condition(prog,mut rt,mut f,e)? { return pc+1 }
+            if plan.next_branch.lookup(pc) is .Some(b) { return b+1 }
+            plan.inline_end.lookup(pc) ?? pc+1
+        },
+        "Select Case" => {
+            let e = s.expressions[0]
+            let subject = vba_eval_scalar(prog,mut rt,mut f,e,e.root)?
+            let b = plan.next_branch.lookup(pc) ?? (s.mate ?? pc)
+            loop {
+                let bs = m.statements[b]
+                if bs.kind=="Case" {
+                    if vba_case_match(prog,mut rt,mut f,bs,subject)? { return b+1 }
+                    b = plan.next_branch.lookup(b) ?? (s.mate ?? b)
+                    continue
+                }
+                return b+1
+            }
+        },
+        "Case" | "Case Else" => {
+            let .Some(owner) = s.parent else { return pc+1 }
+            (m.statements[owner].mate ?? pc)+1
+        },
+        "For" => {
+            let init = s.expressions[0]
+            let limit_e = s.expressions[1]
+            let start = vba_eval_scalar(prog,mut rt,mut f,init,init.root)?
+            let limit = vba_eval_scalar(prog,mut rt,mut f,limit_e,limit_e.root)?
+            let step = if s.expressions.len()>2 {
+                let se = s.expressions[2]
+                vba_eval_scalar(prog,mut rt,mut f,se,se.root)?
+            } else { vba_int(1) }
+            let place = vba_counter(prog,mut rt,mut f,s.name)?
+            vba_store(prog,mut rt,mut f,place,start,false)?
+            let counter = vba_read(rt,place)
+            f.loops.insert(pc,VbaLoopState { limit: limit.clone(), step: step.clone() })
+            if vba_for_test(counter,limit,step)? { pc+1 } else { (s.mate ?? pc)+1 }
+        },
+        "For Each" => {
+            let e = s.expressions[0]
+            let v = vba_eval(prog,mut rt,mut f,e,e.root)?
+            let items = vba_loop_items(prog,mut rt,mut f,v)?
+            if items.is_empty() { return (s.mate ?? pc)+1 }
+            let place = vba_counter(prog,mut rt,mut f,s.name)?
+            let first = items[0].clone()
+            vba_foreach_assign(prog,mut rt,mut f,place,first)?
+            f.loops.insert(pc,VbaLoopState { items, index: 0 })
+            pc+1
+        },
+        "Next" => {
+            let .Some(head) = s.mate else { return pc+1 }
+            let hs = m.statements[head]
+            let .Some(state) = f.loops.lookup(head) else { fail vba_fail(92) }
+            let place = vba_counter(prog,mut rt,mut f,hs.name)?
+            if hs.kind=="For Each" {
+                let next = state.index+1
+                if next>=state.items.len() {
+                    let _ = f.loops.remove(head)
+                    return pc+1
+                }
+                let item = state.items[next].clone()
+                vba_foreach_assign(prog,mut rt,mut f,place,item)?
+                state.index = next
+                f.loops.insert(head,state)
+                return head+1
+            }
+            let counter = vba_read(rt,place)
+            let decl = vba_slot_decl(rt,place)
+            let a = counter.clone()
+            a.boxed = decl.is_empty() || decl=="VARIANT"
+            let sum = vba_binary("+",a,state.step,false)?
+            vba_store(prog,mut rt,mut f,place,sum,false)?
+            let now = vba_read(rt,place)
+            if vba_for_test(now,state.limit,state.step)? { head+1 } else { pc+1 }
+        },
+        "Do" => {
+            if s.expressions.is_empty() { return pc+1 }
+            let e = s.expressions[0]
+            let c = vba_condition(prog,mut rt,mut f,e)?
+            let go = if s.name=="UNTIL" { !c } else { c }
+            if go { pc+1 } else { (s.mate ?? pc)+1 }
+        },
+        "Loop" => {
+            let .Some(head) = s.mate else { return pc+1 }
+            if s.expressions.is_empty() {
+                let hs = m.statements[head]
+                if hs.expressions.is_empty() { return head+1 }
+                let e = hs.expressions[0]
+                let c = vba_condition(prog,mut rt,mut f,e)?
+                let go = if hs.name=="UNTIL" { !c } else { c }
+                return if go { head+1 } else { pc+1 }
+            }
+            let e = s.expressions[0]
+            let c = vba_condition(prog,mut rt,mut f,e)?
+            let go = if s.name=="UNTIL" { !c } else { c }
+            if go { head+1 } else { pc+1 }
+        },
+        "While" => {
+            let e = s.expressions[0]
+            if vba_condition(prog,mut rt,mut f,e)? { pc+1 } else { (s.mate ?? pc)+1 }
+        },
+        "Wend" => s.mate ?? pc+1,
+        "With" => {
+            let e = s.expressions[0]
+            let v = vba_eval(prog,mut rt,mut f,e,e.root)?
+            if v.tag!=.Object { fail vba_fail(if v.tag==.Array { 13 } else { 424 }) }
+            if v.i==0 { fail vba_fail(91) }
+            f.with.push(v)
+            pc+1
+        },
+        "End With" => {
+            let _ = f.with.pop() ?? vba_empty()
+            pc+1
+        },
+        "Exit" => {
+            match s.name {
+                "Sub" | "Function" | "Property" => VBA_RETURN,
+                _ => {
+                    let .Some(block) = s.exit_block else { return VBA_RETURN }
+                    let _ = f.loops.remove(block)
+                    (m.statements[block].mate ?? pc)+1
+                },
+            }
+        },
+        "End Sub" | "End Function" | "End Property" => VBA_RETURN,
+        "End" => {
+            rt.halted = true
+            fail VbaError { number: 0, description: "End", fatal: true }
+        },
+        "Stop" => fail VbaError { number: 0, description: "Stop", fatal: true },
+        "GoTo" => vba_label(prog,f,s.name)?,
+        "GoSub" => {
+            f.gosub.push(pc+1)
+            vba_label(prog,f,s.name)?
+        },
+        "Return" => {
+            let .Ok(back) = try f.gosub.pop() else { fail vba_fail(3) }
+            back
+        },
+        "On GoTo" | "On GoSub" => {
+            let e = s.expressions[0]
+            let k = vba_to_tag(vba_eval_scalar(prog,mut rt,mut f,e,e.root)?,.Long)?.i
+            if k<0 || k>255 { fail vba_fail(5) }
+            if k==0 || k.to_u64()>s.targets.len() { return pc+1 }
+            let t = m.lex.lines[s.logical].tokens
+            let target = vba_label(prog,f,t[s.targets[k.to_u64()-1]].text)?
+            if s.kind=="On GoSub" { f.gosub.push(pc+1) }
+            target
+        },
+        "On Error" => {
+            if s.storage=="Resume Next" { f.on_error = .ResumeNext }
+            else if s.name=="0" { f.on_error = .Off }
+            else if s.name=="-1" { f.handling = false }
+            else { f.on_error = .Handler(vba_label(prog,f,s.name)?) }
+            // On Error clears the Err object, except -1 which only resets the handler state.
+            if s.name!="-1" {
+                rt.err_number = 0
+                rt.err_description = ""
+                rt.err_source = ""
+            }
+            pc+1
+        },
+        "Resume" => {
+            if !f.handling { fail vba_fail(20) }
+            f.handling = false
+            let at = f.resume_at
+            rt.err_number = 0
+            rt.err_description = ""
+            rt.err_source = ""
+            if s.name=="Next" { return at+1 }
+            if s.name.is_empty() || s.name=="0" { return at }
+            vba_label(prog,f,s.name)?
+        },
+        "Error" => {
+            let e = s.expressions[0]
+            let n = vba_to_tag(vba_eval_scalar(prog,mut rt,mut f,e,e.root)?,.Long)?.i
+            if n<=0 || n>65535 { fail vba_fail(5) }
+            fail vba_fail(n)
+        },
+        "RaiseEvent" => pc+1,
+        "OPEN" | "CLOSE" | "PRINT" | "WRITE" | "INPUT" | "LINE INPUT" | "GET" | "PUT" | "LOCK" | "UNLOCK" | "SEEK" | "NAME" => {
+            if !rt.permissions.files { fail VbaError { number: 70, description: "Permission denied: file access is disabled for this macro" } }
+            fail vba_fail(75)
+        },
+        "Sub" | "Function" | "Property Get" | "Property Let" | "Property Set" => {
+            // Reaching a nested header means the previous procedure lacked its End.
+            VBA_RETURN
+        },
+        "Invalid" => fail vba_compile_error("Syntax error"),
+        _ => fail vba_compile_error("Unsupported statement ${s.kind}"),
+    }
+}
+
+priv fn vba_condition(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExpression) -> bool fails { VbaError } {
+    let v = vba_eval_scalar(prog,mut rt,mut f,e,e.root)?
+    if v.tag==.Null { return false }
+    vba_truth(v)?
+}
+
+priv fn vba_counter(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,name: str) -> VbaPlace fails { VbaError } {
+    let key = vba_key_of(name)
+    if vba_scope_find(rt,f,key) is .Some(p) { return p }
+    if vba_explicit(prog,f.module) { fail vba_compile_error("Variable not defined") }
+    let p = vba_alloc_stack(mut rt,"",0)
+    f.locals.insert(key,p)
+    p
+}
+
+priv fn vba_foreach_assign(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,p: VbaPlace,move item: VbaValue) fails { VbaError } {
+    if item.tag==.Object {
+        vba_store(prog,mut rt,mut f,p,item,true)?
+        return
+    }
+    if item.tag==.Array {
+        let copy = VbaValue { tag: .Array, i: vba_copy_array(mut rt,item.i.to_u64())?.to_i64() }
+        vba_slot_put(mut rt,p,copy)
+        return
+    }
+    vba_store(prog,mut rt,mut f,p,item,false)?
+}
+
+priv fn vba_redim(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,v: VbaVariable,preserve: bool) fails { VbaError } {
+    let key = vba_key_of(v.name)
+    let place = vba_scope_find(rt,f,key)
+    if place.is_none() {
+        let p = vba_alloc_stack(mut rt,"",0)
+        f.locals.insert(key.clone(),p)
+        place = .Some(p)
+    }
+    let .Some(p) = place else { return }
+    let lower: Vec<i64> = []
+    let upper: Vec<i64> = []
+    for b in v.bounds {
+        let lo = if b.lower is .Some(e) { vba_to_tag(vba_eval_scalar(prog,mut rt,mut f,e,e.root)?,.Long)?.i } else { prog.option_base[f.module] }
+        let hi = vba_to_tag(vba_eval_scalar(prog,mut rt,mut f,b.upper,b.upper.root)?,.Long)?.i
+        lower.push(lo)
+        upper.push(hi)
+    }
+    let old = vba_slot_get(rt,p)
+    let decl = if !v.type_name.is_empty() { vba_decl_name(v.type_name) } else if old.tag==.Array { rt.arrays[old.i.to_u64()].decl.clone() } else { "" }
+    if old.tag==.Array && rt.arrays[old.i.to_u64()].fixed { fail vba_fail(10) }
+    let fresh = vba_array_value(decl,lower.clone(),upper.clone())?
+    if preserve && old.tag==.Array {
+        let src = rt.arrays[old.i.to_u64()].clone()
+        if !src.lower.is_empty() {
+            let dims = src.lower.len()
+            if dims!=lower.len() { fail vba_fail(9) }
+            for d in 0..dims-1 {
+                if src.lower[d]!=lower[d] || src.upper[d]!=upper[d] { fail vba_fail(9) }
+            }
+            // Only the last dimension may change; copy overlapping elements.
+            let old_last = (src.upper[dims-1]-src.lower[dims-1]+1).to_u64()
+            let new_last = (upper[dims-1]-lower[dims-1]+1).to_u64()
+            let rows = if old_last==0 { 0 } else { src.items.len()/old_last }
+            let keep = std.num.min(old_last,new_last)
+            let items = src.items
+            for r in 0..rows {
+                for c in 0..keep {
+                    fresh.items[r*new_last+c] = items[r*old_last+c].clone()
+                    rt.arrays[old.i.to_u64()].items[r*old_last+c] = vba_empty()
+                }
+            }
+        }
+    }
+    let h = vba_new_array(mut rt,move fresh)?
+    vba_slot_put(mut rt,p,VbaValue { tag: .Array, i: h.to_i64() })
+}
+
+// A call statement: procedures, methods and Debug.Print without
+// parentheses. A function's result is discarded.
+priv fn vba_call_statement(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExpression,id: u64) fails { VbaError } {
+    let n = e.nodes[id]
+    if n.kind==.Call {
+        let callee = e.nodes[n.children[0]]
+        if callee.kind==.Member && callee.children.len()==2 {
+            let on = e.nodes[callee.children[0]]
+            if on.kind==.Name && vba_key_of(on.text)=="DEBUG" && vba_key_of(e.nodes[callee.children[1]].text)=="PRINT" && vba_scope_find(rt,f,"DEBUG").is_none() {
+                let values: Vec<VbaValue> = []
+                let seps: Vec<str> = []
+                let t = prog.modules[f.module].lex.lines[prog.modules[f.module].statements[f.line].logical].tokens
+                for k in 1..n.children.len() {
+                    let arg = n.children[k]
+                    if e.nodes[arg].kind==.Omitted { continue }
+                    values.push(vba_eval(prog,mut rt,mut f,e,arg)?)
+                    let after = e.nodes[arg].end
+                    seps.push(if after<t.len() && (t[after].text=="," || t[after].text==";") { t[after].text.clone() } else { "" })
+                }
+                vba_debug_print(prog,mut rt,mut f,values,seps,false)?
+                return
+            }
+        }
+        if callee.kind==.Name {
+            let key = vba_key_of(callee.text)
+            if vba_scope_find(rt,f,key).is_none() {
+                let args = vba_eval_args(prog,mut rt,mut f,e,id)?
+                let _ = vba_call_named(prog,mut rt,mut f,key,args)?
+                return
+            }
+        }
+        let _ = vba_eval_call(prog,mut rt,mut f,e,id)?
+        return
+    }
+    if n.kind==.Name {
+        let key = vba_key_of(n.text)
+        if vba_scope_find(rt,f,key).is_none() {
+            let _ = vba_call_named(prog,mut rt,mut f,key,[])?
+            return
+        }
+    }
+    let _ = vba_eval(prog,mut rt,mut f,e,id)?
+}
+
+// Debug.Print: numbers get a leading space for the sign and a trailing
+// space; commas advance to the next 14-column print zone.
+priv fn vba_debug_print(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,values: Vec<VbaValue>,seps: Vec<str>,plain: bool) fails { VbaError } {
+    let line = ""
+    let newline = true
+    for k in 0..values.len() {
+        let v = values[k].clone()
+        if v.tag==.Object { v = vba_scalar(prog,mut rt,mut f,v)? }
+        let text = match v.tag {
+            .Null => "Null",
+            .Missing => "Error 448",
+            .Array => fail vba_fail(13),
+            .String | .Empty | .Date | .Boolean | .Error => vba_text(v)?,
+            _ => {
+                let t = vba_text(v)?
+                if t.starts_with("-") { "$t " } else { " $t " }
+            },
+        }
+        line.push(text)
+        let sep = if k<seps.len() { seps[k] } else { "" }
+        if sep=="," {
+            let width = std.text.char_count(line)
+            let pad = 14-(width%14)
+            line.push(std.text.repeat(" ",pad))
+        }
+        newline = sep!="," && sep!=";"
+    }
+    if values.is_empty() { newline = true }
+    vba_print_line(mut rt,line,newline)
+}
+
+priv fn vba_mid_assign(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,key: str,args: Vec<VbaArg>,move value: VbaValue) -> bool fails { VbaError } {
+    if key!="MID" && key!="MIDB" { return false }
+    if args.len()<2 { fail vba_fail(450) }
+    let .Some(p) = args[0].place else { fail vba_fail(13) }
+    let target = vba_text(vba_slot_get(rt,p))?
+    let start = vba_to_tag(args[1].value,.Long)?.i
+    if start<1 { fail vba_fail(5) }
+    let replacement = vba_text(vba_scalar(prog,mut rt,mut f,value)?)?
+    let size = std.text.char_count(target).to_i64()
+    if start>size { fail vba_fail(5) }
+    let room = size-start+1
+    let n = std.text.char_count(replacement).to_i64()
+    if args.len()>2 && !args[2].omitted { n = std.num.min(n,vba_to_tag(args[2].value,.Long)?.i) }
+    n = std.num.min(n,room)
+    let s0 = (start-1).to_u64()
+    let out = vba_substr(target,0,s0)
+    out.push(vba_substr(replacement,0,n.to_u64()))
+    out.push(vba_substr(target,s0+n.to_u64(),size.to_u64()))
+    vba_store(prog,mut rt,mut f,p,vba_str(out),false)?
+    true
+}

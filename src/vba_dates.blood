@@ -1,0 +1,182 @@
+namespace sheets
+
+// VBA dates count days from 30 December 1899. The integer part selects the
+// day and the absolute fraction is the time, so -1.25 is 29 December 1899
+// at 06:00. Text uses the United States short date and long time forms.
+priv fn vba_civil(serial: f64) -> std.time.Date {
+    let day = std.f64.trunc(serial).to_i64()
+    std.time.civil_from_days(std.num.clamp(day-25569,-719162,2932896))
+}
+
+priv fn vba_day_number(year: i64,month: i64,day: i64) -> i64 {
+    // Normalize months outside 1..12, as DateSerial does.
+    let y = year+std.i64.div_floor(month-1,12)
+    let m = std.i64.rem_floor(month-1,12)+1
+    let first = std.time.days_from_civil(std.time.Date { year: y.to_i32(), month: std.time.Month(m.to_u8()), day: std.time.Day(1) })
+    first+day-1+25569
+}
+
+// Combine a day number with a time fraction, keeping the fraction positive.
+priv fn vba_serial(day: i64,time: f64) -> f64 {
+    if day<0 { day.to_f64()-time } else { day.to_f64()+time }
+}
+
+priv fn vba_time_parts(serial: f64) -> (i64,i64,i64) {
+    let frac = (serial-std.f64.trunc(serial)).abs()
+    let secs = std.f64.round(frac*86400.0).to_i64()
+    if secs>=86400 { secs = 86399 }
+    (secs/3600,(secs/60)%60,secs%60)
+}
+
+priv fn vba_date_part_text(serial: f64) -> str {
+    let d = vba_civil(serial)
+    let month: u8 = d.month
+    let day: u8 = d.day
+    "$month/$day/${d.year}"
+}
+
+priv fn vba_time_text(serial: f64) -> str {
+    let (h,m,s) = vba_time_parts(serial)
+    let hour = if h%12==0 { 12 } else { h%12 }
+    let mm = if m<10 { "0$m" } else { "$m" }
+    let ss = if s<10 { "0$s" } else { "$s" }
+    let half = if h<12 { "AM" } else { "PM" }
+    "$hour:$mm:$ss $half"
+}
+
+priv fn vba_date_text(serial: f64) -> str {
+    let whole = std.f64.trunc(serial)
+    let frac = serial-whole
+    if whole==0.0 && frac!=0.0 { return vba_time_text(serial) }
+    if frac==0.0 { return vba_date_part_text(serial) }
+    "${vba_date_part_text(serial)} ${vba_time_text(serial)}"
+}
+
+priv fn vba_month_name(token: str) -> i64 {
+    let names: Vec<str> = ["JANUARY","FEBRUARY","MARCH","APRIL","MAY","JUNE","JULY","AUGUST","SEPTEMBER","OCTOBER","NOVEMBER","DECEMBER"]
+    let u = std.text.ascii_upper_str(token)
+    if u.len()<3 { return 0 }
+    for j in 0..names.len() {
+        if u==names[j] || u==names[j][0..3] || (u.len()==4 && u=="SEPT" && j==8) { return (j+1).to_i64() }
+    }
+    0
+}
+
+priv fn vba_date_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let kind: u8 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let k: u8 = if std.text.is_ascii_digit(c) { 1 } else if std.text.is_ascii_alpha(c) { 2 } else if c==58 { 3 } else { 0 }
+        if k!=kind || k==3 {
+            if !cur.is_empty() { out.push(std.mem.take(mut cur)) }
+            kind = k
+        }
+        if k==3 { out.push(":") }
+        else if k!=0 { cur.push(text[i..i+1]) }
+    }
+    if !cur.is_empty() { out.push(cur) }
+    out
+}
+
+// Parse the date and time forms accepted by CDate and date literals in the
+// United States locale: m/d/y, y-m-d, month names and 12- or 24-hour times.
+priv fn vba_month_days(y: i64,m: i64) -> i64 {
+    if m<1 || m>12 { return 31 }
+    let days: u8 = std.time.days_in_month(y.to_i32(),std.time.Month(m.to_u8()))
+    days.to_i64()
+}
+
+priv fn vba_two_digit_year(n: i64) -> i64 { if n<30 { 2000+n } else if n<100 { 1900+n } else { n } }
+
+priv fn vba_parse_date(text: str,current_year: i64) -> Option<f64> {
+    let tokens = vba_date_tokens(text.trim())
+    if tokens.is_empty() { return .None }
+    let nums: Vec<i64> = []
+    let month_name: i64 = 0
+    let time: Vec<i64> = []
+    let half = ""
+    let i: u64 = 0
+    while i<tokens.len() {
+        let t = tokens[i]
+        if i+1<tokens.len() && tokens[i+1]==":" {
+            let .Some(h): Option<i64> = try std.num.parse_i64(t) else { return .None }
+            time.push(h)
+            i += 2
+            while i<tokens.len() {
+                let .Some(n): Option<i64> = try std.num.parse_i64(tokens[i]) else { return .None }
+                time.push(n)
+                if i+1<tokens.len() && tokens[i+1]==":" { i += 2 } else { i += 1
+                    break }
+            }
+            continue
+        }
+        let u = std.text.ascii_upper_str(t)
+        if u=="AM" || u=="PM" || u=="A" || u=="P" { half = u[0..1].clone()
+            i += 1
+            continue }
+        if std.text.is_ascii_digit(t.byte(0)) {
+            let .Some(n): Option<i64> = try std.num.parse_i64(t) else { return .None }
+            nums.push(n)
+        } else {
+            let m = vba_month_name(t)
+            if m==0 || month_name!=0 { return .None }
+            month_name = m
+        }
+        i += 1
+    }
+    let secs: f64 = 0.0
+    if !time.is_empty() || !half.is_empty() {
+        let h = if time.is_empty() { if nums.is_empty() { return .None }
+            let last = nums.pop() ?? 0
+            last } else { time[0] }
+        let m = if time.len()>1 { time[1] } else { 0 }
+        let s = if time.len()>2 { time[2] } else { 0 }
+        if !half.is_empty() {
+            if h<1 || h>12 { return .None }
+            if half=="A" && h==12 { h = 0 }
+            if half=="P" && h<12 { h += 12 }
+        }
+        if h>23 || m>59 || s>59 || time.len()>3 { return .None }
+        secs = ((h*3600+m*60+s).to_f64())/86400.0
+    }
+    if nums.is_empty() && month_name==0 { return .Some(secs) }
+    let y: i64 = 0
+    let mo: i64 = 0
+    let d: i64 = 0
+    if month_name!=0 {
+        mo = month_name
+        if nums.len()==2 {
+            if nums[0]>31 { y = nums[0]
+                d = nums[1] } else { d = nums[0]
+                y = vba_two_digit_year(nums[1]) }
+        } else if nums.len()==1 {
+            d = nums[0]
+            y = current_year
+            if nums[0]>31 { y = nums[0]
+                d = 1 }
+        } else { return .None }
+    } else if nums.len()==3 {
+        if nums[0]>31 || tokens[0].len()==4 { y = nums[0]
+            mo = nums[1]
+            d = nums[2] }
+        else {
+            mo = nums[0]
+            d = nums[1]
+            y = vba_two_digit_year(nums[2])
+            if mo>12 && d<=12 { let t = mo
+                mo = d
+                d = t }
+        }
+    } else if nums.len()==2 {
+        mo = nums[0]
+        d = nums[1]
+        y = current_year
+        if mo>12 && d>31 { return .None }
+        if d>31 || (mo<=12 && d>vba_month_days(y,mo)) { y = vba_two_digit_year(d)
+            d = 1 }
+    } else { return .None }
+    if y<100 || y>9999 || mo<1 || mo>12 || d<1 || d>vba_month_days(y,mo) { return .None }
+    .Some(vba_serial(vba_day_number(y,mo,d),secs))
+}

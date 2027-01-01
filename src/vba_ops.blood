@@ -1,0 +1,349 @@
+namespace sheets
+
+// Operator semantics follow the VBA language reference. Operands reach
+// these functions as scalars: the evaluator resolves default members first.
+// https://learn.microsoft.com/en-us/office/vba/language/reference/operators-summary
+
+priv fn vba_rank(t: VbaTag) -> u64 {
+    match t {
+        .Empty => 1, .Boolean => 2, .Byte => 1, .Integer => 2, .Long => 3, .LongLong => 4,
+        .Single => 5, .Double => 6, .Currency => 7, .Date => 8, .String => 6,
+        _ => 6,
+    }
+}
+
+// Arithmetic result type for + - *. Byte and Empty are narrowest; Single
+// combined with Long or wider integers widens to Double.
+priv fn vba_arith_tag(a: VbaValue,b: VbaValue) -> VbaTag {
+    let ta = if a.tag==.String { VbaTag.Double } else if a.tag==.Empty { VbaTag.Integer } else if a.tag==.Boolean { VbaTag.Integer } else { a.tag }
+    let tb = if b.tag==.String { VbaTag.Double } else if b.tag==.Empty { VbaTag.Integer } else if b.tag==.Boolean { VbaTag.Integer } else { b.tag }
+    if a.tag==.Empty && b.tag==.Empty { return .Integer }
+    if a.tag==.Byte && (b.tag==.Byte || b.tag==.Empty) || b.tag==.Byte && a.tag==.Empty { return .Byte }
+    if ta==.Currency || tb==.Currency { return .Currency }
+    if ta==.Double || tb==.Double { return .Double }
+    if ta==.Single || tb==.Single {
+        if ta==.Long || tb==.Long || ta==.LongLong || tb==.LongLong { return .Double }
+        return .Single
+    }
+    if ta==.LongLong || tb==.LongLong { return .LongLong }
+    if ta==.Long || tb==.Long { return .Long }
+    .Integer
+}
+
+// Widen an integer result that overflowed a Variant operation:
+// Byte to Integer, Integer to Long, Long to Double.
+priv fn vba_widen(tag: VbaTag) -> VbaTag {
+    match tag {
+        .Byte => .Integer,
+        .Integer => .Long,
+        .Long => .Double,
+        .Single => .Double,
+        _ => tag,
+    }
+}
+
+priv fn vba_make_number(tag: VbaTag,x: f64,boxed: bool) -> VbaValue fails { VbaError } {
+    let t = tag
+    loop {
+        if t==.Double || t==.Date {
+            if !x.is_finite() { fail vba_fail(6) }
+            return VbaValue { tag: t, f: x, boxed }
+        }
+        if t==.Single {
+            if vba_fits(.Single,x) { return VbaValue { tag: t, f: x.to_f32().to_f64(), boxed } }
+        } else if t==.Currency {
+            if vba_fits(.Currency,x) { return VbaValue { tag: t, i: vba_round_even(x*10000.0).to_i64(), boxed } }
+            fail vba_fail(6)
+        } else if vba_fits(t,x) {
+            return VbaValue { tag: t, i: x.to_i64(), boxed }
+        }
+        if !boxed || t==.LongLong { fail vba_fail(6) }
+        t = vba_widen(t)
+    }
+}
+
+priv fn vba_add_numbers(a: VbaValue,b: VbaValue,op: str) -> VbaValue fails { VbaError } {
+    let boxed = a.boxed || b.boxed
+    let tag = vba_arith_tag(a,b)
+    if tag==.LongLong && a.tag!=.Single && b.tag!=.Single {
+        let x = vba_to_tag(a,.LongLong)?.i
+        let y = vba_to_tag(b,.LongLong)?.i
+        let r = match op {
+            "+" => std.i64.checked_add(x,y) catch { _ => fail vba_fail(6) },
+            "-" => std.i64.checked_sub(x,y) catch { _ => fail vba_fail(6) },
+            _ => std.i64.checked_mul(x,y) catch { _ => fail vba_fail(6) },
+        }
+        return VbaValue { tag: .LongLong, i: r, boxed }
+    }
+    if tag==.Currency {
+        let x = vba_to_tag(a,.Currency)?.i.to_f64()
+        let y = vba_to_tag(b,.Currency)?.i.to_f64()
+        let r = match op { "+" => x+y, "-" => x-y, _ => x*y/10000.0 }
+        if r.abs()>9.223372036854775807e18 { fail vba_fail(6) }
+        return VbaValue { tag: .Currency, i: if op=="*" { vba_round_even(r).to_i64() } else { r.to_i64() }, boxed }
+    }
+    let x = vba_num(a)?
+    let y = vba_num(b)?
+    let r = match op { "+" => x+y, "-" => x-y, _ => x*y }
+    // Date plus or minus a number stays a Date; two dates subtract to Double.
+    if (a.tag==.Date || b.tag==.Date) && op!="*" {
+        if op=="-" && a.tag==.Date && b.tag==.Date { return VbaValue { tag: .Double, f: r, boxed } }
+        if r< -657434.0 || r>=2958466.0 { fail vba_fail(6) }
+        return VbaValue { tag: .Date, f: r, boxed }
+    }
+    vba_make_number(tag,r,boxed)?
+}
+
+priv fn vba_long_operand(v: VbaValue) -> i64 fails { VbaError } {
+    if v.tag==.LongLong { return v.i }
+    if vba_is_integral_tag(v.tag) { return v.i }
+    let x = vba_round_even(vba_num(v)?)
+    if !vba_fits(.Long,x) { fail vba_fail(6) }
+    x.to_i64()
+}
+
+priv fn vba_int_result_tag(a: VbaValue,b: VbaValue) -> VbaTag {
+    if a.tag==.LongLong || b.tag==.LongLong { return .LongLong }
+    if a.tag==.Byte && (b.tag==.Byte || b.tag==.Empty) { return .Byte }
+    if (a.tag is .Byte | .Integer | .Boolean | .Empty) && (b.tag is .Byte | .Integer | .Boolean | .Empty) { return .Integer }
+    .Long
+}
+
+// Logical operators are bitwise on integers. Two Booleans give a Boolean.
+priv fn vba_logic(op: str,a: VbaValue,b: VbaValue) -> VbaValue fails { VbaError } {
+    if a.tag==.Null || b.tag==.Null {
+        // Three-valued logic: False And Null is False, True Or Null is True.
+        let other = if a.tag==.Null { b } else { a }
+        if other.tag==.Null { return vba_null() }
+        let bits = vba_long_operand(other)?
+        if op=="AND" && bits==0 { return if other.tag==.Boolean { vba_bool(false) } else { vba_int(0) } }
+        if op=="OR" && bits==-1 { return if other.tag==.Boolean { vba_bool(true) } else { vba_int(-1) } }
+        if op=="IMP" && a.tag!=.Null && bits==0 { return vba_bool(true) }
+        if op=="IMP" && b.tag!=.Null && bits==-1 { return vba_bool(true) }
+        return vba_null()
+    }
+    let x = vba_long_operand(a)?
+    let y = vba_long_operand(b)?
+    let r = match op {
+        "AND" => x & y,
+        "OR" => x | y,
+        "XOR" => x ^ y,
+        "EQV" => (x ^ y) ^ -1,
+        _ => (x ^ -1) | y,
+    }
+    if a.tag==.Boolean && b.tag==.Boolean { return vba_bool(r!=0) }
+    let tag = vba_int_result_tag(a,b)
+    if tag==.Byte { return VbaValue { tag, i: r & 255 } }
+    VbaValue { tag, i: r }
+}
+
+// String comparison, binary or case-insensitive under Option Compare Text.
+priv fn vba_compare_text(a: str,b: str,text: bool) -> i64 {
+    let x = if text { std.text.lower(a) } else { a.clone() }
+    let y = if text { std.text.lower(b) } else { b.clone() }
+    if x==y { return 0 }
+    // Binary comparison orders UTF-16 code units. Code points agree for
+    // the Basic Multilingual Plane.
+    if x<y { -1 } else { 1 }
+}
+
+// Compare two scalars: -1, 0 or 1, or .None for Null.
+// A numeric Variant is always less than a string Variant; a typed string
+// compared with a number converts the string.
+priv fn vba_compare(a: VbaValue,b: VbaValue,text: bool) -> Option<i64> fails { VbaError } {
+    if a.tag==.Null || b.tag==.Null { return .None }
+    if a.tag==.Error || b.tag==.Error || a.tag==.Missing || b.tag==.Missing {
+        if (a.tag==.Error || a.tag==.Missing) && (b.tag==.Error || b.tag==.Missing) { return .Some(if a.i==b.i { 0 } else if a.i<b.i { -1 } else { 1 }) }
+        fail vba_fail(13)
+    }
+    let sa = a.tag==.String
+    let sb = b.tag==.String
+    if sa && sb { return .Some(vba_compare_text(a.s,b.s,text)) }
+    if sa && b.tag==.Empty { return .Some(vba_compare_text(a.s,"",text)) }
+    if sb && a.tag==.Empty { return .Some(vba_compare_text("",b.s,text)) }
+    if sa || sb {
+        let boxed_string = if sa { a.boxed } else { b.boxed }
+        let boxed_number = if sa { b.boxed } else { a.boxed }
+        if boxed_string && boxed_number { return .Some(if sa { 1 } else { -1 }) }
+        let x = vba_num(a)?
+        let y = vba_num(b)?
+        return .Some(if x==y { 0 } else if x<y { -1 } else { 1 })
+    }
+    if a.tag==.Currency && b.tag==.Currency {
+        return .Some(if a.i==b.i { 0 } else if a.i<b.i { -1 } else { 1 })
+    }
+    if (a.tag==.LongLong || vba_is_integral_tag(a.tag)) && (b.tag==.LongLong || vba_is_integral_tag(b.tag)) {
+        return .Some(if a.i==b.i { 0 } else if a.i<b.i { -1 } else { 1 })
+    }
+    let x = vba_num(a)?
+    let y = vba_num(b)?
+    // A Single compared with a Double compares at Single precision.
+    if a.tag==.Single && b.tag==.Double { y = y.to_f32().to_f64() }
+    if b.tag==.Single && a.tag==.Double { x = x.to_f32().to_f64() }
+    .Some(if x==y { 0 } else if x<y { -1 } else { 1 })
+}
+
+priv fn vba_concat_text(v: VbaValue) -> str fails { VbaError } {
+    if v.tag==.Null { return "" }
+    vba_text(v)?
+}
+
+priv fn vba_binary(op: str,a: VbaValue,b: VbaValue,text: bool) -> VbaValue fails { VbaError } {
+    let boxed = a.boxed || b.boxed
+    if op=="&" {
+        if a.tag==.Null && b.tag==.Null { return vba_null() }
+        let s = vba_concat_text(a)?
+        s.push(vba_concat_text(b)?)
+        return VbaValue { tag: .String, s, boxed: true }
+    }
+    if op=="=" || op=="<>" || op=="<" || op==">" || op=="<=" || op==">=" {
+        let .Some(c) = vba_compare(a,b,text)? else { return vba_null() }
+        let r = match op { "=" => c==0, "<>" => c!=0, "<" => c<0, ">" => c>0, "<=" => c<=0, _ => c>=0 }
+        return vba_bool(r)
+    }
+    if op=="LIKE" {
+        if a.tag==.Null || b.tag==.Null { return vba_null() }
+        return vba_bool(vba_like(vba_text(a)?,vba_text(b)?,text)?)
+    }
+    if op=="AND" || op=="OR" || op=="XOR" || op=="EQV" || op=="IMP" { return vba_logic(op,a,b)? }
+    if a.tag==.Null || b.tag==.Null { return vba_null() }
+    if op=="+" && a.tag==.String && b.tag==.String {
+        let s = a.s.clone()
+        s.push(b.s)
+        return VbaValue { tag: .String, s, boxed }
+    }
+    if op=="+" && (a.tag==.String && b.tag==.Empty || a.tag==.Empty && b.tag==.String) {
+        return VbaValue { tag: .String, s: if a.tag==.String { a.s.clone() } else { b.s.clone() }, boxed }
+    }
+    if op=="+" || op=="-" || op=="*" { return vba_add_numbers(a,b,op)? }
+    if op=="/" {
+        let x = vba_num(a)?
+        let y = vba_num(b)?
+        if y==0.0 { fail vba_fail(if x==0.0 { 6 } else { 11 }) }
+        let tag = if (a.tag==.Single || a.tag==.Integer || a.tag==.Byte || a.tag==.Boolean || a.tag==.Empty) &&
+            (b.tag==.Single || b.tag==.Integer || b.tag==.Byte || b.tag==.Boolean || b.tag==.Empty) && (a.tag==.Single || b.tag==.Single) { VbaTag.Single }
+            else if a.tag==.Currency || b.tag==.Currency { VbaTag.Currency } else { VbaTag.Double }
+        return vba_make_number(tag,x/y,boxed)?
+    }
+    if op=="\\" || op=="MOD" {
+        let tag = vba_int_result_tag(a,b)
+        let x = if tag==.LongLong { vba_to_tag(a,.LongLong)?.i } else { vba_long_operand(a)? }
+        let y = if tag==.LongLong { vba_to_tag(b,.LongLong)?.i } else { vba_long_operand(b)? }
+        if y==0 { fail vba_fail(11) }
+        let r = if op=="MOD" { x%y } else { x/y }
+        if a.tag==.Single || a.tag==.Double || a.tag==.String || a.tag==.Currency || a.tag==.Date ||
+            b.tag==.Single || b.tag==.Double || b.tag==.String || b.tag==.Currency || b.tag==.Date {
+            if op=="MOD" && (a.tag==.Double || b.tag==.Double || a.tag==.Single || b.tag==.Single || a.tag==.String || b.tag==.String) { return VbaValue { tag: .Long, i: r, boxed } }
+            return VbaValue { tag: .Long, i: r, boxed }
+        }
+        return vba_make_number(tag,r.to_f64(),boxed)?
+    }
+    if op=="^" {
+        let x = vba_num(a)?
+        let y = vba_num(b)?
+        if x<0.0 && y!=std.f64.trunc(y) { fail vba_fail(5) }
+        if x==0.0 && y<0.0 { fail vba_fail(5) }
+        let r = std.f64.pow(x,y)
+        if !r.is_finite() { fail vba_fail(6) }
+        return VbaValue { tag: .Double, f: r, boxed }
+    }
+    fail vba_fail(5)
+}
+
+priv fn vba_negate(v: VbaValue) -> VbaValue fails { VbaError } {
+    match v.tag {
+        .Null => vba_null(),
+        .Empty => vba_int(0),
+        .Boolean => vba_int(if v.i!=0 { 1 } else { 0 }),
+        .Byte => vba_int(-v.i),
+        .Integer | .Long => vba_make_number(v.tag,(-v.i).to_f64(),v.boxed)?,
+        .LongLong => VbaValue { tag: .LongLong, i: std.i64.checked_neg(v.i) catch { _ => fail vba_fail(6) }, boxed: v.boxed },
+        .Currency => vba_currency_scaled(-v.i),
+        .Single | .Double | .Date => VbaValue { tag: v.tag, f: -v.f, boxed: v.boxed },
+        .String => vba_double(-vba_num(v)?),
+        _ => fail vba_fail(13),
+    }
+}
+
+priv fn vba_not(v: VbaValue) -> VbaValue fails { VbaError } {
+    if v.tag==.Null { return vba_null() }
+    if v.tag==.Boolean { return vba_bool(v.i==0) }
+    let x = vba_long_operand(v)?
+    let tag = if v.tag==.Byte { VbaTag.Byte } else if v.tag==.Integer || v.tag==.Empty { VbaTag.Integer } else if v.tag==.LongLong { VbaTag.LongLong } else { VbaTag.Long }
+    if tag==.Byte { return VbaValue { tag, i: (x ^ -1) & 255 } }
+    VbaValue { tag, i: x ^ -1 }
+}
+
+// Like patterns: ? one character, * any run, # one digit, [list] and
+// [!list] with ranges. Under Option Compare Text letters ignore case.
+priv fn vba_like(s: str,pattern: str,text: bool) -> bool fails { VbaError } {
+    let a: Vec<u32> = []
+    for c in (if text { std.text.lower(s) } else { s.clone() }).chars() { let u: u32 = c
+        a.push(u) }
+    let p: Vec<u32> = []
+    for c in (if text { std.text.lower(pattern) } else { pattern.clone() }).chars() { let u: u32 = c
+        p.push(u) }
+    // Validate brackets first, so a bad pattern fails even when unmatched.
+    let k: u64 = 0
+    while k<p.len() {
+        if p[k]==91 {
+            let j = k+1
+            while j<p.len() && p[j]!=93 { j += 1 }
+            if j>=p.len() { fail vba_fail(93) }
+            k = j
+        }
+        k += 1
+    }
+    vba_like_at(a,0,p,0)
+}
+
+priv fn vba_like_at(a: Vec<u32>,i0: u64,p: Vec<u32>,j0: u64) -> bool {
+    let i = i0
+    let j = j0
+    while j<p.len() {
+        let c = p[j]
+        if c==42 {
+            while j<p.len() && p[j]==42 { j += 1 }
+            if j==p.len() { return true }
+            for k in i..a.len()+1 {
+                if vba_like_at(a,k,p,j) { return true }
+            }
+            return false
+        }
+        if i>=a.len() { return false }
+        if c==63 { i += 1
+            j += 1
+            continue }
+        if c==35 {
+            if a[i]<48 || a[i]>57 { return false }
+            i += 1
+            j += 1
+            continue
+        }
+        if c==91 {
+            let close = j+1
+            while close<p.len() && p[close]!=93 { close += 1 }
+            let k = j+1
+            let negate = k<close && p[k]==33
+            if negate { k += 1 }
+            let hit = false
+            while k<close {
+                if k+2<close && p[k+1]==45 {
+                    if a[i]>=p[k] && a[i]<=p[k+2] { hit = true }
+                    k += 3
+                } else {
+                    if a[i]==p[k] { hit = true }
+                    k += 1
+                }
+            }
+            if hit==negate { return false }
+            i += 1
+            j = close+1
+            continue
+        }
+        if a[i]!=c { return false }
+        i += 1
+        j += 1
+    }
+    i==a.len()
+}

@@ -1,0 +1,804 @@
+namespace sheets
+
+// Built-in VBA library functions. Each returns .None when the name is not
+// one of its functions so later groups can be tried.
+// https://learn.microsoft.com/en-us/office/vba/language/reference/functions-visual-basic-for-applications
+
+priv fn vba_builtin(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,key: str,args: Vec<VbaValue>) -> Option<VbaValue> fails { VbaError } {
+    let name = if key.ends_with("$") { key[0..key.len()-1].clone() } else { key.clone() }
+    if vba_builtin_core(prog,mut rt,mut f,name,args)? is .Some(v) { return .Some(v) }
+    if vba_builtin_library(prog,mut rt,mut f,name,args)? is .Some(v) { return .Some(v) }
+    .None
+}
+
+// Arity check for inspection functions, which accept a Missing argument.
+priv fn vba_want_any(args: Vec<VbaValue>,min: u64,max: u64) fails { VbaError } {
+    if args.len()<min { fail vba_fail(449) }
+    if args.len()>max { fail vba_fail(450) }
+}
+
+priv fn vba_want(args: Vec<VbaValue>,min: u64,max: u64) fails { VbaError } {
+    if args.len()<min {
+        fail VbaError { number: 449, description: vba_error_text(449) }
+    }
+    if args.len()>max { fail VbaError { number: 450, description: vba_error_text(450) } }
+    for k in 0..min { if args[k].tag==.Missing { fail vba_fail(449) } }
+}
+
+priv fn vba_given(args: Vec<VbaValue>,k: u64) -> bool { k<args.len() && args[k].tag!=.Missing }
+
+priv fn vba_long_arg(args: Vec<VbaValue>,k: u64,fallback: i64) -> i64 fails { VbaError } {
+    if !vba_given(args,k) { return fallback }
+    vba_to_tag(args[k],.Long)?.i
+}
+
+priv fn vba_text_arg(args: Vec<VbaValue>,k: u64) -> str fails { VbaError } {
+    if !vba_given(args,k) { return "" }
+    vba_text(args[k])?
+}
+
+priv fn vba_str_or_null(args: Vec<VbaValue>,k: u64) -> Option<str> fails { VbaError } {
+    if args[k].tag==.Null { return .None }
+    .Some(vba_text(args[k])?)
+}
+
+// Scalarize object arguments through their default members, except for
+// functions that inspect objects themselves.
+priv fn vba_plain_args(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,name: str,args: Vec<VbaValue>) -> Vec<VbaValue> fails { VbaError } {
+    match name {
+        "TYPENAME" | "VARTYPE" | "ISOBJECT" | "ISARRAY" | "ISMISSING" | "ISEMPTY" | "ISNULL" | "ISERROR" |
+        "UBOUND" | "LBOUND" | "ARRAY" | "JOIN" | "FILTER" | "IIF" | "CHOOSE" | "SWITCH" | "ISNOTHING" | "OBJPTR" | "CALLBYNAME" => return args.clone(),
+        _ => {},
+    }
+    let out: Vec<VbaValue> = []
+    for a in args {
+        if a.tag==.Object && a.i!=0 { out.push(vba_scalar(prog,mut rt,mut f,a.clone())?) } else { out.push(a.clone()) }
+    }
+    out
+}
+
+priv fn vba_bound(rt: VbaRuntime,args: Vec<VbaValue>,upper: bool) -> VbaValue fails { VbaError } {
+    vba_want(args,1,2)?
+    if args[0].tag!=.Array { fail vba_fail(13) }
+    let a = rt.arrays[args[0].i.to_u64()]
+    let d = vba_long_arg(args,1,1)?
+    if a.lower.is_empty() || d<1 || d.to_u64()>a.lower.len() { fail vba_fail(9) }
+    vba_long(if upper { a.upper[(d-1).to_u64()] } else { a.lower[(d-1).to_u64()] })
+}
+
+priv fn vba_instr(args: Vec<VbaValue>,text: bool,reverse: bool) -> VbaValue fails { VbaError } {
+    // InStr([start,] string1, string2[, compare]); InStrRev(string1, string2[, start[, compare]]).
+    let start: i64 = if reverse { -1 } else { 1 }
+    let a: u64 = 0
+    let b: u64 = 1
+    let mode = text
+    if reverse {
+        vba_want(args,2,4)?
+        if vba_given(args,2) { start = vba_to_tag(args[2],.Long)?.i }
+        if vba_given(args,3) { mode = vba_to_tag(args[3],.Long)?.i==1 }
+    } else {
+        vba_want(args,2,4)?
+        if args.len()>=3 && vba_is_numeric_tag(args[0].tag) && args[0].tag!=.Date || args.len()>=3 && args[0].tag==.Null {
+            if args[0].tag==.Null { return vba_null() }
+            start = vba_to_tag(args[0],.Long)?.i
+            a = 1
+            b = 2
+            if vba_given(args,3) { mode = vba_to_tag(args[3],.Long)?.i==1 }
+        }
+    }
+    if args[a].tag==.Null || args[b].tag==.Null { return vba_null() }
+    let hay = vba_text(args[a])?
+    let needle = vba_text(args[b])?
+    if mode { hay = std.text.lower(hay)
+        needle = std.text.lower(needle) }
+    let hc: Vec<str> = []
+    for c in hay.chars() { let s = ""
+        std.text.push_scalar(mut s,c)
+        hc.push(s) }
+    let nc: Vec<str> = []
+    for c in needle.chars() { let s = ""
+        std.text.push_scalar(mut s,c)
+        nc.push(s) }
+    let n = hc.len().to_i64()
+    let m = nc.len().to_i64()
+    if reverse {
+        if start==0 || start< -1 { fail vba_fail(5) }
+        if start==-1 { start = n }
+        if m==0 { return vba_long(if start<=n { start } else { 0 }) }
+        let last = std.num.min(start,n)-m
+        let i = last
+        while i>=0 {
+            let ok = true
+            for j in 0..m { if hc[(i+j).to_u64()]!=nc[j.to_u64()] { ok = false
+                break } }
+            if ok { return vba_long(i+1) }
+            i -= 1
+        }
+        return vba_long(0)
+    }
+    if start<1 { fail vba_fail(5) }
+    if m==0 { return vba_long(if start<=n+1 { start } else { 0 }) }
+    let i = start-1
+    while i+m<=n {
+        let ok = true
+        for j in 0..m { if hc[(i+j).to_u64()]!=nc[j.to_u64()] { ok = false
+            break } }
+        if ok { return vba_long(i+1) }
+        i += 1
+    }
+    vba_long(0)
+}
+
+priv fn vba_split(mut rt: VbaRuntime,args: Vec<VbaValue>,text: bool) -> VbaValue fails { VbaError } {
+    vba_want(args,1,4)?
+    let s = vba_text(args[0])?
+    let delim = if vba_given(args,1) { vba_text(args[1])? } else { " " }
+    let limit = vba_long_arg(args,2,-1)?
+    let items: Vec<VbaValue> = []
+    if s.is_empty() {
+        return vba_temp_array(mut rt,VbaArray { decl: "STRING", lower: [0], upper: [-1] })?
+    }
+    if delim.is_empty() || limit==1 {
+        items.push(vba_str(s))
+    } else {
+        let hay = if text { std.text.lower(s) } else { s.clone() }
+        let d = if text { std.text.lower(delim) } else { delim.clone() }
+        let at: u64 = 0
+        loop {
+            if limit>0 && items.len().to_i64()==limit-1 { items.push(vba_str(s[at..s.len()].clone())); break }
+            let .Ok(k) = try hay.find_from(d,at) else { items.push(vba_str(s[at..s.len()].clone())); break }
+            items.push(vba_str(s[at..k].clone()))
+            at = k+d.len()
+        }
+    }
+    let n = items.len().to_i64()
+    vba_temp_array(mut rt,VbaArray { decl: "STRING", lower: [0], upper: [n-1], items })?
+}
+
+priv fn vba_replace(args: Vec<VbaValue>,text: bool) -> VbaValue fails { VbaError } {
+    vba_want(args,3,6)?
+    let s = vba_text(args[0])?
+    let find = vba_text(args[1])?
+    let with = vba_text(args[2])?
+    let start = vba_long_arg(args,3,1)?
+    let count = vba_long_arg(args,4,-1)?
+    let mode = if vba_given(args,5) { vba_to_tag(args[5],.Long)?.i==1 } else { text }
+    if start<1 { fail vba_fail(5) }
+    let size = std.text.char_count(s).to_i64()
+    if start>size { return vba_str("") }
+    let tail = vba_substr(s,(start-1).to_u64(),size.to_u64())
+    if find.is_empty() || count==0 { return vba_str(tail) }
+    let hay = if mode { std.text.lower(tail) } else { tail.clone() }
+    let needle = if mode { std.text.lower(find) } else { find.clone() }
+    let out = ""
+    let at: u64 = 0
+    let done: i64 = 0
+    loop {
+        if count>=0 && done>=count { break }
+        let .Ok(k) = try hay.find_from(needle,at) else { break }
+        out.push(tail[at..k])
+        out.push(with)
+        at = k+needle.len()
+        done += 1
+    }
+    out.push(tail[at..tail.len()])
+    vba_str(out)
+}
+
+// Val reads leading numeric characters, ignoring spaces, tabs and line feeds.
+priv fn vba_val(s: str) -> VbaValue {
+    let clean = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c==32 || c==9 || c==10 || c==13 { continue }
+        clean.push(s[i..i+1])
+    }
+    if clean.len()>=2 && clean.byte(0)==38 {
+        let end: u64 = 2
+        while end<clean.len() && vba_hex_digit(clean.byte(end),if clean.byte(1)==72 || clean.byte(1)==104 { 16 } else { 8 }).is_some() { end += 1 }
+        if vba_radix_literal(clean[0..end]) is .Some(v) { return vba_double(vba_num(v) ?? 0.0) }
+        return vba_double(0.0)
+    }
+    let end: u64 = 0
+    let seen_digit = false
+    let seen_dot = false
+    let seen_exp = false
+    while end<clean.len() {
+        let c = clean.byte(end)
+        if std.text.is_ascii_digit(c) { seen_digit = true
+            end += 1
+            continue }
+        if (c==43 || c==45) && (end==0 || clean.byte(end-1)==69 || clean.byte(end-1)==101 || clean.byte(end-1)==68 || clean.byte(end-1)==100) { end += 1
+            continue }
+        if c==46 && !seen_dot && !seen_exp { seen_dot = true
+            end += 1
+            continue }
+        if (c==69 || c==101 || c==68 || c==100) && seen_digit && !seen_exp { seen_exp = true
+            end += 1
+            continue }
+        break
+    }
+    let body = clean[0..end].clone().replace("d","e").replace("D","e")
+    while body.len()>0 && !std.text.is_ascii_digit(body.byte(body.len()-1)) && body.byte(body.len()-1)!=46 { body = body[0..body.len()-1].clone() }
+    vba_double(std.num.parse_f64(body) ?? 0.0)
+}
+
+priv fn vba_is_numeric(v: VbaValue) -> bool {
+    match v.tag {
+        .Empty | .Boolean | .Byte | .Integer | .Long | .LongLong | .Single | .Double | .Currency => true,
+        .String => (try vba_parse_number(v.s)).is_ok(),
+        _ => false,
+    }
+}
+
+priv fn vba_round(x: f64,digits: i64) -> f64 {
+    let scale = std.f64.pow(10.0,digits.to_f64())
+    let y = x*scale
+    // Decimal-correct rounding of the scaled value, half to even.
+    let r = vba_round_even(std.num.parse_f64(std.text.fmt_f64_sci(y,14)) ?? y)
+    r/scale
+}
+
+priv fn vba_numeric_result(v: VbaValue,x: f64) -> VbaValue fails { VbaError } {
+    match v.tag {
+        .Integer | .Long | .Byte | .LongLong | .Boolean => vba_to_tag(vba_double(x),if v.tag==.Boolean { VbaTag.Integer } else { v.tag })?,
+        .Single => VbaValue { tag: .Single, f: x.to_f32().to_f64() },
+        .Currency => vba_to_tag(vba_double(x),.Currency)?,
+        .Date => vba_date(x),
+        _ => vba_double(x),
+    }
+}
+
+priv fn vba_builtin_core(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,name: str,raw: Vec<VbaValue>) -> Option<VbaValue> fails { VbaError } {
+    let text = prog.compare_text[f.module]
+    let known = match name {
+        "LEN" | "LEFT" | "RIGHT" | "MID" | "UCASE" | "LCASE" | "TRIM" | "LTRIM" | "RTRIM" | "CSTR" | "CINT" | "CLNG" |
+        "CLNGLNG" | "CLNGPTR" | "CDBL" | "CSNG" | "CCUR" | "CBOOL" | "CBYTE" | "CDATE" | "CVAR" | "CVDATE" | "INT" | "FIX" |
+        "ABS" | "SGN" | "SQR" | "EXP" | "LOG" | "SIN" | "COS" | "TAN" | "ATN" | "ROUND" | "ISNUMERIC" | "ISEMPTY" |
+        "ISNULL" | "ISARRAY" | "ISOBJECT" | "ISMISSING" | "ISERROR" | "ISDATE" | "TYPENAME" | "VARTYPE" | "UBOUND" | "LBOUND" |
+        "ARRAY" | "SPLIT" | "JOIN" | "INSTR" | "INSTRREV" | "REPLACE" | "CHR" | "CHRW" | "ASC" | "ASCW" | "STR" | "VAL" |
+        "SPACE" | "STRING" | "STRREVERSE" | "STRCOMP" | "IIF" | "CHOOSE" | "SWITCH" | "NOW" | "DATE" | "TIME" | "TIMER" |
+        "RND" | "RANDOMIZE" | "MSGBOX" | "INPUTBOX" | "CVERR" | "NZ" | "DOEVENTS" | "ERROR" | "FILTER" | "HEX" | "OCT" |
+        "DATESERIAL" | "TIMESERIAL" | "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND" | "WEEKDAY" | "SHELL" |
+        "CREATEOBJECT" | "GETOBJECT" | "ENVIRON" | "DIR" | "KILL" | "MKDIR" | "RMDIR" | "FILECOPY" | "CURDIR" | "CHDIR" | "FREEFILE" |
+        "SENDKEYS" | "APPACTIVATE" | "CALLBYNAME" => true,
+        _ => false,
+    }
+    if !known { return .None }
+    let args = vba_plain_args(prog,mut rt,mut f,name,raw)?
+    let r = match name {
+        "LEN" => {
+            vba_want(args,1,1)?
+            if args[0].tag==.Null { return .Some(vba_null()) }
+            vba_long(std.text.char_count(vba_text(args[0])?).to_i64())
+        },
+        "LEFT" | "RIGHT" => {
+            vba_want(args,2,2)?
+            if args[0].tag==.Null { return .Some(vba_null()) }
+            let s = vba_text(args[0])?
+            let n = vba_to_tag(args[1],.Long)?.i
+            if n<0 { fail vba_fail(5) }
+            let size = std.text.char_count(s)
+            let count = std.num.min(n.to_u64(),size)
+            vba_str(if name=="LEFT" { vba_substr(s,0,count) } else { vba_substr(s,size-count,count) })
+        },
+        "MID" => {
+            vba_want(args,2,3)?
+            if args[0].tag==.Null { return .Some(vba_null()) }
+            let s = vba_text(args[0])?
+            let start = vba_to_tag(args[1],.Long)?.i
+            if start<1 { fail vba_fail(5) }
+            let size = std.text.char_count(s)
+            let n = if vba_given(args,2) { vba_to_tag(args[2],.Long)?.i } else { size.to_i64() }
+            if n<0 { fail vba_fail(5) }
+            vba_str(vba_substr(s,(start-1).to_u64(),n.to_u64()))
+        },
+        "UCASE" | "LCASE" => {
+            vba_want(args,1,1)?
+            if args[0].tag==.Null { return .Some(vba_null()) }
+            let s = vba_text(args[0])?
+            vba_str(if name=="UCASE" { std.text.upper(s) } else { std.text.lower(s) })
+        },
+        "TRIM" | "LTRIM" | "RTRIM" => {
+            vba_want(args,1,1)?
+            if args[0].tag==.Null { return .Some(vba_null()) }
+            let s = vba_text(args[0])?
+            let a: u64 = 0
+            let b = s.len()
+            if name!="RTRIM" { while a<b && s.byte(a)==32 { a += 1 } }
+            if name!="LTRIM" { while b>a && s.byte(b-1)==32 { b -= 1 } }
+            vba_str(s[a..b].clone())
+        },
+        "CSTR" => { vba_want(args,1,1)?
+            vba_str(vba_text(args[0])?) },
+        "CINT" => { vba_want(args,1,1)?
+            vba_to_tag(args[0],.Integer)? },
+        "CLNG" => { vba_want(args,1,1)?
+            vba_to_tag(args[0],.Long)? },
+        "CLNGLNG" | "CLNGPTR" => { vba_want(args,1,1)?
+            vba_to_tag(args[0],.LongLong)? },
+        "CBYTE" => { vba_want(args,1,1)?
+            vba_to_tag(args[0],.Byte)? },
+        "CDBL" => { vba_want(args,1,1)?
+            vba_to_tag(args[0],.Double)? },
+        "CSNG" => { vba_want(args,1,1)?
+            vba_to_tag(args[0],.Single)? },
+        "CCUR" => { vba_want(args,1,1)?
+            vba_to_tag(args[0],.Currency)? },
+        "CBOOL" => { vba_want(args,1,1)?
+            vba_bool(vba_truth(args[0])?) },
+        "CDATE" | "CVDATE" => {
+            vba_want(args,1,1)?
+            if args[0].tag==.String {
+                let .Some(d) = vba_parse_date(args[0].s,vba_year(rt)) else { fail vba_fail(13) }
+                vba_date(d)
+            } else { vba_to_tag(args[0],.Date)? }
+        },
+        "CVAR" => { vba_want_any(args,1,1)?
+            args[0].clone() },
+        "CVERR" => { vba_want(args,1,1)?
+            vba_error_value(vba_to_tag(args[0],.Long)?.i) },
+        "INT" | "FIX" => {
+            vba_want(args,1,1)?
+            let v = args[0]
+            if v.tag==.Null { return .Some(vba_null()) }
+            if vba_is_integral_tag(v.tag) { return .Some(if v.tag==.Boolean { vba_int(v.i) } else { VbaValue { tag: v.tag, i: v.i } }) }
+            let x = vba_num(v)?
+            let r = if name=="INT" { std.f64.floor(x) } else { std.f64.trunc(x) }
+            if v.tag==.String || v.tag==.Empty { if v.tag==.Empty { vba_int(0) } else { vba_double(r) } } else { vba_numeric_result(v,r)? }
+        },
+        "ABS" => {
+            vba_want(args,1,1)?
+            let v = args[0]
+            if v.tag==.Null { return .Some(vba_null()) }
+            if v.tag==.Empty { return .Some(vba_int(0)) }
+            if vba_is_integral_tag(v.tag) && v.tag!=.Boolean {
+                if v.i<0 { return .Some(vba_negate(v)?) }
+                return .Some(VbaValue { tag: v.tag, i: v.i })
+            }
+            if v.tag==.Boolean { return .Some(vba_int(v.i.abs())) }
+            if v.tag==.Currency { return .Some(vba_currency_scaled(v.i.abs())) }
+            let x = vba_num(v)?.abs()
+            if v.tag==.String { vba_double(x) } else { vba_numeric_result(v,x)? }
+        },
+        "SGN" => {
+            vba_want(args,1,1)?
+            if args[0].tag==.Null { return .Some(vba_null()) }
+            let x = vba_num(args[0])?
+            vba_int(if x>0.0 { 1 } else if x<0.0 { -1 } else { 0 })
+        },
+        "SQR" | "EXP" | "LOG" | "SIN" | "COS" | "TAN" | "ATN" => {
+            vba_want(args,1,1)?
+            if args[0].tag==.Null { return .Some(vba_null()) }
+            let x = vba_num(args[0])?
+            let r = match name {
+                "SQR" => { if x<0.0 { fail vba_fail(5) }
+                    x.sqrt() },
+                "EXP" => { let y = std.f64.exp(x)
+                    if !y.is_finite() { fail vba_fail(6) }
+                    y },
+                "LOG" => { if x<=0.0 { fail vba_fail(5) }
+                    std.f64.ln(x) },
+                "SIN" => std.f64.sin(x),
+                "COS" => std.f64.cos(x),
+                "TAN" => std.f64.tan(x),
+                _ => std.f64.atan(x),
+            }
+            vba_double(r)
+        },
+        "ROUND" => {
+            vba_want(args,1,2)?
+            let v = args[0]
+            if v.tag==.Null { return .Some(vba_null()) }
+            let d = vba_long_arg(args,1,0)?
+            if d<0 { fail vba_fail(5) }
+            if vba_is_integral_tag(v.tag) && v.tag!=.Boolean { return .Some(VbaValue { tag: v.tag, i: v.i }) }
+            let x = vba_num(v)?
+            let r = vba_round(x,d)
+            if v.tag==.String || v.tag==.Empty || v.tag==.Boolean { vba_double(r) } else { vba_numeric_result(v,r)? }
+        },
+        "ISNUMERIC" => { vba_want_any(args,1,1)?
+            vba_bool(vba_is_numeric(if args[0].tag==.Object && args[0].i!=0 { vba_scalar(prog,mut rt,mut f,args[0].clone())? } else { args[0].clone() })) },
+        "ISEMPTY" => { vba_want_any(args,1,1)?
+            let v = if args[0].tag==.Object && args[0].i!=0 { vba_scalar(prog,mut rt,mut f,args[0].clone())? } else { args[0].clone() }
+            vba_bool(v.tag==.Empty) },
+        "ISNULL" => { vba_want_any(args,1,1)?
+            vba_bool(args[0].tag==.Null) },
+        "ISARRAY" => { vba_want_any(args,1,1)?
+            vba_bool(args[0].tag==.Array) },
+        "ISOBJECT" => { vba_want_any(args,1,1)?
+            vba_bool(args[0].tag==.Object) },
+        "ISMISSING" => { vba_want_any(args,1,1)?
+            vba_bool(args[0].tag==.Missing) },
+        "ISERROR" => { vba_want_any(args,1,1)?
+            vba_bool(args[0].tag==.Error || args[0].tag==.Missing) },
+        "ISDATE" => {
+            vba_want(args,1,1)?
+            let v = args[0]
+            vba_bool(v.tag==.Date || v.tag==.String && vba_parse_date(v.s,vba_year(rt)).is_some())
+        },
+        "TYPENAME" => { vba_want_any(args,1,1)?
+            vba_str(vba_type_of(prog,rt,args[0])) },
+        "VARTYPE" => {
+            vba_want_any(args,1,1)?
+            let v = args[0]
+            if v.tag==.Array {
+                let decl = rt.arrays[v.i.to_u64()].decl
+                let inner = vba_var_type(vba_default_of(decl))
+                return .Some(vba_int(8192+(if decl.is_empty() || decl=="VARIANT" { 12 } else { inner })))
+            }
+            if v.tag==.Object && v.i!=0 {
+                let s = try vba_scalar(prog,mut rt,mut f,v.clone())
+                if s is .Ok(inner) { return .Some(vba_int(vba_var_type(inner))) }
+            }
+            vba_int(vba_var_type(v))
+        },
+        "UBOUND" => vba_bound(rt,args,true)?,
+        "LBOUND" => vba_bound(rt,args,false)?,
+        "ARRAY" => {
+            let items: Vec<VbaValue> = []
+            for a in args { items.push(vba_adopt(mut rt,a.clone())?) }
+            let n = items.len().to_i64()
+            let lo = prog.option_base[f.module]
+            vba_temp_array(mut rt,VbaArray { lower: [lo], upper: [lo+n-1], items })?
+        },
+        "SPLIT" => vba_split(mut rt,args,text)?,
+        "JOIN" => {
+            vba_want(args,1,2)?
+            if args[0].tag!=.Array { fail vba_fail(13) }
+            let delim = if vba_given(args,1) { vba_text(args[1])? } else { " " }
+            let a = rt.arrays[args[0].i.to_u64()]
+            if a.lower.len()>1 { fail vba_fail(5) }
+            let parts: Vec<str> = []
+            for item in a.items { parts.push(vba_text(item)?) }
+            vba_str(std.text.join(parts,delim))
+        },
+        "FILTER" => {
+            vba_want(args,2,4)?
+            if args[0].tag!=.Array { fail vba_fail(13) }
+            let a = rt.arrays[args[0].i.to_u64()].clone()
+            let needle = vba_text(args[1])?
+            let include = if vba_given(args,2) { vba_truth(args[2])? } else { true }
+            let mode = if vba_given(args,3) { vba_to_tag(args[3],.Long)?.i==1 } else { text }
+            let items: Vec<VbaValue> = []
+            for item in a.items {
+                let s = vba_text(item)?
+                let hit = if mode { std.text.lower(s).contains(std.text.lower(needle)) } else { s.contains(needle) }
+                if hit==include { items.push(vba_str(s)) }
+            }
+            let n = items.len().to_i64()
+            vba_temp_array(mut rt,VbaArray { decl: "STRING", lower: [0], upper: [n-1], items })?
+        },
+        "INSTR" => vba_instr(args,text,false)?,
+        "INSTRREV" => vba_instr(args,text,true)?,
+        "REPLACE" => vba_replace(args,text)?,
+        "CHR" | "CHRW" => {
+            vba_want(args,1,1)?
+            let n = vba_to_tag(args[0],.Long)?.i
+            if n< -32768 || n>65535 || name=="CHR" && (n<0 || n>255) { fail vba_fail(5) }
+            let code = if n<0 { n+65536 } else { n }
+            let s = ""
+            if name=="CHR" && code>=128 && code<160 {
+                std.text.push_char(mut s,std.text.windows_1252_char(code.to_u8()))
+            } else if code>=55296 && code<=57343 {
+                s.push("\u{FFFD}")
+            } else {
+                std.text.push_char(mut s,std.text.Char(code.to_u32()))
+            }
+            vba_str(s)
+        },
+        "ASC" | "ASCW" => {
+            vba_want(args,1,1)?
+            let s = vba_text(args[0])?
+            if s.is_empty() { fail vba_fail(5) }
+            let c: u32 = 0
+            for ch in s.chars() { let u: u32 = ch
+                c = u
+                break }
+            let code = c.to_i64()
+            if name=="ASC" && code>127 {
+                // Map back to Windows-1252 where possible.
+                for b in 128..256 {
+                    let t: u32 = std.text.windows_1252_char(b.to_u8())
+                    if t==c { code = b.to_i64() }
+                }
+                if code>255 { code = 63 }
+            }
+            vba_int(if name=="ASCW" && code>32767 { code-65536 } else { code })
+        },
+        "STR" => {
+            vba_want(args,1,1)?
+            if args[0].tag==.Null { return .Some(vba_null()) }
+            let v = args[0].clone()
+            if v.tag==.String { v = vba_double(vba_parse_number(v.s)?) }
+            let t = vba_text(v)?
+            vba_str(if t.starts_with("-") || v.tag==.Date { t } else { " $t" })
+        },
+        "VAL" => { vba_want(args,1,1)?
+            vba_val(vba_text(args[0])?) },
+        "SPACE" => {
+            vba_want(args,1,1)?
+            let n = vba_to_tag(args[0],.Long)?.i
+            if n<0 { fail vba_fail(5) }
+            vba_str(std.text.repeat(" ",n.to_u64()))
+        },
+        "STRING" => {
+            vba_want(args,2,2)?
+            let n = vba_to_tag(args[0],.Long)?.i
+            if n<0 { fail vba_fail(5) }
+            let c = if args[1].tag==.String {
+                if args[1].s.is_empty() { fail vba_fail(5) }
+                vba_substr(args[1].s,0,1)
+            } else {
+                let code = vba_to_tag(args[1],.Long)?.i % 256
+                let s = ""
+                std.text.push_char(mut s,std.text.Char(code.to_u32()))
+                s
+            }
+            vba_str(std.text.repeat(c,n.to_u64()))
+        },
+        "STRREVERSE" => {
+            vba_want(args,1,1)?
+            let s = vba_text(args[0])?
+            let parts: Vec<str> = []
+            for c in s.chars() { let t = ""
+                std.text.push_scalar(mut t,c)
+                parts.push(t) }
+            let out = ""
+            let k = parts.len()
+            while k>0 { k -= 1
+                out.push(parts[k]) }
+            vba_str(out)
+        },
+        "STRCOMP" => {
+            vba_want(args,2,3)?
+            if args[0].tag==.Null || args[1].tag==.Null { return .Some(vba_null()) }
+            let mode = if vba_given(args,2) { vba_to_tag(args[2],.Long)?.i==1 } else { text }
+            vba_int(vba_compare_text(vba_text(args[0])?,vba_text(args[1])?,mode))
+        },
+        "IIF" => {
+            vba_want(args,3,3)?
+            let c = vba_scalar(prog,mut rt,mut f,args[0].clone())?
+            let pick = if c.tag==.Null { false } else { vba_truth(c)? }
+            if pick { args[1].clone() } else { args[2].clone() }
+        },
+        "CHOOSE" => {
+            if args.len()<2 { fail vba_fail(449) }
+            let k = vba_round_even(vba_num(vba_scalar(prog,mut rt,mut f,args[0].clone())?)?)
+            if k<1.0 || k>=(args.len()).to_f64() { return .Some(vba_null()) }
+            args[k.to_u64()].clone()
+        },
+        "SWITCH" => {
+            if args.len()%2!=0 { fail vba_fail(5) }
+            let k: u64 = 0
+            while k<args.len() {
+                let c = vba_scalar(prog,mut rt,mut f,args[k].clone())?
+                if c.tag!=.Null && vba_truth(c)? { return .Some(args[k+1].clone()) }
+                k += 2
+            }
+            vba_null()
+        },
+        "NOW" => { vba_want(args,0,0)?
+            vba_date(rt.now) },
+        "DATE" => { vba_want(args,0,0)?
+            vba_date(std.f64.floor(rt.now)) },
+        "TIME" => { vba_want(args,0,0)?
+            vba_date(rt.now-std.f64.floor(rt.now)) },
+        "TIMER" => { vba_want(args,0,0)?
+            VbaValue { tag: .Single, f: rt.timer.to_f32().to_f64() } },
+        "RND" => {
+            vba_want(args,0,1)?
+            let x = if vba_given(args,0) { vba_num(args[0])? } else { 1.0 }
+            VbaValue { tag: .Single, f: vba_rnd(mut rt,x) }
+        },
+        "RANDOMIZE" => {
+            if vba_given(args,0) { vba_randomize(mut rt,vba_num(args[0])?) } else { vba_randomize(mut rt,rt.timer) }
+            vba_empty()
+        },
+        "MSGBOX" => {
+            vba_want(args,1,5)?
+            let prompt = vba_text(args[0])?
+            rt.dialogs.push(prompt)
+            let buttons = vba_long_arg(args,1,0)?
+            // Headless runs choose the default button: OK, or Yes for Yes/No prompts.
+            let kind = buttons % 16
+            vba_int(match kind { 1 => 1, 2 => 3, 3 => 6, 4 => 6, 5 => 4, _ => 1 })
+        },
+        "INPUTBOX" => {
+            vba_want(args,1,7)?
+            rt.dialogs.push(vba_text(args[0])?)
+            if rt.inputs.len()>0 { vba_str(rt.inputs.remove(0) ?? "") }
+            else if vba_given(args,2) { vba_str(vba_text(args[2])?) } else { vba_str("") }
+        },
+        "NZ" => { vba_want(args,1,2)?
+            if args[0].tag==.Null { if vba_given(args,1) { args[1].clone() } else { vba_empty() } } else { args[0].clone() } },
+        "DOEVENTS" => vba_int(0),
+        "ERROR" => {
+            let n = if vba_given(args,0) { vba_to_tag(args[0],.Long)?.i } else { rt.err_number }
+            vba_str(if n==0 { "" } else { vba_error_text(n) })
+        },
+        "HEX" | "OCT" => {
+            vba_want(args,1,1)?
+            if args[0].tag==.Null { return .Some(vba_null()) }
+            let v = args[0]
+            let n = if v.tag==.LongLong { v.i } else { vba_to_tag(v,.Long)?.i }
+            let width: i64 = if v.tag==.Integer || v.tag==.Byte || v.tag==.Boolean { 16 } else if v.tag==.LongLong { 64 } else { 32 }
+            let u = if n<0 { if width==64 { n.cast_unsigned() } else { (n+(1<<width)).to_u64() } } else { n.to_u64() }
+            if n<0 && width==16 && n< -32768 { u = (n+(1<<32)).to_u64() }
+            let radix: u64 = if name=="HEX" { 16 } else { 8 }
+            let digits = "0123456789ABCDEF"
+            let out = ""
+            if u==0 { out = "0" }
+            while u>0 { let d = u%radix
+                out = "${digits[d..d+1]}$out"
+                u = u/radix }
+            vba_str(out)
+        },
+        "DATESERIAL" => {
+            vba_want(args,3,3)?
+            let y = vba_to_tag(args[0],.Integer)?.i
+            let mo = vba_to_tag(args[1],.Integer)?.i
+            let d = vba_to_tag(args[2],.Integer)?.i
+            if y>=0 && y<30 { y += 2000 } else if y>=30 && y<100 { y += 1900 }
+            let day = vba_day_number(y,mo,d)
+            if day< -657434 || day>2958465 { fail vba_fail(5) }
+            vba_date(day.to_f64())
+        },
+        "TIMESERIAL" => {
+            vba_want(args,3,3)?
+            let h = vba_to_tag(args[0],.Integer)?.i
+            let mi = vba_to_tag(args[1],.Integer)?.i
+            let s = vba_to_tag(args[2],.Integer)?.i
+            let total = h*3600+mi*60+s
+            let days = std.i64.div_floor(total,86400)
+            let frac = (std.i64.rem_floor(total,86400)).to_f64()/86400.0
+            vba_date(vba_serial(days,frac))
+        },
+        "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND" | "WEEKDAY" => {
+            vba_want(args,1,2)?
+            if args[0].tag==.Null { return .Some(vba_null()) }
+            let d = if args[0].tag==.String { let .Some(x) = vba_parse_date(args[0].s,vba_year(rt)) else { fail vba_fail(13) }
+                x } else { vba_to_tag(args[0],.Date)?.f }
+            let c = vba_civil(d)
+            let (h,mi,s) = vba_time_parts(d)
+            let month: u8 = c.month
+            let day: u8 = c.day
+            match name {
+                "YEAR" => vba_int(c.year.to_i64()),
+                "MONTH" => vba_int(month.to_i64()),
+                "DAY" => vba_int(day.to_i64()),
+                "HOUR" => vba_int(h),
+                "MINUTE" => vba_int(mi),
+                "SECOND" => vba_int(s),
+                _ => {
+                    let first = vba_long_arg(args,1,1)?
+                    if first==0 { first = 1 }
+                    // Serial 1 (31 Dec 1899) was a Sunday.
+                    let dow = std.i64.rem_floor(std.f64.trunc(d).to_i64()-1,7)+1
+                    vba_int(std.i64.rem_floor(dow-first,7)+1)
+                },
+            }
+        },
+        "CREATEOBJECT" | "GETOBJECT" => {
+            vba_want(args,1,2)?
+            let class = std.text.ascii_upper_str(vba_text(args[0])?)
+            if class=="SCRIPTING.DICTIONARY" { return .Some(vba_create(prog,mut rt,"DICTIONARY")?) }
+            if class.starts_with("VBSCRIPT.REGEXP") && false { return .Some(vba_empty()) }
+            fail VbaError { number: 429, description: "ActiveX component can't create object: ${vba_text(args[0])?} is blocked unless external objects are authorized" }
+        },
+        "SHELL" | "SENDKEYS" | "APPACTIVATE" => {
+            if !rt.permissions.processes { fail VbaError { number: 70, description: "Permission denied: starting or controlling processes is disabled for this macro" } }
+            fail vba_fail(5)
+        },
+        "ENVIRON" => {
+            if !rt.permissions.processes { fail VbaError { number: 70, description: "Permission denied: environment access is disabled for this macro" } }
+            vba_str("")
+        },
+        "DIR" | "KILL" | "MKDIR" | "RMDIR" | "FILECOPY" | "CURDIR" | "CHDIR" | "FREEFILE" => {
+            if name=="FREEFILE" { return .Some(vba_int(1)) }
+            if !rt.permissions.files { fail VbaError { number: 70, description: "Permission denied: file access is disabled for this macro" } }
+            fail vba_fail(75)
+        },
+        "CALLBYNAME" => {
+            vba_want(args,3,64)?
+            if args[0].tag!=.Object || args[0].i==0 { fail vba_fail(424) }
+            let member = vba_key_of(vba_text(args[1])?)
+            let kind = vba_to_tag(args[2],.Long)?.i
+            let rest: Vec<VbaValue> = []
+            for k in 3..args.len() { rest.push(args[k].clone()) }
+            if kind==4 || kind==8 {
+                let value = rest.pop() ?? vba_empty()
+                let extra: Vec<VbaArg> = []
+                for v in rest { extra.push(VbaArg { value: v.clone() }) }
+                vba_member_set(prog,mut rt,mut f,args[0].i.to_u64(),member,extra,value)?
+                vba_empty()
+            } else { vba_member_call(prog,mut rt,mut f,args[0].i.to_u64(),member,rest)? }
+        },
+        _ => return .None,
+    }
+    .Some(r)
+}
+
+priv fn vba_type_of(prog: VbaProgram,rt: VbaRuntime,v: VbaValue) -> str {
+    if v.tag==.Array {
+        let decl = rt.arrays[v.i.to_u64()].decl
+        if decl.is_empty() || decl=="VARIANT" { return "Variant()" }
+        return "${vba_typename_of(vba_default_of(decl))}()"
+    }
+    if v.tag==.Object && v.i!=0 {
+        let o = rt.objects[v.i.to_u64()]
+        return match o.class {
+            "CLASS" => prog.modules[o.module].name.clone(),
+            "COLLECTION" => "Collection",
+            "DICTIONARY" => "Dictionary",
+            "ERR" => "ErrObject",
+            _ => vba_excel_type_name(rt,v.i.to_u64()),
+        }
+    }
+    vba_typename_of(v)
+}
+
+// Rnd is the VB linear congruential generator on a 24-bit seed.
+priv fn vba_rnd(mut rt: VbaRuntime,x: f64) -> f64 {
+    if x==0.0 { return rt.last_rnd }
+    if x<0.0 {
+        let bits = x.to_f32().to_bits().to_u64()
+        rt.seed = ((bits & 16777215) + (bits >> 24)) & 16777215
+    }
+    rt.seed = (rt.seed*1140671485+12820163) & 16777215
+    rt.last_rnd = rt.seed.to_f64()/16777216.0
+    rt.last_rnd
+}
+
+priv fn vba_randomize(mut rt: VbaRuntime,x: f64) {
+    let bits = x.to_bits()
+    let hi = (bits >> 32) & 4294967295
+    let mixed = ((hi ^ (hi >> 16)) & 65535) << 8
+    rt.seed = (rt.seed & 255) | (mixed & 16776960)
+}
+
+// Extension point for the wider VBA library (Format, DateAdd, financial
+// functions and others).
+priv fn vba_builtin_library(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,name: str,args: Vec<VbaValue>) -> Option<VbaValue> fails { VbaError } {
+    .None
+}
+
+priv fn vba_constant(key: str) -> Option<VbaValue> {
+    let v = match key {
+        "VBCRLF" | "VBNEWLINE" => vba_str("\r\n"),
+        "VBCR" => vba_str("\r"),
+        "VBLF" => vba_str("\n"),
+        "VBTAB" => vba_str("\t"),
+        "VBNULLSTRING" => vba_str(""),
+        "VBNULLCHAR" => vba_str("\u{0}"),
+        "VBBACK" => vba_str("\u{8}"),
+        "VBFORMFEED" => vba_str("\u{C}"),
+        "VBVERTICALTAB" => vba_str("\u{B}"),
+        "VBOBJECTERROR" => vba_long(-2147221504),
+        "VBBINARYCOMPARE" => vba_long(0), "VBTEXTCOMPARE" => vba_long(1), "VBDATABASECOMPARE" => vba_long(2),
+        "VBEMPTY" => vba_long(0), "VBNULL" => vba_long(1), "VBINTEGER" => vba_long(2), "VBLONG" => vba_long(3),
+        "VBSINGLE" => vba_long(4), "VBDOUBLE" => vba_long(5), "VBCURRENCY" => vba_long(6), "VBDATE" => vba_long(7),
+        "VBSTRING" => vba_long(8), "VBOBJECT" => vba_long(9), "VBERROR" => vba_long(10), "VBBOOLEAN" => vba_long(11),
+        "VBVARIANT" => vba_long(12), "VBDATAOBJECT" => vba_long(13), "VBDECIMAL" => vba_long(14), "VBBYTE" => vba_long(17),
+        "VBLONGLONG" => vba_long(20), "VBUSERDEFINEDTYPE" => vba_long(36), "VBARRAY" => vba_long(8192),
+        "VBOKONLY" => vba_long(0), "VBOKCANCEL" => vba_long(1), "VBABORTRETRYIGNORE" => vba_long(2),
+        "VBYESNOCANCEL" => vba_long(3), "VBYESNO" => vba_long(4), "VBRETRYCANCEL" => vba_long(5),
+        "VBCRITICAL" => vba_long(16), "VBQUESTION" => vba_long(32), "VBEXCLAMATION" => vba_long(48), "VBINFORMATION" => vba_long(64),
+        "VBDEFAULTBUTTON1" => vba_long(0), "VBDEFAULTBUTTON2" => vba_long(256), "VBDEFAULTBUTTON3" => vba_long(512),
+        "VBAPPLICATIONMODAL" => vba_long(0), "VBSYSTEMMODAL" => vba_long(4096),
+        "VBOK" => vba_long(1), "VBCANCEL" => vba_long(2), "VBABORT" => vba_long(3), "VBRETRY" => vba_long(4),
+        "VBIGNORE" => vba_long(5), "VBYES" => vba_long(6), "VBNO" => vba_long(7),
+        "VBSUNDAY" => vba_long(1), "VBMONDAY" => vba_long(2), "VBTUESDAY" => vba_long(3), "VBWEDNESDAY" => vba_long(4),
+        "VBTHURSDAY" => vba_long(5), "VBFRIDAY" => vba_long(6), "VBSATURDAY" => vba_long(7), "VBUSESYSTEMDAYOFWEEK" => vba_long(0),
+        "VBFIRSTJAN1" => vba_long(1), "VBFIRSTFOURDAYS" => vba_long(2), "VBFIRSTFULLWEEK" => vba_long(3), "VBUSESYSTEM" => vba_long(0),
+        "VBGENERALDATE" => vba_long(0), "VBLONGDATE" => vba_long(1), "VBSHORTDATE" => vba_long(2), "VBLONGTIME" => vba_long(3), "VBSHORTTIME" => vba_long(4),
+        "VBUPPERCASE" => vba_long(1), "VBLOWERCASE" => vba_long(2), "VBPROPERCASE" => vba_long(3),
+        "VBTRUE" => vba_long(-1), "VBFALSE" => vba_long(0), "VBUSEDEFAULT" => vba_long(-2),
+        "VBMETHOD" => vba_long(1), "VBGET" => vba_long(2), "VBLET" => vba_long(4), "VBSET" => vba_long(8),
+        "VBNORMAL" => vba_long(0), "VBREADONLY" => vba_long(1), "VBHIDDEN" => vba_long(2), "VBSYSTEM" => vba_long(4), "VBDIRECTORY" => vba_long(16),
+        "VBBLACK" => vba_long(0), "VBRED" => vba_long(255), "VBGREEN" => vba_long(65280), "VBYELLOW" => vba_long(65535),
+        "VBBLUE" => vba_long(16711680), "VBMAGENTA" => vba_long(16711935), "VBCYAN" => vba_long(16776960), "VBWHITE" => vba_long(16777215),
+        _ => return vba_excel_constant(key),
+    }
+    .Some(v)
+}

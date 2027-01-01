@@ -1,0 +1,83 @@
+namespace sheets
+
+priv fn vba_test_run(code: str,name: str) -> VbaOutcome {
+    vba_run_source([VbaSource { name: "Module1.bas", text: code.clone() }],name)
+}
+
+// Run a Function and describe its result as TypeName:Text.
+priv fn vba_test_value(code: str) -> str {
+    let prog = vba_program([VbaSource { name: "Module1.bas", text: code.clone() }])
+    let .Ok(rt) = try vba_start(prog) else { return "start failed" }
+    let out = vba_call_macro(prog,mut rt,"T",[])
+    if !out.ok { return "Error ${out.error_number}: ${out.error_description}" }
+    vba_describe(rt,out.value)
+}
+
+test "VBA runs arithmetic, variables and Debug.Print" {
+    let out = vba_test_run("Sub Main()\nDim a As Long, b As Double\na = 7\nb = a / 2\nDebug.Print a; b, \"x\" & a\nDebug.Print -3; True\nEnd Sub","Main")
+    assert out.ok
+    assert out.immediate==" 7  3.5       x7\n-3 True"
+}
+
+test "VBA typed arithmetic overflows while Variant arithmetic widens" {
+    assert vba_test_value("Function T()\nT = 200 * 200\nEnd Function")=="Error 6: Overflow"
+    assert vba_test_value("Function T()\nDim v\nv = 200\nT = v * 200\nEnd Function")=="Long:40000"
+    assert vba_test_value("Function T()\nDim i As Integer\ni = 32767\nT = i + 1\nEnd Function")=="Error 6: Overflow"
+    assert vba_test_value("Function T()\nT = 7 \\ 2 & \"|\" & 7 Mod -3 & \"|\" & 2 ^ 10 & \"|\" & 1 / 3\nEnd Function")=="String:3|1|1024|0.333333333333333"
+    assert vba_test_value("Function T()\nT = CInt(2.5) + CInt(3.5)\nEnd Function")=="Integer:6"
+    assert vba_test_value("Function T()\nT = \"3\" + 4\nEnd Function")=="Double:7"
+    assert vba_test_value("Function T()\nT = \"3\" & 4\nEnd Function")=="String:34"
+}
+
+test "VBA control flow covers If, Select Case and loops" {
+    let code = "Function T()\nDim s As String, i As Long, n As Long\nFor i = 1 To 10 Step 3\ns = s & i\nNext i\nDo While n < 3\nn = n + 1\nLoop\nDo\nn = n + 10\nLoop Until n > 30\nWhile n > 30: n = n - 1: Wend\nSelect Case n\nCase 1, 2\ns = s & \"a\"\nCase 25 To 30\ns = s & \"b\"\nCase Is > 30\ns = s & \"c\"\nCase Else\ns = s & \"d\"\nEnd Select\nIf n = 30 Then s = s & \"!\" Else s = s & \"?\"\nIf n < 0 Then\ns = s & \"neg\"\nElseIf n < 100 Then\ns = s & \"small\"\nElse\ns = s & \"big\"\nEnd If\nT = s & n\nEnd Function"
+    assert vba_test_value(code)=="String:14710b!small30"
+}
+
+test "VBA procedures pass ByRef and ByVal, optional values and recursion" {
+    let code = "Function Fact(n As Long) As Double\nIf n <= 1 Then Fact = 1 Else Fact = n * Fact(n - 1)\nEnd Function\nSub Bump(x As Long, ByVal y As Long)\nx = x + 1\ny = y + 1\nEnd Sub\nFunction Opt(a As Long, Optional b As Long = 5, Optional c) As String\nOpt = a + b & IsMissing(c)\nEnd Function\nFunction Total(ParamArray xs()) As Double\nDim v\nFor Each v In xs\nTotal = Total + v\nNext\nEnd Function\nFunction T()\nDim p As Long, q As Long\np = 1: q = 1\nBump p, q\nCall Bump(p, q)\nBump (p), q\nT = Fact(10) & \"|\" & p & q & \"|\" & Opt(1) & Opt(1, c:=2) & \"|\" & Total(1, 2, 3.5)\nEnd Function"
+    assert vba_test_value(code)=="String:3628800|31|6True6False|6.5"
+}
+
+test "VBA arrays, ReDim Preserve, Split and Join" {
+    let code = "Function T()\nDim a(1 To 3) As Long, b() As String, i As Long, m(2, 1)\nFor i = 1 To 3: a(i) = i * i: Next\nb = Split(\"x,y,z\", \",\")\nReDim Preserve b(3)\nb(3) = \"w\"\nm(2, 1) = \"c\"\nT = a(3) & Join(b, \"-\") & UBound(b) & LBound(a) & UBound(m, 2) & m(2, 1)\nEnd Function"
+    assert vba_test_value(code)=="String:9x-y-z-w311c"
+    assert vba_test_value("Function T()\nDim a(2)\na(3) = 1\nEnd Function")=="Error 9: Subscript out of range"
+    assert vba_test_value("Function T()\nDim a, b\na = Array(1, 2)\nb = a\nb(0) = 9\nT = a(0) & b(0)\nEnd Function")=="String:19"
+}
+
+test "VBA error handling with On Error, Resume and Err.Raise" {
+    let code = "Function T()\nDim s As String\nOn Error Resume Next\nx = 1 / 0\ns = Err.Number & \";\"\nErr.Clear\nOn Error GoTo Handler\nErr.Raise 513, \"Src\", \"Custom\"\ns = s & \"after;\"\nT = s\nExit Function\nHandler:\ns = s & Err.Number & Err.Description & \";\"\nResume Next\nEnd Function"
+    assert vba_test_value(code)=="String:11;513Custom;after;"
+    let out = vba_test_run("Sub Main()\nDim o As Object\no.Foo\nEnd Sub","Main")
+    assert !out.ok && out.error_number==91 && out.error_line==3
+}
+
+test "VBA Collection, Dictionary, With and class instances" {
+    let sources: Vec<VbaSource> = [
+        VbaSource { name: "Module1.bas", text: "Function T()\nDim c As New Collection, d As Object, k, s As String, p As Counter\nc.Add 10, \"a\"\nc.Add 20\nc.Add 5, Before:=1\nSet d = CreateObject(\"Scripting.Dictionary\")\nd(\"x\") = 1\nd.Add \"y\", 2\nFor Each k In d.Keys\ns = s & k & d(k)\nNext\nSet p = New Counter\nWith p\n.Bump\n.Bump\nEnd With\np.Label = \"n\"\nT = c.Count & c(1) & c(\"A\") & s & d.Exists(\"y\") & p.Label & p.Value\nEnd Function" },
+        VbaSource { name: "Counter.cls", class_module: true, text: "Private count As Long\nPublic Label As String\nPublic Sub Bump()\ncount = count + 1\nEnd Sub\nPublic Property Get Value() As Long\nValue = count\nEnd Property" },
+    ]
+    let prog = vba_program(sources)
+    let rt = vba_start(prog)?
+    let out = vba_call_macro(prog,mut rt,"T",[])
+    assert out.ok
+    assert vba_describe(rt,out.value)=="String:3510x1y2Truen2"
+}
+
+test "VBA sandbox blocks files, processes, native calls and external objects" {
+    assert vba_test_value("Function T()\nT = Shell(\"calc.exe\")\nEnd Function").starts_with("Error 70: Permission denied")
+    assert vba_test_value("Function T()\nOpen \"C:\\x.txt\" For Output As #1\nEnd Function").starts_with("Error 70: Permission denied")
+    assert vba_test_value("Private Declare PtrSafe Function GetTickCount Lib \"kernel32\" () As Long\nFunction T()\nT = GetTickCount()\nEnd Function").starts_with("Error 70: Permission denied")
+    assert vba_test_value("Function T()\nSet T = CreateObject(\"WScript.Shell\")\nEnd Function").starts_with("Error 429")
+    let prog = vba_program([VbaSource { name: "Module1.bas", text: "Sub Main()\nDo\nLoop\nEnd Sub" }])
+    let rt = vba_start(prog)?
+    rt.step_limit = 10000
+    let out = vba_call_macro(prog,mut rt,"Main",[])
+    assert !out.ok && out.error_number==18
+}
+
+test "VBA string and conversion library" {
+    let code = "Function T()\nT = Len(\"héllo\") & Left(\"abc\", 2) & Mid(\"abcdef\", 2, 3) & Right(\"xyz\", 1) & UCase(\"q\") & Trim(\"  t  \") & InStr(\"hello\", \"l\") & InStrRev(\"hello\", \"l\") & Replace(\"aXbX\", \"X\", \"-\") & Chr(65) & Asc(\"a\") & Str(5) & Val(\" 12abc\") & CStr(1.5) & Format2()\nEnd Function\nFunction Format2()\nFormat2 = \"|\" & TypeName(1) & TypeName(\"s\") & TypeName(1.5) & VarType(CLng(1)) & IsNumeric(\"1e3\") & CDbl(\"2.5\")\nEnd Function"
+    assert vba_test_value(code)=="String:5abbcdzQt34a-b-A97 5121.5|IntegerStringDouble3True2.5"
+}
