@@ -272,7 +272,7 @@ priv fn vba_assign(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExp
     let n = e.nodes[id]
     if is_set && value.tag!=.Object { fail vba_fail(424) }
     if n.kind==.Name {
-        let key = vba_key_of(n.text)
+        let key = vba_node_key(n)
         let place = vba_scope_find(rt,f,key)
         if place.is_none() {
             let prop = if is_set { "SET:$key" } else { "LET:$key" }
@@ -307,7 +307,7 @@ priv fn vba_assign(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExp
         }
         let args = vba_eval_args(prog,mut rt,mut f,e,id)?
         if callee.kind==.Name {
-            let key = vba_key_of(callee.text)
+            let key = vba_node_key(callee)
             if vba_scope_find(rt,f,key) is .Some(p) {
                 let v = vba_slot_get(rt,p)
                 if v.tag==.Array {
@@ -390,6 +390,17 @@ priv fn vba_assign(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExp
 
 // Store into a place with Let or Set semantics and the declared type.
 priv fn vba_store(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,p: VbaPlace,move value: VbaValue,is_set: bool) fails { VbaError } {
+    // Fast path: a scalar into a Variant or scalar-typed stack variable
+    // that holds no object or array.
+    if !is_set && value.tag!=.Object && value.tag!=.Array && p is .Stack(i) {
+        let slot_tag = rt.stack[i].value.tag
+        if !rt.stack[i].constant && rt.stack[i].fixed==0 && slot_tag!=.Object && slot_tag!=.Array &&
+            (rt.stack[i].decl.is_empty() || rt.stack[i].decl=="VARIANT" || vba_decl_tag(rt.stack[i].decl).is_some()) {
+            let stored = vba_coerce(rt.stack[i].decl,0,value)?
+            rt.stack[i].value = stored
+            return
+        }
+    }
     match p {
         .Stack(i) => { if rt.stack[i].constant { fail vba_compile_error("Assignment to constant not permitted") } },
         .Heap(i) => { if rt.heap[i].constant { fail vba_compile_error("Assignment to constant not permitted") } },
@@ -663,7 +674,7 @@ priv fn vba_step(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,s: VbaState
             let place = vba_counter(prog,mut rt,mut f,s.name)?
             vba_store(prog,mut rt,mut f,place,start,false)?
             let counter = vba_read(rt,place)
-            f.loops.insert(pc,VbaLoopState { limit: limit.clone(), step: step.clone() })
+            f.loops.insert(pc,VbaLoopState { limit: limit.clone(), step: step.clone(), place: .Some(place) })
             if vba_for_test(counter,limit,step)? { pc+1 } else { (s.mate ?? pc)+1 }
         },
         "For Each" => {
@@ -687,34 +698,36 @@ priv fn vba_step(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,s: VbaState
         "Next" => {
             let .Some(head) = s.mate else { return pc+1 }
             let hs = m.statements[head]
+            if hs.kind!="For Each" {
+                let .Some(st) = f.loops.get_view(head) else { fail vba_fail(92) }
+                let limit = st.limit.clone()
+                let step = st.step.clone()
+                let cached = st.place
+                let place = if cached is .Some(p) { p } else { vba_counter(prog,mut rt,mut f,hs.name)? }
+                let counter = vba_read(rt,place)
+                let sum = vba_binary("+",counter,step,false)?
+                vba_store(prog,mut rt,mut f,place,sum,false)?
+                let now = vba_read(rt,place)
+                return if vba_for_test(now,limit,step)? { head+1 } else { pc+1 }
+            }
             let .Some(state) = f.loops.lookup(head) else { fail vba_fail(92) }
             let place = vba_counter(prog,mut rt,mut f,hs.name)?
-            if hs.kind=="For Each" {
-                let next = state.index+1
-                if next>=state.items.len() {
-                    let _ = f.loops.remove(head)
-                    vba_unpin(mut rt,if state.owned.tag==.Array { state.owned.clone() } else { state.source.clone() })
-                    vba_release(mut rt,state.owned)
-                    // A completed For Each leaves its Variant variable Empty.
-                    let decl = vba_slot_decl(rt,place)
-                    if decl.is_empty() || decl=="VARIANT" { vba_slot_put(mut rt,place,vba_empty()) }
-                    else if vba_is_object_decl(decl) { vba_slot_put(mut rt,place,vba_nothing()) }
-                    return pc+1
-                }
-                let item = state.items[next].clone()
-                vba_foreach_assign(prog,mut rt,mut f,place,item)?
-                state.index = next
-                f.loops.insert(head,state)
-                return head+1
+            let next = state.index+1
+            if next>=state.items.len() {
+                let _ = f.loops.remove(head)
+                vba_unpin(mut rt,if state.owned.tag==.Array { state.owned.clone() } else { state.source.clone() })
+                vba_release(mut rt,state.owned)
+                // A completed For Each leaves its Variant variable Empty.
+                let decl = vba_slot_decl(rt,place)
+                if decl.is_empty() || decl=="VARIANT" { vba_slot_put(mut rt,place,vba_empty()) }
+                else if vba_is_object_decl(decl) { vba_slot_put(mut rt,place,vba_nothing()) }
+                return pc+1
             }
-            let counter = vba_read(rt,place)
-            let decl = vba_slot_decl(rt,place)
-            let a = counter.clone()
-            a.boxed = decl.is_empty() || decl=="VARIANT"
-            let sum = vba_binary("+",a,state.step,false)?
-            vba_store(prog,mut rt,mut f,place,sum,false)?
-            let now = vba_read(rt,place)
-            if vba_for_test(now,state.limit,state.step)? { head+1 } else { pc+1 }
+            let item = state.items[next].clone()
+            vba_foreach_assign(prog,mut rt,mut f,place,item)?
+            state.index = next
+            f.loops.insert(head,state)
+            return head+1
         },
         "Do" => {
             if s.expressions.is_empty() { return pc+1 }
@@ -923,7 +936,7 @@ priv fn vba_call_statement(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e
         let callee = e.nodes[n.children[0]]
         if callee.kind==.Member && callee.children.len()==2 {
             let on = e.nodes[callee.children[0]]
-            if on.kind==.Name && vba_key_of(on.text)=="DEBUG" && vba_key_of(e.nodes[callee.children[1]].text)=="PRINT" && vba_scope_find(rt,f,"DEBUG").is_none() {
+            if on.kind==.Name && vba_node_key(on)=="DEBUG" && vba_node_key(e.nodes[callee.children[1]])=="PRINT" && vba_scope_find(rt,f,"DEBUG").is_none() {
                 let values: Vec<VbaValue> = []
                 let seps: Vec<str> = []
                 let t = prog.modules[f.module].lex.lines[prog.modules[f.module].statements[f.line].logical].tokens
@@ -939,7 +952,7 @@ priv fn vba_call_statement(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e
             }
         }
         if callee.kind==.Name {
-            let key = vba_key_of(callee.text)
+            let key = vba_node_key(callee)
             if vba_scope_find(rt,f,key).is_none() {
                 let args = vba_eval_args(prog,mut rt,mut f,e,id)?
                 let _ = vba_call_named(prog,mut rt,mut f,key,args)?
@@ -950,7 +963,7 @@ priv fn vba_call_statement(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e
         return
     }
     if n.kind==.Name {
-        let key = vba_key_of(n.text)
+        let key = vba_node_key(n)
         if vba_scope_find(rt,f,key).is_none() {
             let _ = vba_call_named(prog,mut rt,mut f,key,[])?
             return
