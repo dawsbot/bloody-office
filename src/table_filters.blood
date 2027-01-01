@@ -1,0 +1,164 @@
+namespace sheets
+
+// Only edit single-value and blank filters. Leave compound, date-group,
+// color, custom, and extension-based filters in the original table XML.
+priv fn table_criteria(text: str, def: TableRef) -> Vec<ColumnFilter> fails { Invalid } {
+    let auto = element(text,"autoFilter")?
+    let source = text[auto.tag.start..auto.end].clone()
+    let rules: Vec<ColumnFilter> = []
+    let area = local_area(def.area)
+    if def.headers!=1 { fail .File }
+    let seen = std.Set.new()
+    for node in elements(source,"filterColumn")? {
+        let offset = std.num.parse_u64(attr(node.tag,source,"colId")) ?? 16384
+        if offset>area.r-area.l || !seen.insert(offset) || node.tag.attr_count!=1 { fail .File }
+        let body = source[node.tag.start..node.end].clone()
+        let filters = element(body,"filters")?
+        if body.contains("extLst") || body.contains("dateGroupItem") { fail .File }
+        let blank = attr(filters.tag,body,"blank")
+        let values = elements(body,"filter")?
+        let value = ""
+        if blank=="1" || blank=="true" {
+            if !values.is_empty() { fail .File }
+        } else {
+            if values.len()!=1 { fail .File }
+            value = attr(values[0].tag,body,"val")
+            if value.is_empty() { fail .File }
+        }
+        rules.push(ColumnFilter { top: area.t, bottom: area.b-def.totals, col: area.l+offset, value })
+    }
+    rules
+}
+
+priv fn filter_xml(text: str,def: TableRef) -> str fails { Invalid } {
+    let auto = element(text,"autoFilter")?
+    let source = text[auto.tag.start..auto.end].clone()
+    let out = ""
+    let pos: u64 = 0
+    for old in elements(source,"filterColumn")? {
+        out.push(source[pos..old.tag.start])
+        pos = old.end
+    }
+    out.push(source[pos..source.len()])
+    let nodes = ""
+    for f in def.criteria {
+        let offset = f.col-def.area.l
+        nodes.push("<filterColumn colId='$offset'>")
+        if f.value.is_empty() { nodes.push("<filters blank='1'/>") }
+        else { nodes.push("<filters><filter val=\"${escaped_attr(f.value)}\"/></filters>") }
+        nodes.push("</filterColumn>")
+    }
+    if !nodes.is_empty() { out = insert_xml(out,"autoFilter",["sortState","extLst"],nodes)? }
+    replace_element(text,auto,out)
+}
+
+priv fn restore_filters(mut pages: Vec<Page>) {
+    let count = pages[0].data.tables.len()
+    let changed = false
+    for j in 0..count {
+        let tab = pages[0].data.tables[j].area.t/1048576
+        let rules = pages[0].data.tables[j].criteria.clone()
+        for f in rules {
+            for y in f.top+1..=f.bottom {
+                if excludes(pages[tab],f,y) && pages[tab].data.manual_hidden.remove(y) {
+                    let _ = pages[tab].data.filtered.insert(y)
+                    let _ = pages[tab].saved_filtered.insert(y)
+                }
+            }
+            pages[tab].filters.push(f.clone())
+            changed = true
+        }
+    }
+    if changed { recalc_links(mut pages,true) }
+}
+
+// Save row visibility alongside criteria. Ordinary range and pivot filters
+// remain local, so they must not contribute to the persisted hidden rows.
+priv fn sync_filters(mut b: Book) {
+    let tab = b.tab
+    if b.pages[tab].locked { return }
+    let count = b.pages[0].data.tables.len()
+    let hidden = std.Set.new()
+    let changed = false
+    let active = false
+    for j in 0..count {
+        let def = b.pages[0].data.tables[j]
+        if def.area.t/1048576!=tab || def.headers!=1 || def.opaque_filter { continue }
+        let area = local_area(def.area)
+        let criteria: Vec<ColumnFilter> = []
+        for f in b.pages[tab].filters {
+            if f.top!=area.t || f.col<area.l || f.col>area.r { continue }
+            criteria.push(f.clone())
+            for y in area.t+1..=area.b-def.totals {
+                if excludes(b.pages[tab],f,y) { let _ = hidden.insert(y) }
+            }
+        }
+        if criteria.is_empty() && def.criteria.is_empty() { continue }
+        active = true
+        let same = criteria.len()==def.criteria.len()
+        if same {
+            for idx in 0..criteria.len() {
+                let old = def.criteria[idx]
+                let next = criteria[idx]
+                if old.col!=next.col || old.value!=next.value || old.bottom!=next.bottom { same = false }
+            }
+        }
+        if same { continue }
+        b.pages[0].data.tables[j].criteria = move criteria
+        b.pages[0].data.tables[j].filter_edited = true
+        changed = true
+    }
+    if !active { return }
+    let previous = std.mem.take(mut b.pages[tab].saved_filtered)
+    for y in previous.items_view() {
+        if !hidden.contains(y) { let _ = b.pages[tab].visibility_edits.insert(y)
+            changed = true }
+    }
+    for y in hidden.items_view() {
+        if !previous.contains(y) { let _ = b.pages[tab].visibility_edits.insert(y)
+            changed = true }
+    }
+    b.pages[tab].saved_filtered = move hidden
+    if !changed { return }
+    b.pages[tab].refresh_cache = true
+    b.dirty = true
+}
+
+priv fn check_table_filters() -> bool {
+    let b = probe_book()
+    put(mut b.pages[0],16384,"O'Brien & Co")
+    put(mut b.pages[0],5,"=SUBTOTAL(9,B2:B4)")
+    recalc(mut b.pages[0])
+    b.pages[0].selected = 16384
+    grid_tool(mut b,.Filter)
+    let .Ok(data) = try workbook_bytes(b) else { return false }
+    let .Ok(pages) = try unpack(data) else { return false }
+    let again = Book { pages, original_xlsx: data }
+    if again.pages[0].filters.len()!=1 || again.pages[0].filters[0].value!="O'Brien & Co" ||
+        shown(again.pages[0],5)!="12" || again.pages[0].saved_filtered.len()!=2 { return false }
+    again.pages[0].selected = 0
+    filter_command(mut again,"clearColumn")
+    let .Ok(saved) = try workbook_bytes(again) else { return false }
+    let .Ok(after) = try unpack(saved) else { return false }
+    after[0].filters.is_empty() && !row_hidden(after[0],2) && shown(after[0],5)=="37"
+}
+
+test "table value filters persist and clear with subtotals" {
+    assert check_table_filters()
+}
+
+test "blank table filters keep manual row visibility separate" {
+    let b = probe_book()
+    put(mut b.pages[0],32768,"")
+    b.pages[0].selected = 32768
+    b.pages[0].anchor = .None
+    view_command(mut b,"hideRows")
+    b.pages[0].selected = 32768
+    grid_tool(mut b,.Filter)
+    let pages = unpack(workbook_bytes(b)?)?
+    assert pages[0].filters.len()==1 && pages[0].filters[0].value.is_empty()
+    assert pages[0].data.filtered.contains(1) && pages[0].data.filtered.contains(3)
+    assert pages[0].data.manual_hidden.contains(2)
+    let def = pages[0].data.tables[0]
+    assert (try table_criteria("<autoFilter><filterColumn colId='0'><customFilters/></filterColumn></autoFilter>",def)) is .Err(_)
+}

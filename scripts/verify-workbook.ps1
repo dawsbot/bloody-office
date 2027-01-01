@@ -21,6 +21,12 @@ try {
         Write-Output "Opened $([IO.Path]::GetFileName($file))"
         if ($book.RepairMode -or $book.Worksheets.Count -ne 9) { throw "Workbook failed integrity check. Repair $($book.RepairMode), sheets $($book.Worksheets.Count)" }
         $data = $book.Worksheets.Item(1)
+        $orders = $data.ListObjects.Item("Orders")
+        if (!$orders.AutoFilter.Filters.Item(1).On -or !$data.Rows.Item(3).Hidden -or $data.Range("BI1").Value2 -ne 20) { throw 'Saved table filter or subtotal' }
+        $orders.AutoFilter.ShowAllData()
+        $excel.CalculateFullRebuild()
+        if ($data.Range("BI1").Value2 -ne 37) { throw 'Show all after reopening' }
+        Write-Output 'Verified saved West filter and subtotal 20 -> 37'
         $expected = @('West/East/West','East',2,12,8,1,1,7,'WestEast',6,29,37,37,34)
         $failures = 0
         for ($j=0; $j -lt $expected.Count; $j++) {
@@ -149,6 +155,7 @@ try {
             if (($data.Range("B2").DisplayFormat.Interior.Color -eq 13551615) -ne ($amount -gt 15)) { throw 'Conditional recalculation' }
         }
         Write-Output "Verified ranges, formatting, formulas, slicer, charts and PivotTables (37 -> 45 -> 37)"
+        [void]$orders.Range.AutoFilter(1,'West')
         if ($file -eq $inputFile) { $book.SaveAs($savedFile,51) }
         $book.Close($false)
         $book = $null
