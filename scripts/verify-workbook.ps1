@@ -23,6 +23,16 @@ try {
         $data = $book.Worksheets.Item(1)
         $orders = $data.ListObjects.Item("Orders")
         if (!$orders.AutoFilter.Filters.Item(1).On -or !$data.Rows.Item(3).Hidden -or $data.Range("BI1").Value2 -ne 20) { throw 'Saved table filter or subtotal' }
+        $salesFilter = $orders.AutoFilter.Filters.Item(2)
+        # Excel exposes two checked values as an OR pair on some builds.
+        $selected = @($salesFilter.Criteria1)
+        if ($salesFilter.Operator -eq 2) { $selected += $salesFilter.Criteria2 }
+        if (!$salesFilter.On -or $selected.Count -ne 2 -or $selected -notcontains '=12.00' -or $selected -notcontains '=8.00') {
+            throw "Unexpected sales filter $selected"
+        }
+        [void]$orders.Range.AutoFilter(1)
+        if ($data.Range("BI1").Value2 -ne 20) { throw 'Multi-select filter expected 20' }
+        Write-Output "Verified saved multi-select filter $($selected -join ',')"
         $orders.AutoFilter.ShowAllData()
         $excel.CalculateFullRebuild()
         if ($data.Range("BI1").Value2 -ne 37) { throw 'Show all after reopening' }
@@ -156,6 +166,7 @@ try {
         }
         Write-Output "Verified ranges, formatting, formulas, slicer, charts and PivotTables (37 -> 45 -> 37)"
         [void]$orders.Range.AutoFilter(1,'West')
+        [void]$orders.Range.AutoFilter(2,@('12.00','8.00'),7)
         if ($file -eq $inputFile) { $book.SaveAs($savedFile,51) }
         $book.Close($false)
         $book = $null
