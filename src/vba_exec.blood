@@ -26,6 +26,8 @@ priv fn vba_invoke(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: 
     let params = s.parameters
     let variadic = params.len()>0 && params[params.len()-1].variadic
     let fixed_count = if variadic { params.len()-1 } else { params.len() }
+    // ParamArray elements are ByRef: (array, index, caller place) to copy back.
+    let writeback: Vec<(u64,u64,VbaPlace)> = []
     if positional>fixed_count && !variadic { fail vba_fail(450) }
     for k in 0..params.len() {
         let param = params[k]
@@ -33,14 +35,19 @@ priv fn vba_invoke(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: 
         if param.variadic {
             let items: Vec<VbaValue> = []
             let j = k
+            let places: Vec<(u64,VbaPlace)> = []
             while j<args.len() {
-                if args[j].name.is_empty() { items.push(vba_adopt(mut rt,args[j].value.clone())?) }
+                if args[j].name.is_empty() {
+                    if args[j].place is .Some(pl) { places.push((items.len(),pl)) }
+                    items.push(vba_adopt(mut rt,args[j].value.clone())?)
+                }
                 j += 1
             }
             let count = items.len().to_i64()
             let arr = VbaArray { lower: [0], upper: [count-1], items }
             if count==0 { arr = VbaArray { lower: [0], upper: [-1] } }
             let h = vba_new_array(mut rt,move arr)?
+            for (idx,pl) in places { writeback.push((h,idx,pl)) }
             let place = vba_alloc_stack(mut rt,"",0)
             vba_slot_put(mut rt,place,VbaValue { tag: .Array, i: h.to_i64() })
             f.locals.insert(key,place)
@@ -52,7 +59,7 @@ priv fn vba_invoke(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: 
         } else {
             for a in args { if a.name==key { found = .Some(a.clone()) } }
         }
-        let decl = vba_decl_name(param.type_name)
+        let decl = vba_type_decl(prog,param.type_name)
         if param.array { decl = "" }
         let .Some(arg) = found else {
             if !param.optional { fail vba_fail(449) }
@@ -82,7 +89,7 @@ priv fn vba_invoke(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: 
         f.locals.insert(key,place)
     }
     if s.kind=="Function" || s.kind=="Property Get" {
-        let decl = vba_decl_name(s.type_name)
+        let decl = vba_type_decl(prog,s.type_name)
         if decl.ends_with("()") { decl = "" }
         let place = vba_alloc_stack(mut rt,decl,0)
         f.result = .Some(place)
@@ -106,7 +113,6 @@ priv fn vba_invoke(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: 
                     f.locals.insert(key,.Heap(slot))
                     continue
                 }
-                if d.kind=="Const" { continue }
                 let place = vba_declare(prog,mut rt,mut f,d,v,false)?
                 f.locals.insert(key,place)
             }
@@ -115,6 +121,12 @@ priv fn vba_invoke(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: 
     rt.depth += 1
     let outcome = try vba_run(prog,mut rt,mut f,p.stmt+1,s.mate ?? m.statements.len())
     rt.depth -= 1
+    for (h,idx,pl) in writeback {
+        if h<rt.arrays.len() && rt.arrays[h].live && idx<rt.arrays[h].items.len() {
+            let v = rt.arrays[h].items[idx].clone()
+            if v.tag!=.Array { let _ = try vba_store(prog,mut rt,mut f,pl,v.clone(),v.tag==.Object) }
+        }
+    }
     let result = if f.result is .Some(rp) {
         let v = vba_slot_get(rt,rp)
         if v.tag==.Array {
@@ -363,7 +375,27 @@ priv fn vba_for_test(counter: VbaValue,limit: VbaValue,step: VbaValue) -> bool f
 
 priv fn vba_loop_items(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,v: VbaValue) -> Vec<VbaValue> fails { VbaError } {
     if v.tag==.Array {
-        return rt.arrays[v.i.to_u64()].items.clone()
+        let a = rt.arrays[v.i.to_u64()]
+        if a.lower.len()<2 { return a.items.clone() }
+        // Multi-dimensional arrays enumerate with the first subscript
+        // varying fastest; storage has it varying slowest.
+        let sizes: Vec<u64> = []
+        for d in 0..a.lower.len() { sizes.push((a.upper[d]-a.lower[d]+1).to_u64()) }
+        let out: Vec<VbaValue> = Vec.with_capacity(a.items.len())
+        let idx: Vec<u64> = Vec.filled(sizes.len(),0)
+        for _ in 0..a.items.len() {
+            let flat: u64 = 0
+            for d in 0..sizes.len() { flat = flat*sizes[d]+idx[d] }
+            out.push(a.items[flat].clone())
+            let d: u64 = 0
+            while d<sizes.len() {
+                idx[d] += 1
+                if idx[d]<sizes[d] { break }
+                idx[d] = 0
+                d += 1
+            }
+        }
+        return out
     }
     if v.tag==.Object {
         if v.i==0 { fail vba_fail(91) }
@@ -380,7 +412,7 @@ priv fn vba_loop_items(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,v: Vb
         }
         return vba_excel_items(prog,mut rt,v.i.to_u64())?
     }
-    fail vba_fail(92)
+    fail vba_fail(13)
 }
 
 priv fn vba_case_match(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,s: VbaStatement,subject: VbaValue) -> bool fails { VbaError } {
@@ -554,12 +586,18 @@ priv fn vba_step(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,s: VbaState
         "For Each" => {
             let e = s.expressions[0]
             let v = vba_eval(prog,mut rt,mut f,e,e.root)?
-            let items = vba_loop_items(prog,mut rt,mut f,v)?
-            if items.is_empty() { return (s.mate ?? pc)+1 }
+            // Own the array so nested temporaries outlive this statement.
+            let owned = if v.tag==.Array { vba_adopt(mut rt,v.clone())? } else { vba_empty() }
+            let items = vba_loop_items(prog,mut rt,mut f,if owned.tag==.Array { owned.clone() } else { v })?
+            if items.is_empty() {
+                vba_release(mut rt,owned)
+                return (s.mate ?? pc)+1
+            }
             let place = vba_counter(prog,mut rt,mut f,s.name)?
             let first = items[0].clone()
             vba_foreach_assign(prog,mut rt,mut f,place,first)?
-            f.loops.insert(pc,VbaLoopState { items, index: 0 })
+            if f.loops.lookup(pc) is .Some(old) { vba_release(mut rt,old.owned) }
+            f.loops.insert(pc,VbaLoopState { items, index: 0, owned })
             pc+1
         },
         "Next" => {
@@ -571,6 +609,11 @@ priv fn vba_step(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,s: VbaState
                 let next = state.index+1
                 if next>=state.items.len() {
                     let _ = f.loops.remove(head)
+                    vba_release(mut rt,state.owned)
+                    // A completed For Each leaves its Variant variable Empty.
+                    let decl = vba_slot_decl(rt,place)
+                    if decl.is_empty() || decl=="VARIANT" { vba_slot_put(mut rt,place,vba_empty()) }
+                    else if vba_is_object_decl(decl) { vba_slot_put(mut rt,place,vba_nothing()) }
                     return pc+1
                 }
                 let item = state.items[next].clone()
@@ -632,7 +675,7 @@ priv fn vba_step(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,s: VbaState
                 "Sub" | "Function" | "Property" => VBA_RETURN,
                 _ => {
                     let .Some(block) = s.exit_block else { return VBA_RETURN }
-                    let _ = f.loops.remove(block)
+                    if f.loops.remove(block) is .Some(state) { vba_release(mut rt,state.owned) }
                     (m.statements[block].mate ?? pc)+1
                 },
             }
@@ -752,7 +795,7 @@ priv fn vba_redim(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,v: VbaVari
         upper.push(hi)
     }
     let old = vba_slot_get(rt,p)
-    let decl = if !v.type_name.is_empty() { vba_decl_name(v.type_name) } else if old.tag==.Array { rt.arrays[old.i.to_u64()].decl.clone() } else { "" }
+    let decl = if !v.type_name.is_empty() { vba_type_decl(prog,v.type_name) } else if old.tag==.Array { rt.arrays[old.i.to_u64()].decl.clone() } else { "" }
     if old.tag==.Array && rt.arrays[old.i.to_u64()].fixed { fail vba_fail(10) }
     let fresh = vba_array_value(decl,lower.clone(),upper.clone())?
     if preserve && old.tag==.Array {
