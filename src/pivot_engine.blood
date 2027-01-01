@@ -1,0 +1,509 @@
+namespace sheets
+
+// One row or column of a rendered PivotTable axis. `fields` and `items` hold
+// the path without the Values pseudo-field; `data` is that field's choice.
+// kind: 0 item or heading, 1 subtotal, 2 grand total.
+priv struct PivotLine { fields: Vec<u64> = [], items: Vec<u64> = [], data: Option<u64> = .None, kind: u64 = 0, labels: Vec<u64> = [], level: u64 = 0, values: bool = true, key: str = "" }
+
+priv struct PivotAcc { n: u64 = 0, k: u64 = 0, sum: f64 = 0.0, mean: f64 = 0.0, m2: f64 = 0.0, prod: f64 = 1.0, min: f64 = 0.0, max: f64 = 0.0 }
+
+// Rendered cells use local ids (row*16384+column) from the location's top
+// left. `lookup` answers GETPIVOTDATA with the displayed values.
+priv struct PivotRender {
+    cells: Map<u64,str> = Map.new(),
+    bold: std.Set<u64> = std.Set.new(),
+    percent: std.Set<u64> = std.Set.new(),
+    width: u64 = 0,
+    height: u64 = 0,
+    first_data_row: u64 = 1,
+    first_data_col: u64 = 1,
+    lookup: Map<str,Atom> = Map.new(),
+}
+
+priv struct PivotWork {
+    vals: Vec<Vec<u64>> = [],
+    keep: Vec<u64> = [],
+    acc: Map<str,PivotAcc> = Map.new(),
+    orders: Map<str,Vec<u64>> = Map.new(),
+}
+
+// Resolve grouping so each record has one display item per cache field.
+priv fn pivot_values(m: PivotModel) -> Vec<Vec<u64>> fails { Invalid } {
+    let database: Vec<u64> = []
+    let column: Vec<u64> = []
+    for i in 0..m.fields.len() {
+        column.push(database.len())
+        if m.fields[i].database { database.push(i) }
+    }
+    let result: Vec<Vec<u64>> = []
+    for rec in m.records {
+        let row: Vec<u64> = []
+        for i in 0..m.fields.len() {
+            let f = m.fields[i]
+            let .Some(g) = f.group else {
+                if !f.database { fail .File }
+                row.push(rec[column[i]])
+                continue
+            }
+            if g.base>=m.fields.len() || !m.fields[g.base].database { fail .File }
+            let raw_index = rec[column[g.base]]
+            let base = m.fields[g.base]
+            if raw_index>=base.raw.len() { fail .File }
+            let item = base.raw[raw_index]
+            let n = f.items.len()
+            let index = if g.by=="discrete" {
+                if raw_index>=g.discrete.len() { fail .File }
+                g.discrete[raw_index]
+            } else if item.kind!=1 && item.kind!=2 {
+                n-1
+            } else if g.by=="range" {
+                if item.num<g.start { 0 } else if item.num>g.end { n-1 }
+                else { std.num.min(1+std.f64.floor((item.num-g.start)/g.interval).to_u64(),n-2) }
+            } else {
+                pivot_date_index(f.items,g,item.num)
+            }
+            if index>=n { fail .File }
+            row.push(index)
+        }
+        result.push(move row)
+    }
+    result
+}
+
+priv fn pivot_date_index(items: Vec<PivotItem>, g: PivotGroup, n: f64) -> u64 {
+    let last = items.len()-1
+    if g.end>0.0 && n>=std.f64.floor(g.end)+1.0 { return last }
+    if n<std.f64.floor(g.start) { return 0 }
+    let d = serial_date(std.f64.floor(n).to_i64())
+    let months: Vec<str> = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+    let month = d.month.to_u64()
+    let secs = std.f64.round((n-std.f64.floor(n))*86400.0).to_u64()
+    let label = match g.by {
+        "years" => "${d.year}",
+        "quarters" => "Qtr${(month-1)/3+1}",
+        "months" => months[month-1].clone(),
+        "days" => "${d.day.to_u64()}-${months[month-1]}",
+        "hours" => { let h = secs/3600
+            if h==0 { "12 AM" } else if h<12 { "$h AM" } else if h==12 { "12 PM" } else { "${h-12} PM" } },
+        "minutes" => ":${pivot_two_digits(secs/60%60)}",
+        "seconds" => ":${pivot_two_digits(secs%60)}",
+        _ => "",
+    }
+    let upper = std.text.upper(label)
+    for i in 0..items.len() { if std.text.upper(items[i].text)==upper { return i } }
+    last
+}
+
+priv fn pivot_kept(m: PivotModel, vals: Vec<Vec<u64>>) -> Vec<u64> {
+    let checks: Vec<u64> = []
+    for f in m.rows { if f>=0 { checks.push(f.to_u64()) } }
+    for f in m.cols { if f>=0 { checks.push(f.to_u64()) } }
+    for page in m.filters { checks.push(page.field) }
+    let result: Vec<u64> = []
+    for r in 0..vals.len() {
+        let ok = for f in checks {
+            if m.setup[f].hidden.contains(vals[r][f]) { break false }
+        } else { true }
+        if !ok { continue }
+        let selected = for page in m.filters {
+            let .Some(pick) = page.item else { continue }
+            let order = m.setup[page.field].order
+            let wanted = if pick<order.len() { order[pick] } else { pick }
+            if vals[r][page.field]!=wanted { break false }
+        } else { true }
+        if selected { result.push(r) }
+    }
+    result
+}
+
+priv fn pivot_item_before(a: PivotItem, b: PivotItem) -> bool {
+    let an = a.kind==1 || a.kind==2
+    let bn = b.kind==1 || b.kind==2
+    if an && bn { return a.num<b.num }
+    if an!=bn { return an }
+    std.text.upper(a.text)<std.text.upper(b.text)
+}
+
+priv fn pivot_children(m: PivotModel, w: PivotWork, f: u64, subset: Vec<u64>) -> Vec<u64> {
+    let present = std.Set.new()
+    for r in subset { let _ = present.insert(w.vals[r][f]) }
+    let result: Vec<u64> = []
+    let s = m.setup[f]
+    for x in s.order { if present.contains(x) && !result.contains(x) { result.push(x) } }
+    let extra: Vec<u64> = []
+    for x in present.items_view() { if !result.contains(x) { extra.push(x) } }
+    extra.sort()
+    for x in extra { result.push(x) }
+    if s.show_all {
+        for x in s.order { if !result.contains(x) && !s.hidden.contains(x) && x<m.fields[f].items.len() { result.push(x) } }
+    }
+    if s.sort=="ascending" || s.sort=="descending" {
+        let items = m.fields[f].items
+        let down = s.sort=="descending"
+        result.sort_by { a,b =>
+            let before = pivot_item_before(items[a],items[b])
+            let after = pivot_item_before(items[b],items[a])
+            if before==after { .Equal } else if before!=down { .Less } else { .Greater }
+        }
+    }
+    result
+}
+
+priv fn pivot_join(items: Vec<u64>) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i>0 { out.push(",") }
+        out.push("${items[i]}")
+    }
+    out
+}
+
+priv fn pivot_axis_lines(m: PivotModel, mut w: PivotWork, axis: Vec<i64>, tag: str, level: u64, subset: Vec<u64>, path: PivotLine, tabular: bool, pending: Vec<u64>, mut out: Vec<PivotLine>) {
+    if level>=axis.len() { return }
+    let f = axis[level]
+    let data_level = for i in 0..axis.len() { if axis[i] == -2 { break i } } else { axis.len() }
+    let children: Vec<u64> = []
+    if f == -2 { for d in 0..m.values.len() { children.push(d) } }
+    else {
+        children = pivot_children(m,w,f.to_u64(),subset)
+        w.orders.insert("$tag|${path.key}",children.clone())
+    }
+    let leaf = level+1==axis.len()
+    for ci in 0..children.len() {
+        let c = children[ci]
+        let sub: Vec<u64> = []
+        let line = path.clone()
+        if f == -2 {
+            sub = subset.clone()
+            line.data = .Some(c)
+        } else {
+            for r in subset { if w.vals[r][f.to_u64()]==c { sub.push(r) } }
+            line.fields.push(f.to_u64())
+            line.items.push(c)
+            line.key = pivot_join(line.items)
+        }
+        let labels: Vec<u64> = if ci==0 { pending.clone() } else { [] }
+        labels.push(level)
+        line.level = level
+        line.kind = 0
+        if leaf {
+            line.labels = labels
+            line.values = true
+            out.push(move line)
+            continue
+        }
+        let totals = f != -2 && m.setup[f.to_u64()].subtotal && (data_level==axis.len() || data_level<level)
+        if tabular {
+            let next_pending = labels.clone()
+            pivot_axis_lines(m,mut w,axis,tag,level+1,sub,line,tabular,next_pending,mut out)
+            if totals { out.push(PivotLine { kind: 1, labels: [level], values: true,..line.clone() }) }
+        } else {
+            let top = m.setup[f.to_u64()].top || f == -2
+            let head = line.clone()
+            head.labels = labels
+            head.values = totals && top
+            out.push(move head)
+            pivot_axis_lines(m,mut w,axis,tag,level+1,sub,line,tabular,[],mut out)
+            if totals && !top { out.push(PivotLine { kind: 1, labels: [level], values: true,..line.clone() }) }
+        }
+    }
+}
+
+priv fn pivot_axis_layout(m: PivotModel, mut w: PivotWork, axis: Vec<i64>, tag: str, tabular: bool, totals: bool) -> Vec<PivotLine> {
+    let out: Vec<PivotLine> = []
+    if axis.is_empty() {
+        out.push(PivotLine { kind: 2 })
+        return out
+    }
+    pivot_axis_lines(m,mut w,axis,tag,0,w.keep.clone(),PivotLine {},tabular,[],mut out)
+    let real = for f in axis { if f>=0 { break true } } else { false }
+    if totals && real {
+        if axis.contains(-2) {
+            for d in 0..m.values.len() { out.push(PivotLine { kind: 2, data: .Some(d) }) }
+        } else { out.push(PivotLine { kind: 2 }) }
+    }
+    out
+}
+
+priv fn pivot_acc_add(mut a: PivotAcc, item: PivotItem) {
+    if item.kind==5 { return }
+    a.n += 1
+    if item.kind!=1 && item.kind!=2 { return }
+    let v = item.num
+    if a.k==0 { a.min = v
+        a.max = v }
+    else { a.min = std.num.min(a.min,v)
+        a.max = std.num.max(a.max,v) }
+    a.k += 1
+    a.sum += v
+    let delta = v-a.mean
+    a.mean += delta/a.k.to_f64()
+    a.m2 += delta*(v-a.mean)
+    a.prod *= v
+}
+
+priv fn pivot_acc_finish(a: PivotAcc, func: str) -> Atom {
+    let k = a.k.to_f64()
+    let mean = if a.k>0 { a.sum/k } else { 0.0 }
+    let dev = std.num.max(a.m2,0.0)
+    match func {
+        "count" => .Num(a.n.to_f64()),
+        "countNums" => .Num(k),
+        "average" => if a.k==0 { .Error(.DivZero) } else { .Num(mean) },
+        "max" => .Num(a.max),
+        "min" => .Num(a.min),
+        "product" => .Num(if a.k==0 { 0.0 } else { a.prod }),
+        "stdDev" => if a.k<2 { .Error(.DivZero) } else { .Num(std.f64.sqrt(dev/(k-1.0))) },
+        "stdDevp" => if a.k<1 { .Error(.DivZero) } else { .Num(std.f64.sqrt(dev/k)) },
+        "var" => if a.k<2 { .Error(.DivZero) } else { .Num(dev/(k-1.0)) },
+        "varp" => if a.k<1 { .Error(.DivZero) } else { .Num(dev/k) },
+        _ => .Num(a.sum),
+    }
+}
+
+priv fn pivot_prefixes(m: PivotModel, vals: Vec<u64>, axis: Vec<i64>) -> Vec<str> {
+    let keys: Vec<str> = [""]
+    let items: Vec<u64> = []
+    for f in axis {
+        if f<0 { continue }
+        items.push(vals[f.to_u64()])
+        keys.push(pivot_join(items))
+    }
+    keys
+}
+
+priv fn pivot_accumulate(m: PivotModel, mut w: PivotWork) {
+    let columns: Vec<u64> = []
+    let count: u64 = 0
+    for i in 0..m.fields.len() {
+        columns.push(count)
+        if m.fields[i].database { count += 1 }
+    }
+    for r in w.keep {
+        let rows = pivot_prefixes(m,w.vals[r],m.rows)
+        let cols = pivot_prefixes(m,w.vals[r],m.cols)
+        for d in 0..m.values.len() {
+            let f = m.values[d].field
+            let field = m.fields[f]
+            let item = if field.database { field.raw[m.records[r][columns[f]]].clone() } else { field.items[w.vals[r][f]].clone() }
+            for rk in rows {
+                for ck in cols {
+                    let key = "$d|$rk|$ck"
+                    let a = w.acc.get(key) ?? PivotAcc {}
+                    pivot_acc_add(mut a,item)
+                    w.acc.insert(key,a)
+                }
+            }
+        }
+    }
+}
+
+priv fn pivot_raw(m: PivotModel, w: PivotWork, d: u64, rk: str, ck: str) -> Option<f64> {
+    let .Some(a) = w.acc.lookup("$d|$rk|$ck") else { return .None }
+    let .Num(n) = pivot_acc_finish(a,m.values[d].func) else { return .None }
+    .Some(n)
+}
+
+// Swap the base field's item in one axis path and return the new key.
+priv fn pivot_moved_key(line: PivotLine, at: u64, item: u64) -> str {
+    let items = line.items.clone()
+    items[at] = item
+    pivot_join(items)
+}
+
+priv fn pivot_parent_key(line: PivotLine, at: u64) -> str {
+    pivot_join(line.items.view_of()[0..at].to_vec())
+}
+
+priv fn pivot_cell(m: PivotModel, w: PivotWork, d: u64, row: PivotLine, col: PivotLine) -> Atom {
+    let v = m.values[d]
+    let .Some(a) = w.acc.lookup("$d|${row.key}|${col.key}") else { return .Blank }
+    let value = pivot_acc_finish(a,v.func)
+    let .Num(n) = value else { return value }
+    match v.show {
+        "percentOfTotal" => pivot_share(n,pivot_raw(m,w,d,"","")),
+        "percentOfRow" => pivot_share(n,pivot_raw(m,w,d,row.key,"")),
+        "percentOfCol" => pivot_share(n,pivot_raw(m,w,d,"",col.key)),
+        "index" => {
+            let total = pivot_raw(m,w,d,"","") ?? 0.0
+            let across = pivot_raw(m,w,d,row.key,"") ?? 0.0
+            let down = pivot_raw(m,w,d,"",col.key) ?? 0.0
+            if across==0.0 || down==0.0 { .Error(.DivZero) } else { .Num(n*total/(across*down)) }
+        },
+        "runTotal" | "difference" | "percent" | "percentDiff" => pivot_based_cell(m,w,d,row,col,n),
+        _ => .Num(n),
+    }
+}
+
+priv fn pivot_share(n: f64, total: Option<f64>) -> Atom {
+    let .Some(t) = total else { return .Error(.DivZero) }
+    if t==0.0 { return .Error(.DivZero) }
+    .Num(n/t)
+}
+
+priv fn pivot_based_cell(m: PivotModel, w: PivotWork, d: u64, row: PivotLine, col: PivotLine, n: f64) -> Atom {
+    let v = m.values[d]
+    let b = v.base_field
+    let on_row: Option<u64> = for i in 0..row.fields.len() { if row.fields[i]==b { break .Some(i) } } else { .None }
+    let on_col: Option<u64> = for i in 0..col.fields.len() { if col.fields[i]==b { break .Some(i) } } else { .None }
+    let in_axis = m.rows.contains(b.to_i64()) || m.cols.contains(b.to_i64())
+    if !in_axis { return .Error(.Missing) }
+    let horizontal = on_row.is_none()
+    let .Some(at) = if horizontal { on_col } else { on_row } else { return .Blank }
+    let line = if horizontal { col } else { row }
+    let tag = if horizontal { "col" } else { "row" }
+    let siblings = w.orders.get("$tag|${pivot_parent_key(line,at)}") ?? []
+    let current = line.items[at]
+    let pos = for i in 0..siblings.len() { if siblings[i]==current { break i } } else { return .Blank }
+    if v.show=="runTotal" {
+        let total: f64 = 0.0
+        for i in 0..=pos {
+            let key = pivot_moved_key(line,at,siblings[i])
+            let part = if horizontal { pivot_raw(m,w,d,row.key,key) } else { pivot_raw(m,w,d,key,col.key) }
+            total += part ?? 0.0
+        }
+        return .Num(total)
+    }
+    let base = if v.base_item==PIVOT_PREVIOUS {
+        if pos==0 { return .Blank }
+        siblings[pos-1]
+    } else if v.base_item==PIVOT_NEXT {
+        if pos+1>=siblings.len() { return .Blank }
+        siblings[pos+1]
+    } else {
+        let order = m.setup[b].order
+        if v.base_item<order.len() { order[v.base_item] } else { v.base_item }
+    }
+    if base==current { return if v.show=="percent" { .Num(1.0) } else { .Blank } }
+    let key = pivot_moved_key(line,at,base)
+    let other = if horizontal { pivot_raw(m,w,d,row.key,key) } else { pivot_raw(m,w,d,key,col.key) }
+    let .Some(reference) = other else { return if v.show=="difference" { .Num(n) } else { .Error(.Missing) } }
+    match v.show {
+        "difference" => .Num(n-reference),
+        "percent" => if reference==0.0 { .Error(.DivZero) } else { .Num(n/reference) },
+        _ => if reference==0.0 { .Error(.DivZero) } else { .Num((n-reference)/reference) },
+    }
+}
+
+priv fn pivot_percent(show: str) -> bool {
+    show=="percentOfTotal" || show=="percentOfRow" || show=="percentOfCol" || show=="percent" || show=="percentDiff"
+}
+
+priv fn pivot_item_input(m: PivotModel, f: u64, i: u64) -> str {
+    let item = m.fields[f].items[i]
+    if item.kind==1 { return display(.Num(item.num)) }
+    label_input(item.text)
+}
+
+priv fn pivot_item_text(m: PivotModel, f: u64, i: u64) -> str { m.fields[f].items[i].text.clone() }
+
+priv fn pivot_field_caption(m: PivotModel, f: i64) -> str {
+    if f<0 { return m.data_caption.clone() }
+    m.fields[f.to_u64()].name.clone()
+}
+
+priv fn pivot_lookup_key(m: PivotModel, d: u64, row: PivotLine, col: PivotLine) -> str {
+    let pairs: Vec<str> = []
+    for i in 0..row.fields.len() { pairs.push("${std.text.upper(m.fields[row.fields[i]].name)}=${std.text.upper(pivot_item_text(m,row.fields[i],row.items[i]))}") }
+    for i in 0..col.fields.len() { pairs.push("${std.text.upper(m.fields[col.fields[i]].name)}=${std.text.upper(pivot_item_text(m,col.fields[i],col.items[i]))}") }
+    pairs.sort()
+    let key = "$d"
+    for p in pairs { key.push("\u{1}$p") }
+    key
+}
+
+priv fn pivot_line_label(m: PivotModel, axis: Vec<i64>, line: PivotLine, level: u64) -> str {
+    let f = axis[level]
+    if f == -2 { return m.values[line.data ?? 0].name.clone() }
+    let pos = for i in 0..line.fields.len() { if line.fields[i]==f.to_u64() { break i } } else { return "" }
+    pivot_item_input(m,f.to_u64(),line.items[pos])
+}
+
+priv fn pivot_grand_label(m: PivotModel, line: PivotLine) -> str {
+    if line.data is .Some(d) { return label_input("Total ${m.values[d].name}") }
+    label_input(m.grand)
+}
+
+priv fn pivot_put(mut out: PivotRender, y: u64, x: u64, text: str) {
+    if text.is_empty() { return }
+    out.cells.insert(y*16384+x,text.clone())
+    out.width = std.num.max(out.width,x+1)
+    out.height = std.num.max(out.height,y+1)
+}
+
+priv fn render_pivot(m: PivotModel) -> PivotRender fails { Invalid } {
+    let w = PivotWork { vals: pivot_values(m)? }
+    w.keep = pivot_kept(m,w.vals)
+    pivot_accumulate(m,mut w)
+    let rows = pivot_axis_layout(m,mut w,m.rows,"row",m.layout==2,m.col_totals)
+    let cols = pivot_axis_layout(m,mut w,m.cols,"col",true,m.row_totals)
+    let out = PivotRender {}
+    let compact = m.layout==0
+    let label_cols: u64 = if m.rows.is_empty() { if m.cols.is_empty() { 0 } else { 1 } } else if compact { 1 } else { m.rows.len() }
+    let levels = m.cols.len()
+    // Values alone on columns shares the caption row with the row labels.
+    let offset: u64 = if levels==1 && m.cols[0] == -2 { 0 } else { 1 }
+    let header: u64 = if levels==0 { 1 } else { levels+offset }
+    let single = m.values.len()==1
+    if levels==0 {
+        if m.rows.is_empty() { }
+        else if compact { pivot_put(mut out,0,0,label_input(m.row_caption)) }
+        else { for i in 0..m.rows.len() { pivot_put(mut out,0,i,label_input(pivot_field_caption(m,m.rows[i]))) } }
+        if single || !m.rows.contains(-2) { pivot_put(mut out,0,label_cols,label_input(m.values[0].name)) }
+    } else {
+        if offset==1 {
+            if single { pivot_put(mut out,0,0,label_input(m.values[0].name)) }
+            let caption = if compact || m.cols.len()>1 { m.col_caption.clone() } else { pivot_field_caption(m,m.cols[0]) }
+            pivot_put(mut out,0,label_cols,label_input(caption))
+        }
+        if !m.rows.is_empty() {
+            if compact { pivot_put(mut out,header-1,0,label_input(m.row_caption)) }
+            else { for i in 0..m.rows.len() { pivot_put(mut out,header-1,i,label_input(pivot_field_caption(m,m.rows[i]))) } }
+        }
+        for j in 0..cols.len() {
+            let c = cols[j]
+            let x = label_cols+j
+            if c.kind==2 {
+                pivot_put(mut out,offset,x,pivot_grand_label(m,c))
+            } else if c.kind==1 {
+                pivot_put(mut out,offset+c.level,x,label_input("${input_label(pivot_line_label(m,m.cols,c,c.level))} Total"))
+            } else {
+                for l in c.labels { pivot_put(mut out,offset+l,x,pivot_line_label(m,m.cols,c,l)) }
+            }
+        }
+    }
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let y = header+i
+        if r.kind==2 {
+            if !m.rows.is_empty() {
+                pivot_put(mut out,y,0,pivot_grand_label(m,r))
+            }
+        } else if r.kind==1 {
+            let name = input_label(pivot_line_label(m,m.rows,r,r.level))
+            pivot_put(mut out,y,if compact { 0 } else { r.level },label_input("$name Total"))
+        } else {
+            for l in r.labels { pivot_put(mut out,y,if compact { 0 } else { l },pivot_line_label(m,m.rows,r,l)) }
+        }
+        if r.kind!=0 { let _ = out.bold.insert(y*16384) }
+        if !r.values { continue }
+        for j in 0..cols.len() {
+            let c = cols[j]
+            let d = r.data ?? (c.data ?? 0)
+            let value = pivot_cell(m,w,d,r,c)
+            let id = y*16384+label_cols+j
+            if !(value is .Blank) {
+                out.cells.insert(id,display(value))
+                if pivot_percent(m.values[d].show) { let _ = out.percent.insert(id) }
+            }
+            out.lookup.insert(pivot_lookup_key(m,d,r,c),value)
+            out.width = std.num.max(out.width,label_cols+j+1)
+            out.height = std.num.max(out.height,y+1)
+        }
+    }
+    out.width = std.num.max(out.width,label_cols+cols.len())
+    out.height = std.num.max(out.height,header+rows.len())
+    out.first_data_row = header
+    out.first_data_col = label_cols
+    out
+}
