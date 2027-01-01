@@ -1,0 +1,154 @@
+namespace sheets
+
+// Parse one axis after R or C. The reference family distinguishes a missing
+// axis (whole row or column) from a missing index (the caller's coordinate).
+// Accumulate only bounded magnitudes, then wrap relative offsets inside the
+// worksheet. In particular, R[-1] on row 1 refers to the last row.
+priv fn r1_axis(token: str,start: u64,origin: u64,size: u64) -> (u64,u64) fails { Fault } {
+    let i = start
+    let relative = i<token.len() && token.byte(i)==91
+    let negative = false
+    if relative {
+        i += 1
+        if i<token.len() && (token.byte(i)==43 || token.byte(i)==45) {
+            negative = token.byte(i)==45
+            i += 1
+        }
+    }
+    let magnitude: u64 = 0
+    while i<token.len() && std.text.is_ascii_digit(token.byte(i)) {
+        magnitude = magnitude*10+(token.byte(i)-48).to_u64()
+        if magnitude>size { fail .Ref }
+        i += 1
+    }
+    if relative {
+        if i>=token.len() || token.byte(i)!=93 || magnitude>=size { fail .Ref }
+        let shifted = if negative { origin+size-magnitude } else { origin+magnitude }
+        return (shifted%size,i+1)
+    }
+    if i==start { return (origin,i) }
+    if magnitude==0 { fail .Ref }
+    (magnitude-1,i)
+}
+
+@derive(Copy)
+priv struct R1Point { row: Option<u64> = .None,col: Option<u64> = .None }
+
+priv fn r1_point(token: str,current: u64) -> R1Point fails { Fault } {
+    if token.is_empty() { fail .Ref }
+    let point = R1Point {}
+    let i: u64 = 0
+    if token.byte(0)==82 {
+        let (row,next) = r1_axis(token,1,current%TAB_SIZE/16384,1048576)?
+        point.row = .Some(row)
+        i = next
+    }
+    if i<token.len() && token.byte(i)==67 {
+        let (col,next) = r1_axis(token,i+1,current%16384,16384)?
+        point.col = .Some(col)
+        i = next
+    }
+    if i!=token.len() { fail .Ref }
+    point
+}
+
+// Resolve only internal worksheet names or already-defined static names.
+// In 'Sheet'!R[2]C[-1] the tab comes from Sheet but both offsets are
+// relative to the cell evaluating INDIRECT, even in a linked workbook.
+priv fn r1_area(sh: Sheet,text: str) -> Rect fails { Fault } {
+    if text.is_empty() || text.byte(0)==32 { fail .Ref }
+    let current = sh.evaluating ?? 0
+    let key = std.text.upper(text)
+    if !sh.names.is_empty() && (sh.names.contains("${current/TAB_SIZE}:$key") || sh.names.contains(":$key")) {
+        let .Ok(area) = try subtotal_area(sh,text) else { fail .Ref }
+        return area
+    }
+    let (base,raw) = resolve_reference(sh,key)?
+    let parts = raw.split(":")
+    if parts.is_empty() || parts.len()>2 { fail .Ref }
+    let first = r1_point(parts[0].trim(),current)?
+    let tail = parts[parts.len()-1].trim()
+    let last = r1_point(tail,current)?
+    // Excel accepts R2C3:C4 as row 2, columns 3..4, and R2:R4C3 as
+    // rows 2..4 of column 3. Other mismatched axes are invalid.
+    if !first.row.is_none() && !first.col.is_none() && last.row.is_none() &&
+        tail.len()>1 && std.text.is_ascii_digit(tail.byte(1)) { last.row = first.row }
+    if !first.row.is_none() && first.col.is_none() && !last.row.is_none() { first.col = last.col }
+    if first.row.is_none()!=last.row.is_none() || first.col.is_none()!=last.col.is_none() { fail .Ref }
+    let a = base+(first.row ?? 0)*16384+(first.col ?? 0)
+    let b = base+(last.row ?? 1048575)*16384+(last.col ?? 16383)
+    rect(a,b)
+}
+
+priv fn indirect_a1(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> bool fails { Fault } {
+    if parts.len()==1 { return true }
+    if parts[1].is_empty() { return false }
+    let flag = one(expr(mut sh,parts[1],depth,mut env)?)?
+    if flag is .Text(value) {
+        let logical = std.text.ascii_upper_str(value)
+        if logical=="FALSE" { return false }
+        if logical=="TRUE" { return true }
+        fail .Value
+    }
+    number(flag)?!=0.0
+}
+
+test "INDIRECT absolute relative mixed and bounded R1C1 references" {
+    provide { std.sys.Host } { check_cases("tests/r1c1.tsv",205)? }
+}
+
+priv fn check_r1c1() -> bool {
+    let sh = blank()
+    sh.raw.insert(0,"10")
+    sh.raw.insert(TAB_SIZE-1,"42")
+    sh.raw.insert(16385,"=INDIRECT(\"R[-1]C[-1]\",0)")
+    sh.raw.insert(2,"=INDIRECT(\"R[-1]C[-3]\",FALSE)")
+    sh.raw.insert(3,"=SUM(INDIRECT(\"C1:C2\",FALSE))")
+    sh.raw.insert(4,"=INDIRECT(\"RC\",FALSE)")
+    sh.fuel = 100
+    if result(mut sh,16385)!="10" || result(mut sh,2)!="42" || result(mut sh,3)!="20" { return false }
+    if sh.exhausted || result(mut sh,4)!="#CYCLE!" { return false }
+    sh.raw.insert(5,"=INDIRECT(\"C1:C2\",FALSE)")
+    result(mut sh,5)=="#LIMIT!"
+}
+
+test "INDIRECT uses the formula origin across linked sheets and saves R1C1 as literal text" {
+    assert check_r1c1()
+    let source = page("Bob's totals")
+    put(mut source,0,"7")
+    put(mut source,16384,"8")
+    put(mut source,32768,"9")
+    put(mut source,TAB_SIZE-1,"35")
+    let report = page("Report")
+    put(mut report,0,"'Bob''s totals'!R[-1]C[-2]")
+    let formula = "=INDIRECT(A1,FALSE)"
+    put(mut report,16386,formula)
+    put(mut report,32770,"=INDIRECT(A1,0)")
+    let bytes = pack([source,report])?
+    let b = Book { pages: unpack(bytes)?, original_xlsx: bytes.clone() }
+    assert shown(b.pages[1],16386)=="7"
+    assert shown(b.pages[1],32770)=="8"
+    let span = "=SUM(INDIRECT(\"'Bob''s totals'!R[-1]C1:R[1]C1\",FALSE))"
+    put(mut b.pages[1],16387,span)
+    put(mut b.pages[1],4,"=INDIRECT(\"'Bob''s totals'!R[-1]C[-5]\",FALSE)")
+    put(mut b.pages[1],5,"=INDIRECT(\"'[Other.xlsx]Data'!R1C1\",FALSE)")
+    put(mut b.pages[1],6,"=INDIRECT(\"Report!R1C1:Report!R3C2\",FALSE)")
+    put(mut b.pages[1],7,"=INDIRECT(\"SUM(R1C1)\",FALSE)")
+    recalc(mut b.pages[1])
+    recalc_links(mut b.pages,false)
+    assert shown(b.pages[1],16387)=="24"
+    assert shown(b.pages[1],4)=="35"
+    for id in 5..8 { assert shown(b.pages[1],id)=="#REF!" }
+    b.pages[0].selected = 0
+    edit(mut b.pages[0],"10")
+    recalc_links(mut b.pages,false)
+    assert shown(b.pages[1],16386)=="10" && shown(b.pages[1],16387)=="27"
+    let saved = workbook_bytes(b)?
+    let z = zip.Archive.from_bytes(saved)?
+    let xml = xml_part(z,"xl/worksheets/sheet2.xml")?
+    assert xml.contains("R[-1]C1:R[1]C1") && !xml.contains("_xlfn.INDIRECT(")
+    let again = unpack(saved)?
+    assert again[1].data.raw.lookup(16386)==.Some(formula)
+    assert again[1].data.raw.lookup(16387)==.Some(span)
+    assert shown(again[1],16386)=="10" && shown(again[1],16387)=="27"
+}

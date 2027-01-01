@@ -41,6 +41,11 @@ try {
             throw 'Expected independent array errors'
         }
         Write-Output 'Verified array branches, math, error handling and reference endpoints'
+        if ($data.Cells.Item(1,109).Value2 -ne 'W' -or $data.Cells.Item(1,110).Value2 -ne 'We' -or
+            $data.Cells.Item(1,111).Value2 -ne 1 -or $data.Cells.Item(2,112).Value2 -ne 3.5 -or
+            $data.Cells.Item(2,113).Text -ne '#NUM!' -or $data.Cells.Item(3,113).Value2 -ne 5 -or
+            $data.Cells.Item(1,114).Value2 -ne '1,2;3,4;5,6') { throw 'Text, INDIRECT or statistics check failed' }
+        Write-Output 'Verified text, R1C1 and statistics arrays'
         $lambdaResults = @(10,3,4,6,1,6,2,4,6,1,2,1,10)
         for ($j = 0; $j -lt $lambdaResults.Count; $j++) {
             $lambdaCell = $data.Cells.Item(1,75+$j)

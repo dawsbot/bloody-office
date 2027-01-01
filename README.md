@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[14,939 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
+**[15,803 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
 
 - **Edit** with F2. Type `=SU` and click the SUM suggestion. The current argument turns bold green as you move the caret through a formula, including inside nested functions. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. References in the formula bar have colored underlines that match their grid outlines. Select part of a formula or place the caret where an operand belongs to pick a replacement cell, range, row or column, including on another sheet. The remaining formula stays in place. F4 cycles the reference at the caret or both ends of a range through absolute and mixed references. It also toggles anchors on whole rows, columns and spill references.
 - **Select** by dragging. Drag the right edge of a column header or the bottom edge of a row header to resize. Drag across column letters or row numbers to select whole columns or rows. When a formula expects a reference, the same gesture inserts a range like `B:D` or `3:5`. Clear visits only populated cells, even for whole columns. Clear, Bold and Fill each undo in one step across all selected ranges. The limit is 200,000 populated cells for Clear and 200,000 selected cells for copy and formatting. Shift extends a selection. Command-click or Ctrl-click adds another rectangle for Bold, Highlight or Clear. Right-click shows cell actions in the toolbar. Drag the lower-right handle down or right to fill. Scrolling moves the viewport independently of the selection.
@@ -75,7 +75,11 @@ Use [Developer → Visual Basic](docs/VBA.md) for read-only source inspection. S
 
 ### Work with your data
 
-Use the File tab on Windows or the File menu on macOS. Save, Undo and Redo are above the ribbon. Escape returns from a ribbon panel to its parent tab.
+Use the File tab on Windows or the File menu on macOS. On Windows use Alt+F, then O for Open, A for Save As or P for Print. Use **Inspect VBA Project** under Open on Windows or in File on Mac to read macro source. On narrow windows, **More** reveals commands that do not fit.
+
+Press **Shift+F10** for commands specific to the selected cells, rows or columns. **Alt+Down** on Windows or **Option+Down** on Mac opens the active validation list or filter. Use the arrows to navigate, Space to toggle a filter item, Enter to accept and Esc to dismiss. Use **Ctrl+T** for tables and **Ctrl+F3** for names on Windows. Use Command in place of Ctrl on Mac.
+
+Save, Undo and Redo are above the ribbon. Escape returns from a ribbon panel to its parent tab.
 
 Use **Formulas → Show Formulas** to switch between expressions and results. **F9** recalculates the workbook. **Ctrl+1** on Windows or **Command+1** on Mac opens Number Format. **View → Gridlines** toggles the grid.
 
@@ -157,7 +161,7 @@ In implementation order. Each box covers the full item.
 
 - Formula support includes `COUNTIF`, `COUNTA`, `SUMSQ`, `TEXT`, `LEFT`, `RIGHT`, `MID`, `LEN`, `CONCAT`, `CONCATENATE`, `LOWER`, `UPPER`, `DATE`, `TODAY`, `IFNA`, `IFS` and `SWITCH`. Dates use the 1900 date system. Use `YEAR`, `MONTH`, `DAY` and `WEEKDAY` on date serials, `EDATE` to shift by months and `EOMONTH` for the last day of a month.
 - Use `TIME(hour, minute, second)` to build a time and `HOUR`, `MINUTE` or `SECOND` to read numeric date/time serials. **Home → Number Format → Time** displays hours, minutes and seconds. Custom formats include `hh:mm` and `h:mm:ss AM/PM`. Use `TIMEVALUE("1:05 PM")` to convert English clock text to a fraction of a day. The time functions accept hours and minutes with optional whole seconds, AM or PM and an optional ISO date prefix. Other locales and fractional seconds in text are unsupported.
-- `VLOOKUP`, `HLOOKUP`, `MATCH`, `XLOOKUP` and `XMATCH` support exact, approximate and wildcard searches. `XLOOKUP` can return a whole row or column and both modern functions accept arrays of search keys, regular expressions and reverse searches. For example, `=XLOOKUP("West",A:A,B:D)` spills three values. Use sorted inputs for classic approximate lookups. `INDIRECT` supports A1 references and `OFFSET` accepts negative heights and widths. Range endpoints can use INDEX, XLOOKUP, INDIRECT and OFFSET, as in `=SUM(A1:INDEX(A1:A10,5))`.
+- `VLOOKUP`, `HLOOKUP`, `MATCH`, `XLOOKUP` and `XMATCH` support exact, approximate and wildcard searches. `XLOOKUP` can return a whole row or column and both modern functions accept arrays of search keys, regular expressions and reverse searches. For example, `=XLOOKUP("West",A:A,B:D)` spills three values. Use sorted inputs for classic approximate lookups. `INDIRECT` supports A1 references and R1C1 addresses such as `=INDIRECT("R[-1]C",FALSE)`. `OFFSET` accepts negative heights and widths. Range endpoints can use INDEX, XLOOKUP, INDIRECT and OFFSET, as in `=SUM(A1:INDEX(A1:A10,5))`.
 - XLSX import follows worksheet relationships, including reordered sheets. New tabs get their own worksheet files and relationships.
 - Bold and fill edits keep the cell’s number format, border and alignment. Other cells sharing its original style stay unchanged. Merged ranges, validation rules and drawings survive these edits.
 - Sheets refreshes cached results for supported scalar formulas on edited sheets. Other formulas may need recalculation in Excel.
@@ -172,14 +176,14 @@ In implementation order. Each box covers the full item.
 - Use `STDEV.S` and `VAR.S` for samples, or `STDEV.P` and `VAR.P` for populations. Legacy names `STDEV`, `VAR`, `STDEVP` and `VARP` are also supported.
 - **SUBTOTAL** accepts codes 1 through 11 and 101 through 111. Both groups skip rows filtered out in Sheets and ignore nested subtotals. The second group also skips manually hidden rows. On import, hidden rows excluded by a supported table filter count as filtered, even if also hidden manually. Other hidden rows count as manually hidden.
 - Moving cells updates direct references and rectangular ranges moved as a unit. Partially moved ranges keep their bounds. Structured, external, 3D and dynamic references, charts and conditional formats are not retargeted. Some moves involving protected sheets or scoped names are blocked.
-- IF, IFS, SWITCH, IFERROR, IFNA, binary operators and common math functions can spill multiple results. A single row or column broadcasts over the other dimension. Use `=IF({1;0},{1,2},{3,4})` to return two rows.
+- IF, IFS, SWITCH, IFERROR, IFNA, binary operators and common math, statistics and text functions can spill multiple results. A single row or column broadcasts over the other dimension. Use `=IF({1;0},{1,2},{3,4})` to return two rows.
 - Copying formulas within Sheets adjusts relative references and honors `$A1`, `A$1` and `$A$1`. Whole rows and columns work within calculation limits.
 - Arrays spill into empty cells. Try `=SEQUENCE(3,2)` in A1 and `=SUM(A1#)` in D1. Select a result to highlight the array and see its source formula. Use the Go to button beside the formula to select its source cell. A blocked spill returns `#SPILL!`.
 - Single-cell edits recalculate dependent formulas on independent sheets. Workbooks with cross-sheet links, imported ranges or tables recalculate across tabs. Bulk edits, spilling sheets and large dependency chains can also trigger a full recalculation.
 
 ### Check against desktop Excel
 
-Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 14,939 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 15,803 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 

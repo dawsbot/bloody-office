@@ -7,36 +7,50 @@ priv fn sorted_numbers(g: Grid) -> Vec<f64> {
     values
 }
 
-priv fn position_stat(name: str,args: Vec<Grid>) -> Grid fails { Fault } {
-    let ranking = name.starts_with("RANK")
-    let reverse = name.starts_with("PERCENTRANK")
-    if args.len()!=2 && !(args.len()==3 && (ranking || reverse)) { fail .Syntax }
-    let v = sorted_numbers(args[if ranking { 1 } else { 0 }])
+// A worksheet can ask for one rank per row in the sample. Sort once,
+// then locate both bounds of each tie in logarithmic time.
+priv fn position_bound(v: Vec<f64>,x: f64,upper: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo<hi {
+        let mid = lo+(hi-lo)/2
+        if v[mid]<x || upper && v[mid]==x { lo = mid+1 }
+        else { hi = mid }
+    }
+    lo
+}
+
+priv fn position_value(name: str,v: Vec<f64>,probe: Atom,option: Atom) -> f64 fails { Fault } {
     let n = v.len()
-    let x = numeric(args[if ranking { 0 } else { 1 }])?
+    let x = number(probe)?
+    let setting = number(option)?
+    if !x.is_finite() || !setting.is_finite() { fail .Num }
     let exclusive = name.ends_with(".EXC")
-    if ranking || reverse {
-        let i: u64 = 0
-        while i<n && v[i]<x { i += 1 }
+    if name=="LARGE" || name=="SMALL" {
+        if x<1.0 || x>n.to_f64() { fail .Num }
+        // Excel truncates the index after counting from the chosen end.
+        return v[if name=="SMALL" { x.to_u64()-1 } else { (n.to_f64()-x).to_u64() }]
+    }
+    let ranking = name.starts_with("RANK")
+    if ranking || name.starts_with("PERCENTRANK") {
+        let i = position_bound(v,x,false)
         if ranking {
             if i==n || v[i]!=x { fail .Missing }
-            let end = i+1
-            while end<n && v[end]==x { end += 1 }
-            let ascending = args.len()==3 && numeric(args[2])?!=0.0
-            let rank = (if ascending { i+1 } else { n-end+1 }).to_f64()
+            let end = position_bound(v,x,true)
+            let rank = (if setting!=0.0 { i+1 } else { n-end+1 }).to_f64()
             if name=="RANK.AVG" { rank += (end-i-1).to_f64()/2.0 }
-            return scalar(.Num(rank))
+            return rank
         }
         if n==0 { fail .Num }
         if i==n || x<v[0] { fail .Missing }
-        let digits = if args.len()==3 { std.f64.trunc(numeric(args[2])?) } else { 3.0 }
+        if n==1 { return 1.0 }
+        let digits = std.f64.trunc(setting)
         if digits<1.0 { fail .Num }
         let index = i.to_f64()
         if x<v[i] { index -= (v[i]-x)/(v[i]-v[i-1]) }
-        if !exclusive && n==1 { fail .DivZero }
         let p = if exclusive { (index+1.0)/(n+1).to_f64() } else { index/(n-1).to_f64() }
         let scale = std.f64.pow(10.0,std.num.min(digits,15.0))
-        return scalar(.Num(std.f64.trunc(p*scale)/scale))
+        return std.f64.trunc(p*scale)/scale
     }
     if n==0 { fail .Num }
     let fraction = if name.starts_with("QUARTILE") { std.f64.trunc(x)/4.0 } else { x }
@@ -44,19 +58,69 @@ priv fn position_stat(name: str,args: Vec<Grid>) -> Grid fails { Fault } {
     let index = if exclusive { fraction*(n+1).to_f64()-1.0 } else { fraction*(n-1).to_f64() }
     if index<0.0 || index>(n-1).to_f64() { fail .Num }
     let i = index.to_u64()
-    if i==n-1 { return scalar(.Num(v[i])) }
-    scalar(.Num(v[i]+(index-i.to_f64())*(v[i+1]-v[i])))
+    if i==n-1 { return v[i] }
+    v[i]+(index-i.to_f64())*(v[i+1]-v[i])
+}
+
+// A fault in a shared sample invalidates every request in the spill.
+priv fn stat_fault(mut sh: Sheet,width: u64,height: u64,e: Fault) -> Grid fails { Fault } {
+    if width*height==1 || e is .Limit | .Cycle { fail e }
+    reshape_charge(mut sh,width,height)?
+    let items: Vec<Atom> = []
+    for i in 0..width*height { items.push(.Error(e)) }
+    Grid { width,items }
+}
+
+priv fn position_stat(mut sh: Sheet,name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+    let ranking = name.starts_with("RANK")
+    let reverse = name.starts_with("PERCENTRANK")
+    if args.len()!=2 && !(args.len()==3 && (ranking || reverse)) { fail .Syntax }
+    let sample = args[if ranking { 1 } else { 0 }]
+    let probe = args[if ranking { 0 } else { 1 }]
+    let width = probe.width
+    let height = probe.items.len()/width
+    if args.len()==3 {
+        width = std.num.max(width,args[2].width)
+        height = std.num.max(height,args[2].items.len()/args[2].width)
+    }
+    for item in sample.items {
+        if item is .Error(e) { return stat_fault(mut sh,width,height,e)? }
+    }
+    if width*height>1 { reshape_charge(mut sh,width,height)? }
+    let v = sorted_numbers(sample)
+    let items: Vec<Atom> = []
+    for row in 0..height {
+        for col in 0..width {
+            let x = broadcast_item(probe,col,row)
+            let option = if args.len()==3 { broadcast_item(args[2],col,row) }
+                else { Atom.Num(if reverse { 3.0 } else { 0.0 }) }
+            match (try position_value(name,v,x,option)) {
+                .Ok(n) => items.push(.Num(n)),
+                .Err(e) => {
+                    if width*height==1 || e is .Limit | .Cycle { fail e }
+                    items.push(.Error(e))
+                },
+            }
+        }
+    }
+    Grid { width,items }
 }
 
 // Pair by position before removing nonnumeric cells. Removing values
 // from each array separately would match unrelated observations.
-priv fn regression_stat(name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+priv fn regression_stat(mut sh: Sheet,name: str,args: Vec<Grid>) -> Grid fails { Fault } {
     let forecast = name=="FORECAST" || name=="FORECAST.LINEAR"
     let start: u64 = if forecast { 1 } else { 0 }
     if args.len()!=start+2 { fail .Syntax }
     let y = args[start]
     let x = args[start+1]
-    if y.items.len()!=x.items.len() { fail .Missing }
+    let width = if forecast { args[0].width } else { 1 }
+    let height = if forecast { args[0].items.len()/width } else { 1 }
+    if y.items.len()!=x.items.len() { return stat_fault(mut sh,width,height,.Missing)? }
+    if forecast {
+        for a in y.items { if a is .Error(e) { return stat_fault(mut sh,width,height,e)? } }
+        for a in x.items { if a is .Error(e) { return stat_fault(mut sh,width,height,e)? } }
+    }
     let xs = Moments {}
     let ys = Moments {}
     let cross: f64 = 0.0
@@ -73,14 +137,42 @@ priv fn regression_stat(name: str,args: Vec<Grid>) -> Grid fails { Fault } {
         if divisor<=0.0 { fail .DivZero }
         return scalar(.Num(cross/divisor))
     }
-    if xs.m2==0.0 { fail .DivZero }
+    if xs.m2==0.0 { return stat_fault(mut sh,width,height,.DivZero)? }
     let slope = cross/xs.m2
     if name=="SLOPE" { return scalar(.Num(slope)) }
     if name=="INTERCEPT" { return scalar(.Num(ys.mean-slope*xs.mean)) }
-    if forecast { return scalar(.Num(ys.mean+slope*(numeric(args[0])?-xs.mean))) }
+    if forecast {
+        let target = args[0]
+        if target.items.len()==1 { return scalar(.Num(ys.mean+slope*(numeric(target)?-xs.mean))) }
+        charge(mut sh,target.items.len())?
+        let items: Vec<Atom> = []
+        for a in target.items {
+            match (try number(a)) {
+                .Ok(n) => items.push(.Num(ys.mean+slope*(n-xs.mean))),
+                .Err(e) => {
+                    if e is .Limit | .Cycle { fail e }
+                    items.push(.Error(e))
+                },
+            }
+        }
+        return Grid { width: target.width,items }
+    }
     if name=="STEYX" {
         if xs.count<=2.0 { fail .DivZero }
-        return scalar(.Num(std.f64.sqrt(std.num.max(0.0,ys.m2-cross*slope)/(xs.count-2.0))))
+        // Evaluate the residuals directly. Subtracting the explained sum
+        // of squares from the total can erase the entire residual variance.
+        let residual = Moments {}
+        let correction: f64 = 0.0
+        for j in 0..y.items.len() {
+            let .Num(a) = x.items[j] else { continue }
+            let .Num(b) = y.items[j] else { continue }
+            let dx = a-xs.mean
+            let error = std.f64.fma(-slope,dx,b-ys.mean)
+            observe(mut residual,error)
+            correction += dx*error
+        }
+        let sse = residual.m2-correction*(correction/xs.m2)
+        return scalar(.Num(std.f64.sqrt(std.num.max(0.0,sse)/(xs.count-2.0))))
     }
     if ys.m2==0.0 { fail .DivZero }
     let r = cross/std.f64.sqrt(xs.m2)/std.f64.sqrt(ys.m2)
@@ -109,3 +201,18 @@ priv fn check_statistics() -> bool {
 }
 
 test "rank and regression native checks" { assert check_statistics() }
+
+test "Statistics arrays compatibility" { provide { std.sys.Host } { check_cases("tests/stat_arrays.tsv",110)? } }
+
+test "STEYX keeps small residuals on large linear trends" {
+    // With evenly spaced x=1..5 and only the last point perturbed by d,
+    // residual SSE is 2*d^2/5 on three degrees of freedom. Excel rounded
+    // both residual variances to zero in our desktop comparison.
+    let p = page("STEYX")
+    put(mut p,0,"=STEYX({1000001,2000002,3000003,4000004,5000005.001},{1,2,3,4,5})")
+    put(mut p,1,"=STEYX({100000000001,200000000002,300000000003,400000000004,500000000006},{1,2,3,4,5})")
+    recalc(mut p)
+    let expected = std.f64.sqrt(2.0/15.0)
+    assert (std.num.parse_f64(shown(p,0))?-0.001*expected).abs()<1e-10
+    assert (std.num.parse_f64(shown(p,1))?-expected).abs()<1e-12
+}

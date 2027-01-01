@@ -35,7 +35,9 @@ priv fn fin_balance(rate: f64, n: f64, pv: f64, payment: f64, due: bool) -> f64 
 priv fn fin_rate(n: f64, payment: f64, pv: f64, fv: f64, due: bool, guess: f64) -> f64 fails { Fault } {
     if n<=0.0 { fail .Num }
     let r = guess
-    for _ in 0..64 {
+    // Long schedules may need more than 100 steps from the default 10%
+    // guess before the local quadratic convergence phase begins.
+    for _ in 0..128 {
         if !r.is_finite() || r<= -1.0 { fail .Num }
         let (growth,series) = fin_factors(r,n,false)
         let dg = n*growth/(1.0+r)
@@ -84,13 +86,16 @@ priv fn fin_loan(name: str,args: Vec<Grid>) -> f64 fails { Fault } {
     if name=="PMT" && b==0.0 { fail .Num }
     if name=="PMT" { return fin_payment(a,b,c,d,due)? }
     if cumulative {
-        let first = std.f64.trunc(d)
-        let last = std.f64.trunc(e)
-        if a<=0.0 || b<=0.0 || c<=0.0 || first<1.0 || first>last || last>b || (f!=0.0 && f!=1.0) { fail .Num }
-        let payment = fin_payment(a,b,c,0.0,due)?
-        // Principal is the change between the two outstanding balances.
-        let before = if first==1.0 { c } else { fin_balance(a,first-1.0,c,payment,due)/(if due { 1.0+a } else { 1.0 }) }
-        let after = fin_balance(a,last,c,payment,due)/(if due { 1.0+a } else { 1.0 })
+        if a<=0.0 || b<=0.0 || c<=0.0 || d<1.0 || d>e || e>b || (f!=0.0 && f!=1.0) { fail .Num }
+        let first = std.f64.ceil(d)
+        let last = std.f64.floor(e)
+        if first>last { return 0.0 }
+        // Discount remaining payments instead of subtracting two large
+        // accumulated balances near the end of a long loan.
+        let discount = -std.f64.log1p(a)
+        let payment = c*a/std.f64.expm1(b*discount)/(if due { 1.0+a } else { 1.0 })
+        let before = if first==1.0 { c } else { payment*std.f64.expm1((b-first+1.0)*discount)/a }
+        let after = payment*std.f64.expm1((b-last)*discount)/a
         let principal = after-before
         if name=="CUMPRINC" { return principal }
         return payment*(last-first+1.0)-principal
@@ -130,6 +135,16 @@ priv fn fin_irr(flows: Vec<f64>, guess: f64) -> f64 fails { Fault } {
         else { r -= step }
     }
     fail .Num
+}
+
+// Direct scalar expressions consume a period and are converted to numbers.
+// Nonnumeric values from references and arrays are skipped by NPV.
+priv fn fin_npv_input(sh: Sheet,part: str,move g: Grid) -> Grid fails { Fault } {
+    if g.items.len()!=1 || g.items[0] is .Num(_) { return g }
+    let token = std.text.ascii_upper_str(part.trim())
+    if token.starts_with("{") || token.starts_with("INDEX(") || token.starts_with("INDIRECT(") ||
+        token.starts_with("OFFSET(") || token.ends_with("#") || (try subtotal_area(sh,token)) is .Ok(_) { return g }
+    scalar(.Num(numeric(g)?))
 }
 
 priv fn fin_flows(name: str,args: Vec<Grid>) -> f64 fails { Fault } {
@@ -278,4 +293,21 @@ test "finance smoke test" { assert check_finance_extra() }
 
 test "Financial function compatibility" {
     provide { std.sys.Host } { check_cases("tests/finance.tsv",132)? }
+}
+
+test "Finance precision compatibility" { provide { std.sys.Host } { check_cases("tests/finance_precision.tsv",144)? } }
+
+// The desktop solver returned #NUM! on both long zero-rate round trips,
+// a tiny positive rate on a same-day cancellation with no unique solution,
+// and -0.4999999962747097 on the exact one-year 50% loss.
+test "Analytic rates at solver boundaries" {
+    let p = page("Analytic rates")
+    put(mut p,0,"=ROUND(RATE(720,PMT(0,720,100000),100000),8)")
+    put(mut p,1,"=ROUND(RATE(1000,PMT(0,1000,100000),100000),8)")
+    put(mut p,2,"=XIRR({-100,100},{43000,43000})")
+    put(mut p,3,"=XIRR({-100,50},{43000,43365})")
+    recalc(mut p)
+    assert shown(p,0)=="0" && shown(p,1)=="0"
+    assert shown(p,2)=="#NUM!"
+    assert (std.num.parse_f64(shown(p,3))?+0.5).abs()<1e-12
 }
