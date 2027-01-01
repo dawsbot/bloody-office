@@ -1,0 +1,128 @@
+namespace sheets
+
+priv struct IndexInput { text: str, area: Option<Rect> = .None }
+
+priv fn index_source(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> IndexInput fails { Fault } {
+    if parts.len()<2 || parts.len()>4 { fail .Syntax }
+    let sources: Vec<str> = [parts[0].clone()]
+    if parts[0].starts_with("(") && parts[0].ends_with(")") {
+        sources = split_args(parts[0][1..parts[0].len()-1],44)?
+    }
+    let area = 1.0
+    if parts.len()==4 {
+        if parts[3].is_empty() { fail .Value }
+        area = std.f64.trunc(numeric(expr(mut sh,parts[3],depth,mut env)?)?)
+    }
+    if area<1.0 { fail .Value }
+    if area>sources.len().to_f64() { fail .Ref }
+    let selected = area.to_u64()-1
+    let text = sources[selected].clone()
+    if sources.len()==1 {
+        let name = std.text.ascii_upper_str(text)
+        if name.starts_with("OFFSET(") || name.starts_with("INDIRECT(") || name.ends_with("#") {
+            return IndexInput { text,area: .Some(endpoint_area(mut sh,sources[0],depth,mut env)?) }
+        }
+        let location = (try subtotal_area(sh,text)).ok()
+        return IndexInput { text,area: location }
+    }
+    // Excel requires every member of an INDEX union to be a rectangular
+    // reference on the same worksheet, including unselected members.
+    let first = endpoint_area(mut sh,sources[0],depth,mut env)?
+    let location = first
+    for i in 1..sources.len() {
+        let next = endpoint_area(mut sh,sources[i],depth,mut env)?
+        if first.t/1048576!=next.t/1048576 { fail .Value }
+        if i==selected { location = next }
+    }
+    IndexInput { text,area: .Some(location) }
+}
+
+priv fn index_arguments(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> (Grid,Grid) fails { Fault } {
+    let rows = if parts[1].is_empty() { scalar(.Blank) } else { expr(mut sh,parts[1],depth,mut env)? }
+    let cols = if parts.len()<3 || parts[2].is_empty() { scalar(.Blank) } else { expr(mut sh,parts[2],depth,mut env)? }
+    (rows,cols)
+}
+
+priv fn index_vector(g: Grid) -> bool { g.array_value || g.items.len()!=1 }
+
+// Excel broadcasts singleton dimensions of the row and column arguments
+// independently and pads mismatched non-singleton dimensions with #N/A.
+priv fn index_coord(g: Grid,y: u64,x: u64) -> u64 fails { Fault } {
+    let row = if g.items.len()==g.width { 0 } else { y }
+    let col = if g.width==1 { 0 } else { x }
+    if col>=g.width || row>=g.items.len()/g.width { fail .Missing }
+    let n = number(g.items[row*g.width+col])?
+    if n<0.0 { fail .Value }
+    if n>=1048577.0 { fail .Ref }
+    n.to_u64()
+}
+
+priv fn index_slice(area: Rect,rows: Grid,cols: Grid,y: u64,x: u64,short: bool,reference: bool) -> Rect fails { Fault } {
+    let row = index_coord(rows,y,x)?
+    let col = index_coord(cols,y,x)?
+    if short {
+        if area.t==area.b {
+            col = row
+            row = 1
+        } else if reference && area.l!=area.r { fail .Ref }
+    }
+    if row>area.b-area.t+1 || col>area.r-area.l+1 { fail .Ref }
+    let result = area
+    if col>0 {
+        result.l += col-1
+        result.r = result.l
+    }
+    if row>0 {
+        result.t += row-1
+        result.b = result.t
+    }
+    result
+}
+
+priv fn index_value(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let source = index_source(mut sh,parts,depth,mut env)?
+    let ref = source.area
+    let data = Grid { width: 1,items: [] }
+    let bounds = rect(0,0)
+    if ref is .Some(area) { bounds = area }
+    else {
+        data = expr(mut sh,source.text,depth,mut env)?
+        if data.items.is_empty() { fail .Value }
+        bounds = Rect { l: 0,t: 0,r: data.width-1,b: data.items.len()/data.width-1 }
+    }
+    let (rows,cols) = index_arguments(mut sh,parts,depth,mut env)?
+    let short = parts.len()==2
+    if !index_vector(rows) && !index_vector(cols) {
+        let slice = index_slice(bounds,rows,cols,0,0,short,!ref.is_none())?
+        if !ref.is_none() { return read_area(mut sh,slice,depth)? }
+        let result = Grid { width: slice.r-slice.l+1, items: [] }
+        charge(mut sh,result.width*(slice.b-slice.t+1))?
+        for row in slice.t..=slice.b {
+            for col in slice.l..=slice.r { append_entity_cell(mut result,entity_cell(data,row*data.width+col)) }
+        }
+        return result
+    }
+    let height = std.num.max(rows.items.len()/rows.width,cols.items.len()/cols.width)
+    let width = std.num.max(rows.width,cols.width)
+    charge(mut sh,width*height)?
+    let out = Grid { width,items: [],array_value: true }
+    for y in 0..height {
+        for x in 0..width {
+            match (try index_slice(bounds,rows,cols,y,x,short,!ref.is_none())) {
+                .Err(e) => {
+                    if e is .Limit | .Cycle { fail e }
+                    out.items.push(.Error(e))
+                },
+                .Ok(slice) => {
+                    if ref.is_none() { append_entity_cell(mut out,entity_cell(data,slice.t*data.width+slice.l)) }
+                    else {
+                        let id = slice.t*16384+slice.l
+                        let selected = read_area(mut sh,rect(id,id),depth)?
+                        append_entity_cell(mut out,selected)
+                    }
+                },
+            }
+        }
+    }
+    out
+}

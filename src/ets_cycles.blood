@@ -1,36 +1,39 @@
 namespace sheets
 
 // Fraction of detrended energy in the positive frequency bin 1 / period.
-// A rotating unit vector avoids a trigonometric call per observation.
+// Goertzel recurrence evaluates one frequency with a single cosine call.
 priv fn ets_power(y: Vec<f64>,period: u64) -> f64 {
-    let angle = 2.0*std.f64.PI/period.to_f64()
-    let c = std.f64.cos(angle)
-    let s = std.f64.sin(angle)
-    let x: f64 = 1.0
+    ets_bin_power(y,1.0/period.to_f64())
+}
+
+priv fn ets_bin_power(y: Vec<f64>,frequency: f64) -> f64 {
+    let c = 2.0*std.f64.cos(2.0*std.f64.PI*frequency)
+    let x: f64 = 0.0
     let z: f64 = 0.0
-    let re: f64 = 0.0
-    let im: f64 = 0.0
     let energy: f64 = 0.0
     for v in y {
-        re += v*x
-        im += v*z
-        energy += v*v
-        let next = x*c-z*s
-        z = x*s+z*c
+        let next = v+c*x-z
+        z = x
         x = next
+        energy += v*v
     }
     if energy==0.0 { return 0.0 }
-    (re*re+im*im)/(y.len().to_f64()*energy)
+    (x*x+z*z-c*x*z)/(y.len().to_f64()*energy)
 }
 
 // A trend can flatten the first autocorrelation peak, and noise can
 // shift it by a step. Recheck ambiguous peaks after removing an OLS line.
 // This additional quadratic search is bounded to small samples.
 priv fn ets_period(mut sh: Sheet,y: Vec<f64>) -> u64 fails { Fault } {
-    let p = ets_primary_period(mut sh,y)?
     let n = y.len()
-    if n<12 || n>512 { return p }
-    let limit = n*2/5
+    if n<5 { return 0 }
+    let step = y[1]-y[0]
+    let linear = for i in 2..n {
+        if y[i]-y[i-1]!=step { break false }
+    } else { true }
+    if linear { return 0 }
+    let p = ets_primary_period(mut sh,y)?
+    if n>512 { return p }
     let slope = ets_slope(y)
     let mean: f64 = 0.0
     for v in y { mean += v-y[0] }
@@ -41,6 +44,14 @@ priv fn ets_period(mut sh: Sheet,y: Vec<f64>) -> u64 fails { Fault } {
         residual.push(y[i]-y[0]-intercept-slope*i.to_f64())
         if i>0 { changes.push(y[i]-y[i-1]) }
     }
+    let lag = if n<12 { 0 } else { ets_refine_peak(mut sh,y,residual,changes,p)? }
+    if n>=24 && lag>2 && 3*lag<n { return lag }
+    ets_spectral_period(mut sh,residual,lag)?
+}
+
+priv fn ets_refine_peak(mut sh: Sheet,y: Vec<f64>,residual: Vec<f64>,changes: Vec<f64>,p: u64) -> u64 fails { Fault } {
+    let n = y.len()
+    let limit = n*2/5
     if p>0 {
         let strength = ets_correlation(residual,p)
         if strength>=0.4 { return p }
@@ -67,7 +78,7 @@ priv fn ets_period(mut sh: Sheet,y: Vec<f64>) -> u64 fails { Fault } {
         let next = if i==limit { -1.0 } else { ets_correlation(y,i+1) }
         if current>previous+1e-8 && current>next+1e-8 {
             let strength = ets_correlation(residual,i)
-            if strength>score && strength-ets_correlation(residual,i-1)>0.1 && ets_correlation(changes,i)>0.9 {
+            if strength>score && (best==0 || strength-score>0.01) && strength-ets_correlation(residual,i-1)>0.1 && ets_correlation(changes,i)>0.9 {
                 best = i
                 score = strength
             }
@@ -84,5 +95,72 @@ priv fn ets_period(mut sh: Sheet,y: Vec<f64>) -> u64 fails { Fault } {
     if half>=2 && best%2==0 && ets_correlation(residual,half)>0.4 && ets_correlation(changes,half)>0.4 && ets_power(residual,half)>ets_power(residual,best) {
         return half
     }
+    best
+}
+
+// Prefer the closest integer period, with ties going to the even period.
+priv fn ets_nearest_period(n: u64,bin: u64) -> u64 {
+    let p = n/bin
+    let twice = 2*(n%bin)
+    if twice>bin || twice==bin && p%2==1 { return p+1 }
+    p
+}
+
+// In short samples, endpoint peaks and alternating values often arise by
+// chance. Compare the strongest two frequencies on the detrended signal.
+// These prominence thresholds approximate Excel's automatic selection.
+priv fn ets_spectral_period(mut sh: Sheet,residual: Vec<f64>,lag: u64) -> u64 fails { Fault } {
+    let n = residual.len()
+    charge(mut sh,n*(n/2))?
+    let peak: f64 = 0.0
+    let second: f64 = 0.0
+    let bin: u64 = 0
+    let runner: u64 = 0
+    for i in 1..n/2+1 {
+        let power = ets_bin_power(residual,i.to_f64()/n.to_f64())
+        if power>peak {
+            second = peak
+            runner = bin
+            peak = power
+            bin = i
+        } else if power>second {
+            second = power
+            runner = i
+        }
+    }
+    if bin<2 || bin==2 && n>5 {
+        if lag>2 && 3*lag<n { return lag }
+        return 0
+    }
+    let nearest = ets_nearest_period(n,bin)
+    if n<12 { return if peak>1.5*second { nearest } else { 0 } }
+    let prominent = peak>1.75*second
+    let adjacent = runner+1==bin || bin+1==runner
+    let weak = peak*n.to_f64()<std.f64.ln(n.to_f64())
+    if lag>2 {
+        // Ambiguous low-energy peaks on different frequencies are poor
+        // evidence for a cycle. Adjacent bins can represent one wave.
+        if n<24 && peak<0.2 && peak<1.5*second && !adjacent { return 0 }
+        if weak && ets_correlation(residual,lag)<0.4 { return 0 }
+    }
+    if 3*bin>=n && peak>0.3 && prominent { return nearest }
+    if lag==2 && !prominent { return 0 }
+    if lag>0 || n<20 || weak { return lag }
+    if !prominent && !(adjacent && runner>=3 && second>0.08) { return 0 }
+
+    // Resolve integer periods in this frequency bin by correlation.
+    let first = (2*n+2*bin)/(2*bin+1)
+    let last = 2*n/(2*bin-1)
+    let best = nearest
+    let score: f64 = -2.0
+    for p in first..last+1 {
+        charge(mut sh,n-p)?
+        let strength = ets_correlation(residual,p)
+        if strength>score {
+            best = p
+            score = strength
+        }
+    }
+    if best<3 && 2*bin!=n && peak<0.25 { return 0 }
     best
 }

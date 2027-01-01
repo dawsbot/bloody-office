@@ -30,6 +30,17 @@ try {
             if ($value -ne $arrayCells[$key]) { throw "Array result at $key was $value" }
         }
         Write-Output 'Verified XLOOKUP, XMATCH, SORT, UNIQUE and FILTER spills'
+        foreach ($col in 97,99,101,102,103,107) {
+            if (!$data.Cells.Item(1,$col).HasSpill) { throw "Expected spill in column $col" }
+        }
+        foreach ($check in @(@(2,98,4),@(1,99,99),@(2,100,2),@(3,101,30),@(2,102,7),@(2,104,4),@(1,105,10),@(1,106,10),@(2,108,22))) {
+            $cell = $data.Cells.Item($check[0],$check[1])
+            if ($cell.Value2 -ne $check[2]) { throw "Unexpected value in $($cell.Address()) $($cell.Text)" }
+        }
+        if ($data.Cells.Item(1,102).Text -ne '#DIV/0!' -or $data.Cells.Item(1,103).Text -ne '#NUM!') {
+            throw 'Expected independent array errors'
+        }
+        Write-Output 'Verified array branches, math, error handling and reference endpoints'
         $lambdaResults = @(10,3,4,6,1,6,2,4,6,1,2,1,10)
         for ($j = 0; $j -lt $lambdaResults.Count; $j++) {
             $lambdaCell = $data.Cells.Item(1,75+$j)

@@ -1,0 +1,144 @@
+namespace sheets
+
+// A workbook move shares one identifier across the existing per-sheet
+// batches. The participant count prevents a partially invalidated redo
+// chain from replaying only one side of the move.
+priv fn top_move(stack: Vec<Edit>) -> (u64,u64) {
+    if stack.is_empty() { return (0,0) }
+    let e = stack[stack.len()-1]
+    (e.move_id,e.participants)
+}
+
+priv fn history_move(p: Page,undo: bool) -> (u64,u64) {
+    if undo { top_move(p.undo) } else { top_move(p.redo) }
+}
+
+priv fn has_move(stack: Vec<Edit>,id: u64) -> bool {
+    for e in stack { if e.move_id==id { return true } }
+    false
+}
+
+// Name definitions can be edited outside the cell history. Refuse an
+// entire move if Undo or Redo would overwrite a later definition.
+priv fn move_names_match(p: Page,stack: Vec<Edit>,undo: bool) -> bool {
+    if stack.is_empty() { return true }
+    let n = stack.len()
+    let batch = stack[n-1].batch
+    if batch==0 { return true }
+    while n>0 && stack[n-1].batch==batch {
+        n -= 1
+        if stack[n].layout is .Some(.MoveName { key,before,after }) {
+            let expected = if undo { after.clone() } else { before.clone() }
+            if p.data.names.lookup(key)!=.Some(expected) { return false }
+        }
+    }
+    true
+}
+
+priv fn move_names_current(p: Page,undo: bool) -> bool {
+    if undo { move_names_match(p,p.undo,true) } else { move_names_match(p,p.redo,false) }
+}
+
+priv fn replay_move(mut b: Book,undo: bool) -> bool {
+    let (id,total) = history_move(b.pages[b.tab],undo)
+    if id==0 {
+        if move_names_current(b.pages[b.tab],undo) { return false }
+        b.clip_notice = true
+        b.info = "Named range changed after move"
+        return true
+    }
+    let tabs: Vec<u64> = []
+    b.clip_notice = true
+    for tab in 0..b.pages.len() {
+        let p = b.pages[tab]
+        let (top,participants) = history_move(p,undo)
+        if top!=id {
+            if (undo && has_move(p.undo,id)) || (!undo && has_move(p.redo,id)) {
+                let action = if undo { "Undo newer changes" } else { "Redo earlier changes" }
+                b.info = "$action on ${p.name} first"
+                return true
+            }
+            continue
+        }
+        if participants!=total || p.locked || !move_names_current(p,undo) {
+            b.info = "Cannot change the move on ${p.name}"
+            return true
+        }
+        tabs.push(tab)
+        if tabs.len()==total { break }
+    }
+    if tabs.len()!=total {
+        b.info = "Move history changed on another sheet"
+        return true
+    }
+    for tab in tabs {
+        let _ = replay_group(mut b.pages[tab],undo,id)
+        b.pages[tab].anchor = .None
+        b.pages[tab].extra_ranges.clear()
+    }
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    b.info = if undo { "Move undone" } else { "Move redone" }
+    true
+}
+
+priv fn apply_clip_edits(mut b: Book,tab: u64,edits: Vec<Edit>,id: u64,participants: u64,grow: bool) {
+    if edits.is_empty() && id==0 { return }
+    b.pages[tab].batch += 1
+    let batch = b.pages[tab].batch
+    if edits.is_empty() {
+        // Keep the transaction reachable from both tabs if one already
+        // contained the desired value. Replay skips an unchanged value.
+        let k = b.pages[tab].selected
+        let text = b.pages[tab].data.raw.get(k) ?? ""
+        b.pages[tab].undo.push(Edit { id: k,before: text.clone(),after: text,batch,move_id: id,participants })
+    }
+    for change in edits {
+        if change.layout is .Some(layout) { replay_layout(mut b.pages[tab],layout,false) }
+        if change.looks is .Some(style) { assign_look(mut b.pages[tab],change.id,style.after) }
+        if change.before!=change.after {
+            put(mut b.pages[tab],change.id,change.after)
+            if grow { grow_ranges(mut b.pages,tab,change.id) }
+        }
+        b.pages[tab].undo.push(Edit { batch,move_id: id,participants,..change.clone() })
+    }
+    b.pages[tab].redo.clear()
+    recalc(mut b.pages[tab])
+    b.dirty = true
+}
+
+priv fn finish_clip_edits(mut b: Book,seen: std.Set<u64>,move positions: Map<u64,u64>,move edits: Vec<Edit>) {
+    let tab = b.tab
+    let .Some(source) = b.area_move else {
+        apply_clip_edits(mut b,tab,edits,0,0,true)
+        b.info = "Pasted"
+        return
+    }
+    let origin = source.tab
+    let ctx = MoveRefs {
+        origin,target: tab,from: std.text.upper(source.sheet),
+        from_title: "${sheet_title(source.sheet)}!",into: "${sheet_title(b.pages[tab].name)}!",
+        cells: move positions,
+    }
+    let .Ok(groups) = try move_batches(b,source,seen,move ctx,move edits) else {
+        b.info = "Cannot safely update move references. Check protected sheets, names or size"
+        return
+    }
+    // Repeated paste keeps the clipboard mask so gaps never become blanks.
+    b.area_move = .None
+    b.info = "Pasted"
+    let participants: u64 = 0
+    for i in 0..groups.len() {
+        if i==origin || i==tab || !groups[i].is_empty() { participants += 1 }
+    }
+    let id: u64 = 0
+    if participants>1 {
+        id = std.sync.next_unique_id()
+        if id==0 { id = std.sync.next_unique_id() }
+    }
+    for i in 0..groups.len() {
+        if i==origin || i==tab || !groups[i].is_empty() {
+            apply_clip_edits(mut b,i,groups[i],id,participants,false)
+        }
+    }
+}

@@ -1,0 +1,116 @@
+namespace sheets
+
+priv fn branch_value(mut sh: Sheet,part: str,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    if part.is_empty() { return scalar(.Blank) }
+    expr(mut sh,part,depth,mut env)?
+}
+
+// Preserve branch errors as values until we know which output coordinates
+// use them. Resource and dependency failures remain workbook-level failures.
+priv fn branch_grid(mut sh: Sheet,part: str,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    match (try branch_value(mut sh,part,depth,mut env)) {
+        .Ok(g) => g.clone(),
+        .Err(e) => {
+            if e is .Limit | .Cycle { fail e }
+            scalar(.Error(e))
+        },
+    }
+}
+
+priv fn branch_match(key: Atom,predicate: Atom,switching: bool) -> bool fails { Fault } {
+    if !switching { return array_switch(predicate)? }
+    if key is .Error(e) { fail e }
+    if predicate is .Error(e) { fail e }
+    if (key is .Bool(_))!=(predicate is .Bool(_)) { return false }
+    compare(key,predicate)==.Equal
+}
+
+priv fn branch_at(key: Grid,branches: Vec<Grid>,otherwise: Grid,switching: bool,x: u64,y: u64) -> Atom {
+    let value = broadcast_item(key,x,y)
+    for j in 0..branches.len()/2 {
+        let probe = broadcast_item(branches[j*2],x,y)
+        match (try branch_match(value,probe,switching)) {
+            .Ok(found) => { if found { return choice_item(branches[j*2+1],x,y) } },
+            .Err(e) => return .Error(e),
+        }
+    }
+    choice_item(otherwise,x,y)
+}
+
+priv fn branch_call(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let switching = name=="SWITCH"
+    if parts.len()<2 || name=="IF" && parts.len()>3 || name=="IFS" && parts.len()%2!=0 ||
+        switching && parts.len()<3 { fail .Syntax }
+    let key = if switching { branch_value(mut sh,parts[0],depth,mut env)? } else { scalar(.Blank) }
+    let i: u64 = if switching { 1 } else { 0 }
+    // Scalar conditions short-circuit and return the chosen grid unchanged.
+    // At the first array condition, broadcast the remaining pairs together.
+    let branches: Vec<Grid> = []
+    if key.items.len()==1 {
+        while i+1<parts.len() {
+            let probe = branch_value(mut sh,parts[i],depth,mut env)?
+            if probe.items.len()!=1 {
+                branches.push(move probe)
+                i += 1
+                break
+            }
+            let predicate = try branch_match(key.items[0],probe.items[0],switching)
+            if predicate is .Err(e) {
+                if name=="IFS" && probe.items[0] is .Text(_) {
+                    branches.push(move probe)
+                    i += 1
+                    break
+                }
+                fail e
+            }
+            if predicate is .Ok(true) { return branch_value(mut sh,parts[i+1],depth,mut env)? }
+            i += 2
+        }
+        if branches.is_empty() && i+1>=parts.len() {
+            if i<parts.len() { return branch_value(mut sh,parts[i],depth,mut env)? }
+            if name=="IF" { return scalar(.Bool(false)) }
+            fail .Missing
+        }
+    }
+    let width = key.width
+    let rows = key.items.len()/width
+    if !branches.is_empty() {
+        width = std.num.max(width,branches[0].width)
+        rows = std.num.max(rows,branches[0].items.len()/branches[0].width)
+    }
+    while i<parts.len() {
+        let g = branch_grid(mut sh,parts[i],depth,mut env)?
+        width = std.num.max(width,g.width)
+        rows = std.num.max(rows,g.items.len()/g.width)
+        branches.push(move g)
+        i += 1
+    }
+    let otherwise = if branches.len()%2==1 { branches[branches.len()-1].clone() }
+        else if name=="IF" { scalar(.Bool(false)) } else { scalar(.Error(.Missing)) }
+    reshape_charge(mut sh,width,rows)?
+    charge(mut sh,width*rows*(branches.len()/2))?
+    let items: Vec<Atom> = []
+    for y in 0..rows {
+        for x in 0..width { items.push(branch_at(key,branches,otherwise,switching,x,y)) }
+    }
+    Grid { width,items,array_value: true }
+}
+
+priv fn check_array_branches() -> bool {
+    let p = page("Branches")
+    put(mut p,0,"=IF({1;0},{1,2},{3,4})")
+    put(mut p,2,"=IFERROR({1;2}/{0,1},99)")
+    put(mut p,4,"=SWITCH({1;2;3},1,10,2,20,30)")
+    put(mut p,5,"=IFS({1;0},1/0,TRUE,7)")
+    put(mut p,6,"=IF(TRUE,123,G1)")
+    put(mut p,7,"=IF(FALSE,H1,456)")
+    recalc(mut p)
+    if shown(p,0)!="1" || shown(p,16385)!="4" || shown(p,2)!="99" || shown(p,16387)!="2" { return false }
+    if shown(p,4)!="10" || shown(p,32772)!="30" || shown(p,5)!="#DIV/0!" || shown(p,16389)!="7" { return false }
+    shown(p,6)=="123" && shown(p,7)=="456"
+}
+
+test "Conditional spill and binary broadcasting compatibility" {
+    provide { std.sys.Host } { check_cases("tests/branches.tsv",869)? }
+    assert check_array_branches()
+}

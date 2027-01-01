@@ -23,7 +23,7 @@ def encode(data):
 # Pass data separately from the PowerShell source. Leave no files on the lab PC.
 lines = ['& {', 'try {', '$fixtures = [ordered]@{}']
 native_only = set(Path('tests/native-only.txt').read_text().splitlines())
-names = (['ets_benchmark', 'ets_extended', 'ets_validation', 'ets_holdout'] if sys.argv[2] == '--forecast'
+names = (['ets_benchmark', 'ets_extended', 'ets_validation', 'ets_holdout', 'ets_automatic'] if sys.argv[2] == '--forecast'
          else Path('tests/formulas.txt').read_text().splitlines())
 for name in names:
     if name in native_only:

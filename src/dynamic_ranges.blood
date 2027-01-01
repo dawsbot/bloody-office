@@ -1,0 +1,175 @@
+namespace sheets
+
+priv fn dynamic_ends(ends: Vec<str>) -> bool {
+    if ends.len()<2 { return false }
+    for part in ends {
+        if part.ends_with(")") || part.ends_with("#") { return true }
+    }
+    false
+}
+
+// A reference can span multiple rows and columns. The colon operator
+// encloses both complete rectangles, regardless of their order. Never let
+// the encoded row offsets silently form a rectangle across two worksheets.
+priv fn endpoint_span(mut sh: Sheet,ends: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Rect fails { Fault } {
+    let span = endpoint_area(mut sh,ends[0],depth+1,mut env)?
+    for i in 1..ends.len() {
+        let next = endpoint_area(mut sh,ends[i],depth+1,mut env)?
+        if span.t/1048576!=next.t/1048576 { fail .Value }
+        span.l = std.num.min(span.l,next.l)
+        span.r = std.num.max(span.r,next.r)
+        span.t = std.num.min(span.t,next.t)
+        span.b = std.num.max(span.b,next.b)
+    }
+    span
+}
+
+// Reference consumers resolve syntax, never reinterpret a result string
+// as a formula. Only INDIRECT may convert text into a static reference.
+priv fn endpoint_area(mut sh: Sheet,input: str,depth: u64,mut env: Vec<Binding>) -> Rect fails { Fault } {
+    if depth>80 { fail .Limit }
+    charge(mut sh,1)?
+    let s = input.trim()
+    if s.is_empty() { fail .Value }
+    if s.contains(":") && (s.contains("(") || s.contains("#")) {
+        let ends = split_args(s,58)?
+        if dynamic_ends(ends) { return endpoint_span(mut sh,ends,depth,mut env)? }
+    }
+    if s.ends_with(")") {
+        let .Ok(i) = try s.find("(") else { fail .Value }
+        let args = s[i+1..s.len()-1].trim()
+        if i==0 { return endpoint_area(mut sh,args,depth+1,mut env)? }
+        let name = std.text.ascii_upper_str(s[0..i].trim()).replace("_XLFN.","").replace("_XLWS.","")
+        let parts = split_args(args,44)?
+        if name=="INDIRECT" || name=="OFFSET" { return dynamic_rect(mut sh,name,parts,depth+1,mut env)? }
+        if name=="INDEX" {
+            let source = index_source(mut sh,parts,depth+1,mut env)?
+            let area = if source.area is .Some(r) { r } else { endpoint_area(mut sh,source.text,depth+1,mut env)? }
+            let (rows,cols) = index_arguments(mut sh,parts,depth+1,mut env)?
+            if index_vector(rows) || index_vector(cols) { fail .Value }
+            return index_slice(area,rows,cols,0,0,parts.len()==2,true)?
+        }
+        if name=="XLOOKUP" { return x_reference(mut sh,parts,depth+1,mut env)? }
+        if name=="NA" && parts.is_empty() { fail .Missing }
+        fail .Value
+    }
+    if s.ends_with("#") {
+        let .Ok(origin) = try subtotal_area(sh,s[0..s.len()-1]) else { fail .Ref }
+        if origin.l!=origin.r || origin.t!=origin.b { fail .Ref }
+        let id = origin.t*16384+origin.l
+        if sh.evaluating is .Some(owner) { sh.inputs.push_entry(owner,origin) }
+        let _ = cell(mut sh,id,depth)?
+        let .Some(area) = sh.shapes.lookup(id) else { fail .Ref }
+        return area
+    }
+    if (try subtotal_area(sh,s)) is .Ok(area) { return area }
+    if s.contains("!") { fail .Ref }
+    fail .Value
+}
+
+priv fn x_reference(mut sh: Sheet,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Rect fails { Fault } {
+    if parts.len()<3 || parts.len()>6 { fail .Syntax }
+    let query = if parts[0].is_empty() { scalar(.Blank) } else { expr(mut sh,parts[0],depth,mut env)? }
+    if query.items.len()!=1 || query.array_value { fail .Value }
+    let keys = x_source(mut sh,parts[1],depth,mut env)?
+    if keys.width!=1 && keys.height!=1 { fail .Value }
+    let n = keys.width*keys.height
+    let (mode,direction) = x_modes(mut sh,parts,4,depth,mut env)?
+    let found = x_position(mut sh,keys,query.items[0],mode,direction)?
+    let result = try endpoint_area(mut sh,parts[2],depth,mut env)
+    if result is .Err(e) {
+        if !(e is .Value) || !found.is_none() { fail e }
+        // An array return argument cannot be an endpoint itself. A miss
+        // can still supply a reference from the optional fourth argument.
+        let grid = expr(mut sh,parts[2],depth,mut env)?
+        let across = keys.width>1 || n==1 && grid.width==1
+        if (if across { grid.width } else { grid.items.len()/grid.width })!=n { fail .Value }
+    } else if result is .Ok(range) {
+        let across = keys.width>1 || n==1 && range.l==range.r
+        if (if across { range.r-range.l+1 } else { range.b-range.t+1 })!=n { fail .Value }
+    }
+    let .Some(i) = found else {
+        if parts.len()<4 || parts[3].is_empty() { fail .Missing }
+        let (cut,_) = infix(parts[3])?
+        if cut>0 {
+            let _ = expr(mut sh,parts[3],depth,mut env)?
+            fail .Value
+        }
+        return endpoint_area(mut sh,parts[3],depth,mut env)?
+    }
+    let .Ok(area) = result else { fail .Value }
+    let horizontal = keys.width>1 || n==1 && area.l==area.r
+    if horizontal {
+        area.l += i
+        area.r = area.l
+    } else {
+        area.t += i
+        area.b = area.t
+    }
+    area
+}
+
+test "dynamic references, metadata and INDEX slices" {
+    provide { std.sys.Host } { check_cases("tests/dynamic_ranges.tsv",202)? }
+}
+
+priv fn check_dynamic_ranges() -> bool {
+    let p = page("Bounds")
+    put(mut p,0,"=SEQUENCE(4)")
+    put(mut p,1,"=SUM(A1:INDEX(A1#,3))")
+    put(mut p,2,"=SUM(OFFSET(A1,1,0):XLOOKUP(4,A1#,A1#))")
+    put(mut p,3,"=SUM(INDIRECT(\"A1\"):INDIRECT(\"A4\"))")
+    put(mut p,4,"=SUM(A1:INDEX(A:A,1048577))")
+    recalc(mut p)
+    shown(p,1)=="6" && shown(p,2)=="9" && shown(p,3)=="10" && shown(p,4)=="#REF!"
+}
+
+test "dynamic endpoints preserve sheet context and XML function markers" {
+    assert check_dynamic_ranges()
+    let sh = blank()
+    sh.fuel = 1000
+    sh.raw.insert(0,"=SUM(A1:INDEX(A:XFD,1048576,16384))")
+    assert result(mut sh,0)=="#LIMIT!"
+    sh.fuel = 1000
+    sh.raw.insert(0,"=SUM(A1:INDEX(A:A,A1))")
+    assert result(mut sh,0)=="#CYCLE!"
+    let data = page("Data (Q1)")
+    let report = page("Summary")
+    for row in 0..4 {
+        put(mut data,row*16384,"${row+1}")
+        put(mut data,row*16384+1,"${(row+1)*10}")
+    }
+    let formula = "=SUM(INDEX('Data (Q1)'!B1:B4,2):XLOOKUP(3,'Data (Q1)'!A1:A4,'Data (Q1)'!B1:B4))"
+    put(mut report,0,formula)
+    put(mut report,1,"=SUM('Data (Q1)'!B1:OFFSET('Data (Q1)'!B1,2,0))")
+    put(mut report,2,"=SUM(INDIRECT(\"'Data (Q1)'!B2\"):INDEX('Data (Q1)'!B:B,4))")
+    put(mut report,3,"=SUM(A1:INDEX('Data (Q1)'!B:B,3))")
+    put(mut report,4,"=SUM(INDEX('Data (Q1)'!B1:B4,2):OFFSET('Data (Q1)'!B1,-1,0))")
+    put(mut report,5,"=SUM(A2:INDEX(A2#,2))")
+    put(mut report,16384,"=SEQUENCE(3)")
+    put(mut report,6,"=INDEX((A1:A2,'Data (Q1)'!B1:B2),1,1,2)")
+    let bytes = pack([data,report])?
+    let b = Book { pages: unpack(bytes)?, original_xlsx: bytes.clone() }
+    assert shown(b.pages[1],0)=="50"
+    assert shown(b.pages[1],1)=="60"
+    assert shown(b.pages[1],2)=="90"
+    assert shown(b.pages[1],3)=="#VALUE!"
+    assert shown(b.pages[1],4)=="#REF!"
+    assert shown(b.pages[1],5)=="3"
+    assert shown(b.pages[1],6)=="#VALUE!"
+    b.pages[0].selected = 32769
+    edit(mut b.pages[0],"33")
+    recalc_links(mut b.pages,false)
+    assert shown(b.pages[1],0)=="53"
+    let saved = workbook_bytes(b)?
+    let zipfile = zip.Archive.from_bytes(saved)?
+    let text = xml_part(zipfile,"xl/worksheets/sheet2.xml")?
+    assert text.contains(":_xlfn.XLOOKUP(")
+    assert text.contains("A2:INDEX(_xlfn.ANCHORARRAY(A2),2)")
+    assert !text.contains("_xlfn.INDEX(") && !text.contains("_xlfn.OFFSET(") && !text.contains("_xlfn.INDIRECT(")
+    let reopened = unpack(saved)?
+    assert reopened[1].data.raw.lookup(0)==.Some(formula)
+    assert shown(reopened[1],0)=="53"
+    assert shown(reopened[1],1)=="63"
+    assert shown(reopened[1],2)=="93"
+}

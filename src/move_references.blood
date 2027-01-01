@@ -1,0 +1,196 @@
+namespace sheets
+
+priv struct MoveRefs {
+    origin: u64, target: u64,
+    from: str, from_title: str, into: str,
+    cells: Map<u64,u64>,
+    scoped: std.Set<str> = std.Set.new(),
+}
+
+priv fn move_charge(mut budget: u64,cost: u64) fails { Invalid } {
+    if cost>budget { fail .File }
+    budget -= cost
+}
+
+// Never shrink or stretch a range to follow only its endpoints. Every
+// included cell must have moved with the exact same translation.
+priv fn moved_rectangle(ctx: MoveRefs,r: Rect,mut budget: u64) -> Option<Rect> fails { Invalid } {
+    let top = r.t*16384+r.l
+    let .Some(dst) = ctx.cells.lookup(top) else { return .None }
+    let width = r.r-r.l
+    let height = r.b-r.t
+    let count = (width+1)*(height+1)
+    if count>ctx.cells.len() || dst%16384+width>=16384 || dst/16384+height>=1048576 { return .None }
+    move_charge(mut budget,count)?
+    for y in 0..=height {
+        for x in 0..=width {
+            let delta = y*16384+x
+            if ctx.cells.lookup(top+delta)!=.Some(dst+delta) { return .None }
+        }
+    }
+    .Some(rect(dst,dst+height*16384+width))
+}
+
+priv fn moved_address(token: str,k: u64) -> str {
+    let x = if token.starts_with("$") { "$" } else { "" }
+    let y = if token[1..token.len()].contains("$") { "$" } else { "" }
+    "$x${column(k%16384)}$y${k/16384+1}"
+}
+
+priv fn move_quote(s: str,i: u64) -> u64 {
+    let c = s.byte(i)
+    let end = i+1
+    let depth: u64 = 1
+    while end<s.len() {
+        let ch = s.byte(end)
+        end += 1
+        if c==91 {
+            if ch==39 && end<s.len() && (s.byte(end)==91 || s.byte(end)==93 || s.byte(end)==39) { end += 1 }
+            else if ch==91 { depth += 1 }
+            else if ch==93 { depth -= 1
+                if depth==0 { return end } }
+        } else if ch==c {
+            if end<s.len() && s.byte(end)==c { end += 1 }
+            else { return end }
+        }
+    }
+    end
+}
+
+priv fn move_word_end(s: str,start: u64) -> u64 {
+    let i = start
+    while i<s.len() && reference_char(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn move_formula(s: str,ctx: MoveRefs,old_tab: u64,new_tab: u64,mut budget: u64) -> str fails { Invalid } {
+    if !s.starts_with("=") { return s.clone() }
+    move_charge(mut budget,s.len()+1)?
+    let out = ""
+    let last: u64 = 0
+    let i: u64 = 1
+    while i<s.len() {
+        let c = s.byte(i)
+        if c==34 || c==91 { i = move_quote(s,i)
+            continue }
+        if c!=39 && !reference_char(c) { i += 1
+            continue }
+        let start = i
+        i = if c==39 { move_quote(s,i) } else { move_word_end(s,i) }
+        let explicit = i<s.len() && s.byte(i)==33
+        let owner = old_tab==ctx.origin
+        if explicit {
+            let name = s[start..i].clone()
+            if c==39 && name.len()>=2 { name = name[1..name.len()-1].clone().replace("''","'") }
+            owner = std.text.upper(name)==ctx.from
+            i += 1
+        } else if c==39 { continue }
+        let first = if explicit { i } else { start }
+        if explicit { i = move_word_end(s,i) }
+        let left_end = i
+        let j = i
+        while j<s.len() && s.byte(j)==32 { j += 1 }
+        if j<s.len() && (s.byte(j)==40 || s.byte(j)==91) { continue }
+        let range = j<s.len() && s.byte(j)==58
+        let second = i
+        if range {
+            j += 1
+            while j<s.len() && s.byte(j)==32 { j += 1 }
+            second = j
+            i = move_word_end(s,j)
+            // 3D and separately qualified endpoints are outside this scanner.
+            if i<s.len() && (s.byte(i)==33 || s.byte(i)==39) {
+                if s.byte(i)==39 { i = move_quote(s,i) }
+                if i<s.len() && s.byte(i)==33 { i = move_word_end(s,i+1) }
+                if i<s.len() && s.byte(i)==58 { i = move_word_end(s,i+1) }
+                continue
+            }
+        }
+        // Unquoted external workbook qualifiers and error tokens.
+        if start>0 && (s.byte(start-1)==93 || s.byte(start-1)==33 || s.byte(start-1)==92) { continue }
+        if !owner { continue }
+        let left = s[first..left_end].clone()
+        let right = if range { s[second..i].clone() } else { left.clone() }
+        let a = std.text.ascii_upper_str(left).replace("$","")
+        let z = std.text.ascii_upper_str(right).replace("$","")
+        if !explicit && old_tab!=new_tab && ctx.scoped.contains(std.text.upper(left)) { fail .File }
+        let .Ok(bounds) = try reference_area(a,z) else { continue }
+        if !range && (try address(a)).is_err() { continue }
+        let moved = moved_rectangle(ctx,bounds,mut budget)?
+        if moved is .Some(r) {
+            let .Ok(lo) = try address(a) else { fail .File }
+            let .Ok(hi) = try address(z) else { fail .File }
+            let base = bounds.t*16384+bounds.l
+            let dest = r.t*16384+r.l
+            if base==dest && ctx.origin==ctx.target { continue }
+            out.push(s[last..start])
+            if explicit || new_tab!=ctx.target { out.push(ctx.into) }
+            out.push(moved_address(left,dest+(lo-base)))
+            if range {
+                out.push(s[left_end..second])
+                out.push(moved_address(right,dest+(hi-base)))
+            }
+            last = i
+        } else if !explicit && old_tab!=new_tab {
+            out.push(s[last..start])
+            out.push(ctx.from_title)
+            last = start
+        }
+        if out.len()>32768 { fail .File }
+    }
+    out.push(s[last..s.len()])
+    if out.len()>32768 && out!=s { fail .File }
+    out
+}
+
+// Build every page's edits first, without mutating workbook contents. The
+// formula index avoids rescanning constants and the shared budget also caps
+// work from many references to the same large rectangle.
+priv fn move_batches(b: Book,source: AreaMove,seen: std.Set<u64>,move ctx: MoveRefs,move edits: Vec<Edit>) -> Vec<Vec<Edit>> fails { Invalid } {
+    if b.pages.len()>16384 || ctx.cells.len()!=source.originals.len() { fail .File }
+    let budget: u64 = 16000000
+    let groups: Vec<Vec<Edit>> = []
+    for _ in 0..b.pages.len() { groups.push([]) }
+    let origin = ctx.origin
+    let target = ctx.target
+    let names = b.pages[0].data.names
+    for key in names.keys_view() {
+        let text = names.get(key) ?? ""
+        move_charge(mut budget,key.len()+text.len()+1)?
+        if key.starts_with("$origin:") || key.starts_with("$target:") {
+            if (try std.text.rfind(key,":")) is .Ok(cut) { let _ = ctx.scoped.insert(key[cut+1..key.len()].clone()) }
+        }
+        let .Ok(bounds) = try named_area(text,source.sheet) else { continue }
+        let .Some(r) = moved_rectangle(ctx,bounds,mut budget)? else { continue }
+        if !key.starts_with(":") { fail .File }
+        let after = move_formula("=$text",ctx,origin,origin,mut budget)?
+        if after[1..after.len()]==text { continue }
+        let layout = LayoutChange.MoveName { key: key.clone(),before: text,after: after[1..after.len()].clone() }
+        groups[0].push(Edit { id: b.pages[0].selected,before: "",after: "",layout: .Some(move layout) })
+    }
+    for n in 0..edits.len() {
+        if edits[n].after.starts_with("=") {
+            edits[n].after = move_formula(edits[n].after,ctx,origin,target,mut budget)?
+        }
+    }
+    for e in edits { groups[target].push(e.clone()) }
+    let batch = b.pages[origin].batch+1
+    if origin==target { clear_move_source(b.pages[origin],source,seen,batch,mut groups[origin]) }
+    else { clear_move_source(b.pages[origin],source,std.Set.new<u64>(),batch,mut groups[origin]) }
+    let count: u64 = 0
+    for tab in 0..b.pages.len() {
+        let p = b.pages[tab]
+        count += p.formulas.len()
+        if count>200000 { fail .File }
+        for k in p.formulas.items_view() {
+            if (tab==origin && ctx.cells.contains(k)) || (tab==target && seen.contains(k)) { continue }
+            let before = p.data.raw.get(k) ?? ""
+            let after = move_formula(before,ctx,tab,tab,mut budget)?
+            if after==before { continue }
+            if p.imported_arrays.contains(k) || p.imported_children.contains(k) { fail .File }
+            groups[tab].push(Edit { id: k,before,after })
+        }
+        if p.locked && !groups[tab].is_empty() { fail .File }
+    }
+    groups
+}

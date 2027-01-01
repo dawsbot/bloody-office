@@ -66,14 +66,14 @@ priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec
         }
         return Grid { width: g.width, items }
     }
-    if name == "IF" {
-        if parts.len() < 2 || parts.len() > 3 { fail .Syntax }
-        let condition = numeric(expr(mut sh,parts[0],depth,mut env)?)?
-        if condition != 0.0 { return expr(mut sh,parts[1],depth,mut env)? }
-        if parts.len()==2 { return scalar(.Bool(false)) }
-        return expr(mut sh,parts[2],depth,mut env)?
+    if name=="IF" || name=="IFS" || name=="SWITCH" {
+        return branch_call(mut sh,name,parts,depth,mut env)?
     }
-    if name=="OFFSET" || name=="INDIRECT" { return dynamic_ref(mut sh,name,parts,depth,mut env)? }
+    if name=="OFFSET" || name=="INDIRECT" {
+        let area = dynamic_rect(mut sh,name,parts,depth,mut env)?
+        return read_area(mut sh,area,depth)?
+    }
+    if name=="INDEX" { return index_value(mut sh,parts,depth,mut env)? }
     if name=="AGGREGATE" { return aggregate_options(mut sh,parts,depth,mut env)? }
     if name=="SUBTOTAL" {
         if parts.len()<2 { fail .Syntax }
@@ -93,20 +93,6 @@ priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec
     }
     if name=="IFNA" || name=="IFERROR" {
         return catch_grid(mut sh,name=="IFNA",parts,depth,mut env)?
-    }
-    if name=="IFS" || name=="SWITCH" {
-        let switching = name=="SWITCH"
-        if parts.len()<2 || (!switching && parts.len()%2!=0) || (switching && parts.len()<3) { fail .Syntax }
-        let key = if switching { one(expr(mut sh,parts[0],depth,mut env)?)? } else { Atom.Blank }
-        let i: u64 = if switching { 1 } else { 0 }
-        while i+1<parts.len() {
-            let probe = one(expr(mut sh,parts[i],depth,mut env)?)?
-            let matched = if switching { compare(key,probe)==.Equal } else { number(probe)?!=0.0 }
-            if matched { return expr(mut sh,parts[i+1],depth,mut env)? }
-            i += 2
-        }
-        if i<parts.len() { return expr(mut sh,parts[i],depth,mut env)? }
-        fail .Missing
     }
     if name == "LET" {
         if parts.len()<3 || parts.len()%2==0 { fail .Syntax }
@@ -130,6 +116,11 @@ priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec
         return expr(mut sh,parts[parts.len()-1],depth,mut env)?
     }
     if parts.is_empty() { fail .Syntax }
+    let (least,most) = math_arity(name)
+    if most>0 {
+        if parts.len()<least || parts.len()>most { fail .Syntax }
+        return math_array(mut sh,name,parts,depth,mut env)?
+    }
     let args: Vec<Grid> = []
     let stats = name=="STDEV" || name=="STDEV.S" || name=="STDEV.P" || name=="STDEVP" ||
         name=="VAR" || name=="VAR.S" || name=="VAR.P" || name=="VARP"
@@ -245,10 +236,6 @@ priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec
         "FIND" | "SEARCH" => locate_text(mut sh,name=="SEARCH",args)?,
         "FIXED" | "DOLLAR" => decimal_text(name,args)?,
         "VALUE" | "NUMBERVALUE" => parse_text_number(name,args)?,
-        "ACOSH" | "ACOT" | "ACOTH" | "ASINH" | "ATANH" | "COT" | "COTH" | "CSC" | "CSCH" | "SEC" | "SECH" | "FACT" | "FACTDOUBLE" => extra_math(name,args,1,1)?,
-        "COMBIN" | "COMBINA" | "PERMUT" | "PERMUTATIONA" | "MROUND" | "CEILING" | "FLOOR" => extra_math(name,args,2,2)?,
-        "CEILING.PRECISE" | "FLOOR.PRECISE" | "ISO.CEILING" | "TRUNC" => extra_math(name,args,1,2)?,
-        "CEILING.MATH" | "FLOOR.MATH" => extra_math(name,args,1,3)?,
         "GCD" | "LCM" | "MULTINOMIAL" => factor_aggregate(name,args)?,
         "SUMX2MY2" | "SUMX2PY2" | "SUMXMY2" => sum_pairs(name,args)?,
         "SERIESSUM" => power_series(args)?,
@@ -401,20 +388,6 @@ priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec
             }
             scalar(.Num(sum))
         },
-        "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "ATAN2" | "SINH" | "COSH" | "TANH" |
-        "RADIANS" | "DEGREES" | "EXP" | "LN" | "LOG10" | "LOG" | "SQRTPI" | "ODD" | "EVEN" => math_array(name,args)?,
-        "ABS" | "INT" | "SQRT" | "SIGN" => {
-            if args.len()!=1 { fail .Syntax }
-            let n = numeric(args[0])?
-            if name=="SQRT" && n<0.0 { fail .Num }
-            let value = match name {
-                "ABS" => n.abs(),
-                "INT" => std.f64.floor(n),
-                "SQRT" => std.f64.sqrt(n),
-                _ => if n<0.0 { -1.0 } else if n>0.0 { 1.0 } else { 0.0 },
-            }
-            scalar(.Num(value))
-        },
         "COLUMNS" => {
             if args.len()!=1 { fail .Syntax }
             scalar(.Num(args[0].width.to_f64()))
@@ -431,28 +404,6 @@ priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec
             if !product.is_finite() { fail .Num }
             scalar(.Num(if found { product } else { 0.0 }))
         },
-        "POWER" | "QUOTIENT" | "MOD" => {
-            if args.len()!=2 { fail .Syntax }
-            let a = numeric(args[0])?
-            let b = numeric(args[1])?
-            if name!="POWER" && b==0.0 || name=="POWER" && a==0.0 && b<0.0 { fail .DivZero }
-            if name=="POWER" && a==0.0 && b==0.0 { fail .Num }
-            let n = if name=="POWER" { std.f64.pow(a,b) } else if name=="MOD" { a-b*std.f64.floor(a/b) } else { std.f64.trunc(a/b) }
-            if !n.is_finite() { fail .Num }
-            scalar(.Num(n))
-        },
-        "ROUND" | "ROUNDUP" | "ROUNDDOWN" => {
-            if args.len()!=2 { fail .Syntax }
-            let n = numeric(args[0])?
-            let digits = std.f64.trunc(numeric(args[1])?)
-            if digits < -308.0 || digits > 308.0 { fail .Num }
-            let scale = std.f64.pow(10.0,digits)
-            let v = n*scale
-            let rounded = if name=="ROUNDDOWN" { std.f64.trunc(v) }
-                else if name=="ROUNDUP" { if v<0.0 { std.f64.floor(v) } else { -std.f64.floor(-v) } }
-                else { std.f64.round(v) }
-            scalar(.Num(rounded/scale))
-        },
         "AND" | "OR" => {
             let all = name == "AND"
             for g in args {
@@ -463,7 +414,7 @@ priv fn call(mut sh: Sheet, name: str, parts: Vec<str>, depth: u64, mut env: Vec
             }
             scalar(.Bool(all))
         },
-        "INDEX" | "MATCH" | "HLOOKUP" | "VLOOKUP" => lookup(mut sh,name,args)?,
+        "MATCH" | "HLOOKUP" | "VLOOKUP" => lookup(mut sh,name,args)?,
         "TAKE" | "DROP" | "CHOOSECOLS" | "CHOOSEROWS" | "TRANSPOSE" => reshape_array(mut sh,name,args)?,
         "ROWS" | "SEQUENCE" | "SORT" | "UNIQUE" => array_call(mut sh,name,args)?,
         _ => fail .Syntax,
