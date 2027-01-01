@@ -1,6 +1,6 @@
 # Formula compatibility
 
-Run `blood test -k compatibility --show-output` from the repository root. The fixtures contain 12,140 distinct formulas. They compare scalar results with an absolute numeric tolerance of 1e-9 and exact text or error codes. These counts measure targeted examples, not the percentage of Excel functionality implemented.
+Run `blood test -k compatibility --show-output` from the repository root. The fixtures contain 12,709 distinct formulas. They compare scalar results with an absolute numeric tolerance of 1e-9 and exact text or error codes. These counts measure targeted examples, not the percentage of Excel functionality implemented.
 
 | Fixture | Cases | Source of expected results |
 |---|---:|---|
@@ -30,6 +30,11 @@ Run `blood test -k compatibility --show-output` from the repository root. The fi
 | [gamma_beta.tsv](gamma_beta.tsv) | 245 | Gamma beta examples |
 | [aggregate_options.tsv](aggregate_options.tsv) | 167 | Aggregate options examples |
 | [inference.tsv](inference.tsv) | 337 | Inference examples |
+| [discrete.tsv](discrete.tsv) | 359 | Discrete examples |
+| [xml.tsv](xml.tsv) | 55 | Xml examples |
+| [grouped.tsv](grouped.tsv) | 80 | Grouped examples |
+| [address.tsv](address.tsv) | 50 | Address examples |
+| [choose.tsv](choose.tsv) | 25 | Choose examples |
 
 All fixtures use A1:D5 from [formula_fixtures.blood](../src/formula_fixtures.blood). The independent fixture adds ascending keys 1, 4, 7, 10 and their tenfold values in I1:J4 and K1:N2. Cases vary range boundaries, criteria, wildcard patterns, text positions, conditional branches, rounding, dates and lookups. Separate Blood tests exercise spills, grid operations and XLSX round trips.
 
@@ -47,7 +52,7 @@ blood test -k compatibility --show-output
 
 [The generator](../scripts/reference.cjs) sets 15-digit precision and Excel’s 1900 date system. It calculates every `INT(n/3)` case with `Math.floor` because HyperFormula 3.1 truncated negative fractions toward zero in the comparison. It excludes formulas already in the Windows fixture.
 
-Regenerate the statistics examples with `python3 scripts/statistics-cases.py`. Regenerate other descriptive statistics with `python3 scripts/descriptive-cases.py`. An optional third TSV field records a different Excel result. Sheets evaluates `MULTINOMIAL(4,6,8)` to 9189180 and `BESSELJ(0,0)` to 1. Excel returned 9189180.0000000186 and 1.00000000283141. The two tests assert each application's own result and are excluded from the agreement count. Some Bessel comparisons explicitly round to five places. The undocumented `WEEKNUM` mode 22 returned different answers across Excel sessions and is excluded. Sheets treats it as unsupported.
+Regenerate the statistics examples with `python3 scripts/statistics-cases.py`. Regenerate other descriptive statistics with `python3 scripts/descriptive-cases.py`. An optional third TSV field records a different Excel result. Sheets evaluates `MULTINOMIAL(4,6,8)` to 9189180 and `BESSELJ(0,0)` to 1. Excel returned 9189180.0000000186 and 1.00000000283141. At the exact median boundary for five fair trials, Sheets returns the smallest count with cumulative probability at least 0.5, which is 2. Excel returned 3 for both `BINOM.INV` and `CRITBINOM`. The four tests assert each application's own result and are excluded from the agreement count. Some Bessel comparisons explicitly round to five places. The undocumented `WEEKNUM` mode 22 returned different answers across Excel sessions and is excluded. Sheets treats it as unsupported.
 
 Regenerate the third fixture with `python3 scripts/coverage.py`. The generator excludes duplicates in the other fixtures. See [function coverage](functions.md) for the dispatcher and the number of distinct fixture formulas that call each function.
 
@@ -57,7 +62,7 @@ Run `dist/Sheets.app/Contents/MacOS/BloodySheets --verify-formulas` from the rep
 
 ### Verify all fixtures in Microsoft Excel
 
-Sheets and Excel for Windows 16.0.20729.20116 matched on 12,138 of 12,140 formulas with 2 known differences. The check covers formula outputs. All 458 recognized functions appear at least once. The TODAY case checks for a whole date serial after 2020. These comparisons do not test every argument combination or Excel’s rendering of exported workbooks.
+Sheets and Excel for Windows 16.0.20729.20116 matched on 12,705 of 12,709 formulas with 4 known differences. The check covers formula outputs. All 483 recognized functions appear at least once. The TODAY case checks for a whole date serial after 2020. These comparisons do not test every argument combination or Excel’s rendering of exported workbooks.
 
 Run `./scripts/verify-excel.sh` from the repository root to run the local Blood checks and all fixtures in desktop Excel over SSH. The runner needs Python 3, an online Windows host with activated Excel, and a trusted SSH connection with key authentication. Configure each clone once with `git config --local sheets.excelHost user@host` or set `EXCEL_SSH_HOST` for one run. Do not commit the host or credentials.
 

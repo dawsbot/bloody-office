@@ -1,0 +1,127 @@
+namespace sheets
+
+priv struct GroupFunction {
+    label: str,
+    op: u64,
+    parameter: str = "",
+    second: str = "",
+    body: str = "",
+}
+
+priv fn group_function(token: str) -> GroupFunction fails { Fault } {
+    let label = std.text.ascii_upper_str(token).replace("_XLFN.","")
+    if label.starts_with("LAMBDA(") && token.ends_with(")") {
+        let open = token.find("(") ?? 0
+        let parts = split_args(token[open+1..token.len()-1],44)?
+        if parts.len()<2 || parts.len()>3 { fail .Value }
+        let parameter = std.text.ascii_upper_str(parts[0]).replace("_XLPM.","")
+        let second = if parts.len()==3 { std.text.ascii_upper_str(parts[1]).replace("_XLPM.","") } else { "" }
+        if parameter.is_empty() || second==parameter { fail .Value }
+        return GroupFunction { label: "LAMBDA", op: 0, parameter, second, body: parts[parts.len()-1].clone() }
+    }
+    let op: u64 = match label {
+        "AVERAGE" => 1,
+        "COUNT" => 2,
+        "COUNTA" => 3,
+        "MAX" => 4,
+        "MIN" => 5,
+        "PRODUCT" => 6,
+        "STDEV" | "STDEV.S" => 7,
+        "STDEVP" | "STDEV.P" => 8,
+        "SUM" => 9,
+        "VAR" | "VAR.S" => 10,
+        "VARP" | "VAR.P" => 11,
+        "MEDIAN" => 12,
+        "MODE" | "MODE.SNGL" => 13,
+        "PERCENTOF" => 20,
+        _ => fail .Value,
+    }
+    GroupFunction { label, op }
+}
+
+priv fn group_functions(token: str) -> (Vec<GroupFunction>,bool) fails { Fault } {
+    let text = std.text.ascii_upper_str(token).replace("_XLFN.","")
+    let vertical = text.starts_with("VSTACK(")
+    let funcs: Vec<GroupFunction> = []
+    if (vertical || text.starts_with("HSTACK(")) && token.ends_with(")") {
+        let open = token.find("(") ?? 0
+        let parts = split_args(token[open+1..token.len()-1],44)?
+        for part in parts { funcs.push(group_function(part)?) }
+    } else { funcs.push(group_function(token)?) }
+    if funcs.is_empty() { fail .Value }
+    (funcs,vertical)
+}
+
+priv fn group_subset(values: Grid,records: Vec<u64>,field: u64) -> Grid {
+    let items: Vec<Atom> = []
+    for y in records { items.push(values.items[y*values.width+field].clone()) }
+    Grid { width: 1, items }
+}
+
+priv fn group_apply(mut sh: Sheet,fnc: GroupFunction,values: Grid,field: u64,records: Vec<u64>,related: Vec<u64>,
+                    depth: u64,mut env: Vec<Binding>) -> Atom fails { Fault } {
+    charge(mut sh,records.len())?
+    if fnc.op==0 {
+        let base = env.len()
+        defer {
+            while env.len()>base { if (try env.pop()).is_err() { break } }
+        }
+        env.push(Binding { name: fnc.parameter.clone(), data: group_subset(values,records,field) })
+        if !fnc.second.is_empty() {
+            charge(mut sh,related.len())?
+            env.push(Binding { name: fnc.second.clone(), data: group_subset(values,related,field) })
+        }
+        return one(expr(mut sh,fnc.body,depth+1,mut env)?)?
+    }
+    let total = Rollup { op: fnc.op }
+    for y in records {
+        let a = values.items[y*values.width+field]
+        if fnc.op!=2 && fnc.op!=3 && reshape_is_error(a) { return a.clone() }
+        rollup_add(mut total,a)
+    }
+    if fnc.op==20 { return .Num(total.sum) }
+    .Num(rollup_number(mut total)?)
+}
+
+priv fn group_denominator(data: GroupData,rows: GroupAxis,cols: GroupAxis,bucket: GroupBucket,relative: u64) -> u64 fails { Fault } {
+    let key = match relative {
+        0 => bucket.col,
+        1 => bucket.row*TAB_SIZE,
+        3 => bucket.row*TAB_SIZE+cols.nodes[bucket.col].parent,
+        4 => rows.nodes[bucket.row].parent*TAB_SIZE+bucket.col,
+        _ => 0,
+    }
+    let .Some(i) = data.index.lookup(key) else { fail .Value }
+    i
+}
+
+priv fn group_reduce(mut sh: Sheet,mut data: GroupData,rows: GroupAxis,cols: GroupAxis,values: Grid,
+                     funcs: Vec<GroupFunction>,relative: u64,depth: u64,mut env: Vec<Binding>) fails { Fault } {
+    let count = data.buckets.len()
+    for i in 0..count {
+        let related = group_denominator(data,rows,cols,data.buckets[i],relative)?
+        let results: Vec<Atom> = []
+        for x in 0..values.width {
+            for fnc in funcs {
+                results.push(group_apply(mut sh,fnc,values,x,data.buckets[i].records,data.buckets[related].records,depth,mut env)?)
+            }
+        }
+        data.buckets[i].results = move results
+    }
+    // PERCENTOF denominators must remain unscaled even after the grand
+    // total itself has been rendered as a ratio.
+    for j in 0..funcs.len() {
+        if funcs[j].op!=20 { continue }
+        for x in 0..values.width {
+            let k = x*funcs.len()+j
+            let ratios: Vec<f64> = []
+            for bucket in data.buckets {
+                let related = group_denominator(data,rows,cols,bucket,relative)?
+                let denominator = number(data.buckets[related].results[k])?
+                if denominator==0.0 { fail .DivZero }
+                ratios.push(number(bucket.results[k])?/denominator)
+            }
+            for i in 0..count { data.buckets[i].results[k] = .Num(ratios[i]) }
+        }
+    }
+}

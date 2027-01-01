@@ -1,0 +1,86 @@
+namespace sheets
+
+// rPh uses offsets in UTF-16 code units within the base cell text.
+priv struct ReadingRun {
+    first: u64,
+    end: u64,
+    value: str = "",
+}
+
+priv struct CellReading {
+    base: str,
+    runs: Vec<ReadingRun>,
+}
+
+priv fn write_reading(mut out: std.bytes.Bytes,p: Page,k: u64,value: str) {
+    let .Some(data) = p.data.readings.lookup(k) else { return }
+    if value!=data.base { return }
+    for run in data.runs {
+        out.push_str("<rPh sb='${run.first}' eb='${run.end}'><t>")
+        xml.escape_text(mut out,run.value)
+        out.push_str("</t></rPh>")
+    }
+}
+
+priv fn reading_text(data: CellReading) -> str fails { Fault } {
+    let units = std.utf16.utf8_to_utf16(data.base)
+    let text = ""
+    let pos: u64 = 0
+    for run in data.runs {
+        if run.first<pos || run.end<=run.first || run.end>units.len() { fail .Missing }
+        let .Ok(prefix) = try std.utf16.utf16_to_utf8_strict(units.view_of()[pos..run.first]) else { fail .Missing }
+        text.push(prefix)
+        text.push(run.value)
+        pos = run.end
+    }
+    let .Ok(tail) = try std.utf16.utf16_to_utf8_strict(units.view_of()[pos..units.len()]) else { fail .Missing }
+    text.push(tail)
+    text
+}
+
+priv fn phonetic_value(mut sh: Sheet,parts: Vec<str>,depth: u64) -> Grid fails { Fault } {
+    if parts.len()!=1 { fail .Missing }
+    let .Ok(area) = try subtotal_area(sh,parts[0]) else { fail .Missing }
+    let id = area.t*16384+area.l
+    if sh.evaluating is .Some(owner) { sh.inputs.push_entry(owner,rect(id,id)) }
+    let current = cell(mut sh,id,depth)?
+    let .Some(data) = sh.readings.lookup(id) else { fail .Missing }
+    // An edit invalidates the reading. Undo can recover it with its base.
+    if as_text(current)!=data.base { fail .Missing }
+    scalar(.Text(reading_text(data)?))
+}
+
+priv fn check_phonetic() -> bool {
+    let p = page("Readings")
+    let inline = "<worksheet><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>東駅</t><rPh sb='0' eb='1'><t>ヒガシ</t></rPh><rPh sb='1' eb='2'><t>エキ</t></rPh></is></c></row></sheetData></worksheet>"
+    let strings: Vec<str> = []
+    if (try scan(inline,mut p,mut strings,"worksheet")).is_err() { return false }
+    put(mut p,1,"=PHONETIC(A1)")
+    recalc(mut p)
+    if shown(p,0)!="東駅" || shown(p,1)!="ヒガシエキ" { return false }
+    let .Ok(bytes) = try pack([p]) else { return false }
+    let .Ok(again) = try unpack(bytes) else { return false }
+    if shown(again[0],1)!="ヒガシエキ" { return false }
+    let b = Book { pages: again }
+    b.pages[0].selected = 0
+    edit(mut b.pages[0],"new")
+    if shown(b.pages[0],1)!="#N/A" { return false }
+    if !replay(mut b.pages[0],true) { return false }
+    shown(b.pages[0],1)=="ヒガシエキ"
+}
+
+test "phonetic readings preserve shared and inline base values" {
+    assert check_phonetic()
+    let z = zip.Archive.from_bytes(pack([page("Source"),page("Data")])?)?
+    let rich = "<si><r><t>📌</t></r><r><t>東京へ</t></r><rPh sb='2' eb='4'><t>トウキョウ</t></rPh></si>"
+    store_part(mut z,"xl/sharedStrings.xml","<sst>$rich</sst>")?
+    store_part(mut z,"xl/worksheets/sheet1.xml","<worksheet><sheetData><row r='1'><c r='A1' t='s'><v>0</v></c></row></sheetData></worksheet>")?
+    store_part(mut z,"xl/worksheets/sheet2.xml","<worksheet><sheetData><row r='1'><c r='A1'><f>PHONETIC(Source!A1:B2)</f></c></row></sheetData></worksheet>")?
+    let pages = unpack(z.to_bytes())?
+    assert shown(pages[0],0)=="📌東京へ"
+    assert shown(pages[1],0)=="📌トウキョウへ"
+}
+
+test "XML text formula compatibility" {
+    provide { std.sys.Host } { check_cases("tests/xml.tsv",55)? }
+}

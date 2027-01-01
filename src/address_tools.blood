@@ -1,0 +1,135 @@
+namespace sheets
+
+priv fn format_address(args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()<2 || args.len()>5 { fail .Syntax }
+    let row = std.f64.trunc(numeric(args[0])?)
+    let col = std.f64.trunc(numeric(args[1])?)
+    let mode = if args.len()>2 && !args[2].items.is_empty() { std.f64.trunc(numeric(args[2])?) } else { 1.0 }
+    let a1 = args.len()<4 || args[3].items.is_empty() || numeric(args[3])?!=0.0
+    if mode<1.0 || mode>4.0 { fail .Value }
+    let abs_row = mode==1.0 || mode==2.0
+    let abs_col = mode==1.0 || mode==3.0
+    if row.abs()>1048576.0 || col.abs()>16384.0 || (a1 || abs_row) && row<1.0 || (a1 || abs_col) && col<1.0 { fail .Value }
+    let output = ""
+    if args.len()==5 {
+        let title = as_text(one(args[4])?)
+        let quote = title.is_empty() || (try address(std.text.upper(title))) is .Ok(_)
+        for i in 0..title.len() {
+            let c = title.byte(i)
+            if !std.text.is_ascii_alpha(c) && !(i>0 && std.text.is_ascii_digit(c)) && c!=95 && c!=46 { quote = true }
+        }
+        output = if quote { sheet_title(title) } else { title.clone() }
+        output.push("!")
+    }
+    if a1 {
+        if abs_col { output.push("$$") }
+        output.push(column(col.to_u64()-1))
+        if abs_row { output.push("$$") }
+        output.push(std.text.show(row.to_i64()))
+    } else {
+        output.push(if abs_row { "R${row.to_i64()}" } else { "R[${row.to_i64()}]" })
+        output.push(if abs_col { "C${col.to_i64()}" } else { "C[${col.to_i64()}]" })
+    }
+    scalar(.Text(output))
+}
+
+priv fn reference_details(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let current = sh.evaluating ?? 0
+    let cell_info = name=="CELL"
+    let axis = name=="ROW" || name=="COLUMN"
+    let sheet = name=="SHEET" || name=="SHEETS"
+    let idx: u64 = if cell_info { 1 } else { 0 }
+    if parts.len()>idx+1 || parts.len()<idx || parts.len()==idx && !axis && !sheet && !cell_info { fail .Syntax }
+    let field = if cell_info { std.text.upper(as_text(one(expr(mut sh,parts[0],depth,mut env)?)?)) } else { "" }
+    let area = rect(current,current)
+    if parts.len()==idx {
+        if name=="SHEETS" { return scalar(.Num(std.num.max(sh.tabs.len(),1).to_f64())) }
+    } else {
+        let source = parts[idx].trim()
+        if name=="SHEET" && source.starts_with("\"") {
+            let key = std.text.upper(as_text(one(expr(mut sh,source,depth,mut env)?)?))
+            let .Some(tab) = sh.tabs.lookup(key) else { fail .Missing }
+            return scalar(.Num((tab+1).to_f64()))
+        }
+        if name=="SHEETS" && source.contains("!") && sheet_span(sh,source)? is .Some(r) {
+            return scalar(.Num((r.b/1048576-r.t/1048576+1).to_f64()))
+        }
+        if name=="AREAS" && source.starts_with("(") && source.ends_with(")") {
+            let refs = split_args(source[1..source.len()-1],44)?
+            for part in refs { let _ = subtotal_area(sh,part)? }
+            return scalar(.Num(refs.len().to_f64()))
+        }
+        if (try subtotal_area(sh,source)) is .Ok(r) { area = r }
+        else {
+            if name=="ISREF" {
+                let dynamic = std.text.upper(source)
+                if dynamic.starts_with("INDIRECT(") || dynamic.starts_with("OFFSET(") {
+                    let data = try expr(mut sh,source,depth,mut env)
+                    if data is .Err(e) && e is .Limit | .Cycle { fail e }
+                    return scalar(.Bool(data.is_ok()))
+                }
+                return scalar(.Bool(false))
+            }
+            if name=="FORMULATEXT" { fail .Missing }
+            fail .Value
+        }
+    }
+    if name=="ISREF" { return scalar(.Bool(true)) }
+    if name=="AREAS" || name=="SHEETS" { return scalar(.Num(1.0)) }
+    if name=="SHEET" { return scalar(.Num((area.t/1048576+1).to_f64())) }
+    let row = area.t%1048576
+    let k = area.t*16384+area.l
+    if axis {
+        let vertical = name=="ROW"
+        let n = if vertical { area.b-area.t+1 } else { area.r-area.l+1 }
+        let first = if vertical { row } else { area.l }
+        charge(mut sh,n)?
+        let items: Vec<Atom> = []
+        for j in 0..n { items.push(.Num((first+j+1).to_f64())) }
+        return Grid { width: if vertical { 1 } else { n }, items }
+    }
+    if sh.evaluating is .Some(owner) { sh.inputs.push_entry(owner,area) }
+    let raw = if sh.sources.is_empty() { sh.raw.get(k) ?? "" } else { sh.sources[k/TAB_SIZE].get(k%TAB_SIZE) ?? "" }
+    if name=="ISFORMULA" { return scalar(.Bool(raw.starts_with("="))) }
+    if name=="FORMULATEXT" {
+        if !raw.starts_with("=") { fail .Missing }
+        return scalar(.Text(raw))
+    }
+    match field {
+        "ADDRESS" => scalar(.Text(absolute_cell(area.l,row))),
+        "ROW" => scalar(.Num((row+1).to_f64())),
+        "COL" => scalar(.Num((area.l+1).to_f64())),
+        "CONTENTS" => scalar(cell(mut sh,k,depth)?),
+        "TYPE" => {
+            let a = cell(mut sh,k,depth)?
+            scalar(.Text(if a is .Blank { "b" } else if a is .Text(_) { "l" } else { "v" }))
+        },
+        _ => fail .Value,
+    }
+}
+
+test "address compatibility" { provide { std.sys.Host } { check_cases("tests/address.tsv",50)? } }
+
+test "sheet and formula metadata follows edit and linked tabs" {
+    let pages: Vec<Page> = [page("Data"),page("Totals")]
+    put(mut pages[0],0,"=1+2")
+    put(mut pages[1],0,"=FORMULATEXT(Data!A1)")
+    put(mut pages[1],1,"=ISFORMULA(Data!A1)")
+    put(mut pages[1],2,"=SHEET()")
+    put(mut pages[1],3,"=SHEETS()")
+    put(mut pages[1],4,"=SHEET(\"Data\")")
+    recalc(mut pages[0])
+    recalc(mut pages[1])
+    recalc_links(mut pages,false)
+    assert shown(pages[1],0)=="=1+2"
+    assert shown(pages[1],1)=="TRUE"
+    assert shown(pages[1],2)=="2"
+    assert shown(pages[1],3)=="2"
+    assert shown(pages[1],4)=="1"
+    put(mut pages[0],0,"plain")
+    recalc(mut pages[0])
+    recalc(mut pages[1])
+    recalc_links(mut pages,false)
+    assert shown(pages[1],0)=="#N/A"
+    assert shown(pages[1],1)=="FALSE"
+}

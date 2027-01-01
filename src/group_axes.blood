@@ -1,0 +1,132 @@
+namespace sheets
+
+// Each axis is a tree of prefixes. Node zero is the grand total. Each
+// data record belongs to one leaf and to every ancestor of that leaf.
+@derive(Copy)
+priv struct GroupNode { first: u64, parent: u64, depth: u64 }
+
+priv struct GroupAxis {
+    nodes: Vec<GroupNode> = [GroupNode { first: 0, parent: 0, depth: 0 }],
+    index: Map<str,u64> = Map.new(),
+}
+
+priv struct GroupBucket {
+    row: u64,
+    col: u64,
+    records: Vec<u64> = [],
+    results: Vec<Atom> = [],
+}
+
+priv struct GroupData {
+    index: Map<u64,u64> = Map.new(),
+    buckets: Vec<GroupBucket> = [],
+}
+
+priv fn group_node(mut axis: GroupAxis,fields: Grid,row: u64) -> u64 {
+    let id: u64 = 0
+    for i in 0..fields.width {
+        let a = fields.items[row*fields.width+i]
+        let tag = if a is .Num(_) { "n" } else if a is .Text(_) { "s" } else if a is .Blank { "b" } else { "l" }
+        let key = "$id:$tag${std.text.upper(as_text(a))}"
+        if axis.index.lookup(key) is .Some(node) { id = node }
+        else {
+            let parent = id
+            id = axis.nodes.len()
+            axis.nodes.push(GroupNode { first: row, parent, depth: i+1 })
+            axis.index.insert(key,id)
+        }
+    }
+    id
+}
+
+// Allocate only buckets with at least one source record. Cross totals
+// aggregate the underlying records, so averages and percentiles remain
+// weighted correctly for groups of different sizes.
+priv fn group_record(mut data: GroupData,row: u64,col: u64,source: u64) {
+    let key = row*TAB_SIZE+col
+    if data.index.lookup(key) is .Some(i) { data.buckets[i].records.push(source) }
+    else {
+        data.index.insert(key,data.buckets.len())
+        data.buckets.push(GroupBucket { row, col, records: [source] })
+    }
+}
+
+priv fn group_ancestor(axis: GroupAxis,node: u64,depth: u64) -> u64 {
+    let i = node
+    while axis.nodes[i].depth>depth { i = axis.nodes[i].parent }
+    i
+}
+
+priv fn group_value(data: GroupData,row: u64,col: u64,metric: u64) -> Atom {
+    if data.index.lookup(row*TAB_SIZE+col) is .Some(i) { return data.buckets[i].results[metric].clone() }
+    .Blank
+}
+
+priv fn group_label(fields: Grid,node: GroupNode,field: u64,totals: i64) -> Atom {
+    if node.depth==0 && field==0 { return .Text(if totals.abs()>1 { "Grand Total" } else { "Total" }) }
+    if field>=node.depth { return .Blank }
+    fields.items[node.first*fields.width+field].clone()
+}
+
+priv fn group_compare(a: Atom,b: Atom,reverse: bool) -> Ordering {
+    if (a is .Blank)!=(b is .Blank) { return if a is .Blank { .Greater } else { .Less } }
+    let order = compare(a,b)
+    if reverse { order.reverse() } else { order }
+}
+
+priv fn group_compare_nodes(axis: GroupAxis,fields: Grid,data: GroupData,rows: bool,sort: Vec<i64>,
+                            top: bool,table: bool,a: u64,b: u64) -> Ordering {
+    let u = axis.nodes[a]
+    let v = axis.nodes[b]
+    if table && u.depth>0 && v.depth>0 {
+        for key in sort {
+            let x = key.abs().to_u64()-1
+            if x>=fields.width { continue }
+            let order = group_compare(fields.items[u.first*fields.width+x],fields.items[v.first*fields.width+x],key<0)
+            if order!=.Equal { return order }
+        }
+    }
+    let levels = std.num.min(u.depth,v.depth)
+    for field in 0..levels {
+        let x = fields.items[u.first*fields.width+field]
+        let y = fields.items[v.first*fields.width+field]
+        let order = group_compare(x,y,false)
+        if order==.Equal { continue }
+        for key in sort {
+            let idx = key.abs().to_u64()-1
+            if idx>=fields.width {
+                let l = if table { a } else { group_ancestor(axis,a,field+1) }
+                let r = if table { b } else { group_ancestor(axis,b,field+1) }
+                let p = if rows { group_value(data,l,0,idx-fields.width) } else { group_value(data,0,l,idx-fields.width) }
+                let q = if rows { group_value(data,r,0,idx-fields.width) } else { group_value(data,0,r,idx-fields.width) }
+                let cmp = group_compare(p,q,key<0)
+                if cmp!=.Equal { return cmp }
+            }
+            if idx==field { return if key<0 { order.reverse() } else { order } }
+        }
+        return order
+    }
+    if u.depth==v.depth { return .Equal }
+    if (u.depth<v.depth)==top { .Less } else { .Greater }
+}
+
+priv fn group_order(axis: GroupAxis,fields: Grid,data: GroupData,rows: bool,metric_count: u64,args: Vec<Grid>,
+                    at: u64,totals: i64,table: bool) -> Vec<u64> fails { Fault } {
+    let sort: Vec<i64> = []
+    if at<args.len() {
+        for item in args[at].items {
+            let key = std.f64.trunc(number(item)?)
+            if !key.is_finite() || key==0.0 || key.abs()>(fields.width+metric_count).to_f64() { fail .Value }
+            if key.abs()>fields.width.to_f64() && args[at].items.len()>1 { fail .Value }
+            sort.push(key.to_i64())
+        }
+    }
+    let result: Vec<u64> = []
+    for id in 1..axis.nodes.len() {
+        let depth = axis.nodes[id].depth
+        if depth==fields.width || depth<totals.abs().to_u64() { result.push(id) }
+    }
+    if totals!=0 { result.push(0) }
+    result.sort_by { a,b => group_compare_nodes(axis,fields,data,rows,sort,totals<0,table,a,b) }
+    result
+}

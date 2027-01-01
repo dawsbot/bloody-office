@@ -30,7 +30,9 @@ priv fn cell_content(mut out: std.bytes.Bytes, p: Page, k: u64) {
     } else {
         out.push_str(" t=\"inlineStr\"><is><t xml:space=\"preserve\">")
         xml.escape_text(mut out, s)
-        out.push_str("</t></is>")
+        out.push_str("</t>")
+        write_reading(mut out,p,k,s)
+        out.push_str("</is>")
     }
     out.push_str("</c>")
 }
@@ -122,6 +124,12 @@ priv fn attr(t: xml.Token, buf: [u8], name: str) -> str {
 }
 
 priv fn scan(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str) fails { Invalid } {
+    scan_readings(data,mut p,mut strings,mode,Map.new())?
+}
+
+priv fn scan_readings(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str, shared: Map<u64,CellReading>) fails { Invalid } {
+    let runs: Vec<ReadingRun> = []
+    let ruby = false
     let sc = xml.Scanner.new()
     sc.push(data)
     sc.finish()
@@ -137,7 +145,8 @@ priv fn scan(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str) fails { 
         let buf = sc.buffer()
         if t.kind is .Text {
             if field == "f" { formula.push(xml.decode(t.content(buf))) }
-            if field == "v" || field == "t" { text.push(xml.decode(t.content(buf))) }
+            if field=="t" && ruby { runs[runs.len()-1].value.push(xml.decode(t.content(buf))) }
+            else if field == "v" || field == "t" { text.push(xml.decode(t.content(buf))) }
             continue
         }
         let tag = std.text.from_utf8_slice(t.local(buf)) ?? ""
@@ -155,7 +164,15 @@ priv fn scan(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str) fails { 
                 continue
             }
             if tag=="col" || tag=="row" { read_size(mut p,tag,t,buf) }
-            if tag == "si" { text = "" }
+            if tag=="si" || tag=="c" {
+                runs.clear()
+                ruby = false
+                text = ""
+            }
+            if tag=="rPh" {
+                ruby = true
+                runs.push(ReadingRun { first: std.num.parse_u64(attr(t,buf,"sb")) ?? 0, end: std.num.parse_u64(attr(t,buf,"eb")) ?? 0 })
+            }
             if tag=="f" && metadata && attr(t,buf,"t")=="array" {
                 if (try simple_area(attr(t,buf,"ref"))) is .Ok(r) { p.imported_arrays.insert(id,r) }
             }
@@ -173,6 +190,11 @@ priv fn scan(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str) fails { 
         }
         if t.kind is .EndTag | .EmptyTag {
             field = ""
+            if tag=="rPh" { ruby = false }
+            if tag=="si" || tag=="c" {
+                let key = if tag=="si" { strings.len() } else { id }
+                if !runs.is_empty() { p.data.readings.insert(key,CellReading { base: text.clone(), runs: std.mem.take(mut runs) }) }
+            }
             if tag == "si" { strings.push(text.clone()) }
             if tag == "c" {
                 if !formula.is_empty() { text = "=${workbook_formula(formula,false)}" }
@@ -180,6 +202,7 @@ priv fn scan(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str) fails { 
                     let index = std.num.parse_u64(text) ?? std.u64.MAX
                     if index >= strings.len() { fail .File }
                     text = strings[index].clone()
+                    if shared.lookup(index) is .Some(reading) { p.data.readings.insert(id,reading) }
                 }
                 if !text.is_empty() { p.data.raw.insert(id, text.clone()) }
             }
@@ -222,7 +245,7 @@ priv fn unpack(data: [u8]) -> Vec<Page> fails { Invalid } {
         let .Some(path) = paths.lookup(names[2*i+1]) else { fail .File }
         p.worksheet_path = path.clone()
         let bytes = part(z,path)?
-        scan(bytes, mut p, mut strings, "worksheet")?
+        scan_readings(bytes,mut p,mut strings,"worksheet",temp.data.readings)?
         if dynamic { detach_spills(mut p) } else { p.imported_arrays.clear() }
         read_features(mut p,std.text.from_utf8_slice(bytes) ?? "")?
         for k in p.style_ids.keys_view() {

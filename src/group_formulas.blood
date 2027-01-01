@@ -1,0 +1,175 @@
+namespace sheets
+
+@derive(Copy)
+priv struct GroupLayout {
+    pivot: bool,
+    vertical: bool,
+    headers: u64,
+    row_depth: i64,
+    col_depth: i64,
+}
+
+priv fn group_option(args: Vec<Grid>,at: u64,fallback: i64,min: i64,max: i64) -> i64 fails { Fault } {
+    let value = reshape_option(args,at,fallback.to_f64())?
+    if value!=std.f64.trunc(value) || value<min.to_f64() || value>max.to_f64() { fail .Value }
+    value.to_i64()
+}
+
+priv fn group_heading(g: Grid,index: u64,headers: u64,title: str) -> Atom {
+    if headers==3 { return g.items[index].clone() }
+    .Text("$title ${index+1}")
+}
+
+priv fn group_display(mut sh: Sheet,layout: GroupLayout,row_fields: Grid,col_fields: Grid,values: Grid,
+                      rows: GroupAxis,cols: GroupAxis,rorder: Vec<u64>,corder: Vec<u64>,
+                      data: GroupData,funcs: Vec<GroupFunction>) -> Grid fails { Fault } {
+    let show = layout.headers>=2
+    let head = layout.pivot && show
+    let row_functions = layout.vertical && funcs.len()>1
+    let col_functions = !layout.vertical && funcs.len()>1
+    let block = if row_functions { 1 } else { funcs.len() }
+    let repeat = if row_functions { funcs.len() } else { 1 }
+    let labels = row_fields.width+(if row_functions { 1 } else { 0 })
+    let width = labels+corder.len()*values.width*block
+    let header_rows = col_fields.width+(if head { 1 } else { 0 })+(if show { 1 } else { 0 })+(if col_functions { 1 } else { 0 })
+    let height = header_rows+rorder.len()*repeat
+    reshape_charge(mut sh,width,height)?
+    let items: Vec<Atom> = []
+    if head {
+        for _ in 0..labels { items.push(.Blank) }
+        for x in labels..width {
+            if x-labels<col_fields.width { items.push(group_heading(col_fields,x-labels,layout.headers,"Column Field")) }
+            else { items.push(.Blank) }
+        }
+    }
+    for field in 0..col_fields.width {
+        for _ in 0..labels { items.push(.Blank) }
+        for c in corder {
+            for _ in 0..values.width*block {
+                items.push(group_label(col_fields,cols.nodes[c],field,layout.col_depth))
+            }
+        }
+    }
+    if show {
+        for x in 0..row_fields.width { items.push(group_heading(row_fields,x,layout.headers,"Row Field")) }
+        if row_functions { items.push(.Blank) }
+        for _ in corder {
+            for x in 0..values.width {
+                for _ in 0..block { items.push(group_heading(values,x,layout.headers,"Value")) }
+            }
+        }
+    }
+    if col_functions {
+        for _ in 0..labels { items.push(.Blank) }
+        for _ in 0..corder.len()*values.width {
+            for function in funcs { items.push(.Text(function.label.clone())) }
+        }
+    }
+    for r in rorder {
+        for j in 0..repeat {
+            for x in 0..row_fields.width {
+                items.push(group_label(row_fields,rows.nodes[r],x,layout.row_depth))
+            }
+            if row_functions { items.push(.Text(funcs[j].label.clone())) }
+            for c in corder {
+                for x in 0..values.width {
+                    for k in 0..block {
+                        // Excel leaves the combined total columns empty for
+                        // multiple distinct input measures in PIVOTBY.
+                        if layout.pivot && c==0 && values.width>1 { items.push(.Blank) }
+                        else { items.push(group_value(data,r,c,x*funcs.len()+j+k)) }
+                    }
+                }
+            }
+        }
+    }
+    // Empty intersections and unused header cells display as empty text,
+    // unlike blank source references, which normally coerce to numeric zero.
+    for i in 0..items.len() {
+        if items[i] is .Blank { items[i] = .Text("") }
+    }
+    Grid { width, items }
+}
+
+priv fn group_call(mut sh: Sheet,pivot: bool,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let at: u64 = if pivot { 3 } else { 2 }
+    let filter: u64 = if pivot { 9 } else { 6 }
+    if parts.len()<=at || parts.len()>filter+2 { fail .Syntax }
+    let (funcs,vertical) = group_functions(parts[at])?
+    let args: Vec<Grid> = []
+    for i in 0..parts.len() {
+        if i==at || parts[i].is_empty() { args.push(Grid { width: 1, items: [] }) }
+        else { args.push(expr(mut sh,parts[i],depth,mut env)?) }
+    }
+    let fields = args[0]
+    let columns = if pivot { args[1].clone() } else { Grid { width: 0, items: [] } }
+    let values = args[at-1]
+    let n = fields.items.len()/fields.width
+    if n==0 || values.items.len()!=n*values.width || columns.items.len()!=n*columns.width { fail .Value }
+    let filtered = args.len()>filter && !args[filter].items.is_empty()
+    if filtered && (args[filter].width!=1 || args[filter].items.len()!=n) { fail .Value }
+    let auto: i64 = if n>1 && values.items[0] is .Text(_) && values.items[values.width] is .Num(_) {
+        if fields.width>1 || columns.width>1 { 3 } else { 1 }
+    } else { 0 }
+    let headers = group_option(args,at+1,auto,0,3)?.to_u64()
+    let relative = group_option(args,filter+1,0,0,if pivot { 4 } else { 1 })?.to_u64()
+    let table = !pivot && relative==1
+    let levels = if table { 1 } else { fields.width.to_i64() }
+    let row_depth = group_option(args,at+2,1,-levels,levels)?
+    let col_depth = if pivot { group_option(args,7,1,-columns.width.to_i64(),columns.width.to_i64())? } else { 0 }
+    let rows = GroupAxis {}
+    let cols = GroupAxis {}
+    let data = GroupData {}
+    let start: u64 = headers%2
+    for y in start..n {
+        if filtered && number(args[filter].items[y])?==0.0 { continue }
+        charge(mut sh,(fields.width+1)*(columns.width+1))?
+        let row = group_node(mut rows,fields,y)
+        let col = group_node(mut cols,columns,y)
+        loop {
+            let c = col
+            loop {
+                group_record(mut data,row,c,y)
+                if c==0 { break }
+                c = cols.nodes[c].parent
+            }
+            if row==0 { break }
+            row = rows.nodes[row].parent
+        }
+    }
+    if data.buckets.is_empty() { fail .Empty }
+    group_reduce(mut sh,mut data,rows,cols,values,funcs,if pivot { relative } else { 2 },depth,mut env)?
+    let metrics = values.width*funcs.len()
+    let rorder = group_order(rows,fields,data,true,metrics,args,at+3,row_depth,table)?
+    let corder: Vec<u64> = if pivot { group_order(cols,columns,data,false,metrics,args,8,col_depth,false)? } else { [0] }
+    let layout = GroupLayout { pivot, vertical, headers, row_depth, col_depth }
+    group_display(mut sh,layout,fields,columns,values,rows,cols,rorder,corder,data,funcs)?
+}
+
+test "Grouped summary compatibility" {
+    provide { std.sys.Host } { check_cases("tests/grouped.tsv",80)? }
+}
+
+priv fn check_grouped() -> bool {
+    let p = page("Totals")
+    let records: Vec<Vec<str>> = [
+        ["Region","Stage","Sales"],["West","Closed","5"],["West","Open","10"],
+        ["East","Closed","20"],["East","Closed","30"],
+    ]
+    for y in 0..records.len() {
+        for x in 0..3 { put(mut p,y*16384+x,records[y][x]) }
+    }
+    put(mut p,4,"=GROUPBY(A1:A5,C1:C5,SUM,3)")
+    put(mut p,7,"=PIVOTBY(A1:A5,B1:B5,C1:C5,SUM,1)")
+    put(mut p,12,"=GROUPBY(A2:A5,C2:C5,LAMBDA(val,MAX(val)-MIN(val)),0,0)")
+    put(mut p,15,"=GROUPBY(A2:A5,C2:C5,HSTACK(SUM,COUNT),0,0)")
+    recalc(mut p)
+    if shown(p,4)!="Region" || shown(p,16389)!="50" || shown(p,49157)!="65" { return false }
+    if shown(p,7)!="" || shown(p,16393)!="" || shown(p,8)!="Closed" || shown(p,16392)!="50" || shown(p,32778)!="15" || shown(p,49162)!="65" { return false }
+    if shown(p,13)!="10" || shown(p,16397)!="5" || shown(p,16401)!="2" { return false }
+    put(mut p,65538,"40")
+    recalc(mut p)
+    shown(p,16389)=="60" && shown(p,49162)=="75"
+}
+
+test "grouped totals and formula pivots recalculate after edits" { assert check_grouped() }

@@ -1,0 +1,228 @@
+namespace sheets
+
+// FILTERXML reads only the supplied string. The document is stored in
+// preorder so child and descendant steps preserve worksheet spill order.
+priv struct LocalXmlNode {
+    name: str,
+    parent: u64,
+    text: str = "",
+    attrs: Map<str,str> = Map.new(),
+}
+
+priv fn decoded_xml_value(raw: [u8]) -> str fails { Fault } {
+    let text = std.text.from_utf8_lossy(raw)
+    let at: u64 = 0
+    while (try text.find_from("&",at)) is .Ok(first) {
+        let .Ok(last) = try text.find_from(";",first+1) else { fail .Value }
+        let entity = text[first..last+1]
+        if xml.decode(entity)==entity { fail .Value }
+        at = last+1
+    }
+    xml.decode(raw)
+}
+
+priv fn local_xml_nodes(mut sh: Sheet,source: str) -> Vec<LocalXmlNode> fails { Fault } {
+    if std.text.char_count(source)>32767 { fail .Value }
+    charge(mut sh,source.len())?
+    let scan = xml.Scanner.new()
+    scan.push(source)
+    scan.finish()
+    let nodes: Vec<LocalXmlNode> = [LocalXmlNode { name: "",parent: 0 }]
+    let current: u64 = 0
+    let depth: u64 = 0
+    loop {
+        let .Ok(step) = try scan.next() else { fail .Value }
+        let .Token { token: t } = step else { break }
+        let data = scan.buffer()
+        // No DTDs or entities declared by the document.
+        if t.kind is .Declaration { fail .Value }
+        if t.kind is .Text | .Cdata {
+            let value = if t.kind is .Cdata { std.text.from_utf8_lossy(t.content(data)) }
+                else { decoded_xml_value(t.content(data))? }
+            if current==0 && !value.trim().is_empty() { fail .Value }
+            nodes[current].text.push(value.trim())
+            continue
+        }
+        if t.kind is .Comment | .Pi { continue }
+        let name = std.text.from_utf8_lossy(t.qualified(data))
+        if t.kind is .EndTag {
+            if current==0 || nodes[current].name!=name { fail .Value }
+            current = nodes[current].parent
+            depth -= 1
+        } else if t.kind is .StartTag | .EmptyTag {
+            if current==0 && nodes.len()>1 { fail .Value }
+            let node = LocalXmlNode { name, parent: current }
+            let attrs = t.attrs(data)
+            while attrs.next(data) is .Some(a) {
+                let key = std.text.from_utf8_lossy(a.qualified(data))
+                if node.attrs.contains(key) { fail .Value }
+                node.attrs.insert(key,decoded_xml_value(a.raw_value(data))?)
+            }
+            if t.kind is .StartTag {
+                current = nodes.len()
+                depth += 1
+                if depth>256 { fail .Limit }
+            }
+            nodes.push(move node)
+        }
+    }
+    if current!=0 || nodes.len()<2 { fail .Value }
+    nodes
+}
+
+priv fn xpath_string(token: str) -> str fails { Fault } {
+    if token.len()<2 { fail .Value }
+    let q = token.byte(0)
+    if q!=34 && q!=39 || q!=token.byte(token.len()-1) { fail .Value }
+    token[1..token.len()-1].clone()
+}
+
+priv fn xpath_field(node: LocalXmlNode,key: str) -> Option<str> fails { Fault } {
+    if key=="." || key=="text()" { return .Some(node.text.clone()) }
+    if key.starts_with("@") { return node.attrs.lookup(key[1..key.len()]) }
+    fail .Value
+}
+
+// Position predicates apply within each parent, after each prior predicate.
+priv fn xpath_matches(node: LocalXmlNode,condition: str,pos: u64,count: u64) -> bool fails { Fault } {
+    if (try std.num.parse_u64(condition)).ok() is .Some(index) { return index==pos }
+    if condition=="last()" { return pos==count }
+    if condition.starts_with("last()-") {
+        let skip = std.num.parse_u64(condition[7..condition.len()]) ?? count
+        return skip<count && pos==count-skip
+    }
+    let contains = condition.starts_with("contains(")
+    if (contains || condition.starts_with("starts-with(")) && condition.ends_with(")") {
+        let .Ok(comma) = try condition.find(",") else { fail .Value }
+        let key = condition[(if contains { 9 } else { 12 })..comma].trim()
+        let .Some(value) = xpath_field(node,key)? else { return false }
+        let needle = xpath_string(condition[comma+1..condition.len()-1].trim())?
+        return if contains { value.contains(needle) } else { value.starts_with(needle) }
+    }
+    let at: u64 = 0
+    while at<condition.len() {
+        let c = condition.byte(at)
+        if c==61 || c==60 || c==62 || c==33 { break }
+        at += 1
+    }
+    if at==condition.len() { return xpath_field(node,condition)?.is_some() }
+    let key = condition[0..at].trim()
+    let after = at+1
+    if after<condition.len() && condition.byte(after)==61 { after += 1 }
+    let sign = condition[at..after].clone()
+    if sign=="!" || sign=="==" { fail .Value }
+    let op = if sign=="!=" { "<>" } else { sign }
+    let rhs = condition[after..condition.len()].trim()
+    let value = if key=="position()" { "$pos" } else { xpath_field(node,key)? ?? "" }
+    if key.starts_with("@") && !node.attrs.contains(key[1..key.len()]) { return false }
+    if rhs.starts_with("'") || rhs.starts_with("\"") {
+        return relation(std.text.cmp(value,xpath_string(rhs)?),op)?
+    }
+    let .Ok(x) = try std.num.parse_f64(value) else { return false }
+    let bound = if rhs=="last()" { count.to_f64() } else {
+        let .Ok(n) = try std.num.parse_f64(rhs) else { fail .Value }
+        n
+    }
+    relation(compare(.Num(x),.Num(bound)),op)?
+}
+
+priv fn xpath_step(mut sh: Sheet,nodes: Vec<LocalXmlNode>,selected: Vec<bool>,part: str,descend: bool) -> Vec<bool> fails { Fault } {
+    let pieces = part.split("[")
+    let name = pieces[0].trim()
+    if name.is_empty() { fail .Value }
+    charge(mut sh,nodes.len())?
+    let scope: Vec<bool> = Vec.filled(nodes.len(),false)
+    let result: Vec<bool> = Vec.filled(nodes.len(),false)
+    for i in 1..nodes.len() {
+        let parent = nodes[i].parent
+        scope[i] = selected[parent] || descend && scope[parent]
+        result[i] = scope[i] && (name=="*" || nodes[i].name==name)
+    }
+    for j in 1..pieces.len() {
+        let raw = pieces[j].trim()
+        if !raw.ends_with("]") { fail .Value }
+        let condition = raw[0..raw.len()-1].trim()
+        if condition.is_empty() { fail .Value }
+        charge(mut sh,nodes.len()*(2+condition.len()))?
+        let counts: Vec<u64> = Vec.filled(nodes.len(),0)
+        let positions: Vec<u64> = Vec.filled(nodes.len(),0)
+        for i in 1..nodes.len() {
+            if result[i] { counts[nodes[i].parent] += 1 }
+        }
+        for i in 1..nodes.len() {
+            if !result[i] { continue }
+            let parent = nodes[i].parent
+            positions[parent] += 1
+            result[i] = xpath_matches(nodes[i],condition,positions[parent],counts[parent])?
+        }
+    }
+    result
+}
+
+priv fn xpath_atom(value: str) -> Atom fails { Fault } {
+    if value.is_empty() { fail .Value }
+    if (try std.num.parse_f64(value)) is .Ok(n) && n.is_finite() { return .Num(n) }
+    if value=="TRUE" || value=="FALSE" { return .Bool(value=="TRUE") }
+    .Text(value.clone())
+}
+
+priv fn filter_xml_values(mut sh: Sheet,args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()!=2 { fail .Syntax }
+    let source = as_text(one(args[0])?)
+    let path = as_text(one(args[1])?).trim()
+    if path.len()>32767 || path.is_empty() || path.ends_with("/") || path.contains("///") { fail .Value }
+    let nodes = local_xml_nodes(mut sh,source)?
+    let parts = path.split("/")
+    let selected: Vec<bool> = Vec.filled(nodes.len(),false)
+    selected[0] = true
+    let descend = false
+    let attr_name = ""
+    for j in 0..parts.len() {
+        let part = parts[j].trim()
+        if part.is_empty() {
+            descend = j!=0
+            continue
+        }
+        if part.starts_with("@") {
+            if j+1!=parts.len() || part.len()==1 { fail .Value }
+            attr_name = part[1..part.len()].clone()
+            break
+        }
+        selected = xpath_step(mut sh,nodes,selected,part,descend)?
+        descend = false
+    }
+    let items: Vec<Atom> = []
+    for i in 1..nodes.len() {
+        if descend && selected[nodes[i].parent] { selected[i] = true }
+        if !selected[i] { continue }
+        if attr_name.is_empty() { items.push(xpath_atom(nodes[i].text)?) }
+        else if attr_name=="*" {
+            for key in nodes[i].attrs.keys_view() { items.push(xpath_atom(nodes[i].attrs.get(key) ?? "")?) }
+        } else if nodes[i].attrs.lookup(attr_name) is .Some(value) { items.push(xpath_atom(value)?) }
+    }
+    if items.is_empty() { fail .Value }
+    Grid { width: 1, items }
+}
+
+priv fn check_filter_xml() -> bool {
+    let p = page("XML")
+    let cases: Vec<Vec<str>> = [
+        ["=TEXTJOIN(\"/\",TRUE,FILTERXML(\"<a><b>one</b><b>two</b></a>\",\"//b\"))","one/two"],
+        ["=FILTERXML(\"<a><b x='3'/><b x='7'/></a>\",\"/a/b[@x>5]/@x\")","7"],
+        ["=FILTERXML(\"<a><b>1</a>\",\"//b\")","#VALUE!"],
+        ["=FILTERXML(\"<a>1</a><b>2</b>\",\"//b\")","#VALUE!"],
+        ["=FILTERXML(\"<a>1</a>\",\"\")","#VALUE!"],
+        ["=FILTERXML(\"<a>1</a>\",\"//a[.==1]\")","#VALUE!"],
+        ["=FILTERXML(\"<a x='1' x='2'/>\",\"//a/@x\")","#VALUE!"],
+        ["=FILTERXML(\"<a>&unknown;</a>\",\"//a\")","#VALUE!"],
+        ["=FILTERXML(\"<!DOCTYPE a><a>bad</a>\",\"//a\")","#VALUE!"],
+    ]
+    for i in 0..cases.len() { put(mut p,i*16384,cases[i][0]) }
+    recalc(mut p)
+    for i in 0..cases.len() { if shown(p,i*16384)!=cases[i][1] { return false } }
+    true
+}
+
+test "FILTERXML rejects malformed and external content" {
+    assert check_filter_xml()
+}

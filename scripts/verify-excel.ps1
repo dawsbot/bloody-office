@@ -15,7 +15,7 @@ try {
     $excel = New-Object -ComObject Excel.Application
     $excel.Visible = $false
     $excel.DisplayAlerts = $false
-    $book = $excel.Workbooks.Add()
+    $book = $excel.Workbooks.Add(-4167)
     $sheet = $book.Worksheets.Item(1)
     $cells = $sheet.Cells
     $cell = $sheet.Range('G1')
