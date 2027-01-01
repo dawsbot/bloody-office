@@ -1,0 +1,122 @@
+namespace sheets
+
+// A column chart of three series: the third becomes a line on the
+// secondary axis and the second an area on the primary axis.
+priv fn combo_example() -> Book fails { Invalid } {
+    let b = Book { pages: [grouped_charts().pages[0].clone()] }
+    navigate(mut b,"A1:D5")
+    add_embedded(mut b,5)
+    if b.pages[0].charts.len()!=1 { fail .File }
+    combo_apply(mut b)?
+    b
+}
+
+priv fn combo_apply(mut b: Book) fails { Invalid } {
+    select_design(mut b,0)
+    let n = b.pages[0].undo.len()
+    edit_chart(mut b,"chartNextSeries")
+    edit_chart(mut b,"chartSeriesArea")
+    edit_chart(mut b,"chartNextSeries")
+    edit_chart(mut b,"chartSeriesLine")
+    edit_chart(mut b,"chartSeriesSecondary")
+    if b.pages[0].undo.len()!=n+3 { fail .File }
+}
+
+priv fn combo_layout(c: ChartDetails) -> str {
+    let parts: Vec<str> = []
+    for i in 0..c.series.len() { parts.push("${layer_kind(c,i)}${if c.series[i].secondary { "2" } else { "" }}") }
+    std.text.join(parts,",")
+}
+
+test "Combo series types and the secondary axis save as two axis groups and reopen" {
+    let b = combo_example()?
+    assert combo_layout(b.pages[0].charts[0])=="bar,area,line2"
+    let bytes = workbook_bytes(b)?
+    let z = zip.Archive.from_bytes(bytes)?
+    let pages = unpack(bytes)?
+    let c = pages[0].charts[0]
+    let text = xml_part(z,c.path)?
+    assert elements(text,"barChart")?.len()==1 && elements(text,"areaChart")?.len()==1 && elements(text,"lineChart")?.len()==1
+    assert elements(text,"valAx")?.len()==2 && elements(text,"catAx")?.len()==2
+    assert text.contains("<c:crosses val='max'/>") && text.contains("<c:axPos val='r'/>") && text.contains("<c:delete val='1'/>")
+    assert combo_layout(c)=="bar,area,line2" && c.can_combo && !c.can_change_type
+    // Reopened, the chart previews with both scales and edits again.
+    let book = Book { pages,original_xlsx: bytes }
+    select_design(mut book,0)
+    book.ribbon = "Chart Design"
+    let assert .Some(sample) = chart_sample(book)
+    assert sample.charts[0].layers.len()==3 && sample.charts[0].layers[2].secondary
+    choose_series(mut book,2)
+    edit_chart(mut book,"chartSeriesSecondary")
+    edit_chart(mut book,"chartSeriesColumn")
+    assert combo_layout(book.pages[0].charts[0])=="bar,area,bar"
+    let again = unpack(workbook_bytes(book)?)?
+    let d = again[0].charts[0]
+    assert combo_layout(d)=="bar,bar,area" || combo_layout(d)=="bar,area,bar"
+    let y = zip.Archive.from_bytes(workbook_bytes(book)?)?
+    let saved = xml_part(y,d.path)?
+    assert elements(saved,"valAx")?.len()==1 && elements(saved,"barChart")?.len()==1
+}
+
+test "Combo edits undo and keep one primary series" {
+    let b = combo_example()?
+    assert replay(mut b.pages[0],true)
+    assert combo_layout(b.pages[0].charts[0])=="bar,area,line"
+    assert replay(mut b.pages[0],false)
+    assert combo_layout(b.pages[0].charts[0])=="bar,area,line2"
+    choose_series(mut b,0)
+    edit_chart(mut b,"chartSeriesSecondary")
+    choose_series(mut b,1)
+    let n = b.pages[0].undo.len()
+    edit_chart(mut b,"chartSeriesSecondary")
+    assert b.pages[0].undo.len()==n && b.info.contains("primary")
+    edit_chart(mut b,"chartBar")
+    assert b.pages[0].charts[0].bars.direction=="col"
+    edit_chart(mut b,"chartTypeLine")
+    assert combo_layout(b.pages[0].charts[0])=="line,line,line"
+}
+
+test "Excel combo chart round trip" {
+    let bytes = workbook_bytes(combo_example()?)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+    }
+    let pages = unpack(bytes)?
+    let c = pages[0].charts[0]
+    assert c.series.len()==3 && c.can_combo
+    let layout = combo_layout(c)
+    // Excel may write the groups in another order; each series keeps its
+    // type and axis.
+    assert layout.contains("line2") && layout.contains("area") && layout.contains("bar")
+}
+
+test "Secondary groups written before the primary one keep their axes" {
+    let ser = "<c:ser><c:idx val='0'/><c:val><c:numRef><c:f>A1:A2</c:f></c:numRef></c:val></c:ser>"
+    let text = "<c:chartSpace xmlns:c='$CHART_NS'><c:chart><c:plotArea><c:layout/><c:lineChart><c:grouping val='standard'/>$ser<c:axId val='7'/><c:axId val='8'/></c:lineChart><c:barChart><c:barDir val='col'/><c:grouping val='clustered'/>$ser$ser<c:axId val='5'/><c:axId val='6'/></c:barChart><c:catAx><c:axId val='5'/><c:axPos val='b'/><c:crossAx val='6'/></c:catAx><c:valAx><c:axId val='6'/><c:axPos val='l'/><c:crossAx val='5'/></c:valAx><c:catAx><c:axId val='7'/><c:delete val='1'/><c:axPos val='b'/><c:crossAx val='8'/></c:catAx><c:valAx><c:axId val='8'/><c:axPos val='r'/><c:crossAx val='7'/><c:crosses val='max'/></c:valAx></c:plotArea></c:chart></c:chartSpace>"
+    let layers = read_layers(text)?
+    assert layers.len()==3 && layers[0].secondary && layers[0].kind==1 && !layers[1].secondary && layers[2].kind==0
+    let c = ChartDetails { preview_mode: 0,bars: ChartBars { direction: "col",grouping: "clustered" },can_combo: true,combo_changed: true,
+        series: [ChartSeries { kind: "line",secondary: true },ChartSeries { kind: "bar" },ChartSeries { kind: "line" }] }
+    let out = combo_xml(text,c)?
+    let again = read_layers(out)?
+    assert again.len()==3 && !again[0].secondary && again[0].kind==0 && again[1].kind==1 && !again[1].secondary && again[2].secondary
+    assert out.contains("<c:axId val='7'/><c:delete val='1'/>") && elements(out,"valAx")?.len()==2
+}
+
+test "Combo charts with a secondary axis draw in the grid and in Chart Design" {
+    let b = combo_example()?
+    b.ribbon = "Chart Design"
+    let assert .Some(p) = chart_sample(b)
+    assert p.charts[0].layers.len()==3 && combo_preview(p,3)
+    let (low,high) = layer_range(p,3,4,true)
+    assert low==0.0 && high==16.0
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let scene = ui.Scene.new<Msg>(1470.0,780.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+        }
+    }
+}

@@ -1,0 +1,117 @@
+namespace sheets
+
+priv fn rule_edit_workbook() -> Vec<u8> fails { Invalid, zip.Error } {
+    let z = zip.Archive.from_bytes(rule_probe_workbook()?)?
+    let stars = "<extLst><ext uri=\"{78C0D931-6437-407d-A8EE-F0AAD7539E65}\" xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm=\"http://schemas.microsoft.com/office/excel/2006/main\"><x14:cfRule type=\"iconSet\" priority=\"9\" id=\"{00000000-0000-0000-0000-00000000000B}\"><x14:iconSet iconSet=\"3Stars\"><x14:cfvo type=\"percent\"><xm:f>0</xm:f></x14:cfvo><x14:cfvo type=\"num\"><xm:f>2</xm:f></x14:cfvo><x14:cfvo type=\"num\"><xm:f>4</xm:f></x14:cfvo></x14:iconSet></x14:cfRule><xm:sqref>A1:A5</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>"
+    let sheet = xml_part(z,"xl/worksheets/sheet1.xml")?.replace("</worksheet>","$stars</worksheet>")
+    store_part(mut z,"xl/worksheets/sheet1.xml",sheet)?
+    z.to_bytes()
+}
+
+priv fn find_shown(p: Page, kind: str) -> u64 {
+    for i in 0..p.shown_rules.rules.len() { if p.shown_rules.rules[i].kind==kind { return i } }
+    p.shown_rules.rules.len()
+}
+
+priv fn select_shown(mut b: Book, kind: str) {
+    b.rule_editor.index = b.pages[0].rules.len()+find_shown(b.pages[0],kind)
+    b.rule_editor.settings = rule_spec(b.pages[0].shown_rules.rules[find_shown(b.pages[0],kind)])
+}
+
+test "imported rules edit in Manage Rules, undo, and save with extension data" {
+    let data = rule_edit_workbook()?
+    let b = Book { pages: unpack(data)?,original_xlsx: data }
+    assert b.pages[0].rules.len()==1
+    select_shown(mut b,"cellIs")
+    assert b.rule_editor.settings=="type=cellIs; op=between; f=2 | 4; stop=0"
+    b.rule_editor.settings = "type=cellIs; op=between; f=3 | 5; stop=1"
+    manage_rule(mut b,"ruleApply")
+    assert painted_cells(b.pages[0],0)=="00111"
+    b.rule_editor.settings = "type=cellIs; op=sideways; f=3"
+    manage_rule(mut b,"ruleApply")
+    assert b.info=="Check the rule settings"
+    select_shown(mut b,"containsText")
+    b.rule_editor.settings = "type=beginsWith; text=a; stop=0"
+    manage_rule(mut b,"ruleApply")
+    assert painted_cells(b.pages[0],1)=="01100"
+    select_shown(mut b,"colorScale")
+    b.rule_editor.settings = "type=colorScale; cfvo=min: | max:; colors=000000,FFFFFF"
+    manage_rule(mut b,"ruleApply")
+    select_shown(mut b,"iconSet")
+    assert b.rule_editor.settings=="type=iconSet; cfvo=percent:0 | num:2 | num:4; icons=3Stars; reverse=0; custom=; iconly=0"
+    b.rule_editor.settings = "type=iconSet; cfvo=percent:0 | num:2 | num:4; icons=3Arrows; reverse=1; custom=; iconly=1"
+    manage_rule(mut b,"ruleApply")
+    let marks = visible_rules(b.pages[0],[0,4],[0])
+    assert glyph_text((marks.get(0) ?? Visual {}).glyph)=="↑" && (marks.get(0) ?? Visual {}).hide_value
+    // Undo the icon and text edits, then redo the text edit.
+    assert replay(mut b.pages[0],true) && glyph_text((visible_rules(b.pages[0],[0],[0]).get(0) ?? Visual {}).glyph)=="☆"
+    assert replay(mut b.pages[0],true)
+    assert replay(mut b.pages[0],true) && painted_cells(b.pages[0],1)=="10100"
+    assert replay(mut b.pages[0],false) && painted_cells(b.pages[0],1)=="01100"
+    assert replay(mut b.pages[0],false) && replay(mut b.pages[0],false)
+    let bytes = workbook_bytes(b)?
+    let sheet = xml_part(zip.Archive.from_bytes(bytes)?,"xl/worksheets/sheet1.xml")?
+    assert sheet.contains("{00000000-0000-0000-0000-00000000000B}") && sheet.contains("iconSet=\"3Arrows\"") || sheet.contains("iconSet='3Arrows'")
+    assert sheet.contains("LEFT(B1,LEN(&quot;a&quot;))=&quot;a&quot;") || sheet.contains("LEFT(B1,LEN(\"a\"))")
+    let saved = unpack(bytes)?
+    assert painted_cells(saved[0],0)=="00111" && painted_cells(saved[0],1)=="01100"
+    let scale = visible_rules(saved[0],[0,2],[3])
+    assert (scale.get(3) ?? Visual {}).tint==0 && (scale.get(2*16384+3) ?? Visual {}).tint==0xffffff
+    let i = find_shown(saved[0],"iconSet")
+    assert saved[0].shown_rules.rules[i].icons=="3Arrows" && saved[0].shown_rules.rules[i].reverse && !saved[0].shown_rules.rules[i].show_value
+    assert saved[0].shown_rules.rules[find_shown(saved[0],"cellIs")].stop
+    assert saved[0].shown_rules.rules[find_shown(saved[0],"cellIs")].dxf==.Some(0)
+}
+
+test "imported rule settings cover top, average, data bar and date rules" {
+    let p = read_rule_sample("<conditionalFormatting sqref=\"A1:A5\"><cfRule type=\"aboveAverage\" dxfId=\"0\" priority=\"2\" aboveAverage=\"0\" stdDev=\"1\"/><cfRule type=\"timePeriod\" dxfId=\"0\" priority=\"3\" timePeriod=\"today\"><formula>FLOOR(A1,1)=TODAY()</formula></cfRule></conditionalFormatting>")?
+    let top = ShownRule { areas: [Rect { l: 0, t: 0, r: 0, b: 4 }], kind: "top10", rank: 2 }
+    assert rule_spec(top)=="type=top10; rank=2; percent=0; bottom=0; stop=0"
+    let bottom = apply_rule_spec(top,"rank=1; bottom=1")?
+    let node = patch_rule_node("<cfRule type=\"top10\" dxfId=\"0\" priority=\"1\" rank=\"2\"/>",bottom,.None)?
+    assert node.contains("rank=\"1\"") && node.contains("bottom=\"1\"")
+    let avg = p.shown_rules.rules[find_shown(p,"aboveAverage")]
+    assert rule_spec(avg)=="type=aboveAverage; below=1; equal=0; stddev=1; stop=0"
+    let above = apply_rule_spec(avg,"below=0; stddev=2; equal=1")?
+    let patched = patch_rule_node("<cfRule type=\"aboveAverage\" dxfId=\"0\" priority=\"2\" aboveAverage=\"0\" stdDev=\"1\"/>",above,.None)?
+    assert !patched.contains("aboveAverage=") && patched.contains("stdDev=\"2\"") && patched.contains("equalAverage=\"1\"")
+    let date = apply_rule_spec(p.shown_rules.rules[find_shown(p,"timePeriod")],"op=lastMonth")?
+    assert date.formulas[0]=="AND(MONTH(A1)=MONTH(EDATE(TODAY(),0-1)),YEAR(A1)=YEAR(EDATE(TODAY(),0-1)))"
+    assert (try apply_rule_spec(top,"type=cellIs")).is_err()
+    let bar = ShownRule { areas: [Rect { l: 3, t: 0, r: 3, b: 2 }], kind: "dataBar", limits: [RuleThreshold { kind: "autoMin" },RuleThreshold { kind: "autoMax" }], colors: [0x638ec6], ext_id: "{A}", x14: 1 }
+    let wide = apply_rule_spec(bar,"min=5; max=80; axis=middle; negative=00FF00; colors=112233")?
+    let twin = "<x14:cfRule type=\"dataBar\" id=\"{A}\"><x14:dataBar minLength=\"0\" maxLength=\"100\" border=\"1\"><x14:cfvo type=\"autoMin\"/><x14:cfvo type=\"autoMax\"/><x14:borderColor rgb=\"FF000000\"/><x14:negativeFillColor rgb=\"FFFF0000\"/><x14:axisColor rgb=\"FF000000\"/></x14:dataBar></x14:cfRule>"
+    let out = patch_rule_node(twin,wide,.None)?
+    assert out.contains("minLength=\"5\"") && out.contains("maxLength=\"80\"") && out.contains("axisPosition=\"middle\"") && out.contains("border=\"1\"")
+    assert out.contains("<x14:fillColor rgb='FF112233'/><x14:borderColor rgb=\"FF000000\"/><x14:negativeFillColor rgb='FF00FF00'/><x14:axisColor")
+    let again = shown_rule(out,wide.areas)?
+    assert again.bar.axis=="middle" && again.bar.negative==.Some(0x00ff00) && again.bar.min_length==5.0
+}
+
+
+// Unverified until ./scripts/verify-workbook.sh --rule-edits runs in the
+// lab: Excel must open imported rules Sheets edited without repair and draw
+// the edited fills and icons.
+priv fn rule_edit_probe() -> Vec<u8> fails { Invalid, zip.Error } {
+    let data = rule_edit_workbook()?
+    let b = Book { pages: unpack(data)?,original_xlsx: data }
+    for (kind,spec) in [("cellIs","type=cellIs; op=between; f=3 | 5; stop=1"),("containsText","type=beginsWith; text=a; stop=0"),
+        ("colorScale","type=colorScale; cfvo=min: | max:; colors=000000,FFFFFF"),("iconSet","type=iconSet; cfvo=percent:0 | num:2 | num:4; icons=3Arrows; reverse=1; custom=; iconly=1")] {
+        select_shown(mut b,kind)
+        b.rule_editor.settings = spec.clone()
+        manage_rule(mut b,"ruleApply")
+    }
+    workbook_bytes(b)?
+}
+
+test "Excel edited imported conditional formats round trip" {
+    let data = rule_edit_probe()?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,data)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { data = std.sys.Fs.read(path)? }
+    }
+    let pages = unpack(data)?
+    assert rule_probe_colors(pages[0])=="A3=112233 A4=112233 A5=112233 B2=112233 B3=112233 D1=000000 D2=404040 D3=FFFFFF "
+    let i = find_shown(pages[0],"iconSet")
+    assert pages[0].shown_rules.rules[i].icons=="3Arrows" && pages[0].shown_rules.rules[i].reverse
+}

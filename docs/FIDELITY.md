@@ -75,7 +75,15 @@ Excel reapplies its PivotTable style after refresh on load.
 | [x] | Stock charts (High-Low-Close, Open-High-Low-Close with up-down bars, and both volume variants with prices on a second axis) and surface charts (3-D surface, wireframe, contour, wireframe contour) are drawn from the live cells; imported ones keep their XML and offer title and legend edits | Unverified (`--stock-surface`) |
 | [x] | Insert → Charts → Place on This Sheet creates the eight stock and surface types as stockChart, barChart + stockChart, surface3DChart and surfaceChart parts | Unverified (`--stock-surface`) |
 | [ ] | Stock and surface: changing the data range, series formatting, band colors and major unit, rotation, data labels; volume charts whose stock group comes before the bar group are not drawn | Not started |
-| [ ] | Combo charts with a secondary axis (Sheets' own Combo uses one value axis) | Not started |
+| [x] | Combo charts with a secondary axis: Chart Design sets each series to column, line or area and to the primary or secondary axis (undoable); saved as one group per type and axis with a second catAx (hidden) and valAx (right, crosses at max); imported combos keep each series' type and axis and stay editable | Unverified (lab unavailable; `--combo-chart`) |
+| [ ] | Combo limits: horizontal bars, stacked bars mixed with other types and 3-D groups cannot be combined; on charts with a secondary axis the axis titles, bounds and gridlines cannot be edited; Sheets' own report Combo (Insert → Combo) still uses one value axis | Not started |
+
+The combo preview draws both value ranges from zero with their limits as
+text beside the plot, not Excel's rounded axis steps, and ignores stacking.
+Regrouping writes series in group order, so after reopening the series
+list follows the groups (columns, areas, lines) rather than the original
+order. The `--combo-chart` probe has not run because the lab Excel was
+unavailable.
 
 The stock and surface previews are approximations: surface bands use
 rounded axis steps and the Office palette rather than the chart style's
@@ -136,8 +144,38 @@ main-namespace rules unchanged.
 | [x] | Icon sets (all 3, 4 and 5 icon sets), `gte`, reverse, show icon only, custom x14 icons | Unverified |
 | [x] | x14 conditional formats and unsupported rules round trip unchanged | Unverified in Excel, tested in Sheets |
 | [x] | x14 rule ranges and formulas follow row and column inserts and deletes, Cut and Paste and Insert/Delete Cells; saved and reopened | Unverified |
-| [ ] | Differential font colors, borders and number formats (only the fill is drawn) | Not started |
-| [ ] | Editing imported read-only rules in Manage Rules | Not started |
+| [x] | Differential font color, bold, italic, underline, strikethrough, borders and number format, imported and set in Rule Colors | Unverified (`--rule-imports` covers a font-only dxf; lab unavailable) |
+| [x] | Editing imported rules in Manage Rules (settings text, Stop If True, Apply Colors), undoable, saved by patching the original XML | Unverified (`--rule-edits`; lab unavailable) |
+
+A rule's differential style is drawn property by property: the first
+rule by priority that sets a property (fill, font color, bold, italic,
+underline, strikethrough, borders, number format) wins it, and later rules
+may still set the others. A dxf with no fill no longer paints the default
+pink. Only RGB colors are read; theme and indexed colors in a dxf are
+ignored. Borders draw with one color and the dxf weight; dashed styles
+draw solid. Print preview and the backstage thumbnail still use the fill
+only. Rule Colors sets font color, Bold, Italic, Underline, Strike, a thin
+border on all sides and a number format for new rules and for Apply
+Colors.
+
+Manage Rules lists imported rules after the editable ones (Next and
+Previous step through both). An imported rule shows its settings as
+`key=value` pairs separated by `;`, for example
+`type=cellIs; op=between; f=2 | 4; stop=0`. Keys: `type` (within its
+family: text rules, blank and error rules, duplicate and unique), `op`
+(cell value operators and date periods), `f` (formulas, `|` between them),
+`text`, `rank`/`percent`/`bottom`, `below`/`equal`/`stddev`, `cfvo`
+(`kind:value`, `:gt` for a strict threshold), `colors`, `min`/`max`/`axis`/
+`negative`/`samenegative`/`rtl` for data bars, `icons`/`reverse`/`custom`
+(`set:id`) and `iconly`, and `stop`. Text, blank, error and date rules get
+the formula Excel writes for them. Apply Settings is one Undo step. Saving
+patches only those attributes and children in the rule's XML, so x14 ids,
+inline x14 differential styles, border and axis colors and unknown
+attributes stay; a data bar's x14 twin gets the Excel 2010 settings.
+Apply Colors (fill and Rule Colors font, border and number format) works on
+main-namespace rules; x14-only rules keep their inline dxf. Ranges and
+priorities of imported rules cannot be edited, and cell moves over an
+edited x14 rule redraw it from the file's formulas until saved.
 
 Icons are drawn as text glyphs in Excel's colors, not Excel's bitmaps. The
 standard deviation rule uses the population standard deviation; Excel's

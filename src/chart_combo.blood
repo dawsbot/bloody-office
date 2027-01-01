@@ -1,0 +1,403 @@
+namespace sheets
+
+// Combo charts: each series can be drawn as a column, line or area and on
+// the primary or secondary value axis. Excel saves one chart group per
+// (type, axis) pair; the secondary groups share a second catAx/valAx pair
+// whose category axis is hidden (delete=1) and whose value axis sits on
+// the right and crosses at the maximum category.
+
+@derive(Copy)
+priv struct ChartLayer { secondary: bool = false, kind: u64 = 0 }
+
+priv struct PlotGroup { kind: str, node: Element, axes: Vec<u64>, count: u64 }
+
+priv struct PlotAxis { kind: str, id: u64, cross: u64, node: Element }
+
+// 0 column, 1 line, 2 area.
+priv fn layer_code(kind: str) -> u64 {
+    match kind { "line" | "lineChart" => 1, "area" | "areaChart" => 2, _ => 0 }
+}
+
+priv fn layer_name(code: u64) -> str {
+    match code { 1 => "line", 2 => "area", _ => "bar" }
+}
+
+priv fn family_layer(c: ChartDetails) -> str {
+    match c.preview_mode { 1 => "line", 6 => "area", _ => "bar" }
+}
+
+priv fn layer_kind(c: ChartDetails,i: u64) -> str {
+    if i<c.series.len() && !c.series[i].kind.is_empty() { return c.series[i].kind.clone() }
+    family_layer(c)
+}
+
+priv fn has_layers(c: ChartDetails) -> bool {
+    let family = family_layer(c)
+    for s in c.series { if s.secondary || !s.kind.is_empty() && s.kind!=family { return true } }
+    false
+}
+
+priv fn has_secondary(c: ChartDetails) -> bool {
+    for s in c.series { if s.secondary { return true } }
+    false
+}
+
+priv fn plot_groups(text: str) -> Vec<PlotGroup> fails { Invalid } {
+    let plot = element(text,"plotArea")?
+    for other in ["pieChart","doughnutChart","scatterChart","bubbleChart","radarChart","bar3DChart","line3DChart","area3DChart","pie3DChart","stockChart","surfaceChart","surface3DChart","ofPieChart"] {
+        if text.contains(other) && !elements(text,other)?.is_empty() { fail .File }
+    }
+    let groups: Vec<PlotGroup> = []
+    for name in ["barChart","lineChart","areaChart"] {
+        if !text.contains(name) { continue }
+        for e in elements(text,name)? {
+            if e.tag.start<plot.tag.start || e.end>plot.end { continue }
+            let part = text[e.tag.start..e.end]
+            let axes: Vec<u64> = []
+            for a in elements(part,"axId")? {
+                let id: u64 = std.num.parse_u64(attr(a.tag,part,"val")) ?? { fail .File }
+                axes.push(id)
+            }
+            if axes.len()!=2 { fail .File }
+            if name=="barChart" && attr(element(part,"barDir")?.tag,part,"val")!="col" { fail .File }
+            groups.push(PlotGroup { kind: name.clone(),node: e.clone(),axes,count: elements(part,"ser")?.len() })
+        }
+    }
+    groups.sort_by { a,b => a.node.tag.start.cmp(b.node.tag.start) }
+    groups
+}
+
+priv fn plot_axes(text: str) -> Vec<PlotAxis> fails { Invalid } {
+    let axes: Vec<PlotAxis> = []
+    if text.contains("serAx") && !elements(text,"serAx")?.is_empty() { fail .File }
+    for name in ["catAx","valAx","dateAx"] {
+        if !text.contains(name) { continue }
+        for e in elements(text,name)? {
+            let part = text[e.tag.start..e.end]
+            let id: u64 = std.num.parse_u64(attr(element(part,"axId")?.tag,part,"val")) ?? { fail .File }
+            let cross: u64 = std.num.parse_u64(attr(element(part,"crossAx")?.tag,part,"val")) ?? { fail .File }
+            axes.push(PlotAxis { kind: name.clone(),id,cross,node: e.clone() })
+        }
+    }
+    axes.sort_by { a,b => a.node.tag.start.cmp(b.node.tag.start) }
+    axes
+}
+
+// The primary pair is the one whose value axis is not on the right; Excel
+// writes groups by type, so a secondary group can come first.
+priv fn primary_pair(text: str,groups: Vec<PlotGroup>) -> Vec<u64> fails { Invalid } {
+    let axes = plot_axes(text)?
+    for g in groups {
+        for a in axes {
+            if a.kind!="valAx" || !g.axes.contains(a.id) { continue }
+            let part = text[a.node.tag.start..a.node.end]
+            if attr(element(part,"axPos")?.tag,part,"val")!="r" { return g.axes.clone() }
+        }
+    }
+    groups[0].axes.clone()
+}
+
+// One layer per series in document order.
+priv fn read_layers(text: str) -> Vec<ChartLayer> fails { Invalid } {
+    let groups = plot_groups(text)?
+    if groups.is_empty() { fail .File }
+    let primary = primary_pair(text,groups)?
+    let other: Vec<u64> = []
+    let layers: Vec<ChartLayer> = []
+    for g in groups {
+        let secondary = g.axes!=primary
+        if secondary {
+            if other.is_empty() { other = g.axes.clone() } else if other!=g.axes { fail .File }
+        }
+        for _ in 0..g.count { layers.push(ChartLayer { secondary,kind: layer_code(g.kind) }) }
+    }
+    if layers.len()!=elements(text,"ser")?.len() { fail .File }
+    let axes = plot_axes(text)?
+    if axes.len()!=(if other.is_empty() { 2 } else { 4 }) { fail .File }
+    layers
+}
+
+// Called by chart_details: mark combo layouts and whether per-series
+// layers can be edited at all.
+priv fn read_combo(text: str,mut info: ChartDetails) {
+    let .Ok(layers) = try read_layers(text) else { return }
+    if layers.len()!=info.series.len() || layers.is_empty() { return }
+    for key in ["dropLines","hiLowLines","upDownBars","serLines","pictureOptions","pivotSource","errBars","filtered"] {
+        if text.contains(key) { return }
+    }
+    let mixed = false
+    for l in layers { if l.secondary || l.kind!=layers[0].kind { mixed = true } }
+    if mixed {
+        let first = for l in layers { if !l.secondary { break l } } else { layers[0] }
+        info.preview_mode = match first.kind { 1 => 1, 2 => 6, _ => 0 }
+        info.can_change_type = false
+        if first.kind==0 {
+            let .Ok(list) = try elements(text,"barChart") else { return }
+            if list.is_empty() { return }
+            let group = list[0]
+            let part = text[group.tag.start..group.end]
+            let grouping = if (try element(part,"grouping")) is .Ok(g) { attr(g.tag,part,"val") } else { "clustered" }
+            info.bars = ChartBars { direction: "col",grouping }
+        } else { info.bars = ChartBars {} }
+        for i in 0..layers.len() {
+            info.series[i].kind = layer_name(layers[i].kind)
+            info.series[i].secondary = layers[i].secondary
+        }
+    } else if info.bars.direction=="bar" { return }
+    info.can_combo = info.series.len()>=2
+}
+
+// Change the current series; returns a message when the edit is refused.
+priv fn combo_edit(mut c: ChartDetails,i: u64,action: str) -> str {
+    if !c.can_combo || i>=c.series.len() { return "This chart cannot combine chart types" }
+    if c.bars.direction=="bar" { return "Switch to columns before combining chart types" }
+    if action=="chartSeriesSecondary" {
+        if !c.series[i].secondary {
+            let primary: u64 = 0
+            for s in c.series { if !s.secondary { primary += 1 } }
+            if primary<=1 { return "Keep at least one series on the primary axis" }
+        }
+        c.series[i].secondary = !c.series[i].secondary
+    } else {
+        let kind = match action { "chartSeriesColumn" => "bar","chartSeriesLine" => "line","chartSeriesArea" => "area",_ => return "=" }
+        if layer_kind(c,i)==kind { return "=" }
+        c.series[i].kind = kind.clone()
+        let stroke = kind=="line"
+        if c.series[i].paint.stroke!=stroke && !c.series[i].paint.changed { c.series[i].paint.rgb = .None }
+        c.series[i].paint.stroke = stroke
+    }
+    c.combo_changed = true
+    if c.extras.labels || c.extras.details.moved { c.extras.details.position = "" }
+    ""
+}
+
+priv fn clear_layers(mut c: ChartDetails) {
+    for i in 0..c.series.len() {
+        if !c.series[i].kind.is_empty() || c.series[i].secondary { c.combo_changed = true }
+        c.series[i].kind = ""
+        c.series[i].secondary = false
+    }
+}
+
+priv fn group_head(prefix: str,kind: str,grouping: str) -> (str,str) {
+    let p = prefix
+    match kind {
+        "bar" => ("<${p}barDir val='col'/><${p}grouping val='$grouping'/><${p}varyColors val='0'/>",
+            if grouping=="clustered" { "<${p}gapWidth val='150'/>" } else { "<${p}gapWidth val='150'/><${p}overlap val='100'/>" }),
+        "line" => ("<${p}grouping val='standard'/><${p}varyColors val='0'/>","<${p}marker val='1'/>"),
+        _ => ("<${p}grouping val='standard'/><${p}varyColors val='0'/>",""),
+    }
+}
+
+priv fn secondary_axes(prefix: str,cat: u64,val: u64) -> str {
+    let p = prefix
+    "<${p}catAx><${p}axId val='$cat'/><${p}scaling><${p}orientation val='minMax'/></${p}scaling><${p}delete val='1'/><${p}axPos val='b'/><${p}majorTickMark val='out'/><${p}minorTickMark val='none'/><${p}tickLblPos val='nextTo'/><${p}crossAx val='$val'/><${p}crosses val='autoZero'/><${p}auto val='1'/><${p}lblAlgn val='ctr'/><${p}lblOffset val='100'/><${p}noMultiLvlLbl val='0'/></${p}catAx><${p}valAx><${p}axId val='$val'/><${p}scaling><${p}orientation val='minMax'/></${p}scaling><${p}delete val='0'/><${p}axPos val='r'/><${p}numFmt formatCode='General' sourceLinked='1'/><${p}majorTickMark val='out'/><${p}minorTickMark val='none'/><${p}tickLblPos val='nextTo'/><${p}crossAx val='$cat'/><${p}crosses val='max'/><${p}crossBetween val='between'/></${p}valAx>"
+}
+
+// Regroup series into one group per (type, axis). Runs after the series
+// text is stored, so series nodes are still in chart.series order.
+priv fn combo_xml(source: str,c: ChartDetails) -> str fails { Invalid } {
+    if !c.combo_changed { return source.clone() }
+    let groups = plot_groups(source)?
+    let nodes = elements(source,"ser")?
+    if groups.is_empty() || nodes.len()!=c.series.len() { fail .File }
+    let old: Vec<str> = []
+    for g in groups { for _ in 0..g.count { old.push(layer_name(layer_code(g.kind))) } }
+    if old.len()!=nodes.len() { fail .File }
+    let plot = element(source,"plotArea")?
+    let prefix = source[plot.tag.name_start..plot.tag.local_start].clone()
+    let axes = plot_axes(source)?
+    let primary = primary_pair(source,groups)?
+    let cat: u64 = 0
+    let val: u64 = 0
+    let top: u64 = 0
+    let kept = ""
+    let second = ""
+    let old_second: Vec<u64> = []
+    for g in groups { if g.axes!=primary { old_second = g.axes.clone() } }
+    for a in axes {
+        top = std.num.max(top,a.id)
+        let text = source[a.node.tag.start..a.node.end]
+        if primary.contains(a.id) {
+            if a.kind=="valAx" { val = a.id } else { cat = a.id }
+            kept.push(text)
+        } else if old_second.contains(a.id) { second.push(text) }
+    }
+    if cat==0 || val==0 { fail .File }
+    let scat: u64 = 0
+    let sval: u64 = 0
+    for a in axes {
+        if !old_second.contains(a.id) { continue }
+        if a.kind=="valAx" { sval = a.id } else { scat = a.id }
+    }
+    if scat==0 || sval==0 {
+        scat = top+1
+        sval = top+2
+        second = secondary_axes(prefix,scat,sval)
+    }
+    let grouping = if c.bars.grouping.is_empty() || c.bars.grouping=="standard" { "clustered" } else { c.bars.grouping.clone() }
+    let out = ""
+    let primaries: u64 = 0
+    let any_second = false
+    for secondary in [false,true] {
+        for kind in ["bar","area","line"] {
+            let items: Vec<u64> = []
+            for i in 0..c.series.len() { if c.series[i].secondary==secondary && layer_kind(c,i)==kind { items.push(i) } }
+            if items.is_empty() { continue }
+            if secondary { any_second = true } else { primaries += 1 }
+            let name = "${kind}Chart"
+            let (head,tail) = group_head(prefix,kind,grouping)
+            // Reuse the original group settings (data labels, gaps, drop
+            // lines) when a group of this type already exists.
+            let pick: Option<u64> = .None
+            for gi in 0..groups.len() {
+                if groups[gi].kind!=name { continue }
+                if pick.is_none() || (groups[gi].axes!=primary)==secondary { pick = .Some(gi) }
+            }
+            if pick is .Some(gi) {
+                let g = groups[gi]
+                let part = source[g.node.tag.start..g.node.end]
+                let list = elements(part,"ser")?
+                let ids = elements(part,"axId")?
+                if !list.is_empty() && !ids.is_empty() && !(kind=="bar" && c.bars.changed) {
+                    head = part[g.node.tag.end-g.node.tag.start..list[0].tag.start].clone()
+                    tail = part[list[list.len()-1].end..ids[0].tag.start].clone()
+                }
+            }
+            out.push("<$prefix$name>$head")
+            for i in items {
+                let node = source[nodes[i].tag.start..nodes[i].end].clone()
+                out.push(if old[i]==kind { node } else { type_body(node)? })
+            }
+            let a = if secondary { scat } else { cat }
+            let b = if secondary { sval } else { val }
+            out.push("$tail<${prefix}axId val='$a'/><${prefix}axId val='$b'/></$prefix$name>")
+        }
+    }
+    if primaries==0 { fail .File }
+    out.push(kept)
+    if any_second { out.push(second) }
+    let start = std.num.min(groups[0].node.tag.start,axes[0].node.tag.start)
+    let end: u64 = 0
+    for g in groups { end = std.num.max(end,g.node.end) }
+    for a in axes { end = std.num.max(end,a.node.end) }
+    splice(source,start,end,out)
+}
+
+// Value range of the series on one axis; zero stays in range.
+priv fn layer_range(p: Page,n: u64,count: u64,secondary: bool) -> (f64,f64) {
+    let low: f64 = 0.0
+    let high: f64 = 0.0
+    let layers = p.charts[0].layers
+    for s in 1..=n {
+        if s>layers.len() || layers[s-1].secondary!=secondary { continue }
+        for j in 1..=count {
+            let v = point_value(p,j,s)
+            low = std.num.min(low,v)
+            high = std.num.max(high,v)
+        }
+    }
+    if high<=low { high = low+1.0 }
+    (low,high)
+}
+
+priv fn combo_preview(p: Page,n: u64) -> bool {
+    !p.charts.is_empty() && p.charts[0].layers.len()>=n && n>=2
+}
+
+priv fn combo_plot(mut ctx: ui.canvas.Ctx,p: Page,n: u64,count: u64,w: f32) {
+    let h = ctx.bounds.h
+    let layers = p.charts[0].layers
+    let (low,high) = layer_range(p,n,count,false)
+    let (slow,shigh) = layer_range(p,n,count,true)
+    let span = h-28.0
+    let right = w-18.0
+    let guide = ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xe5e9ef,1.0) }
+    if p.charts[0].extras.grid {
+        for i in 0..=4 {
+            let y = 14.0+span*i.to_f32()/4.0
+            ctx.line(ui.canvas.Pt { x: 18.0,y },ui.canvas.Pt { x: right,y },guide)
+        }
+    }
+    let line = ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xcbd5e1,1.0) }
+    let base = h-14.0-span*axis_fraction(0.0,low,high)
+    ctx.line(ui.canvas.Pt { x: 8.0,y: base },ui.canvas.Pt { x: w-8.0,y: base },line)
+    ctx.line(ui.canvas.Pt { x: 18.0,y: 10.0 },ui.canvas.Pt { x: 18.0,y: h-10.0 },line)
+    let any_second = false
+    for l in layers { if l.secondary { any_second = true } }
+    if any_second { ctx.line(ui.canvas.Pt { x: right,y: 10.0 },ui.canvas.Pt { x: right,y: h-10.0 },line) }
+    let step = (right-18.0)/count.to_f32()
+    let bars: u64 = 0
+    for s in 1..=n { if layers[s-1].kind==0 { bars += 1 } }
+    let size = 0.76*step/std.num.max(bars,1).to_f32()
+    // Areas first, then columns, then lines, as Excel layers them.
+    for pass in [2u64,0,1] {
+        let rank: u64 = 0
+        for s in 1..=n {
+            let layer = layers[s-1]
+            if layer.kind!=pass { continue }
+            let lo = if layer.secondary { slow } else { low }
+            let hi = if layer.secondary { shigh } else { high }
+            let zero = h-14.0-span*axis_fraction(0.0,lo,hi)
+            let ink = ui.Color.from_rgb(plot_ink(p,s-1),1.0)
+            let prev = ui.canvas.Pt { x: 0.0,y: zero }
+            for j in 1..=count {
+                let value = point_value(p,j,s)
+                let x = 18.0+step*(j.to_f32()-0.5)
+                let y = h-14.0-span*axis_fraction(value,lo,hi)
+                let next = ui.canvas.Pt { x,y }
+                if pass==0 {
+                    let offset = size*(rank.to_f32()+0.5-bars.to_f32()/2.0)
+                    if y!=zero { ctx.line(ui.canvas.Pt { x: x+offset,y: zero },ui.canvas.Pt { x: x+offset,y },ui.canvas.StrokeStyle { width: size,ink }) }
+                    continue
+                }
+                if pass==2 && j>1 {
+                    let color = ui.Color.from_rgb(plot_ink(p,s-1),0.48)
+                    let a = ui.canvas.Pt { x: prev.x,y: zero }
+                    let b = ui.canvas.Pt { x,y: zero }
+                    ctx.tri_solid(prev,a,b,color,0)
+                    ctx.tri_solid(prev,b,next,color,0)
+                }
+                if j>1 { ctx.line(prev,next,ui.canvas.StrokeStyle { width: 2.0,ink }) }
+                if pass==1 { ctx.line(ui.canvas.Pt { x: x-2.5,y },ui.canvas.Pt { x: x+2.5,y },ui.canvas.StrokeStyle { width: 5.0,ink }) }
+                prev = next
+            }
+            rank += 1
+        }
+    }
+}
+
+// Limits of both value axes, drawn as text beside the plot.
+priv fn combo_axis_labels(mut v: ui.View<Msg>,p: Page,n: u64,count: u64,w: f32,h: f32) {
+    let font = ui.Font { size_pt: 9.5,align: .Left }
+    let style = v.style(ui.Style { font,color: color(0x516256),clip_children: true })
+    let (low,high) = layer_range(p,n,count,false)
+    let (slow,shigh) = layer_range(p,n,count,true)
+    let second = false
+    for l in p.charts[0].layers { if l.secondary { second = true } }
+    let items: Vec<(str,f32,f32)> = [(display(.Num(high)),20.0,2.0),(display(.Num(low)),20.0,h-16.0)]
+    if second {
+        items.push((display(.Num(shigh)),w-62.0,2.0))
+        items.push((display(.Num(slow)),w-62.0,h-16.0))
+    }
+    for i in 0..items.len() {
+        let (text,left,top) = items[i]
+        v.row("axis$i",ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { left,top,specified: true } }) { mut v =>
+            v.text_box("label",text,.Fixed(42.0),.Fixed(14.0),style)
+        }
+    }
+}
+
+priv fn combo_commands(b: Book,c: ChartDetails,mut buttons: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId) {
+    if !c.can_combo || c.series.len()<2 || c.bars.direction=="bar" { return }
+    let i = std.num.min(b.series_index,c.series.len()-1)
+    ribbon_button(mut buttons,"comboSeries","Series ${i+1} of ${c.series.len()} ▸",normal,.ViewOption { name: "chartNextSeries" })
+    let kind = layer_kind(c,i)
+    let actions = ["chartSeriesColumn","chartSeriesLine","chartSeriesArea"]
+    let labels = ["As Column","As Line","As Area"]
+    let kinds = ["bar","line","area"]
+    for k in 0..actions.len() {
+        ribbon_button(mut buttons,actions[k],labels[k],if kind==kinds[k] { marked } else { normal },.ViewOption { name: actions[k].clone() })
+    }
+    ribbon_button(mut buttons,"chartSeriesSecondary","Secondary Axis",if c.series[i].secondary { marked } else { normal },.ViewOption { name: "chartSeriesSecondary" })
+}
