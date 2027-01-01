@@ -21,9 +21,9 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 73 | 18 | 46 |
-| Windows shortcuts | 123 | 4 | 21 |
-| Mac shortcuts | 88 | 9 | 7 |
+| Ribbon commands (below) | 75 | 18 | 46 |
+| Windows shortcuts | 129 | 4 | 15 |
+| Mac shortcuts | 91 | 9 | 6 |
 
 This change added 27 Windows shortcuts and 27 Mac shortcuts. F4 used to only
 toggle references and now also repeats the last action. It also added the
@@ -222,3 +222,5 @@ two-letter key tips. Before the change the counts were:
 | Row and column header menus | yes | |
 | Sheet tab menu (Insert, Delete, Rename, Move, Hide, Tab Color) | partial | Rename, move and hide are on **Home → Cells** |
 | Quick Access Toolbar | yes | Customizable pins with key tips 1–9 |
+| Collapse the Ribbon | yes | New. Ctrl+F1 (Command+Option+R on the Mac). A tab click shows its commands until the next cell click |
+| Status bar modes (Extend Selection, Add to Selection, End Mode) | yes | New. F8, Shift+F8 and End, then an arrow. Escape or the same key ends the mode |

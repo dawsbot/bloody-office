@@ -1,0 +1,162 @@
+namespace sheets
+
+// Excel's keyboard modes: F8 Extend Selection, Shift+F8 Add to Selection and
+// End (End, then an arrow). Also Ctrl+F1 (Command+Option+R on the Mac) to
+// collapse the ribbon, Shift+Backspace to collapse the selection to the
+// active cell and Ctrl+. to move the active cell to the next corner.
+
+// With the ribbon collapsed only the tab names show until a tab is clicked.
+priv fn ribbon_collapsed(b: Book) -> bool {
+    b.ribbon_hidden && !b.ribbon_peek && !b.context_menu && b.picker.is_empty() && b.auto_fill.is_none() && b.ribbon=="Home"
+}
+
+priv fn mode_label(mode: str) -> str {
+    match mode { "extend" => "Extend Selection", "add" => "Add to Selection", "end" => "End Mode", _ => "Ready" }
+}
+
+priv fn arrow_key(msg: Msg) -> Option<ui.KeyIn> {
+    match msg { .Left => .Some(.Left), .Right => .Some(.Right), .Up => .Some(.Up), .Down => .Some(.Down), _ => .None }
+}
+
+// The cell one step from the active cell, for Add to Selection.
+priv fn step_cell(p: Page,key: ui.KeyIn) -> u64 {
+    let x = p.selected%16384
+    let y = p.selected/16384
+    match key {
+        .Left => if x>0 { p.selected-1 } else { p.selected },
+        .Right => if x<16383 { p.selected+1 } else { p.selected },
+        .Up => if y>0 { p.selected-16384 } else { p.selected },
+        .Down => if y<1048575 { p.selected+16384 } else { p.selected },
+        _ => p.selected,
+    }
+}
+
+// Clockwise through the corners of the selection, keeping its area.
+priv fn next_corner(mut p: Page) {
+    let r = selection(p)
+    let corners = [r.t*16384+r.l,r.t*16384+r.r,r.b*16384+r.r,r.b*16384+r.l]
+    let at = for i in 0..4 { if corners[i]==p.selected { break i } } else { 3 }
+    let next = corners[(at+1)%4]
+    p.selected = next
+    p.anchor = if r.l==r.r && r.t==r.b { .None } else { .Some(corners[(at+3)%4]) }
+    p.walk = .None
+}
+
+// Return true when the mode consumed the message. Transformed messages are
+// sent through `on` again; they carry flags the modes leave alone.
+priv fn key_mode_command(mut b: Book,msg: Msg,mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let p = b.pages[b.tab]
+    let idle = !p.editing && p.entry.is_none() && b.pick_origin.is_none() && b.picker.is_empty()
+    if msg is .Run { op } {
+        if op=="ribbon:toggle" {
+            b.ribbon_hidden = !b.ribbon_hidden
+            b.ribbon_peek = false
+            b.info = if b.ribbon_hidden { "Ribbon collapsed. Click a tab to show its commands" } else { "Ribbon pinned" }
+            return true
+        }
+        if op=="mode:extend" || op=="mode:add" || op=="mode:end" {
+            if !idle { return true }
+            let mode = op[5..op.len()].clone()
+            b.key_mode = if b.key_mode==mode { "" } else { mode }
+            b.info = mode_label(b.key_mode)
+            return true
+        }
+        if op=="select:active" && idle {
+            let i = b.tab
+            b.pages[i].anchor = .None
+            b.pages[i].walk = .None
+            b.pages[i].extra_ranges.clear()
+            return true
+        }
+        if op=="select:corner" && idle {
+            next_corner(mut b.pages[b.tab])
+            return true
+        }
+    }
+    if msg is .Ribbon { .. } && b.ribbon_hidden { b.ribbon_peek = true }
+    if msg is .Press { .. } | .Start { .. } | .Collapse { b.ribbon_peek = false }
+    if b.key_mode.is_empty() { return false }
+    if !idle || msg is .Collapse | .Start { .. } | .Type { .. } | .InCell | .Tab { .. } {
+        b.key_mode = ""
+        b.info = "Ready"
+        return msg is .Collapse
+    }
+    let mode = b.key_mode.clone()
+    if msg is .Press { id,menu,add,extend,corner } && !menu && !add && !extend {
+        if mode=="extend" { on(mut b,.Press { id,menu,add: false,extend: true,corner },mut cmds)
+            return true }
+        if mode=="add" { on(mut b,.Press { id,menu,add: true,extend: false,corner },mut cmds)
+            return true }
+    }
+    let key = arrow_key(msg)
+    if mode=="end" {
+        if msg is .Extend { key: k,edge } && !edge && k is .Left | .Right | .Up | .Down {
+            b.key_mode = ""
+            on(mut b,.Extend { key: k,edge: true },mut cmds)
+            return true
+        }
+        if msg is .Run { op } && op=="nav:home" {
+            b.key_mode = ""
+            on(mut b,.Jump { key: .End },mut cmds)
+            return true
+        }
+        let .Some(k) = key else { return false }
+        b.key_mode = ""
+        b.info = "Ready"
+        on(mut b,.Jump { key: k },mut cmds)
+        return true
+    }
+    if mode=="extend" {
+        if key is .Some(k) { on(mut b,.Extend { key: k,edge: false },mut cmds)
+            return true }
+        if msg is .Next | .Prev { on(mut b,.Extend { key: if msg is .Next { .PageDown } else { .PageUp },edge: false },mut cmds)
+            return true }
+    }
+    if mode=="add" {
+        let .Some(k) = key else { return false }
+        let target = step_cell(b.pages[b.tab],k)
+        on(mut b,.Press { id: target,menu: false,add: true,extend: false,corner: false },mut cmds)
+        on(mut b,.Release,mut cmds)
+        return true
+    }
+    false
+}
+
+test "F8 extends, Shift+F8 adds areas and End jumps to the edge of the data" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [page("Modes")] }
+            for y in 0..5 { put(mut b.pages[0],y*16384,"${y+1}") }
+            recalc(mut b.pages[0])
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Run { op: "mode:extend" },mut cmds)
+            assert b.key_mode=="extend" && b.info=="Extend Selection"
+            on(mut b,.Down,mut cmds)
+            on(mut b,.Right,mut cmds)
+            assert selection(b.pages[0])==(Rect { l: 0,r: 1,t: 0,b: 1 })
+            on(mut b,.Run { op: "mode:extend" },mut cmds)
+            assert b.key_mode.is_empty()
+            navigate(mut b,"A1")
+            on(mut b,.Run { op: "mode:end" },mut cmds)
+            on(mut b,.Down,mut cmds)
+            assert b.pages[0].selected==4*16384 && b.key_mode.is_empty()
+            navigate(mut b,"C3")
+            on(mut b,.Run { op: "mode:add" },mut cmds)
+            on(mut b,.Right,mut cmds)
+            assert b.pages[0].selected==2*16384+3 && b.pages[0].extra_ranges.len()==1
+            on(mut b,.Collapse,mut cmds)
+            assert b.key_mode.is_empty()
+            navigate(mut b,"B2:D4")
+            on(mut b,.Run { op: "select:corner" },mut cmds)
+            assert b.pages[0].selected==16384+3 && selection(b.pages[0])==(Rect { l: 1,r: 3,t: 1,b: 3 })
+            on(mut b,.Run { op: "select:active" },mut cmds)
+            assert b.pages[0].anchor.is_none()
+            on(mut b,.Run { op: "ribbon:toggle" },mut cmds)
+            assert b.ribbon_hidden
+            on(mut b,.Ribbon { name: "Data" },mut cmds)
+            assert b.ribbon_peek
+            on(mut b,.Press { id: 0,menu: false,add: false,extend: false,corner: false },mut cmds)
+            assert !b.ribbon_peek
+        }
+    }
+}
