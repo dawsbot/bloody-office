@@ -23,6 +23,7 @@ case ${1:-} in
     --spans) probe='Desktop Excel 3D arrays, reductions and invalid combinations'; runner=verify-spans.ps1 ;;
     --moves) probe='Excel moved sheets round trip'; runner=verify-moves.ps1 ;;
     --chart-groups) probe='Excel chart groups round trip'; runner=verify-chart-groups.ps1 ;;
+    --combo-chart) probe='Excel combo chart round trip'; runner=verify-combo-chart.ps1 ;;
     --sort) probe='Excel custom sort round trip'; runner=verify-sort.ps1 ;;
     --lines) probe='Excel structural edits round trip'; runner=verify-lines.ps1 ;;
     --table-lines) probe='Excel table lines round trip'; runner=verify-table-lines.ps1 ;;
@@ -82,7 +83,7 @@ case ${1:-} in
     --chartex) probe='Excel chartex round trip'; runner=verify-chartex.ps1 ;;
     --native-pivots) probe='Excel native pivot refresh round trip'; runner=verify-native-pivots.ps1 ;;
     --rule-imports) probe='Excel imported conditional formats round trip'; runner=verify-rule-imports.ps1 ;;
-    *) echo "Usage: $0 [--chartex|--stock-surface|--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--native-pivots|--rule-imports|--names|--what-if|--print|--external-cache|--spans|--shared|--error-patterns|--outlines|--delete-chart|--duplicate-chart|--embedded-charts|--date-system|--watches|--error-checking|--chart-position|--general-entry|--trend-types|--chart-labels|--go-to-dependencies|--go-to-cells|--constant-cells|--chart-bounds|--text-cells|--trendlines|--number-masks|--series-style|--scoped-names|--go-to-special|--cut-names|--circles|--cut-rules|--bubble|--chart-3d|--chart-type|--cell-metadata|--paste-notes|--chart-source|--what-if-lines|--paste-validation|--note-lines|--filter-area-lines|--multi-lines|--links|--notes|--order|--line-defaults|--elements|--merge-lines|--ranking|--feature-lines|--comparisons|--implicit|--filter-lines|--range-filter|--trim|--table-lines|--lines|--sort|--moves|--chart-groups]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--chartex|--stock-surface|--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--native-pivots|--rule-imports|--names|--what-if|--print|--external-cache|--spans|--shared|--error-patterns|--outlines|--delete-chart|--duplicate-chart|--embedded-charts|--date-system|--watches|--error-checking|--chart-position|--general-entry|--trend-types|--chart-labels|--go-to-dependencies|--go-to-cells|--constant-cells|--chart-bounds|--text-cells|--trendlines|--number-masks|--series-style|--scoped-names|--go-to-special|--cut-names|--circles|--cut-rules|--bubble|--chart-3d|--chart-type|--cell-metadata|--paste-notes|--chart-source|--what-if-lines|--paste-validation|--note-lines|--filter-area-lines|--multi-lines|--links|--notes|--order|--line-defaults|--elements|--merge-lines|--ranking|--feature-lines|--comparisons|--implicit|--filter-lines|--range-filter|--trim|--table-lines|--lines|--sort|--moves|--chart-groups|--combo-chart]" >&2; exit 2 ;;
 esac
 SHEETS_PROBE_OUT="$work/input.xlsx" blood test -k "$probe"
 verify_excel_package() {
