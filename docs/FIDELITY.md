@@ -75,7 +75,15 @@ Excel reapplies its PivotTable style after refresh on load.
 | [x] | Stock charts (High-Low-Close, Open-High-Low-Close with up-down bars, and both volume variants with prices on a second axis) and surface charts (3-D surface, wireframe, contour, wireframe contour) are drawn from the live cells; imported ones keep their XML and offer title and legend edits | Unverified (`--stock-surface`) |
 | [x] | Insert → Charts → Place on This Sheet creates the eight stock and surface types as stockChart, barChart + stockChart, surface3DChart and surfaceChart parts | Unverified (`--stock-surface`) |
 | [ ] | Stock and surface: changing the data range, series formatting, band colors and major unit, rotation, data labels; volume charts whose stock group comes before the bar group are not drawn | Not started |
-| [ ] | Combo charts with a secondary axis (Sheets' own Combo uses one value axis) | Not started |
+| [x] | Combo charts with a secondary axis: Chart Design sets each series to column, line or area and to the primary or secondary axis (undoable); saved as one group per type and axis with a second catAx (hidden) and valAx (right, crosses at max); imported combos keep each series' type and axis and stay editable | Unverified (lab unavailable; `--combo-chart`) |
+| [ ] | Combo limits: horizontal bars, stacked bars mixed with other types and 3-D groups cannot be combined; on charts with a secondary axis the axis titles, bounds and gridlines cannot be edited; Sheets' own report Combo (Insert → Combo) still uses one value axis | Not started |
+
+The combo preview draws both value ranges from zero with their limits as
+text beside the plot, not Excel's rounded axis steps, and ignores stacking.
+Regrouping writes series in group order, so after reopening the series
+list follows the groups (columns, areas, lines) rather than the original
+order. The `--combo-chart` probe has not run because the lab Excel was
+unavailable.
 
 The stock and surface previews are approximations: surface bands use
 rounded axis steps and the Office palette rather than the chart style's
