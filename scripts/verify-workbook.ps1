@@ -21,6 +21,12 @@ try {
         Write-Output "Opened $([IO.Path]::GetFileName($file))"
         if ($book.RepairMode -or $book.Worksheets.Count -ne 9) { throw "Workbook failed integrity check. Repair $($book.RepairMode), sheets $($book.Worksheets.Count)" }
         $data = $book.Worksheets.Item(1)
+        $stats = @((61.0/3),2,4,1)
+        for ($j = 0; $j -lt $stats.Count; $j++) {
+            $metric = $data.Cells.Item(1,63+$j)
+            if (!$metric.HasFormula -or [math]::Abs($metric.Value2-$stats[$j]) -gt 1e-9) { throw "Statistics $($metric.Formula2) got $($metric.Text)" }
+        }
+        Write-Output 'Verified sample and population variance and standard deviation'
         $clockCell = $data.Range("BJ1")
         if (!$clockCell.HasFormula -or $clockCell.Text -ne '13:05:09') { throw "Unexpected TIME display $($clockCell.Text)" }
         Write-Output 'Verified formatted TIME formula'

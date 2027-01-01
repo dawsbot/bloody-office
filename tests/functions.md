@@ -1,6 +1,6 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 118 functions. 118 appear in the 7,625 formula fixtures.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 126 functions. 126 appear in the 7,881 formula fixtures.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.
 
@@ -187,7 +187,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `F.TEST` | Missing | 0 |
 | `FACT` | Missing | 0 |
 | `FACTDOUBLE` | Missing | 0 |
-| `FALSE` | Implemented | 12 |
+| `FALSE` | Implemented | 20 |
 | `FDIST` | Missing | 0 |
 | `FIELDVALUE` | Missing | 0 |
 | `FILTER` | Implemented | 1 |
@@ -450,11 +450,11 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `SQRT` | Implemented | 10 |
 | `SQRTPI` | Implemented | 51 |
 | `STANDARDIZE` | Missing | 0 |
-| `STDEV` | Missing | 0 |
-| `STDEV.P` | Missing | 0 |
-| `STDEV.S` | Missing | 0 |
+| `STDEV` | Implemented | 32 |
+| `STDEV.P` | Implemented | 32 |
+| `STDEV.S` | Implemented | 32 |
 | `STDEVA` | Missing | 0 |
-| `STDEVP` | Missing | 0 |
+| `STDEVP` | Implemented | 32 |
 | `STDEVPA` | Missing | 0 |
 | `STEYX` | Missing | 0 |
 | `STOCKHISTORY` | Missing | 0 |
@@ -501,7 +501,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `TRIM` | Implemented | 12 |
 | `TRIMMEAN` | Missing | 0 |
 | `TRIMRANGE` | Missing | 0 |
-| `TRUE` | Implemented | 12 |
+| `TRUE` | Implemented | 20 |
 | `TRUNC` | Missing | 0 |
 | `TTEST` | Missing | 0 |
 | `TYPE` | Missing | 0 |
@@ -511,11 +511,11 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `UPPER` | Implemented | 186 |
 | `VALUE` | Missing | 0 |
 | `VALUETOTEXT` | Missing | 0 |
-| `VAR` | Missing | 0 |
-| `VAR.P` | Missing | 0 |
-| `VAR.S` | Missing | 0 |
+| `VAR` | Implemented | 32 |
+| `VAR.P` | Implemented | 32 |
+| `VAR.S` | Implemented | 32 |
 | `VARA` | Missing | 0 |
-| `VARP` | Missing | 0 |
+| `VARP` | Implemented | 32 |
 | `VARPA` | Missing | 0 |
 | `VDB` | Missing | 0 |
 | `VLOOKUP` | Implemented | 31 |

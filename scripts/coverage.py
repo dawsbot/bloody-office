@@ -206,5 +206,23 @@ for text,h,m,s in [
         cases[f'={name}("{text}")'] = "#VALUE!" if name!="TIMEVALUE" and text!=text.lstrip() else v
 for text in ("","invalid","0.25","13:00 PM","12:ab:00","-3:00"):
     cases[f'=TIMEVALUE("{text}")'] = "#VALUE!"
-assert len(cases) == 6857
+# Numeric samples, direct scalar coercion and references with non-numeric cells.
+samples = [
+    ("C1:C5",values), ("C1:C2,C3:C5",values), ("A1:C5",values),
+    ("A1:A5",[]), ("C2", [250]), ("A1,C1,C2",[100,250]),
+    ('"8",2,TRUE(),FALSE()',[8,2,1,0]), ('{4,6,8,10}',[4,6,8,10]),
+    ('1000000001,1000000002,1000000003',[1000000001,1000000002,1000000003]),
+    ("4,4,4,4",[4]*4), ("-1.25,0,1.25",[-1.25,0,1.25]),
+]
+for size in range(2,21):
+    nums = [rng.randint(-100,100) for _ in range(size)]
+    samples.append((",".join(map(str,nums)),nums))
+for fn,op in (("VAR",variance),("VAR.S",variance),("VARP",pvariance),("VAR.P",pvariance),
+              ("STDEV",stdev),("STDEV.S",stdev),("STDEVP",pstdev),("STDEV.P",pstdev)):
+    for arg,data in samples:
+        minimum = 1 if fn.endswith("P") else 2
+        cases[f"={fn}({arg})"] = op(data) if len(data)>=minimum else "#DIV/0!"
+    cases[f'={fn}("invalid",2)'] = "#VALUE!"
+    cases[f'={fn}(1/0,2)'] = "#DIV/0!"
+assert len(cases) == 7113
 (tests/"coverage.tsv").write_text("".join(f"{f}\t{v}\n" for f,v in cases.items()))

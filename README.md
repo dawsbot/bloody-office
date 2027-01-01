@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[7,625 formula results matched Microsoft Excel for Windows](tests/README.md)** across three fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
+**[7,881 formula results matched Microsoft Excel for Windows](tests/README.md)** across three fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
 
 - **Edit** with F2. Type `=SU` and click the SUM suggestion. The current argument turns bold green as you type at the end of a formula, including inside nested functions. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. The formula preview and grid use matching colors. F4 cycles the trailing cell or both ends of a range through absolute and mixed references. It also toggles anchors on whole rows, columns and spill references.
 - **Select** by dragging. Drag the right edge of a column header or the bottom edge of a row header to resize. Drag across column letters or row numbers to select whole columns or rows. When a formula expects a reference, the same gesture inserts a range like `B:D` or `3:5`. Clear visits only populated cells, even for whole columns. Clear, Bold and Fill each undo in one step across all selected ranges. The limit is 200,000 populated cells for Clear and 200,000 selected cells for copy and formatting. Shift extends a selection. Command-click or Ctrl-click adds another rectangle for Bold, Highlight or Clear. Right-click shows cell actions in the toolbar. Drag the lower-right handle down or right to fill. Scrolling moves the viewport independently of the selection.
@@ -142,6 +142,7 @@ In implementation order. Each box covers the full item.
 - Use imported workbook and worksheet names for static ranges, such as `=SUM(OrdersTotal)`. Excel tables support column and current-row references like `=SUM(Orders[Amount])` and `=[@Units]*[@Price]`. Dynamic named formulas remain unsupported.
 - **3D references** such as `=SUM(Jan:Mar!B2:B10)` include both endpoints and every worksheet between them. Use a cell, rectangle, whole row or whole column directly inside SUM, AVERAGE, COUNT, COUNTA, MIN or MAX. Quote names with spaces together, as in `=MAX('Jan Sales:Mar Sales'!B2)`.
 - **Large totals** such as `=SUM(A:Z)` and `=COUNT(Jan:Mar!A:Z)` skip unused cells in sparse ranges. The six aggregate functions above still track the whole range for edits. Dense ranges and array expressions remain subject to calculation limits.
+- Use `STDEV.S` and `VAR.S` for samples, or `STDEV.P` and `VAR.P` for populations. Legacy names `STDEV`, `VAR`, `STDEVP` and `VARP` are also supported.
 - **SUBTOTAL** accepts codes 1 through 11 and 101 through 111. Both groups skip rows filtered out in Sheets and ignore nested subtotals. The second group also skips manually hidden rows. On import, hidden rows excluded by a supported table filter count as filtered, even if also hidden manually. Other hidden rows count as manually hidden.
 - Copying formulas within Sheets adjusts relative references and honors `$A1`, `A$1` and `$A$1`. Whole rows and columns work within calculation limits.
 - Arrays spill into empty cells. Try `=SEQUENCE(3,2)` in A1 and `=SUM(A1#)` in D1. Select a result to highlight the array and see its source formula. Use the Go to button beside the formula to select its source cell. A blocked spill returns `#SPILL!`.
@@ -149,7 +150,7 @@ In implementation order. Each box covers the full item.
 
 ### Check against desktop Excel
 
-Run `./scripts/verify-excel.sh` for the 7,625 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run `./scripts/verify-excel.sh` for the 7,881 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 
