@@ -66,6 +66,7 @@ Excel reapplies its PivotTable style after refresh on load.
 |---|---|---|
 | [x] | Unedited charts, chartex parts and drawings pass through unchanged | Existing (byte-for-byte save test) |
 | [x] | Edits splice the original chart XML so unknown elements and extensions survive | Verified (`--charts`, `--elements`, ...) |
+| [x] | Whole-workbook test: a title and legend edit keeps `mc:AlternateContent`, c16r3 extensions, user shapes, chart styles and chartex parts | Tested in Sheets |
 | [ ] | Preview of stock, surface, histogram, waterfall, treemap, sunburst, funnel and box charts | Not started |
 
 ### Conditional formatting
