@@ -2,6 +2,7 @@ namespace sheets
 
 priv struct Search {
     query: str = "",
+    replacement: str = "",
     workbook: bool = false,
     formulas: bool = false,
     exact: bool = false,
@@ -22,14 +23,16 @@ priv fn find_cells(mut b: Book, previous: bool) {
     let stride: u64 = 1048576*16384
     let here = b.tab*stride+b.pages[b.tab].selected
     let hits: Vec<u64> = []
+    let replacing = b.ribbon=="Replace"
     for i in 0..b.pages.len() {
         if i!=b.tab && !b.search.workbook { continue }
         let p = b.pages[i]
         for k in p.data.raw.keys_view() {
-            let value = if b.search.formulas { p.data.raw.get(k) ?? "" } else { formatted(p,k) }
+            let value = if b.search.formulas || replacing { p.data.raw.get(k) ?? "" } else { formatted(p,k) }
+            if replacing && !b.search.formulas && value.starts_with("=") { continue }
             if search_match(b.search,needle,value) { hits.push(i*stride+k) }
         }
-        if !b.search.formulas {
+        if !b.search.formulas && !replacing {
             for k in p.data.spills.keys_view() {
                 if !p.data.raw.contains(k) && search_match(b.search,needle,formatted(p,k)) { hits.push(i*stride+k) }
             }
@@ -66,6 +69,8 @@ priv fn find_cells(mut b: Book, previous: bool) {
 
 priv fn search_action(mut b: Book, op: str) {
     match op {
+        "replace" => replace_cells(mut b,false),
+        "all" => replace_cells(mut b,true),
         "case" => b.search.sensitive = !b.search.sensitive,
         "whole" => b.search.exact = !b.search.exact,
         "book" => b.search.workbook = !b.search.workbook,
@@ -109,4 +114,128 @@ priv fn check_search() -> bool {
 
 test "Find wraps in both directions across sheets and distinguishes formulas from results" {
     assert check_search()
+}
+
+// Convert case-folded byte offsets back to original boundaries. An uppercase
+// expansion inside a single character must never split that character.
+priv fn replacement_text(options: Search, text: str, needle: str) -> str fails { Invalid } {
+    if needle.is_empty() { fail .File }
+    if options.exact { return options.replacement.clone() }
+    let key = if options.sensitive { text.clone() } else { std.text.upper(text) }
+    let boundaries: Map<u64,u64> = Map.new()
+    if !options.sensitive && key!=std.text.ascii_upper_str(text) {
+        let original: u64 = 0
+        let folded: u64 = 0
+        boundaries.insert(0,0)
+        for c in text.chars() {
+            let scalar = ""
+            std.text.push_scalar(mut scalar,c)
+            original += scalar.len()
+            folded += std.text.upper(scalar).len()
+            boundaries.insert(folded,original)
+        }
+    }
+    let output = ""
+    let cursor: u64 = 0
+    let pos: u64 = 0
+    while pos<key.len() {
+        let offset = key[pos..key.len()].find(needle) ?? key.len()
+        if offset>=key.len()-pos { break }
+        let start = pos+offset
+        pos = start+needle.len()
+        let first = start
+        let end = pos
+        if boundaries.len()>0 {
+            first = boundaries.get(start) ?? std.u64.MAX
+            end = boundaries.get(pos) ?? std.u64.MAX
+            if first==std.u64.MAX || end==std.u64.MAX { fail .File }
+        }
+        output.push(text[cursor..first])
+        output.push(options.replacement)
+        if output.len()>131068 { fail .File }
+        cursor = end
+    }
+    output.push(text[cursor..text.len()])
+    output
+}
+
+priv fn replace_cells(mut b: Book, all: bool) {
+    let tab = b.tab
+    if b.search.query.is_empty() { b.info = "Enter text to find"
+        return }
+    if b.pages[tab].locked { b.info = "Protected sheet"
+        return }
+    let needle = if b.search.sensitive { b.search.query.clone() } else { std.text.upper(b.search.query) }
+    let changes: Vec<Edit> = []
+    let batch = b.pages[tab].batch+1
+    for k in b.pages[tab].data.raw.keys_view() {
+        if !all && k!=b.pages[tab].selected { continue }
+        let before = b.pages[tab].data.raw.get(k) ?? ""
+        if !b.search.formulas && before.starts_with("=") { continue }
+        if !search_match(b.search,needle,before) { continue }
+        let .Ok(after) = try replacement_text(b.search,before,needle) else {
+            b.info = "Cannot safely replace this match"
+            return
+        }
+        if before==after { continue }
+        if after.starts_with("=") && !b.search.formulas {
+            b.info = "Enable Formulas to enter a formula"
+            return
+        }
+        if std.text.char_count(after)>32767 || changes.len()>=200000 {
+            b.info = "Replacement exceeds size limits"
+            return
+        }
+        let choices = choices_at(b.pages[tab],k)
+        if !choices.is_empty() && !after.is_empty() && !choices.split(",").contains(after) {
+            b.info = "Invalid list choice at ${label(k)}"
+            return
+        }
+        for def in b.pages[0].data.tables {
+            if def.area.t/1048576==tab && def.headers!=0 && def.area.t%1048576==k/16384 && k%16384>=def.area.l && k%16384<=def.area.r {
+                b.info = "Edit table headers directly"
+                return
+            }
+        }
+        changes.push(Edit { id: k, before, after, batch })
+    }
+    if changes.is_empty() { b.info = "No editable matches"
+        return }
+    b.pages[tab].batch = batch
+    for change in changes {
+        put(mut b.pages[tab],change.id,change.after)
+        b.pages[tab].undo.push(change.clone())
+    }
+    b.pages[tab].redo.clear()
+    recalc(mut b.pages[tab])
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    b.info = "Replaced ${changes.len()} cells"
+}
+
+priv fn check_replace() -> bool {
+    let b = Book { pages: [page("Replace"),page("Other")] }
+    put(mut b.pages[0],0,"Blue BLUE")
+    put(mut b.pages[0],1,"Blues")
+    put(mut b.pages[0],2,"=LEN(\"Blue\")")
+    put(mut b.pages[1],0,"Blue")
+    recalc(mut b.pages[0])
+    b.search.query = "blue"
+    b.search.replacement = "red"
+    replace_cells(mut b,true)
+    if shown(b.pages[0],0)!="red red" || shown(b.pages[0],1)!="reds" || shown(b.pages[0],2)!="4" { return false }
+    if shown(b.pages[1],0)!="Blue" || !replay(mut b.pages[0],true) { return false }
+    if shown(b.pages[0],0)!="Blue BLUE" || shown(b.pages[0],1)!="Blues" { return false }
+    b.pages[0].selected = 2
+    b.search.formulas = true
+    replace_cells(mut b,false)
+    if shown(b.pages[0],2)!="3" || shown(b.pages[0],0)!="Blue BLUE" { return false }
+    b.pages[0].locked = true
+    replace_cells(mut b,true)
+    if shown(b.pages[0],0)!="Blue BLUE" { return false }
+    (replacement_text(b.search,"Été été","ÉTÉ") ?? "")=="red red"
+}
+
+test "Replace All groups undo, protects formulas and keeps other sheets intact" {
+    assert check_replace()
 }
