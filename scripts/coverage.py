@@ -196,5 +196,15 @@ for h,m,s in [(0,0,0),(1,2,3),(12,0,0),(13,45,50),(23,59,59)]:
                 if ampm:
                     out += " AM" if hr<12 else " PM"
                 cases[f'=TEXT(TIME({h},{m},{s}),"{mask}")'] = out
-assert len(cases) == 6779
+for text,h,m,s in [
+        ("00:00",0,0,0),("12:00 AM",0,0,0),("12:00 pm",12,0,0),("1:05 PM",13,5,0),
+        ("1:02:03 am",1,2,3),("23:59:59",23,59,59),("7:08",7,8,0),("3 PM",15,0,0),
+        ("  9:10 PM  ",21,10,0),(" 9:10 PM",21,10,0),("9:10 PM ",21,10,0),
+        (" 13:05",13,5,0),("13:05 ",13,5,0),("24:00",0,0,0),("25:00",1,0,0),("1:70",2,10,0),
+        ("2024-06-01 14:30:05",14,30,5),("9:12:05 PM",21,12,5)]:
+    for name, v in (("TIMEVALUE",(h*3600+m*60+s)/86400),("HOUR",h),("MINUTE",m),("SECOND",s)):
+        cases[f'={name}("{text}")'] = "#VALUE!" if name!="TIMEVALUE" and text!=text.lstrip() else v
+for text in ("","invalid","0.25","13:00 PM","12:ab:00","-3:00"):
+    cases[f'=TIMEVALUE("{text}")'] = "#VALUE!"
+assert len(cases) == 6857
 (tests/"coverage.tsv").write_text("".join(f"{f}\t{v}\n" for f,v in cases.items()))

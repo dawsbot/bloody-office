@@ -1,6 +1,6 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 117 functions. 117 appear in the 7,547 formula fixtures.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 118 functions. 118 appear in the 7,625 formula fixtures.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.
 
@@ -232,7 +232,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `HEX2DEC` | Missing | 0 |
 | `HEX2OCT` | Missing | 0 |
 | `HLOOKUP` | Implemented | 10 |
-| `HOUR` | Implemented | 57 |
+| `HOUR` | Implemented | 75 |
 | `HSTACK` | Missing | 0 |
 | `HYPERLINK` | Missing | 0 |
 | `HYPGEOM.DIST` | Missing | 0 |
@@ -326,7 +326,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `MIN` | Implemented | 200 |
 | `MINA` | Missing | 0 |
 | `MINIFS` | Implemented | 1 |
-| `MINUTE` | Implemented | 57 |
+| `MINUTE` | Implemented | 75 |
 | `MINVERSE` | Missing | 0 |
 | `MIRR` | Missing | 0 |
 | `MMULT` | Missing | 0 |
@@ -432,7 +432,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `SEARCHB` | Missing | 0 |
 | `SEC` | Missing | 0 |
 | `SECH` | Missing | 0 |
-| `SECOND` | Implemented | 57 |
+| `SECOND` | Implemented | 75 |
 | `SEQUENCE` | Implemented | 682 |
 | `SERIESSUM` | Missing | 0 |
 | `SHEET` | Missing | 0 |
@@ -490,7 +490,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `TEXTJOIN` | Implemented | 12 |
 | `TEXTSPLIT` | Missing | 0 |
 | `TIME` | Implemented | 54 |
-| `TIMEVALUE` | Missing | 0 |
+| `TIMEVALUE` | Implemented | 24 |
 | `TINV` | Missing | 0 |
 | `TOCOL` | Missing | 0 |
 | `TODAY` | Implemented | 1 |

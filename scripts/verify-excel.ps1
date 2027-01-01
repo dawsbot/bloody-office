@@ -56,7 +56,9 @@ try {
             if ($actual -is [int]) { $actual = $cell.Text }
             $total++
             $ok = if ($actual -is [double]) {
-                [math]::Abs($actual - [double]::Parse($expected,$culture)) -lt 1e-9
+                $number = 0.0
+                [double]::TryParse($expected,[Globalization.NumberStyles]::Float,$culture,[ref]$number) -and
+                    [math]::Abs($actual - $number) -lt 1e-9
             } else { [string]$actual -ceq $expected }
             if ($ok) { $matches++ }
             else {
