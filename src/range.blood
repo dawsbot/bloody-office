@@ -62,28 +62,56 @@ priv fn extend(mut p: Page, key: ui.KeyIn, edge: bool) {
 }
 
 priv fn format_range(mut p: Page, msg: Msg) -> bool {
-    let s = selection(p)
-    if (s.r-s.l+1)*(s.b-s.t+1) > 200000 { return false }
-    let first = p.anchor ?? p.selected
-    let bold = !p.bold.contains(first)
-    let fill = !p.fill.contains(first)
-    for y in s.t..=s.b {
-        for x in s.l..=s.r {
-            let k = y*16384+x
-            if msg is .Bold {
-                let _ = p.bold_edits.insert(k)
-                let _ = if bold { p.bold.insert(k) } else { p.bold.remove(k) }
-            } else if msg is .Fill {
-                let _ = p.fill_edits.insert(k)
-                let _ = if fill { p.fill.insert(k) } else { p.fill.remove(k) }
-            } else if p.data.raw.remove(k) is .Some(old) {
-                if !p.worksheet_path.is_empty() { let _ = p.changed_cells.insert(k) }
-                p.undo.push(Edit { id: k, before: old, after: "" })
+    if p.locked { return false }
+    let areas = p.extra_ranges.clone()
+    areas.push(selection(p))
+    let ids: Vec<u64> = []
+    let selected_count: u64 = 0
+    for area in areas { selected_count += (area.r-area.l+1)*(area.b-area.t+1) }
+    if msg is .Clear && (selected_count>200000 || selected_count>p.data.raw.len()) {
+        // Clearing a whole column should visit stored cells only.
+        for k in p.data.raw.keys_view() {
+            for area in areas {
+                if contains_cell(area,k) { ids.push(k)
+                    break }
+            }
+            if ids.len()>200000 { return false }
+        }
+    } else {
+        let seen: std.Set<u64> = std.Set.new()
+        for s in areas {
+            if (s.r-s.l+1)*(s.b-s.t+1)>200000 { return false }
+            for y in s.t..=s.b {
+                for x in s.l..=s.r {
+                    let k = y*16384+x
+                    if msg is .Clear && !p.data.raw.contains(k) { continue }
+                    if seen.insert(k) { ids.push(k) }
+                    if ids.len()>200000 { return false }
+                }
             }
         }
     }
-    if msg is .Clear { p.redo.clear()
-        recalc(mut p) }
+    if ids.is_empty() { return false }
+    ids.sort()
+    let bold = !p.bold.contains(ids[0])
+    let fill = !p.fill.contains(ids[0])
+    p.batch += 1
+    for k in ids {
+        if msg is .Clear {
+            record_edit(mut p,k,"")
+        } else {
+            let before = look_at(p,k)
+            let after = if msg is .Bold { CellLook { bold, change_bold: true, ..before.clone() } }
+                else { CellLook { fill, change_fill: true, ..before.clone() } }
+            if before==after { continue }
+            let text = p.data.raw.get(k) ?? ""
+            let looks = LookChange { before, after: after.clone() }
+            p.undo.push(Edit { id: k, before: text.clone(), after: text, batch: p.batch, looks: .Some(move looks) })
+            assign_look(mut p,k,after)
+        }
+    }
+    p.redo.clear()
+    if msg is .Clear { recalc(mut p) }
     true
 }
 
@@ -301,7 +329,7 @@ priv fn clipboard(mut b: Book, msg: Msg) needs { ui.WindowHost } {
         if !ui.engine.host_clipboard_write(b.host, text) { return }
         snapshot_copy(mut b,plan,text,msg is .Cut)
         if msg is .Cut {
-            b.dirty = format_range(mut b.pages[i], Msg.Clear)
+            if format_range(mut b.pages[i], Msg.Clear) { b.dirty = true }
         }
     }
 }
@@ -422,4 +450,29 @@ priv fn check_multi_copy() -> bool {
 
 test "copy aligned disjoint areas in grid order with original source offsets" {
     assert check_multi_copy()
+}
+
+priv fn check_range_history() -> bool {
+    let b = Book { pages: [page("History")] }
+    put(mut b.pages[0],0,"keep")
+    put(mut b.pages[0],1,"first")
+    put(mut b.pages[0],TAB_SIZE-16383,"last")
+    put(mut b.pages[0],2,"=1+1")
+    navigate(mut b,"B:B,C1")
+    if !format_range(mut b.pages[0],.Clear) || b.pages[0].data.raw.len()!=1 { return false }
+    if !replay(mut b.pages[0],true) || shown(b.pages[0],2)!="2" || shown(b.pages[0],TAB_SIZE-16383)!="last" { return false }
+    if !replay(mut b.pages[0],false) || shown(b.pages[0],0)!="keep" || b.pages[0].data.raw.len()!=1 { return false }
+    navigate(mut b,"A1:B1,B1:C1")
+    if !format_range(mut b.pages[0],.Bold) || b.pages[0].bold.len()!=3 { return false }
+    if !format_range(mut b.pages[0],.Fill) || b.pages[0].fill.len()!=3 { return false }
+    if !replay(mut b.pages[0],true) || !b.pages[0].fill.is_empty() || b.pages[0].bold.len()!=3 { return false }
+    if !replay(mut b.pages[0],true) || !b.pages[0].bold.is_empty() { return false }
+    navigate(mut b,"A1,B:B")
+    if format_range(mut b.pages[0],.Fill) || !b.pages[0].fill.is_empty() { return false }
+    b.pages[0].locked = true
+    !format_range(mut b.pages[0],.Clear) && shown(b.pages[0],0)=="keep"
+}
+
+test "clear sparse columns and undo overlapping bold and fill selections as a group" {
+    assert check_range_history()
 }
