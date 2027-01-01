@@ -1,0 +1,256 @@
+namespace sheets
+
+// Excel 2010 conditional formats in the worksheet extLst
+// (<x14:conditionalFormatting> with <xm:sqref> and <xm:f>). Sheets keeps
+// each block's XML and tracks only its ranges and formulas, so row and
+// column edits, Cut and Paste and Insert or Delete Cells move the rule with
+// its cells. Saving rewrites just the sqref and xm:f text. A block whose
+// range Sheets cannot read stays opaque and still blocks moves across it.
+
+priv struct X14Block {
+    node: str = "",
+    areas: Vec<Rect> = [],
+    formulas: Vec<str> = [],
+    opaque: bool = false,
+    // Indexes into shown_rules.rules of the rules this block draws.
+    shown: Vec<u64> = [],
+}
+
+priv struct X14Rules { blocks: Vec<X14Block> = [], changed: bool = false }
+
+// Elements with a namespace prefix, such as x14:conditionalFormatting or
+// xm:sqref. Token names compare local names, so the prefix tells them from
+// main-namespace elements of the same name.
+priv fn prefixed_elements(text: str, local: str) -> Vec<Element> fails { Invalid } {
+    let out: Vec<Element> = []
+    for e in elements(text,local)? { if e.tag.local_start!=e.tag.name_start { out.push(e.clone()) } }
+    out
+}
+
+priv fn prefixed_element(text: str, local: str) -> Element fails { Invalid } {
+    let list = prefixed_elements(text,local)?
+    if list.len()!=1 { fail .File }
+    list[0].clone()
+}
+
+priv fn read_x14_block(node: str) -> X14Block {
+    let out = X14Block { node: node.clone() }
+    let .Ok(s) = try prefixed_element(node,"sqref") else { out.opaque = true
+        return out }
+    if s.tag.kind is .EmptyTag { out.opaque = true
+        return out }
+    out.areas = rule_areas(node[s.tag.end..s.close])
+    let .Ok(list) = try prefixed_elements(node,"f") else { out.opaque = true
+        return out }
+    for f in list {
+        out.formulas.push(if f.tag.kind is .EmptyTag { "" } else { workbook_formula(xml.decode(node[f.tag.end..f.close]),false) })
+    }
+    if out.areas.is_empty() { out.opaque = true }
+    out
+}
+
+priv fn read_x14_rules(mut p: Page, text: str) fails { Invalid } {
+    for block in prefixed_elements(text,"conditionalFormatting")? {
+        let x = read_x14_block(text[block.tag.start..block.end].clone())
+        if x.opaque {
+            let .Ok(e) = try prefixed_element(x.node,"sqref") else { preserve_rule_areas(mut p,"")
+                p.x14_rules.blocks.push(move x)
+                continue }
+            if e.tag.kind is .EmptyTag { preserve_rule_areas(mut p,"") }
+            else { preserve_rule_areas(mut p,x.node[e.tag.end..e.close]) }
+        }
+        p.x14_rules.blocks.push(move x)
+    }
+}
+
+// Link drawn rules to their block after read_shown_rules numbered them.
+priv fn link_x14_shown(mut p: Page) {
+    for i in 0..p.shown_rules.rules.len() {
+        let n = p.shown_rules.rules[i].x14
+        if n>0 && n<=p.x14_rules.blocks.len() { p.x14_rules.blocks[n-1].shown.push(i) }
+    }
+}
+
+priv fn x14_areas_text(areas: Vec<Rect>) -> str {
+    let out = ""
+    for a in areas {
+        if !out.is_empty() { out.push(" ") }
+        out.push(area_text(a))
+    }
+    out
+}
+
+// The block's XML with the current ranges and formulas.
+priv fn x14_block_xml(x: X14Block) -> str fails { Invalid } {
+    let text = x.node.clone()
+    let list = prefixed_elements(text,"f")?
+    if list.len()!=x.formulas.len() { fail .File }
+    for j in 0..list.len() {
+        let i = list.len()-1-j
+        let e = list[i]
+        if e.tag.kind is .EmptyTag { continue }
+        text = splice(text,e.tag.end,e.close,escaped_attr(workbook_formula(x.formulas[i],true)))
+    }
+    let s = prefixed_element(text,"sqref")?
+    splice(text,s.tag.end,s.close,x14_areas_text(x.areas))
+}
+
+// Redraw rules from moved blocks: their ranges and formula thresholds.
+priv fn sync_x14_shown(mut p: Page) {
+    for x in p.x14_rules.blocks {
+        if x.opaque || x.shown.is_empty() { continue }
+        let .Ok(text) = try x14_block_xml(x) else { continue }
+        let .Ok(list) = try elements(text,"cfRule") else { continue }
+        let k: u64 = 0
+        for e in list {
+            if k>=x.shown.len() { break }
+            let .Ok(rule) = try shown_rule(text[e.tag.start..e.end].clone(),x.areas) else { continue }
+            if rule.kind=="dataBar" || rule.priority==0 { continue }
+            let at = x.shown[k]
+            k += 1
+            if at>=p.shown_rules.rules.len() { continue }
+            p.shown_rules.rules[at].areas = x.areas.clone()
+            p.shown_rules.rules[at].limits = rule.limits.clone()
+            p.shown_rules.rules[at].formulas = rule.formulas.clone()
+        }
+    }
+}
+
+priv fn restore_x14(mut p: Page, state: X14Rules) {
+    p.x14_rules = state.clone()
+    sync_x14_shown(mut p)
+}
+
+priv fn push_x14_change(p: Page, move after: X14Rules, mut group: Vec<Edit>) fails { Invalid } {
+    if p.locked { fail .File }
+    let change = LayoutChange.X14Change { before: p.x14_rules.clone(),after: move after }
+    group.push(Edit { id: p.selected,before: "",after: "",layout: boxed_layout(move change) })
+}
+
+// Insert or delete rows or columns. A formula whose relative references
+// would split the range keeps the edit blocked, as before.
+priv fn plan_line_x14(p: Page,tab: u64,ctx: LineShift,local: bool,fields: Vec<RemovedField>,mut group: Vec<Edit>,mut budget: u64) fails { Invalid } {
+    if p.x14_rules.blocks.is_empty() { return }
+    let after = X14Rules { blocks: p.x14_rules.blocks.clone(),changed: true }
+    let changed = false
+    for i in 0..after.blocks.len() {
+        let old = p.x14_rules.blocks[i]
+        if old.opaque || old.areas.is_empty() { continue }
+        move_charge(mut budget,old.node.len()+128)?
+        let areas: Vec<Rect> = []
+        for a in old.areas {
+            for band in condition_bands(a,line_anchor(a),"","",ctx,local,fields,tab,mut budget)? { areas.push(band.area) }
+        }
+        let formulas: Vec<str> = []
+        let base = line_anchor(old.areas[0])
+        if !areas.is_empty() {
+            for f in old.formulas {
+                if f.is_empty() { formulas.push("")
+                    continue }
+                let bands = condition_bands(old.areas[0],base,f,"",ctx,local,fields,tab,mut budget)?
+                // The first range was deleted or split: its anchor moves in
+                // a way one formula cannot follow.
+                if bands.len()!=1 { fail .File }
+                formulas.push(validation_shift(bands[0].first,line_anchor(bands[0].area),line_anchor(areas[0])))
+            }
+        } else { formulas = old.formulas.clone() }
+        if areas!=old.areas || formulas!=old.formulas {
+            after.blocks[i].areas = areas
+            after.blocks[i].formulas = formulas
+            changed = true
+        }
+    }
+    if changed { push_x14_change(p,move after,mut group)? }
+}
+
+// Cut and Paste, Insert and Delete Cells. The range keeps the cells that
+// stay and follows the moved ones, so it can become several areas, as in
+// Excel. Moving rule cells to another sheet stays blocked.
+priv fn plan_move_x14(p: Page,ctx: MoveRefs,plan: ConditionMove,mut group: Vec<Edit>,mut budget: u64) fails { Invalid } {
+    if p.x14_rules.blocks.is_empty() { return }
+    let tab = plan.tab
+    let after = X14Rules { blocks: p.x14_rules.blocks.clone(),changed: true }
+    let changed = false
+    for i in 0..after.blocks.len() {
+        let old = p.x14_rules.blocks[i]
+        if old.opaque || old.areas.is_empty() { continue }
+        move_charge(mut budget,old.node.len()+128)?
+        let areas: Vec<Rect> = []
+        if tab==ctx.origin || tab==ctx.target {
+            for a in old.areas {
+                let parts = condition_region(a,plan,ctx,mut budget)?
+                if !parts.carried.is_empty() && ctx.origin!=ctx.target { fail .File }
+                let pair = ConditionBand { area: a,first: "",second: "" }
+                for band in move_condition_bands(parts,pair,plan,ctx,false,mut budget)? {
+                    move_charge(mut budget,1)?
+                    if !areas.contains(band.area) { areas.push(band.area) }
+                }
+            }
+        } else {
+            areas = old.areas.clone()
+        }
+        if areas.len()>512 { fail .File }
+        let formulas: Vec<str> = []
+        let base = line_anchor(old.areas[0])
+        let anchor = if areas.is_empty() { base } else { line_anchor(areas[0]) }
+        // Read each formula from the cell that now anchors the range, at
+        // its position before the move; references then follow moved cells.
+        let source = anchor
+        if tab==ctx.origin && tab==ctx.target && !old.formulas.is_empty() {
+            move_charge(mut budget,ctx.cells.len())?
+            for k in ctx.cells.keys_view() { if (ctx.cells.get(k) ?? k)==anchor && k!=anchor { source = k } }
+        }
+        for f in old.formulas {
+            if f.is_empty() || areas.is_empty() { formulas.push(f.clone())
+                continue }
+            let seen = validation_shift(f,base,source)
+            let moved = move_formula("=$seen",ctx,tab,tab,mut budget)?
+            if ctx.origin!=ctx.target && tab==ctx.origin && moved!="=$seen" { fail .File }
+            formulas.push(moved[1..moved.len()].clone())
+        }
+        if areas!=old.areas || formulas!=old.formulas {
+            after.blocks[i].areas = areas
+            after.blocks[i].formulas = formulas
+            changed = true
+        }
+    }
+    if changed { push_x14_change(p,move after,mut group)? }
+}
+
+// Rewrite moved blocks in the worksheet XML. A block with no range left is
+// removed, and an extension holding no blocks goes with it.
+priv fn write_x14_rules(source: str,p: Page) -> str fails { Invalid } {
+    let text = source.clone()
+    let list = prefixed_elements(text,"conditionalFormatting")?
+    if list.len()!=p.x14_rules.blocks.len() { fail .File }
+    for j in 0..list.len() {
+        let i = list.len()-1-j
+        let x = p.x14_rules.blocks[i]
+        if x.opaque { continue }
+        text = replace_element(text,list[i],if x.areas.is_empty() { "" } else { x14_block_xml(x)? })
+    }
+    // Drop an extension left with no blocks, then an empty extLst.
+    if (try prefixed_elements(text,"conditionalFormattings")) is .Ok(wrappers) {
+        for w in wrappers {
+            let inner = text[w.tag.start..w.end].clone()
+            let .Ok(blocks) = try prefixed_elements(inner,"conditionalFormatting") else { continue }
+            if !blocks.is_empty() { continue }
+            if (try elements(text,"ext")) is .Ok(exts) {
+                for ext in exts {
+                    if ext.tag.start<w.tag.start && ext.end>=w.end {
+                        text = replace_element(text,ext,"")
+                        break
+                    }
+                }
+            }
+            break
+        }
+    }
+    if (try elements(text,"extLst")) is .Ok(lists) {
+        for j in 0..lists.len() {
+            let e = lists[lists.len()-1-j]
+            if e.tag.kind is .StartTag && text[e.tag.end..e.close].trim().is_empty() { text = replace_element(text,e,"") }
+        }
+    }
+    text
+}
