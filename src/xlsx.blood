@@ -51,6 +51,23 @@ priv fn cell_payload(mut out: std.bytes.Bytes,p: Page,k: u64,shared: Option<Shar
     out.push_str("</c>")
 }
 
+// Writes `label(k)` without building intermediate strings.
+priv fn push_label(mut out: std.bytes.Bytes, k: u64) {
+    let letters: [u8; 3] = [0u8, 0u8, 0u8]
+    let n: u64 = 0
+    let col = k%16384+1
+    while col>0 {
+        letters[n] = (65+(col-1)%26).to_u8()
+        col = (col-1)/26
+        n += 1
+    }
+    while n>0 {
+        n -= 1
+        out.push_byte(letters[n])
+    }
+    out.push_u64(k/16384+1)
+}
+
 priv fn sheet_xml(p: Page) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>")
@@ -75,7 +92,11 @@ priv fn sheet_xml(p: Page) -> std.bytes.Bytes {
         }
         let style: u64 = if p.bold.contains(k) { 1 } else { 0 }
         if p.fill.contains(k) { style += 2 }
-        out.push_str("<c r=\"${label(k)}\" s=\"$style\"")
+        out.push_str("<c r=\"")
+        push_label(mut out,k)
+        out.push_str("\" s=\"")
+        out.push_u64(style)
+        out.push_byte(34)
         cell_content(mut out,p,k)
     }
     if prev != 0 { out.push_str("</row>") }
@@ -147,6 +168,26 @@ priv fn attr(t: xml.Token, buf: [u8], name: str) -> str {
     ""
 }
 
+priv struct CellAttrs { r: str = "", kind: str = "", style: str = "", metadata: bool = false }
+
+priv fn cell_attrs(t: xml.Token, buf: [u8]) -> CellAttrs {
+    let out = CellAttrs {}
+    let seen: u64 = 0
+    let it = t.attrs(buf)
+    while it.next(buf) is .Some(a) {
+        let name = a.local(buf)
+        if name.len()==1 && name[0]==114 && seen&1==0 { out.r = a.value(buf)
+            seen |= 1 }
+        else if name.len()==1 && name[0]==116 && seen&2==0 { out.kind = a.value(buf)
+            seen |= 2 }
+        else if name.len()==1 && name[0]==115 && seen&4==0 { out.style = a.value(buf)
+            seen |= 4 }
+        else if name.len()==2 && name[0]==99 && name[1]==109 && seen&8==0 { out.metadata = a.value(buf)=="1"
+            seen |= 8 }
+    }
+    out
+}
+
 priv fn scan(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str) fails { Invalid } {
     scan_readings(data,mut p,mut strings,mode,Map.new())?
 }
@@ -201,29 +242,33 @@ priv fn scan_readings(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str,
                 ruby = true
                 runs.push(ReadingRun { first: std.num.parse_u64(attr(t,buf,"sb")) ?? 0, end: std.num.parse_u64(attr(t,buf,"eb")) ?? 0 })
             }
-            if in_cell && mode=="worksheet" && tag=="f" && attr(t,buf,"t")=="shared" {
-                shared_tag(mut p.shared,mut groups,id,t,buf)
-            }
-            if tag=="f" && attr(t,buf,"t")=="dataTable" {
-                if what_if_record(t,buf,id) is .Some(table) { p.data.what_if.insert(id,table) }
-                else { p.opaque_what_if = true }
-            }
-            if tag=="f" && attr(t,buf,"t")=="array" { array_formula = true }
-            if tag=="f" && metadata && array_formula {
-                if (try simple_area(attr(t,buf,"ref"))) is .Ok(r) { p.imported_arrays.insert(id,r) }
+            if tag=="f" {
+                let form = attr(t,buf,"t")
+                if in_cell && mode=="worksheet" && form=="shared" {
+                    shared_tag(mut p.shared,mut groups,id,t,buf)
+                }
+                if form=="dataTable" {
+                    if what_if_record(t,buf,id) is .Some(table) { p.data.what_if.insert(id,table) }
+                    else { p.opaque_what_if = true }
+                }
+                if form=="array" { array_formula = true }
+                if metadata && array_formula {
+                    if (try simple_area(attr(t,buf,"ref"))) is .Ok(r) { p.imported_arrays.insert(id,r) }
+                }
             }
             if tag == "c" {
                 in_cell = true
                 string_data = false
                 array_formula = false
-                metadata = attr(t,buf,"cm")=="1"
-                let .Ok(k) = try address(attr(t,buf,"r")) else { fail .File }
+                // One pass over the attributes; the first of each name wins.
+                let cell = cell_attrs(t,buf)
+                metadata = cell.metadata
+                let .Ok(k) = try address(cell.r) else { fail .File }
                 id = k
-                kind = attr(t,buf,"t")
+                kind = cell.kind
                 text = ""
                 formula = ""
-                let style = attr(t,buf,"s")
-                if !style.is_empty() { p.style_ids.insert(k,std.num.parse_u64(style) ?? 0) }
+                if !cell.style.is_empty() { p.style_ids.insert(k,std.num.parse_u64(cell.style) ?? 0) }
             }
             if in_cell && (tag=="t" || tag=="v") { string_data = true }
             field = tag.clone()
@@ -262,7 +307,7 @@ priv fn scan_readings(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str,
                         text = label_input(text)
                     }
                 }
-                if !text.is_empty() { p.data.raw.insert(id, text.clone()) }
+                if !text.is_empty() { p.data.raw.insert(id, std.mem.take(mut text)) }
             }
         }
     }
@@ -272,6 +317,21 @@ priv fn scan_readings(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str,
 priv fn part(z: zip.Archive, name: str) -> Vec<u8> fails { Invalid } {
     let .Ok(data) = try z.bytes(name, xlsx_limits()) else { fail .File }
     data
+}
+
+// Worksheet settings live outside <sheetData>, which holds nearly all of a
+// large part. Keep its start and end tags so element depths stay the same.
+// Markup cannot appear in cell text unescaped, so the first <sheetData and
+// the last </sheetData> bound the cells. Prefixed names keep the whole part.
+priv fn worksheet_frame(move text: str) -> str {
+    let .Ok(open) = try text.find("<sheetData") else { return text }
+    let .Ok(gt) = try text.find_from(">",open) else { return text }
+    if text.byte(gt-1)==47 { return text }
+    let .Ok(close) = try std.text.rfind(text,"</sheetData>") else { return text }
+    if close<=gt { return text }
+    let frame = text[0..gt+1].clone()
+    frame.push(text[close..text.len()])
+    frame
 }
 
 priv fn unpack(data: [u8]) -> Vec<Page> fails { Invalid } {
@@ -313,13 +373,14 @@ priv fn unpack(data: [u8]) -> Vec<Page> fails { Invalid } {
         scan_readings(bytes,mut p,mut strings,"worksheet",temp.data.readings)?
         detach_what_if(mut p)
         if dynamic { detach_spills(mut p) } else { p.imported_arrays.clear() }
-        outline_metadata(mut p,std.text.from_utf8_slice(bytes) ?? "")
-        p.watches = read_watches(std.text.from_utf8_slice(bytes) ?? "") ?? Watches { blocked: true }
-        p.notes = read_notes(z,path,std.text.from_utf8_slice(bytes) ?? "") ?? CellNotes { blocked: true }
-        p.hyperlinks = read_links(z,path,std.text.from_utf8_slice(bytes) ?? "") ?? LinkState { opaque: true }
-        read_worksheet_filter(mut p,std.text.from_utf8_slice(bytes) ?? "")
-        read_features(mut p,std.text.from_utf8_slice(bytes) ?? "")?
-        p.setup.settings = read_print_settings(std.text.from_utf8_slice(bytes) ?? "") ?? PrintOptions {}
+        let frame = worksheet_frame(std.text.from_utf8_slice(bytes) ?? "")
+        outline_metadata(mut p,frame)
+        p.watches = read_watches(frame) ?? Watches { blocked: true }
+        p.notes = read_notes(z,path,frame) ?? CellNotes { blocked: true }
+        p.hyperlinks = read_links(z,path,frame) ?? LinkState { opaque: true }
+        read_worksheet_filter(mut p,frame)
+        read_features(mut p,frame)?
+        p.setup.settings = read_print_settings(frame) ?? PrintOptions {}
         for j in 0..p.rules.len() {
             if p.rules[j].dxf is .Some(id) && rule_test(p.rules[j].op) { p.rules[j].paint = colors.lookup(id) }
         }
@@ -378,6 +439,21 @@ priv fn unpack(data: [u8]) -> Vec<Page> fails { Invalid } {
     pages
 }
 
+test "cell labels are written without intermediate strings" {
+    for k in [0u64,25,26,701,702,16383,1048575*16384+16383,16384*9+27] {
+        let out = std.bytes.Bytes.new()
+        push_label(mut out,k)
+        assert (std.text.from_utf8_slice(out.view_of()) ?? "")==label(k)
+    }
+}
+
+test "worksheet frame drops only the cell data" {
+    let text = "<worksheet><sheetFormatPr/><sheetData><row r='1'><c r='A1'><v>1</v></c></row></sheetData><mergeCells/></worksheet>"
+    assert worksheet_frame(text)=="<worksheet><sheetFormatPr/><sheetData></sheetData><mergeCells/></worksheet>"
+    assert worksheet_frame("<worksheet><sheetData/><pane/></worksheet>")=="<worksheet><sheetData/><pane/></worksheet>"
+    assert worksheet_frame("<x:worksheet><x:sheetData><x:row/></x:sheetData></x:worksheet>")=="<x:worksheet><x:sheetData><x:row/></x:sheetData></x:worksheet>"
+}
+
 test "workbook round trip" {
     let p = sample()
     put(mut p, 32, "Red & blue")
@@ -422,8 +498,9 @@ test "relationship targets determine sheet order and unedited saves keep unknown
     assert shown(pages[0],0)=="42"
 }
 
-// A tall worksheet can dominate the archive. Retain the 128 MiB aggregate
-// limit while allowing individual parts up to 96 MiB.
+// A tall worksheet can dominate the archive: 200,000 rows of 20 columns
+// inflate to about 200 MiB of XML. Allow parts up to 512 MiB and 1 GiB in
+// all. The 256 MiB default still bounds the compressed archive.
 priv fn xlsx_limits() -> zip.Options {
-    zip.Options { max_entry_bytes: 100663296, max_inflate_bytes: 100663296 }
+    zip.Options { max_entry_bytes: 536870912, max_inflate_bytes: 536870912, max_inflated_bytes: 1073741824 }
 }
