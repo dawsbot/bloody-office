@@ -1,0 +1,179 @@
+namespace sheets
+
+// AutoFit Column Width and Row Height (Home → Cells, or a double click on a
+// header border). Widths come from the glyph advances the grid draws with:
+// the view measures printable ASCII in the regular and bold cell faces at
+// 13 pt and the message carries the table, so the model needs no host.
+priv struct GlyphTable {
+    regular: Vec<f32> = [],
+    bold: Vec<f32> = [],
+}
+
+priv fn glyph_table(mut v: ui.View<Msg>) -> GlyphTable {
+    let table = GlyphTable {}
+    let plain = ui.Font { size_pt: 13.0,face: ui.FACE_REGULAR }
+    let heavy = ui.Font { size_pt: 13.0,face: ui.FACE_BOLD }
+    let ascii = " !\"#$$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    for i in 0..ascii.len() {
+        let glyph = ascii[i..i+1].clone()
+        table.regular.push(v.measure_text(glyph,plain))
+        table.bold.push(v.measure_text(glyph,heavy))
+    }
+    table
+}
+
+// Width in logical pixels of one line at 100% zoom and the default size.
+priv fn glyph_span(glyphs: GlyphTable,text: str,bold: bool) -> f32 {
+    let widths = if bold { glyphs.bold.clone() } else { glyphs.regular.clone() }
+    let fallback: f32 = if widths.len()>46 { widths[46] } else { 7.5 }
+    let wide: f32 = if widths.len()>45 { widths[45]*1.1 } else { 12.0 }
+    let total: f32 = 0.0
+    for c in text.chars() {
+        if c>=32 && c<127 && ((c-32).to_u64())<widths.len() { total += widths[(c-32).to_u64()] }
+        else if c>=0x1100 && (c<0x11ff || c>=0x2e80 && c<0xa4d0 || c>=0xac00 && c<0xd7a4 || c>=0xf900 && c<0xfb00 || c>=0xff00 && c<0xff61) { total += wide }
+        else if c>=32 { total += fallback }
+    }
+    total
+}
+
+// The width a cell's displayed text needs: 8 px of padding on each side,
+// scaled for its font size, longest line for text with line breaks.
+priv fn fitted_width(p: Page,k: u64,glyphs: GlyphTable) -> f32 {
+    let text = formatted(p,k)
+    if text.is_empty() { return 0.0 }
+    let ratio = (p.fonts.get(k) ?? CellFont {}).half_points.to_f32()/22.0
+    let widest: f32 = 0.0
+    for line in text.split("\n") { widest = std.num.max(widest,glyph_span(glyphs,line,p.bold.contains(k))) }
+    widest*ratio+18.0
+}
+
+// Fit each column to its widest displayed value. With `rows` the fit uses
+// only those rows, as Excel does for AutoFit on a partial selection. A
+// column with nothing to measure returns to the standard width.
+priv fn autofit_columns(mut p: Page,cols: std.Set<u64>,rows: Option<(u64,u64)>,glyphs: GlyphTable) -> u64 {
+    let widest: Map<u64,f32> = Map.new()
+    let ids = p.data.raw.keys_view().to_vec()
+    for k in p.data.spills.keys_view() { if !p.data.raw.contains(k) { ids.push(k) } }
+    for k in ids {
+        let x = k%16384
+        if !cols.contains(x) { continue }
+        if rows is .Some((t,bottom)) && (k/16384<t || k/16384>bottom) { continue }
+        if merge_at(p,k).is_some() || row_hidden(p,k/16384) { continue }
+        let w = fitted_width(p,k,glyphs)
+        if w>(widest.get(x) ?? 0.0) { widest.insert(x,w) }
+    }
+    let updates: Vec<LineSize> = []
+    for x in cols.items_view() {
+        let before = p.widths.lookup(x)
+        let after: Option<f32> = if widest.lookup(x) is .Some(w) { .Some(std.num.clamp(w.ceil(),30.0,600.0)) } else { .None }
+        if before!=after { updates.push(LineSize { index: x,before,after,edited: p.resized_cols.contains(x) }) }
+    }
+    if updates.is_empty() { return 0 }
+    let count = updates.len()
+    restore_sizes(mut p.widths,mut p.resized_cols,updates,false)
+    let layout = LayoutChange.LineSizes { row: false,updates }
+    record_layout(mut p,p.selected,move layout)
+    count
+}
+
+// Rows without a manual height already follow their wrapped text and
+// font sizes, so AutoFit removes the manual heights.
+priv fn autofit_rows(mut p: Page,rows: std.Set<u64>) -> u64 {
+    let updates: Vec<LineSize> = []
+    for y in rows.items_view() {
+        let before = p.heights.lookup(y)
+        if before.is_some() { updates.push(LineSize { index: y,before,after: .None,edited: p.resized_rows.contains(y) }) }
+    }
+    if updates.is_empty() { return 0 }
+    let count = updates.len()
+    restore_sizes(mut p.heights,mut p.resized_rows,updates,false)
+    let layout = LayoutChange.LineSizes { row: true,updates }
+    record_layout(mut p,p.selected,move layout)
+    count
+}
+
+// `index` is a header (from a border double click) or std.u64.MAX for the
+// selection. A header inside a selection of whole columns or rows fits all
+// of them, as in Excel.
+priv fn autofit(mut b: Book,column: bool,index: u64,glyphs: GlyphTable) {
+    let i = b.tab
+    if b.pages[i].locked { b.info = "Protected sheet"
+        return }
+    let r = selection(b.pages[i])
+    let whole = if column { r.t==0 && r.b==1048575 } else { r.l==0 && r.r==16383 }
+    let lo = if column { r.l } else { r.t }
+    let hi = if column { r.r } else { r.b }
+    let targets: std.Set<u64> = std.Set.new()
+    if index!=std.u64.MAX && !(whole && index>=lo && index<=hi) { let _ = targets.insert(index) }
+    else {
+        if hi-lo>16383 { b.info = "Select fewer rows to AutoFit"
+            return }
+        for n in lo..=hi {
+            let hidden = if column { b.pages[i].hidden_cols.contains(n) } else { row_hidden(b.pages[i],n) }
+            if !hidden { let _ = targets.insert(n) }
+        }
+    }
+    let rows: Option<(u64,u64)> = if index==std.u64.MAX && !whole { .Some((r.t,r.b)) } else { .None }
+    let changed = if column { autofit_columns(mut b.pages[i],targets,rows,glyphs) } else { autofit_rows(mut b.pages[i],targets) }
+    if changed==0 { b.info = if column { "Column widths already fit" } else { "Row heights already fit" }
+        return }
+    b.dirty = true
+    b.info = if column { "AutoFit $changed column${if changed==1 { "" } else { "s" }}" } else { "AutoFit $changed row${if changed==1 { "" } else { "s" }}" }
+}
+
+priv fn test_glyphs() -> GlyphTable {
+    let table = GlyphTable {}
+    for _ in 0..95 {
+        table.regular.push(7.0)
+        table.bold.push(8.0)
+    }
+    table
+}
+
+test "AutoFit column width measures text, font size and bold, and undoes in one step" {
+    let b = Book { pages: [page("Fit")] }
+    put(mut b.pages[0],0,"Quarterly revenue")
+    put(mut b.pages[0],16384,"12")
+    put(mut b.pages[0],1,"x")
+    recalc(mut b.pages[0])
+    navigate(mut b,"A1:B1")
+    autofit(mut b,true,std.u64.MAX,test_glyphs())
+    // 17 characters at 7 px plus 18 px of padding.
+    assert b.pages[0].widths.lookup(0)==.Some(137.0)
+    assert b.pages[0].widths.lookup(1)==.Some(30.0)
+    assert b.dirty && b.info=="AutoFit 2 columns"
+    let _ = b.pages[0].bold.insert(0)
+    autofit(mut b,true,0,test_glyphs())
+    assert b.pages[0].widths.lookup(0)==.Some(154.0)
+    let .Ok(data) = try pack(b.pages) else { assert false
+        return }
+    let .Ok(saved) = try unpack(data) else { assert false
+        return }
+    assert (axis_size(saved[0],true,0)-154.0).abs()<0.01
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Undo,mut cmds)
+            assert b.pages[0].widths.lookup(0)==.Some(137.0)
+            on(mut b,.Undo,mut cmds)
+            assert b.pages[0].widths.lookup(0).is_none() && b.pages[0].widths.lookup(1).is_none()
+        }
+    }
+}
+
+test "AutoFit row height drops manual heights; empty columns return to the standard width" {
+    let b = Book { pages: [page("Rows")] }
+    let _ = change_size(mut b.pages[0],false,2,80.0)
+    let _ = change_size(mut b.pages[0],true,3,200.0)
+    navigate(mut b,"3:3")
+    autofit(mut b,false,std.u64.MAX,test_glyphs())
+    assert axis_size(b.pages[0],false,2)==26.0 && b.info=="AutoFit 1 row"
+    autofit(mut b,false,2,test_glyphs())
+    assert b.info=="Row heights already fit"
+    navigate(mut b,"A1")
+    autofit(mut b,true,3,test_glyphs())
+    assert axis_size(b.pages[0],true,3)==109.0
+    b.pages[0].locked = true
+    autofit(mut b,true,3,test_glyphs())
+    assert b.info=="Protected sheet"
+}

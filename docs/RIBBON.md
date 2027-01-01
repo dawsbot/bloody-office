@@ -21,9 +21,9 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 71 | 18 | 48 |
+| Ribbon commands (below) | 73 | 18 | 46 |
 | Windows shortcuts | 123 | 4 | 21 |
-| Mac shortcuts | 86 | 9 | 9 |
+| Mac shortcuts | 88 | 9 | 7 |
 
 This change added 27 Windows shortcuts and 27 Mac shortcuts. F4 used to only
 toggle references and now also repeats the last action. It also added the
@@ -58,7 +58,7 @@ two-letter key tips. Before the change the counts were:
 | Clipboard | Cut, Copy | yes | |
 | Clipboard | Format Painter | yes | |
 | Font | Font family and size | yes | |
-| Font | Increase and decrease font size | missing | |
+| Font | Increase and decrease font size | yes | A+ and A- under **Font**; Command+Shift+> and < on the Mac |
 | Font | Bold, Italic, Underline, Strikethrough | yes | |
 | Font | Borders | yes | |
 | Font | Fill Color, Font Color | yes | |
@@ -79,7 +79,7 @@ two-letter key tips. Before the change the counts were:
 | Cells | Delete Cells (shift left or up, entire row or column) | partial | New. References to deleted cells are not changed to #REF! |
 | Cells | Insert or delete sheet rows and columns | yes | |
 | Cells | Row Height, Column Width | partial | Taller, Shorter, Wider, Narrower steps and header drag |
-| Cells | AutoFit Row Height and Column Width | missing | |
+| Cells | AutoFit Row Height and Column Width | yes | Under **Cells**, or double-click a header border. Widths use the grid's font metrics |
 | Cells | Hide & Unhide rows, columns, sheets | yes | |
 | Cells | Rename Sheet, Move Sheet | yes | |
 | Cells | Copy Sheet, Tab Color | missing | |
