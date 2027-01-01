@@ -1,0 +1,84 @@
+namespace sheets
+
+// A project with the sample EntryForm and `code` in its module, plus a
+// standard module.
+priv fn vba_userform_program(form_code: str,module_code: str) -> VbaProgram {
+    let form = vba_form_sample()
+    let text = "${vba_form_attributes(form.name)}$form_code"
+    vba_program([
+        VbaSource { name: "EntryForm", text, class_module: true, designer: vba_form_designer(form) },
+        VbaSource { name: "Module1.bas", text: module_code.clone() },
+    ])
+}
+
+test "UserForm controls start from the designer and change from code" {
+    let prog = vba_userform_program("", "Function T()\nDim s As String\nLoad EntryForm\ns = EntryForm.Caption & \"|\" & EntryForm.txtName.Text & \"|\" & EntryForm.chkRush.Value & \"|\" & EntryForm.optAir & \"|\" & EntryForm.optSea.Enabled & \"|\" & EntryForm.cmdCancel.Visible & \"|\" & EntryForm.cmdCancel.Tag\nEntryForm.txtName.Text = \"Ada\"\nEntryForm.cboRegion.AddItem \"North\"\nEntryForm.cboRegion.AddItem \"South\"\nEntryForm.cboRegion.AddItem \"East\", 0\nEntryForm.cboRegion.ListIndex = 1\ns = s & \"|\" & EntryForm.txtName & \"|\" & EntryForm.cboRegion.ListCount & \"|\" & EntryForm.cboRegion.Value & \"|\" & EntryForm.cboRegion.List(0)\nEntryForm.optSea.Value = True\ns = s & \"|\" & EntryForm.optAir.Value & \"|\" & EntryForm.Controls.Count & \"|\" & TypeName(EntryForm.txtName) & \"|\" & EntryForm.txtName.Font.Bold\nDim c As Control, n As Long\nFor Each c In EntryForm.Controls\nIf TypeOf c Is MSForms.OptionButton Then n = n + 1\nNext\nT = s & \"|\" & n & \"|\" & EntryForm.Controls(\"lblName\").Caption\nUnload EntryForm\nEnd Function")
+    let rt = vba_start(prog)?
+    let out = vba_call_macro(prog,mut rt,"T",[])
+    assert out.ok && vba_describe(prog,rt,out.value)=="String:New \"order\"|Zoë|True|True|False|False|esc|Ada|3|North|East|False|10|TextBox|True|2|Name:"
+}
+
+test "UserForm events fire from code, and Unload resets the default instance" {
+    let form = "Public Log As String\nPrivate Sub UserForm_Initialize()\nLog = Log & \"init,\"\ntxtName.Text = \"\"\nEnd Sub\nPrivate Sub txtName_Change()\nLog = Log & \"change:\" & txtName.Text & \",\"\nEnd Sub\nPrivate Sub chkRush_Click()\nLog = Log & \"rush:\" & chkRush.Value & \",\"\nEnd Sub\nPrivate Sub UserForm_Terminate()\nSheetLog = SheetLog & \"term\"\nEnd Sub"
+    let prog = vba_userform_program(form,"Public SheetLog As String\nFunction T()\nEntryForm.txtName = \"x\"\nEntryForm.chkRush.Value = False\nEntryForm.chkRush.Value = False\nT = EntryForm.Log\nUnload EntryForm\nT = T & \"|\" & SheetLog & \"|\" & EntryForm.Log & \"|\" & EntryForm.txtName.Text\nEnd Function")
+    let rt = vba_start(prog)?
+    let out = vba_call_macro(prog,mut rt,"T",[])
+    // Clearing the designer text in Initialize raises Change too; the
+    // second False assignment changes nothing and raises nothing.
+    assert out.ok && vba_describe(prog,rt,out.value)=="String:init,change:,change:x,rush:False,|term|init,change:,|"
+}
+
+test "A shown UserForm waits for the user and runs event procedures" {
+    let form = "Private Sub UserForm_Initialize()\ncboRegion.AddItem \"North\"\ncboRegion.AddItem \"South\"\nEnd Sub\nPrivate Sub UserForm_Activate()\nMe.Caption = \"Entry\"\nEnd Sub\nPrivate Sub cboRegion_Change()\nGot = Got & \"region:\" & cboRegion.Value & \",\"\nEnd Sub\nPrivate Sub cmdOK_Click()\nIf Len(txtName.Text) = 0 Then\nMsgBox \"Name is required\"\nExit Sub\nEnd If\nGot = Got & \"ok:\" & txtName.Text & \",\"\nUnload Me\nEnd Sub"
+    let prog = vba_userform_program(form,"Public Got As String\nFunction Main()\nEntryForm.Show\nMain = Got & \"after\"\nEnd Function")
+    let rt = vba_start(prog)?
+    let out = vba_drive(prog,mut rt,"Main",["type txtName ","pick cboRegion 1","click cmdOK","msgbox 1","type txtName Ada Lovelace","click cmdOK"])
+    assert out.ok && vba_describe(prog,rt,out.value)=="String:region:South,ok:Ada Lovelace,after"
+    assert out.dialogs==["Name is required"]
+    // The form is unloaded; a fresh default instance starts from the designer.
+    assert rt.form_wait.is_none()
+}
+
+test "Hide returns from Show and keeps the form's values" {
+    let form = "Public OK As Boolean\nPrivate Sub cmdOK_Click()\nOK = True\nMe.Hide\nEnd Sub\nPrivate Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)\nIf CloseMode = vbFormControlMenu Then Cancel = True\nEnd Sub"
+    let prog = vba_userform_program(form,"Function Main()\nDim f As New EntryForm\nf.Show\nMain = f.OK & \"|\" & f.txtName.Text & \"|\" & f.Visible\nUnload f\nEnd Function")
+    let rt = vba_start(prog)?
+    // The close box is cancelled by QueryClose; OK hides the form.
+    let out = vba_drive(prog,mut rt,"Main",["type txtName Bo","close","click cmdOK"])
+    assert out.ok
+    assert vba_describe(prog,rt,out.value)=="String:True|Bo|False"
+}
+
+test "Closing a UserForm raises QueryClose and Terminate, then the macro goes on" {
+    let form = "Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)\nLog = Log & \"query:\" & CloseMode & \",\"\nEnd Sub\nPrivate Sub UserForm_Terminate()\nLog = Log & \"term,\"\nEnd Sub"
+    let prog = vba_userform_program(form,"Public Log As String\nFunction Main()\nEntryForm.Show\nMain = Log & \"after\"\nEnd Function")
+    let rt = vba_start(prog)?
+    let out = vba_drive(prog,mut rt,"Main",["close"])
+    assert out.ok && vba_describe(prog,rt,out.value)=="String:query:0,term,after"
+}
+
+test "An error in a UserForm event stops the macro" {
+    let form = "Private Sub cmdOK_Click()\nDim x As Long\nx = 1 / 0\nEnd Sub"
+    let prog = vba_userform_program(form,"Sub Main()\nEntryForm.Show\nDebug.Print \"after\"\nEnd Sub")
+    let rt = vba_start(prog)?
+    let out = vba_drive(prog,mut rt,"Main",["click cmdOK"])
+    assert !out.ok && out.error_number==11
+    assert vba_immediate(rt)==""
+    assert rt.form_wait.is_none() && !vba_form_open(rt,0)
+}
+
+test "Headless runs close a shown UserForm at once" {
+    let form = "Private Sub UserForm_Activate()\nLog = \"activated\"\nEnd Sub"
+    let prog = vba_userform_program(form,"Public Log As String\nFunction Main()\nEntryForm.Show\nMain = Log & \"|\" & EntryForm.Visible\nEnd Function")
+    let rt = vba_start(prog)?
+    let out = vba_call_macro(prog,mut rt,"Main",[])
+    assert out.ok && vba_describe(prog,rt,out.value)=="String:activated|False"
+}
+
+test "Option buttons in a group and multi-select lists follow user clicks" {
+    let form = "Private Sub UserForm_Initialize()\nlstItems.AddItem \"a\"\nlstItems.AddItem \"b\"\nlstItems.AddItem \"c\"\noptSea.Enabled = True\nEnd Sub\nPrivate Sub cmdOK_Click()\nDim i As Long, s As String\nFor i = 0 To lstItems.ListCount - 1\nIf lstItems.Selected(i) Then s = s & lstItems.List(i)\nNext\nPicked = s & \"|\" & optAir.Value & \"|\" & optSea.Value & \"|\" & chkRush.Value\nUnload Me\nEnd Sub"
+    let prog = vba_userform_program(form,"Public Picked As String\nFunction Main()\nEntryForm.Show\nMain = Picked\nEnd Function")
+    let rt = vba_start(prog)?
+    let out = vba_drive(prog,mut rt,"Main",["pick lstItems 0","pick lstItems 2","pick lstItems 0","pick lstItems 1","click optSea","click chkRush","click cmdOK"])
+    assert out.ok && vba_describe(prog,rt,out.value)=="String:bc|False|True|False"
+}

@@ -46,6 +46,29 @@ Event procedures never run when a workbook opens, and never while content is dis
 
 Events never start while another macro is running, in break mode or waiting for a dialog. A macro that sets `Application.EnableEvents = False` turns them off until a later macro turns them on again. The setting lasts for the session and is not saved with the file. Target is a Range, so a handler can read `Target.Address` and `Target.Value`. Sheet modules are matched to sheets by `codeName`, or as Sheet1, Sheet2, … in tab order when the file has none. Each event starts a fresh run, so module-level variables do not keep their values between events.
 
+### UserForms
+
+A macro can show the workbook's UserForms. `UserForm1.Show` draws the form over the workbook at its designer size, with each control at its designer position, and the macro waits on that line until the form is hidden or unloaded, as a modal form does in Excel. While it waits:
+
+- Typing in a TextBox or an editable ComboBox changes its Text and raises its Change event on every edit. A password box shows its PasswordChar.
+- Clicking a CommandButton raises Click. Enter presses the Default button and Escape the Cancel button. Without a Cancel button Escape closes the form.
+- Clicking a CheckBox or ToggleButton flips it. Clicking an OptionButton turns off the others in its frame and GroupName. Both raise Change then Click.
+- A ComboBox list drops down from its arrow. A ListBox shows the rows that fit. Choosing a row raises Change then Click; in a MultiSelect ListBox it toggles the row's Selected state.
+- Clicking the form surface raises UserForm_Click. The close box, or closing the window, raises UserForm_QueryClose(Cancel, CloseMode = vbFormControlMenu). If Cancel stays False, the form unloads and UserForm_Terminate runs.
+
+Each event procedure runs as its own step of the macro, so a MsgBox or InputBox in a Click handler waits too. Breakpoints in event procedures stop there. A run-time error or `End` in an event procedure stops the whole macro, and its error dialog names the event's line. Esc or Stop while the form waits resets the macro and closes its forms without running more code.
+
+From code:
+
+- The form module's name is its default instance, loaded when first used; `Dim f As New UserForm1` makes another one. `Load`, `Unload`, `Me.Hide`, `Show` and `Show vbModeless` work. Loading raises UserForm_Initialize, Show raises UserForm_Activate, and `Unload` raises QueryClose (CloseMode = vbFormCode) and Terminate. After `Unload UserForm1`, the next use of `UserForm1` loads a fresh copy from the designer.
+- Form members: Caption, Name, Tag, Visible, InsideWidth, InsideHeight, Width, Height (approximate border), Left, Top, BackColor, ActiveControl, Controls (Count, Item by name or index, For Each) and each control by name (`Me.txtName`, `UserForm1.txtName`, or just `txtName` inside the form).
+- Control members: Value, Text, Caption, Name, Enabled, Visible, Locked, Tag, ControlTipText, GroupName, TabIndex, TabStop, Default, Cancel, Left, Top, Width, Height, BackColor, ForeColor, MaxLength, MultiLine, PasswordChar, ColumnCount, MultiSelect, Style, RowSource, ControlSource, Font (Name, Size, Bold, Italic, Underline), SetFocus and Parent. ListBox and ComboBox add AddItem (with an index), RemoveItem, Clear, ListCount, ListIndex, List (as an array or `List(row, column)`), Column, Selected, ListRows and TopIndex. Setting RowSource fills the list from a worksheet range.
+- Setting Text, Value or ListIndex from code raises Change (and Click for lists, check boxes and option buttons) at once, inside the statement, as Excel does. `TypeName(txtName)` is "TextBox" and `TypeOf c Is MSForms.OptionButton` works.
+
+A macro run without a window (the command line and the Immediate Window) cannot wait: Show raises Activate and returns at once, as if the user had hidden the form, and the form is listed with the run's dialogs.
+
+Limits: forms are always modal in the app (vbModeless returns at once and the form closes when the macro ends); Enter, Exit, BeforeUpdate, AfterUpdate, KeyDown, KeyPress, MouseDown and DblClick events are not raised by the app (DblClick only in scripted runs); ControlSource does not link a control to a cell; MultiPage, TabStrip, Image, SpinButton and ScrollBar controls are drawn as placeholders; Tab does not move focus between controls; list boxes do not scroll; the drawn fonts and frame borders approximate Windows Forms. The event order above follows the Microsoft Forms documentation and has not been compared with desktop Excel. The form runtime is in `src/vba_userforms.blood` and the window in `src/macro_userform_view.blood`.
+
 ### Debug macros
 
 Visual Basic is also the debugger for the open workbook's project.
