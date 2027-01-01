@@ -38,7 +38,7 @@ The synthetic examples adapt techniques from [Microsoft SUMPRODUCT](https://supp
 
 ### Verify exported workbooks
 
-Run `./scripts/verify-workbook.sh` with the same SSH configuration. It generates a synthetic workbook in a temporary directory and sends only that workbook to the lab. Excel opens the file with macros and events disabled, recalculates the formulas, refreshes the native PivotTable and checks all three bar chart values. Changing B2 from 12 to 20 and back must move the PivotTable and both SUM results from 37 to 45 and back.
+Run `./scripts/verify-workbook.sh` with the same SSH configuration. It generates a synthetic workbook in a temporary directory and sends only that workbook to the lab. Excel opens the file with macros and events disabled, recalculates the formulas, refreshes the native PivotTable and checks all three bar chart values. The runner also checks 14 modern formulas on the first sheet, including LET, XLOOKUP, MINIFS and TEXTJOIN, before and after Excel saves the file. Sheets then imports the saved copy and checks the same 14 results. Changing B2 from 12 to 20 and back must move the PivotTable and both SUM results from 37 to 45 and back.
 
 The check also inspects the table and named range, bold text, alignment, borders, number format, conditional color changes, merged cells and freeze panes. Excel saves a new XLSX, closes it and repeats the checks on the reopened copy. Sheets imports that copy and tests changing and removing formatting. This verifies Excel objects and computed values. It does not compare screenshots or exercise the Sheets ribbon.
 

@@ -15,10 +15,23 @@ try {
     Write-Output "Excel $($excel.Version) build $($excel.Build)"
     foreach ($file in $inputFile,$savedFile) {
         $book = $excel.Workbooks.Open($file,0,$false)
+        # Allow Excel to finish initializing the window before COM calls.
+        Start-Sleep -Milliseconds 750
         $excel.CalculateFull()
         Write-Output "Opened $([IO.Path]::GetFileName($file))"
-        if ($book.RepairMode -or $book.Worksheets.Count -ne 9) { throw 'Workbook damaged' }
+        if ($book.RepairMode -or $book.Worksheets.Count -ne 9) { throw "Workbook failed integrity check. Repair $($book.RepairMode), sheets $($book.Worksheets.Count)" }
         $data = $book.Worksheets.Item(1)
+        $expected = @('West/East/West','East',2,12,8,1,1,7,'WestEast',6,29,37,37,34)
+        $failures = 0
+        for ($j=0; $j -lt $expected.Count; $j++) {
+            $probe = $data.Cells.Item($j+1,7)
+            if (!$probe.HasFormula -or $probe.Value2 -ne $expected[$j]) {
+                Write-Output "G$($j+1) $($probe.Formula2) expected $($expected[$j]) got $($probe.Text)"
+                $failures++
+            }
+        }
+        if ($failures) { throw "Modern formula failures $failures" }
+        Write-Output "Verified $($expected.Count) modern formulas"
         $pivot = $book.Worksheets.Item(2).PivotTables(1)
         $chart = $book.Worksheets.Item(3).ChartObjects(1).Chart
         $metrics = $book.Worksheets.Item(4)
@@ -87,7 +100,7 @@ try {
 } finally {
     if ($book) { $book.Close($false) }
     if ($excel) { $excel.Quit() }
-    foreach ($obj in @($slicer,$fields,$extra,$multi,$table,$metrics,$cell,$header,$window,$chart,$pivot,$data,$excel)) {
+    foreach ($obj in @($probe,$slicer,$fields,$extra,$multi,$table,$metrics,$cell,$header,$window,$chart,$pivot,$data,$excel)) {
         if ($obj) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($obj) }
     }
     [GC]::Collect()

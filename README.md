@@ -102,7 +102,7 @@ In implementation order. Each box covers the full item.
 - [ ] Expand formula coverage, spill dynamic arrays and recalculate only affected formulas.
 - [x] Create, resize and expand single-header Excel tables and static workbook ranges.
 - [x] Add numeric conditional rules, thin borders, horizontal alignment, merged cells and freeze panes.
-- [x] Verify an exported workbook in desktop Excel before and after saving and reopening.
+- [x] Verify an exported workbook in desktop Excel before and after saving and reopening, including 14 modern formula results and scoped LET variables.
 - [x] Add reference picking, a color-coded formula preview, completion suggestions, common argument hints and F4.
 - [x] Add pointer selection, fill handle, vertical trackpad scrolling, multi-range formatting and context actions.
 - [x] Compare over 5,000 formula results with Excel and publish a function inventory.

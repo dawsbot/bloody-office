@@ -1,0 +1,115 @@
+namespace sheets
+
+@derive(Copy)
+priv struct FormulaScope { depth: u64, arg: u64 = 0, bindings: u64 }
+priv struct FormulaName { key: str, depth: u64, visible: u64 }
+
+// Future function markers belong to XLSX formula tokens, never quoted
+// literals, table headers, or worksheet names.
+priv fn workbook_formula(text: str, writing: bool) -> str {
+    let out = ""
+    let last: u64 = 0
+    let i: u64 = 0
+    let brackets: u64 = 0
+    let depth: u64 = 0
+    let scopes: Vec<FormulaScope> = []
+    let variables: Vec<FormulaName> = []
+    while i<text.len() {
+        let c = text.byte(i)
+        if c==91 { brackets += 1 }
+        if brackets>0 {
+            if c==93 { brackets -= 1 }
+            i += 1
+            continue
+        }
+        if c==34 || c==39 {
+            i += 1
+            while i<text.len() && text.byte(i)!=c { i += 1 }
+            if i<text.len() { i += 1 }
+            continue
+        }
+        if c==40 || c==123 { depth += 1 }
+        if !scopes.is_empty() {
+            let top = scopes.len()-1
+            if scopes[top].depth==depth {
+                if c==44 { scopes[top].arg += 1 }
+                if c==41 {
+                    let count = scopes[top].bindings
+                    while variables.len()>count {
+                        if (try variables.pop()).is_err() { break }
+                    }
+                    if (try scopes.pop()).is_err() { return text.clone() }
+                }
+            }
+        }
+        if (c==41 || c==125) && depth>0 { depth -= 1 }
+        if !reference_char(c) { i += 1
+            continue }
+        let start = i
+        while i<text.len() && reference_char(text.byte(i)) { i += 1 }
+        let token = std.text.ascii_upper_str(text[start..i].clone())
+        if i>=text.len() || text.byte(i)!=40 {
+            if scopes.is_empty() || i<text.len() && (text.byte(i)==33 || text.byte(i)==91) { continue }
+            let top = scopes.len()-1
+            let scoped = token.starts_with("_XLPM.")
+            let key = if scoped { token[6..token.len()].clone() } else { token.clone() }
+            let next = i
+            while next<text.len() && text.byte(next)==32 { next += 1 }
+            let declared = scopes[top].depth==depth && scopes[top].arg%2==0 && next<text.len() && text.byte(next)==44
+            let local = declared
+            if declared {
+                variables.push(FormulaName { key: key.clone(), depth, visible: scopes[top].arg+2 })
+            } else if start==0 || text.byte(start-1)!=33 {
+                for variable in variables {
+                    if variable.key!=key { continue }
+                    for scope in scopes {
+                        if scope.depth==variable.depth && scope.arg>=variable.visible { local = true
+                            break }
+                    }
+                    if local { break }
+                }
+            }
+            if local && scoped!=writing {
+                out.push(text[last..start])
+                if writing { out.push("_xlpm.") }
+                last = if scoped { start+6 } else { start }
+            }
+            continue
+        }
+        let name = token.replace("_XLFN._XLWS.","").replace("_XLFN.","")
+        let prefix = match name {
+            "SORT" | "FILTER" => "_xlfn._xlws.",
+            "TEXTJOIN" | "XLOOKUP" | "XMATCH" | "MAXIFS" | "MINIFS" | "IFS" | "SWITCH" |
+            "IFNA" | "CONCAT" | "SEQUENCE" | "UNIQUE" | "LET" => "_xlfn.",
+            _ => "",
+        }
+        if prefix.is_empty() { continue }
+        if token!=name && token!="${std.text.upper(prefix)}$name" { continue }
+        if name=="LET" { scopes.push(FormulaScope { depth: depth+1, bindings: variables.len() }) }
+        if !writing && token==name { continue }
+        out.push(text[last..start])
+        if writing { out.push(prefix) }
+        out.push(name)
+        last = i
+    }
+    out.push(text[last..text.len()])
+    out
+}
+
+test "XLSX modern formula markers skip literals, qualified sheets and structured selectors" {
+    let raw = "TEXTJOIN(\"XLOOKUP(\",TRUE,'IFNA('!A2,Orders[[#Data],[LET(]],SUM(FILTER(A1:A3,B1:B3)))"
+    let xml = workbook_formula(raw,true)
+    assert xml=="_xlfn.TEXTJOIN(\"XLOOKUP(\",TRUE,'IFNA('!A2,Orders[[#Data],[LET(]],SUM(_xlfn._xlws.FILTER(A1:A3,B1:B3)))"
+    assert workbook_formula(xml,true)==xml
+    assert workbook_formula(xml,false)==raw
+    assert workbook_formula("_xlfn.UNKNOWN(A1)",false)=="_xlfn.UNKNOWN(A1)"
+}
+
+test "LET variables are scoped across nested declarations and literal names" {
+    let raw = "LET(cost,3,fee,LET(cost,cost+1,cost),cost+fee)+cost"
+    let encoded = workbook_formula(raw,true)
+    assert encoded=="_xlfn.LET(_xlpm.cost,3,_xlpm.fee,_xlfn.LET(_xlpm.cost,_xlpm.cost+1,_xlpm.cost),_xlpm.cost+_xlpm.fee)+cost"
+    assert workbook_formula(encoded,false)==raw
+    assert workbook_formula(encoded,true)==encoded
+    assert workbook_formula("LET(foo,foo+1,foo)",true)=="_xlfn.LET(_xlpm.foo,foo+1,_xlpm.foo)"
+}

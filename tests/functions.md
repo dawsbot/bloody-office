@@ -1,6 +1,6 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 81 functions. 72 appear in the 5,508 formula fixtures.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 82 functions. 72 appear in the 5,508 formula fixtures.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL currently supports codes 9 and 109 for direct ranges.
 
@@ -325,7 +325,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `MIDB` | Missing | 0 |
 | `MIN` | Implemented | 200 |
 | `MINA` | Missing | 0 |
-| `MINIFS` | Missing | 0 |
+| `MINIFS` | Implemented | 0 |
 | `MINUTE` | Missing | 0 |
 | `MINVERSE` | Missing | 0 |
 | `MIRR` | Missing | 0 |
