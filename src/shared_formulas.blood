@@ -1,0 +1,95 @@
+namespace sheets
+
+// si is local to the worksheet. The anchor supplies the formula and the
+// rectangle, but only cells with an explicit shared tag are members.
+priv struct SharedTag { group: u64,prefix: str,leader: bool }
+priv struct SharedFormulas {
+    members: Map<u64,SharedTag> = Map.new(),
+    opaque: std.Set<u64> = std.Set.new(),
+}
+
+priv struct SharedScan {
+    ids: Map<u64,Vec<u64>> = Map.new(),
+    anchors: Map<u64,u64> = Map.new(),
+    ranges: Map<u64,Rect> = Map.new(),
+}
+
+priv fn shared_tag(mut state: SharedFormulas,mut scan: SharedScan,id: u64,t: xml.Token,buf: [u8]) {
+    let group = std.num.parse_u64(attr(t,buf,"si")) ?? std.u64.MAX
+    let ref = attr(t,buf,"ref")
+    let leader = !ref.is_empty()
+    let prefix = std.text.from_utf8_slice(buf[t.start..t.end]) ?? ""
+    if group>4294967295 || t.local_start!=t.name_start || prefix.len()>4096 || state.members.contains(id) {
+        let _ = state.opaque.insert(group)
+    }
+    state.members.insert(id,SharedTag { group,prefix: prefix.clone(),leader })
+    scan.ids.push_entry(group,id)
+    if !leader { return }
+    if scan.anchors.contains(group) || t.kind is .EmptyTag { let _ = state.opaque.insert(group) }
+    let .Ok(area) = try simple_area(ref.replace("$","")) else { let _ = state.opaque.insert(group)
+        return }
+    scan.anchors.insert(group,id)
+    scan.ranges.insert(group,area)
+}
+
+// Resolve after the last cell so XML order does not determine correctness.
+// Never materialize the rectangle itself, which can cover a whole sheet.
+priv fn expand_shared(mut p: Page,scan: SharedScan) {
+    let budget: u64 = 33554432
+    for group in scan.ids.keys_view() {
+        if p.shared.opaque.contains(group) { continue }
+        let .Some(ids) = scan.ids.lookup(group) else { continue }
+        let .Some(anchor) = scan.anchors.lookup(group) else { let _ = p.shared.opaque.insert(group)
+            continue }
+        let .Some(area) = scan.ranges.lookup(group) else { let _ = p.shared.opaque.insert(group)
+            continue }
+        let source = p.data.raw.get(anchor) ?? ""
+        let total = source.len()*ids.len()
+        if !source.starts_with("=") || source.len()>4096 || total>budget {
+            let _ = p.shared.opaque.insert(group)
+            continue
+        }
+        let valid = for id in ids {
+            if !contains_cell(area,id) { break false }
+        } else { true }
+        if !valid { let _ = p.shared.opaque.insert(group)
+            continue }
+        budget -= total
+        for id in ids {
+            if id!=anchor { p.data.raw.insert(id,translate_formula(source,anchor,id)) }
+        }
+    }
+}
+
+// If any member changed, emit each remaining formula independently. Deleting
+// a leader must never leave followers pointing at an absent shared formula.
+priv fn shared_breaks(p: Page,mut ids: std.Set<u64>) -> std.Set<u64> fails { Invalid } {
+    let groups = std.Set.new()
+    if p.shared.members.is_empty() || p.changed_cells.is_empty() && !p.refresh_cache { return groups }
+    for id in p.shared.members.keys_view() {
+        if !p.changed_cells.contains(id) && !p.data.shapes.contains(id) { continue }
+        let .Some(t) = p.shared.members.lookup(id) else { continue }
+        if p.shared.opaque.contains(t.group) { fail .File }
+        let _ = groups.insert(t.group)
+    }
+    for id in p.shared.members.keys_view() {
+        let .Some(t) = p.shared.members.lookup(id) else { continue }
+        if groups.contains(t.group) || !p.shared.opaque.contains(t.group) && p.data.cache.contains(id) {
+            let _ = ids.insert(id)
+        }
+    }
+    groups
+}
+
+priv fn shared_output(p: Page,id: u64,broken: std.Set<u64>) -> Option<SharedTag> {
+    let .Some(t) = p.shared.members.lookup(id) else { return .None }
+    if broken.contains(t.group) || p.shared.opaque.contains(t.group) { return .None }
+    .Some(t)
+}
+
+priv fn shared_node(mut out: std.bytes.Bytes,tag: SharedTag,formula: str) {
+    out.push_str(">")
+    out.push_str(tag.prefix)
+    if tag.leader { xml.escape_text(mut out,workbook_formula(formula[1..formula.len()].clone(),true)) }
+    if !tag.prefix.ends_with("/>") { out.push_str("</f>") }
+}

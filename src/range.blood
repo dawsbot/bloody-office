@@ -192,6 +192,7 @@ priv fn copy_text(p: Page, plan: CopyPlan) -> str {
 
 priv fn clear_copy(mut b: Book) {
     b.copied_ids.clear()
+    b.copied_widths.clear()
     b.copied_values.clear()
     b.copied_styles.clear()
     b.copied_formulas.clear()
@@ -201,6 +202,8 @@ priv fn clear_copy(mut b: Book) {
 
 priv fn snapshot_copy(mut b: Book, plan: CopyPlan, text: str, cutting: bool) {
     clear_copy(mut b)
+    b.copied_tab = b.tab
+    for x in plan.cols { b.copied_widths.push(axis_size(b.pages[b.tab],true,x)) }
     let source = AreaMove { tab: b.tab,sheet: b.pages[b.tab].name.clone() }
     b.clipboard_text = text.replace("\r\n","\n")
     for y in plan.rows {
@@ -240,6 +243,20 @@ priv fn paste_text(mut b: Book, text: str, msg: Msg) {
         if !move_intact(b,source) { b.info = "Cut cells changed. Select and cut them again"
             return }
     }
+    let mode = if msg is .PasteExtra { mode } { mode } else { SpecialPaste.Normal }
+    let arithmetic = mode is .Add | .Subtract | .Multiply | .Divide
+    if mode!=.Normal && !arithmetic && (!internal || b.copied_tab>=b.pages.len()) {
+        b.info = "Copy cells in this workbook first"
+        return
+    }
+    if b.pages[i].locked && mode!=.Normal && mode!=.Link { b.info = "Protected sheet"
+        return }
+    if mode==.Widths { paste_widths(mut b)
+        return }
+    let sources: std.Set<u64> = std.Set.new()
+    if mode==.Link && b.tab==b.copied_tab {
+        for source in b.copied_ids { let _ = sources.insert(source) }
+    }
     let formats = msg is .PasteFormats
     if !internal && formats { b.info = "Copy cells in this workbook to paste formats"
         return }
@@ -255,8 +272,8 @@ priv fn paste_text(mut b: Book, text: str, msg: Msg) {
         cells = move rows
     }
     let height = cells.len()
-    let transposed = msg is .TransposeValues
-    let values = transposed || msg is .PasteValues
+    let transposed = mode==.Transpose || msg is .TransposeValues
+    let values = mode==.ValueNumbers || msg is .TransposeValues | .PasteValues
     let w = if transposed { height } else { width }
     let h = if transposed { width } else { height }
     if w==0 || h==0 || w*h>200000 { b.info = "Paste too large"
@@ -311,7 +328,11 @@ priv fn paste_text(mut b: Book, text: str, msg: Msg) {
                 let value = cells[y][x].clone()
                 if internal && !values && !formats {
                     let src = b.copied_ids[offset]
-                    if b.area_move is .Some(source) { value = source.originals.get(src) ?? ""
+                    if mode==.Link {
+                        if sources.contains(k) { b.info = "Paste links outside the copied cells"
+                            return }
+                        value = paste_link(b,src)
+                    } else if b.area_move is .Some(source) { value = source.originals.get(src) ?? ""
                         positions.insert(src,k) }
                     else if b.copied_formulas.lookup(src) is .Some(f) {
                         value = translate_formula(f,src,k)
@@ -329,11 +350,21 @@ priv fn paste_text(mut b: Book, text: str, msg: Msg) {
                     return
                 }
                 let old = b.pages[i].data.raw.get(k) ?? ""
+                if arithmetic {
+                    if value.starts_with("=") && (!internal || !b.copied_formulas.contains(b.copied_ids[offset])) {
+                        b.info = "Copy formulas within this workbook first"
+                        return
+                    }
+                    let .Some(result) = paste_operation(mode,old,value) else { continue }
+                    if std.utf16.utf8_to_utf16(result).len()>8192 { b.info = "Pasted formula is too long"
+                        return }
+                    value = move result
+                }
                 if formats { value = old.clone() }
                 let looks: Option<LookChange> = .None
-                if internal && !b.pages[i].locked && (formats || msg is .Paste) {
+                if internal && !b.pages[i].locked && (formats || msg is .Paste || mode!=.Normal && mode!=.Link) {
                     let before = look_at(b.pages[i],k)
-                    let after = b.copied_styles[y*width+x].clone()
+                    let after = paste_look(b.pages[i],k,mode,b.copied_styles[offset],before)
                     if before!=after { looks = .Some(LookChange { before, after }) }
                 }
                 if old!=value || looks.is_some() || (b.area_move.is_some() && value.starts_with("=")) {
@@ -347,7 +378,7 @@ priv fn paste_text(mut b: Book, text: str, msg: Msg) {
 
 priv fn clipboard(mut b: Book, msg: Msg) needs { ui.WindowHost } {
     let i = b.tab
-    if msg is .Paste | .PasteValues | .PasteFormats | .PasteFormulas | .TransposeValues | .SkipBlanks {
+    if msg is .Paste | .PasteValues | .PasteFormats | .PasteFormulas | .TransposeValues | .PasteExtra { .. } | .SkipBlanks {
         let .Some(text) = ui.engine.host_clipboard_read(b.host) else { b.info = "Cannot read clipboard"
             return }
         paste_text(mut b,text,msg)

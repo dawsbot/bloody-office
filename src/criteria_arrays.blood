@@ -61,6 +61,8 @@ priv fn criteria_call(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut env
     let width: u64 = 1
     let height: u64 = 1
     let direct = true
+    let lifted = false
+    let dynamic: Map<u64,Grid> = Map.new()
     for j in 0..parts.len() {
         if j>first && (j-first)%2==1 {
             let g = branch_grid(mut sh,parts[j],depth,mut env)?
@@ -69,9 +71,23 @@ priv fn criteria_call(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut env
             args.push(move g)
             continue
         }
-        let area = if selects_reference(parts[j]) {
-            let selected = inspected_reference(mut sh,parts[j],depth,mut env)?
-            if selected.invalid is .Some(error) { return error.clone() }
+        let bound = lambda_index(env,std.text.ascii_upper_str(parts[j]).replace("_XLPM.",""))
+        let area = if !bound.is_none() || selects_reference(parts[j]) {
+            let selected = if bound is .Some(k) && env[k].data.origin.is_none() && !index_vector(env[k].data) {
+                let item = env[k].data.items[0]
+                let fault = if item is .Error(e) { e } else { Fault.Value }
+                InspectedReference { count: 0,invalid: .Some(scalar(.Error(fault))) }
+            } else { inspected_reference(mut sh,parts[j],depth,mut env)? }
+            if selected.invalid is .Some(g) {
+                width = std.num.max(width,g.width)
+                height = std.num.max(height,g.items.len()/g.width)
+                lifted = lifted || index_vector(g)
+                dynamic.insert(areas.len(),g.clone())
+                areas.push(rect(0,0))
+                slots.push(j)
+                args.push(scalar(.Blank))
+                continue
+            }
             if selected.count!=1 { fail .Value }
             selected.first
         } else {
@@ -93,15 +109,22 @@ priv fn criteria_call(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut env
         slots.push(j)
         args.push(scalar(.Blank))
     }
-    // SUMIF and AVERAGEIF use the upper left target cell as an anchor.
-    // Their plural counterparts require matching dimensions.
-    if single && areas.len()==2 {
-        let right = areas[1].l+(areas[0].r-areas[0].l)
-        let bottom = areas[1].t+(areas[0].b-areas[0].t)
-        if right>=16384 || bottom/1048576!=areas[1].t/1048576 { return numeric_fault_grid(mut sh,width,height,.Ref)? }
-        areas[1].r = right
-        areas[1].b = bottom
+    if !dynamic.is_empty() {
+        if !direct { fail .Value }
+        reshape_charge(mut sh,width,height)?
+        let items: Vec<Atom> = []
+        for k in 0..width*height {
+            match (try dynamic_criterion(mut sh,name,mut args,areas,slots,dynamic,k%width,k/width,depth)) {
+                .Ok(n) => items.push(.Num(n)),
+                .Err(e) => {
+                    if !lifted && width*height==1 || e is .Limit | .Cycle { fail e }
+                    items.push(.Error(e))
+                },
+            }
+        }
+        return Grid { width,items,array_value: true }
     }
+    if single && (try criteria_anchor(mut areas)) is .Err(e) { return numeric_fault_grid(mut sh,width,height,e)? }
     let empty: u64 = 0
     if direct {
         match (try criteria_ranges(mut sh,mut args,areas,slots,depth)) {
@@ -179,4 +202,58 @@ test "Criteria keep matched errors local and bound repeated range scans" {
     let env: Vec<Binding> = []
     let r = try criteria_call(mut sh,"COUNTIFS",["A1:A40","SEQUENCE(20)","B1:B40","SEQUENCE(1,20)"],0,mut env)
     assert r is .Err(.Limit)
+}
+
+
+priv fn criteria_anchor(mut areas: Vec<Rect>) fails { Fault } {
+    // SUMIF and AVERAGEIF use the upper left target cell as an anchor.
+    // Their plural counterparts require matching dimensions.
+    if areas.len()==2 {
+        let right = areas[1].l+(areas[0].r-areas[0].l)
+        let bottom = areas[1].t+(areas[0].b-areas[0].t)
+        if right>=16384 || bottom/1048576!=areas[1].t/1048576 { fail .Ref }
+        areas[1].r = right
+        areas[1].b = bottom
+    }
+}
+
+// Variable ranges must be aligned separately at each output coordinate.
+// Only the range slots change. Criterion arrays are shared across scans.
+priv fn dynamic_criterion(mut sh: Sheet,name: str,mut args: Vec<Grid>,sources: Vec<Rect>,slots: Vec<u64>,
+    dynamic: Map<u64,Grid>,x: u64,y: u64,depth: u64) -> f64 fails { Fault } {
+    charge(mut sh,sources.len())?
+    let areas = sources.clone()
+    for i in dynamic.keys_view() {
+        let .Some(g) = dynamic.get_view(i) else { fail .Value }
+        areas[i] = broadcast_reference(g,x,y)?
+    }
+    if name=="SUMIF" || name=="AVERAGEIF" { criteria_anchor(mut areas)? }
+    let empty = criteria_ranges(mut sh,mut args,areas,slots,depth)?
+    if name=="COUNTBLANK" {
+        for a in args[0].items { if a is .Blank || a==.Text("") { empty += 1 } }
+        return empty.to_f64()
+    }
+    conditional(mut sh,name,args,x,y,empty)?
+}
+
+test "Dynamic criteria and subtotal compatibility" { provide { std.sys.Host } { check_cases("tests/dynamic_criteria.tsv",400)? } }
+
+test "variable subtotal and criteria references track hidden rows and edits" {
+    let p = page("Rows")
+    put(mut p,0,"5")
+    put(mut p,16384,"8")
+    put(mut p,32768,"12")
+    put(mut p,2,"=SUBTOTAL({9,109},OFFSET(A1,0,0,{1;2;3}))")
+    put(mut p,4,"=COUNTIF(OFFSET(A1,0,0,{1;2;3}),\">6\")")
+    put(mut p,5,"=SUMIFS(INDIRECT({\"A:A\";\"B:B\"}),A:A,\">6\")")
+    let _ = p.data.manual_hidden.insert(1)
+    recalc(mut p)
+    assert shown(p,2)=="5" && shown(p,16386)=="13" && shown(p,32770)=="25"
+    assert shown(p,3)=="5" && shown(p,16387)=="5" && shown(p,32771)=="17"
+    assert shown(p,4)=="0" && shown(p,16388)=="1" && shown(p,32772)=="2"
+    assert shown(p,5)=="20" && shown(p,16389)=="0"
+    p.selected = 16384
+    edit(mut p,"3")
+    assert shown(p,32770)=="20" && shown(p,32771)=="17"
+    assert shown(p,32772)=="1" && shown(p,5)=="12"
 }

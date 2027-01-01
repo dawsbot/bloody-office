@@ -1,0 +1,89 @@
+namespace sheets
+
+priv fn shared_fixture() -> Book {
+    let b = Book { pages: [page("Other Data"),page("Forecast")] }
+    put(mut b.pages[0],0,"3")
+    put(mut b.pages[1],5,"5")
+    b
+}
+
+priv fn shared_edited(p: Page) -> bool {
+    shown(p,address("B100") ?? 0)=="227" && shown(p,address("C100") ?? 0)=="230" &&
+        shown(p,address("D100") ?? 0)=="568" && shown(p,address("D10") ?? 0)=="1567" &&
+        shown(p,address("D2") ?? 0)=="102" && shown(p,address("D3") ?? 0)=="28" &&
+        shown(p,address("I2") ?? 0)=="456" && shown(p,address("J2") ?? 0)=="10"
+}
+
+test "Excel shared formulas round trip" {
+    assert check_shared_formulas()
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,workbook_bytes(shared_fixture())?)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) {
+            let bytes = std.sys.Fs.read(path)?
+            let b = Book { pages: unpack(bytes)?, original_xlsx: bytes.clone(),tab: 1 }
+            assert b.pages[1].shared.opaque.is_empty()
+            assert shown(b.pages[1],address("J200")?)=="208"
+            assert shown(b.pages[1],address("D200")?)=="1013"
+            if std.sys.Env.var("SHEETS_EDITED").is_some() {
+                assert shared_edited(b.pages[1])
+                return
+            }
+            assert b.pages[1].shared.members.len()>100
+            assert shown(b.pages[1],address("D100")?)=="513"
+            assert (b.pages[1].data.raw.get(address("B100")?) ?? "")=="=$$A100*2+$$F$$1"
+            assert (b.pages[1].data.raw.get(address("J200")?) ?? "")=="=$$A200+I$$1"
+            put(mut b.pages[1],address("A100")?,"111")
+            put(mut b.pages[1],address("B10")?,"777")
+            put(mut b.pages[1],address("D2")?,"=A2+100")
+            put(mut b.pages[1],address("I2")?,"456")
+            recalc(mut b.pages[1])
+            recalc_links(mut b.pages,false)
+            assert shared_edited(b.pages[1])
+            let next = workbook_bytes(b)?
+            let pages = unpack(next)?
+            assert pages[1].shared.opaque.is_empty()
+            assert pages[1].shared.members.len()>0
+            assert shared_edited(pages[1])
+            if std.sys.Env.var("SHEETS_EDIT_OUT") is .Some(target) { std.sys.Fs.write_atomic(target,next)? }
+        }
+    }
+}
+
+priv fn check_shared_formulas() -> bool {
+    let xml = "<worksheet><sheetData><row r='1'><c r='A1'><v>10</v></c><c r='B1'><f t='shared' ref='B1:B3' si='7'>$$A1*2+$$A$$1</f><v>30</v></c></row><row r='2'><c r='A2'><v>2</v></c><c r='B2'><f t='shared' si='7'/><v>14</v></c></row><row r='3'><c r='A3'><v>3</v></c><c r='B3'><f t='shared' si='7'></f><v>16</v></c></row></sheetData></worksheet>"
+    let p = page("Test")
+    let strings: Vec<str> = []
+    if (try scan(xml,mut p,mut strings,"worksheet")).is_err() { return false }
+    p.worksheet_path = "xl/worksheets/sheet1.xml"
+    put(mut p,0,"5")
+    recalc(mut p)
+    if shown(p,16385)!="9" || shown(p,32769)!="11" { return false }
+    let .Ok(updated) = try patch_sheet(xml,p) else { return false }
+    if !(updated.to_str() ?? "").contains("<f t='shared' si='7'/><v>9</v>") { return false }
+    put(mut p,1,"")
+    recalc(mut p)
+    let .Ok(removed) = try patch_sheet(xml,p) else { return false }
+    let saved = removed.to_str() ?? ""
+    !saved.contains("shared") && saved.contains("<f>$$A2*2+$$A$$1</f><v>9</v>") && saved.contains("<f>$$A3*2+$$A$$1</f><v>11</v>")
+}
+
+test "Shared formulas update their caches and survive clearing their anchor" {
+    assert check_shared_formulas()
+}
+
+test "Shared formulas resolve late anchors, use explicit members and ignore cached text" {
+    let p = page("Example")
+    let strings: Vec<str> = []
+    let xml = "<worksheet><sheetData><row r='1'><c r='A1'><f t='shared' si='7'/></c><c r='B1'><v>12</v></c><c r='C1'><f t='shared' ref='A1:XFD1048576' si='7'>SUM(C2:C4)+C$$5</f></c><c r='D1' t='str'><f t='shared' si='19'/><v>=123</v></c></row></sheetData></worksheet>"
+    scan(xml,mut p,mut strings,"worksheet")?
+    assert (p.data.raw.get(0) ?? "")=="=SUM(A2:A4)+A$$5"
+    assert shown(p,1)=="12" && p.data.raw.len()==4
+    assert p.shared.opaque.contains(19)
+    assert !(p.data.raw.get(3) ?? "").starts_with("=")
+    p.worksheet_path = "xl/worksheets/sheet1.xml"
+    put(mut p,1,"6")
+    let out = patch_sheet(xml,p)?
+    assert (out.to_str() ?? "").contains("<f t='shared' si='19'/><v>=123</v>")
+    put(mut p,3,"4")
+    assert (try patch_sheet(xml,p)).is_err()
+}

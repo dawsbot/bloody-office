@@ -1,0 +1,209 @@
+namespace sheets
+
+@derive(Copy,Eq)
+priv enum AutoMode { Auto,Copy,Series,Formats,Values }
+
+priv struct AutoFill {
+    source: Rect,
+    area: Rect,
+    vertical: bool,
+    reverse: bool,
+    mode: AutoMode = .Auto,
+    batch: u64 = 0,
+    tab: u64 = 0,
+    was_dirty: bool = false,
+}
+
+priv fn fill_shape(seed: Rect,k: u64) -> Option<AutoFill> {
+    let y = k/16384
+    let x = k%16384
+    if contains_cell(seed,k) { return .None }
+    let vertical = y>seed.b || y<seed.t
+    let reverse = if vertical { y<seed.t } else { x<seed.l }
+    let area = if vertical { Rect { t: std.num.min(y,seed.t),b: std.num.max(y,seed.b),..seed } }
+        else { Rect { l: std.num.min(x,seed.l),r: std.num.max(x,seed.r),..seed } }
+    .Some(AutoFill { source: seed,area,vertical,reverse })
+}
+
+priv fn set_fill_selection(mut p: Page,r: Rect) {
+    let first = r.t*16384+r.l
+    p.selected = r.b*16384+r.r
+    p.anchor = if first==p.selected { .None } else { .Some(first) }
+    p.walk = .None
+}
+
+// Fit each lane independently. Two seeds give their exact step. With more
+// seeds use the least-squares line that Excel extends for a numeric trend.
+priv fn fill_trend(p: Page,start: u64,n: u64,step: u64,mode: AutoMode) -> Option<(f64,f64)> {
+    if mode==.Copy || mode==.Formats || (n==1 && mode!=.Series) { return .None }
+    let middle = (n-1).to_f64()/2.0
+    let sum: f64 = 0.0
+    let product: f64 = 0.0
+    let square: f64 = 0.0
+    for j in 0..n {
+        let .Ok(value) = try std.num.parse_f64(p.data.raw.get(start+j*step) ?? "") else { return .None }
+        let dx = j.to_f64()-middle
+        sum += value
+        product += dx*value
+        square += dx*dx
+    }
+    let slope = if n==1 { 1.0 } else { product/square }
+    .Some((sum/n.to_f64()-middle*slope,slope))
+}
+
+priv fn fill_destination(b: Book,f: AutoFill) -> str {
+    let p = b.pages[f.tab]
+    let r = f.area
+    if p.locked { return "Protected sheet" }
+    if (r.r-r.l+1)*(r.b-r.t+1)>200000 { return "Select up to 200,000 cells" }
+    if what_if_intersects(p,r,false) { return "Cannot fill a data table" }
+    for m in p.merges { if intersects(m,r) { return "Unmerge affected cells first" } }
+    for def in b.pages[0].data.tables {
+        if def.area.t/1048576!=f.tab || def.headers==0 { continue }
+        let t = local_area(def.area)
+        if intersects(t,r) && r.t<=t.t { return "Cannot fill table headers" }
+    }
+    for k in p.data.spills.keys_view() {
+        if contains_cell(r,k) { return "Cannot replace a spilled array" }
+    }
+    ""
+}
+
+priv fn fill_edits(b: Book,f: AutoFill) -> Vec<Edit> {
+    let seed = f.source
+    let p = b.pages[f.tab]
+    let step: u64 = if f.vertical { 16384 } else { 1 }
+    let n = if f.vertical { seed.b-seed.t+1 } else { seed.r-seed.l+1 }
+    let lanes = if f.vertical { seed.r-seed.l+1 } else { seed.b-seed.t+1 }
+    let length = if f.vertical { f.area.b-f.area.t+1 } else { f.area.r-f.area.l+1 }
+    let edits: Vec<Edit> = []
+    let tables: Vec<StructuredEdit> = if f.vertical { [] } else { fill_tables(b.pages) }
+    for lane in 0..lanes {
+        let start = seed.t*16384+seed.l+lane*(if f.vertical { 1 } else { 16384 })
+        let trend = fill_trend(p,start,n,step,f.mode)
+        for j in 0..length-n {
+            let src = start+(if f.reverse { n-1-j%n } else { j%n })*step
+            let dst = if f.reverse { start-(j+1)*step } else { start+(n+j)*step }
+            let before = p.data.raw.get(dst) ?? ""
+            let after = before.clone()
+            if f.mode!=.Formats {
+                let raw = p.data.raw.get(src) ?? ""
+                after = translate_formula(raw,src,dst)
+                if !tables.is_empty() {
+                    let distance = if f.reverse { src-dst } else { dst-src }
+                    after = rotate_structured(after,tables,src+f.tab*TAB_SIZE,distance,f.reverse)
+                }
+                if trend is .Some((base,slope)) {
+                    let x = if f.reverse { -(j+1).to_f64() } else { (n+j).to_f64() }
+                    let projected = base+slope*x
+                    if projected.is_finite() { after = display(.Num(projected)) }
+                }
+            }
+            let looks: Option<LookChange> = .None
+            if f.mode!=.Values {
+                let old = look_at(p,dst)
+                let next = look_at(p,src)
+                if next!=old { looks = .Some(LookChange { before: old,after: next }) }
+            }
+            if before!=after || looks.is_some() { edits.push(Edit { id: dst,before,after,looks }) }
+        }
+    }
+    edits
+}
+
+priv fn apply_auto_fill(mut b: Book,move f: AutoFill) -> bool {
+    let tab = f.tab
+    b.clip_notice = true
+    let blocked = fill_destination(b,f)
+    if !blocked.is_empty() { b.info = blocked
+        return false }
+    let edits = fill_edits(b,f)
+    let status = validate_changes(b,tab,edits)
+    if !status.error.is_empty() { b.info = status.error
+        return false }
+    if !edits.is_empty() {
+        apply_clip_edits(mut b,tab,edits,0,0,false)
+        f.batch = b.pages[tab].batch
+        recalc_links(mut b.pages,false)
+    }
+    set_fill_selection(mut b.pages[tab],f.area)
+    b.info = if status.notice.is_empty() { "Filled ${edits.len()} cells" } else { status.notice.clone() }
+    b.auto_fill = .Some(move f)
+    true
+}
+
+priv fn drag_fill(mut b: Book,g: Gesture,k: u64) {
+    let seed = rect(g.start,g.seed_end)
+    set_fill_selection(mut b.pages[b.tab],seed)
+    let .Some(f) = fill_shape(seed,k) else { return }
+    b.ribbon_page = 0
+    f.tab = b.tab
+    f.was_dirty = b.dirty
+    if g.toggle {
+        let size = if f.vertical { seed.b-seed.t } else { seed.r-seed.l }
+        f.mode = if size==0 { .Series } else { .Copy }
+    }
+    let _ = apply_auto_fill(mut b,move f)
+}
+
+// Each option replaces the previous fill instead of making another undo
+// step. Restore the exact original destination before computing a new mode.
+priv fn reapply_fill(mut b: Book,mode: AutoMode) {
+    let .Some(f) = std.mem.take(mut b.auto_fill) else { return }
+    let tab = b.tab
+    if tab!=f.tab { return }
+    if f.mode==mode { b.auto_fill = .Some(move f)
+        return }
+    if f.batch!=0 {
+        let size = b.pages[tab].undo.len()
+        if size==0 || b.pages[tab].batch!=f.batch || b.pages[tab].undo[size-1].batch!=f.batch { return }
+        if !replay(mut b.pages[tab],true) { return }
+        recalc_links(mut b.pages,false)
+        b.dirty = f.was_dirty
+    }
+    if apply_auto_fill(mut b,AutoFill { mode,batch: 0,..f.clone() }) {
+        if f.batch!=0 && b.auto_fill is .Some(next) && next.batch==0 { b.pages[tab].redo.clear() }
+        return
+    }
+    if f.batch!=0 {
+        let _ = replay(mut b.pages[tab],false)
+        recalc_links(mut b.pages,false)
+        b.dirty = true
+    }
+    set_fill_selection(mut b.pages[tab],f.area)
+    b.auto_fill = .Some(move f)
+}
+
+priv fn fill_commands(f: AutoFill,mut strip: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId) {
+    let options: Vec<(str,str,AutoMode)> = [("automatic","Auto Fill",.Auto),("copyCells","Copy Cells",.Copy),
+        ("series","Fill Series",.Series),("formats","Fill Formatting Only",.Formats),("values","Fill Without Formatting",.Values)]
+    for (key,label,mode) in options {
+        ribbon_button(mut strip,key,label,if f.mode==mode { marked } else { normal },.FillMode { mode })
+    }
+    ribbon_button(mut strip,"close","Close",normal,.Collapse)
+}
+
+// Prefer a continuous left-hand data column. Never overwrite a populated
+// row or jump a gap when the user hasn't selected the destination.
+priv fn adjacent_end(p: Page,seed: Rect) -> u64 {
+    let next = (seed.b+1)*16384
+    if seed.b>=1048575 || !p.extra_ranges.is_empty() || p.locked || p.editing { return seed.b }
+    let guide = if seed.l>0 && occupied(p,next+seed.l-1) { seed.l-1 }
+        else if seed.r<16383 && occupied(p,next+seed.r+1) { seed.r+1 }
+        else { return seed.b }
+    let row = seed.b
+    while row<1048575 && occupied(p,(row+1)*16384+guide) {
+        if (row+1-seed.t)*(seed.r+1-seed.l)>200000 { break }
+        for col in seed.l..=seed.r { if occupied(p,(row+1)*16384+col) { return row } }
+        row += 1
+    }
+    row
+}
+
+priv fn fill_adjacent(mut b: Book) {
+    let r = selection(b.pages[b.tab])
+    let end = adjacent_end(b.pages[b.tab],r)
+    if end<=r.b { return }
+    b.gesture = .None
+    drag_fill(mut b,Gesture { start: r.t*16384+r.l,seed_end: r.b*16384+r.r,fill: true },end*16384+r.r)
+}

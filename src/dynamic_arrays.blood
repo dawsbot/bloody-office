@@ -1,0 +1,174 @@
+namespace sheets
+
+priv fn dynamic_member(sh: Sheet,indirect: bool,area: Rect,args: Vec<Grid>,col: u64,row: u64) -> Rect fails { Fault } {
+    if indirect {
+        let a1 = args.len()==1 || indirect_a1(broadcast_item(args[1],col,row))?
+        let key = broadcast_item(args[0],col,row)
+        if key is .Error(e) { fail e }
+        let text = as_text(key)
+        if !a1 { return r1_area(sh,text)? }
+        let .Ok(result) = try subtotal_area(sh,text) else { fail .Ref }
+        return result
+    }
+    let base = area.t/1048576*TAB_SIZE
+    let y = (area.t%1048576).to_f64()
+    let x = area.l.to_f64()
+    let h = (area.b-area.t+1).to_f64()
+    let w = (area.r-area.l+1).to_f64()
+    y += std.f64.trunc(number(broadcast_item(args[0],col,row))?)
+    x += std.f64.trunc(number(broadcast_item(args[1],col,row))?)
+    if args.len()>2 && !args[2].items.is_empty() { h = std.f64.trunc(number(broadcast_item(args[2],col,row))?) }
+    if args.len()>3 { w = std.f64.trunc(number(broadcast_item(args[3],col,row))?) }
+    if h<0.0 {
+        y += h+1.0
+        h = -h
+    }
+    if w<0.0 {
+        x += w+1.0
+        w = -w
+    }
+    if x<0.0 || y<0.0 || w<1.0 || h<1.0 || x+w>16384.0 || y+h>1048576.0 { fail .Ref }
+    let first = base+y.to_u64()*16384+x.to_u64()
+    let last_id = first+(h.to_u64()-1)*16384+w.to_u64()-1
+    rect(first,last_id)
+}
+
+// Scalar results keep their origin and are read by the caller. In an
+// array, preserve each location without materializing its entire range.
+priv fn dynamic_references(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    if depth>80 { fail .Limit }
+    let indirect = name=="INDIRECT"
+    if indirect {
+        if parts.len()<1 || parts.len()>2 { fail .Syntax }
+    } else if parts.len()<3 || parts.len()>5 { fail .Syntax }
+    let area = if indirect { rect(0,0) } else { required_reference(mut sh,parts[0],depth,mut env)? }
+    let args: Vec<Grid> = []
+    let width: u64 = 1
+    let height: u64 = 1
+    let array = false
+    let first: u64 = if indirect { 0 } else { 1 }
+    for i in first..parts.len() {
+        if i>=3 && parts[i].is_empty() {
+            if i==3 && parts.len()==5 { args.push(Grid { width: 1,items: [] }) }
+            continue
+        }
+        let g = branch_grid(mut sh,parts[i],depth,mut env)?
+        array = array || index_vector(g)
+        width = std.num.max(width,g.width)
+        height = std.num.max(height,g.items.len()/g.width)
+        args.push(move g)
+    }
+    let out = Grid { width,items: [],array_value: array }
+    if !array {
+        out.origin = .Some(dynamic_member(sh,indirect,area,args,0,0)?)
+        return out
+    }
+    reshape_charge(mut sh,width,height)?
+    for i in 0..width*height {
+        match (try dynamic_member(sh,indirect,area,args,i%width,i/width)) {
+            .Ok(r) => {
+                out.references.insert(i,r)
+                out.items.push(.Error(.Value))
+            },
+            .Err(e) => {
+                if e is .Cycle | .Limit { fail e }
+                out.items.push(.Error(e))
+            },
+        }
+    }
+    out
+}
+
+priv fn dynamic_values(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut env: Vec<Binding>,sample: str) -> Grid fails { Fault } {
+    let g = dynamic_references(mut sh,name,parts,depth,mut env)?
+    if g.origin is .Some(r) {
+        if !sample.is_empty() && (r.r-r.l+1)*(r.b-r.t+1)>=16384 { return sample_total(mut sh,sample,r,depth)? }
+        return read_area(mut sh,r,depth)?
+    }
+    g
+}
+
+priv fn reference_values(mut sh: Sheet,name: str,mut g: Grid,depth: u64) fails { Fault } {
+    if g.references.is_empty() || name=="COUNT" || name=="COUNTA" { return }
+    for i in g.references.keys_view() {
+        if name=="SUMPRODUCT" {
+            g.items[i] = .Text("")
+            continue
+        }
+        let .Some(r) = g.references.lookup(i) else { fail .Value }
+        let id = r.t*16384+r.l
+        let selected = read_area(mut sh,rect(id,id),depth)?
+        g.items[i] = selected.items[0].clone()
+    }
+    g.references = Map.new()
+}
+
+priv fn broadcast_reference(data: Grid,x: u64,y: u64) -> Rect fails { Fault } {
+    let col = if data.width==1 { 0 } else { x }
+    let row = if data.items.len()==data.width { 0 } else { y }
+    let k = row*data.width+col
+    if col>=data.width || k>=data.items.len() { fail .Missing }
+    if data.references.lookup(k) is .Some(area) { return area }
+    if data.items[k] is .Error(e) { fail e }
+    fail .Value
+}
+
+priv fn dynamic_metadata(mut sh: Sheet,name: str,data: Grid,fields: Grid,depth: u64) -> Grid fails { Fault } {
+    if name=="SHEET" || name=="SHEETS" { fail .Missing }
+    let width = std.num.max(data.width,fields.width)
+    let height = std.num.max(data.items.len()/data.width,fields.items.len()/fields.width)
+    reshape_charge(mut sh,width,height)?
+    let items: Vec<Atom> = []
+    for i in 0..width*height {
+        let x = i%width
+        let y = i/width
+        let location = try broadcast_reference(data,x,y)
+        let .Ok(r) = location else {
+            let .Err(e) = location else { fail .Value }
+            items.push(.Error(e))
+            continue
+        }
+        let id = r.t*16384+r.l
+        if name=="ROW" { items.push(.Num((r.t%1048576+1).to_f64())) }
+        else if name=="COLUMN" { items.push(.Num((r.l+1).to_f64())) }
+        else if name=="AREAS" { items.push(.Num(1.0)) }
+        else {
+            if sh.evaluating is .Some(owner) { sh.inputs.push_entry(owner,rect(id,id)) }
+            if name=="CELL" {
+                match (try cell_field(mut sh,broadcast_item(fields,x,y),id,depth)) {
+                    .Ok(a) => items.push(move a),
+                    .Err(e) => {
+                        if e is .Limit | .Cycle { fail e }
+                        items.push(.Error(e))
+                    },
+                }
+            } else {
+                let metadata = formula_metadata(mut sh,rect(id,id),name=="ISFORMULA")?
+                items.push(metadata.items[0].clone())
+            }
+        }
+    }
+    Grid { width,items,array_value: true,reference_metadata: true }
+}
+
+test "dynamic_arrays compatibility" { provide { std.sys.Host } { check_cases("tests/dynamic_arrays.tsv",470)? } }
+
+test "dynamic reference arrays preserve coordinates, dependencies and full-column sums" {
+    let p = page("Locations")
+    put(mut p,0,"5")
+    put(mut p,16384,"=A1*3")
+    put(mut p,1,"10")
+    put(mut p,2,"=OFFSET(A1,{0;1},0)")
+    put(mut p,3,"=SUM(INDIRECT({\"A1\";\"A2\"}))")
+    put(mut p,4,"=ISFORMULA(OFFSET(A1,{0;1},0))")
+    put(mut p,5,"=SUM(OFFSET(A:A,0,1))")
+    put(mut p,6,"=SUM(OFFSET(A1,{0;1},0))")
+    recalc(mut p)
+    assert shown(p,2)=="#VALUE!" && shown(p,16386)=="#VALUE!"
+    assert shown(p,3)=="20" && shown(p,6)=="20"
+    assert shown(p,4)=="FALSE" && shown(p,16388)=="TRUE"
+    assert shown(p,5)=="10"
+    p.selected = 16384
+    edit(mut p,"12")
+    assert shown(p,3)=="17" && shown(p,6)=="17" && shown(p,16388)=="FALSE"
+}

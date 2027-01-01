@@ -1,0 +1,90 @@
+namespace sheets
+
+// Excel treats a chain entry for a cell that no longer contains a formula
+// as workbook damage. Inspect the original cells too, since an edited cell
+// can now be blank or numeric. Do not invalidate the chain for scalar edits.
+priv fn chain_invalidated(z: zip.Archive,pages: Vec<Page>) -> bool fails { Invalid } {
+    for p in pages {
+        // An appended sheet cannot invalidate an existing chain entry.
+        // Keep the original chain when only adding independent formulas.
+        if p.worksheet_path.is_empty() { continue }
+        if p.changed_cells.is_empty() { continue }
+        for id in p.changed_cells.items_view() {
+            if (p.data.raw.get(id) ?? "").starts_with("=") || p.shared.members.contains(id) { return true }
+        }
+        let sc = xml.Scanner.new()
+        sc.push(part(z,p.worksheet_path)?)
+        sc.finish()
+        let changed = false
+        loop {
+            let .Ok(step) = try sc.next() else { fail .File }
+            let .Token { token: t } = step else { break }
+            let buf = sc.buffer()
+            if t.named(buf,"c") {
+                changed = t.kind is .StartTag && p.changed_cells.contains(address(attr(t,buf,"r")) ?? std.u64.MAX)
+            } else if changed && t.named(buf,"f") { return true }
+        }
+    }
+    false
+}
+
+// A calculation chain is optional. Remove only the related package part
+// with its matching content type, leaving any unrelated XML untouched.
+priv fn invalidate_chain(mut z: zip.Archive,pages: Vec<Page>) fails { Invalid } {
+    let file = "xl/_rels/workbook.xml.rels"
+    let links = xml_part(z,file)?
+    if !links.contains("calcChain") { return }
+    for link in elements(links,"Relationship")? {
+        let kind = attr(link.tag,links,"Type")
+        if kind!="$DOC_REL/calcChain" && kind!="http://purl.oclc.org/ooxml/officeDocument/relationships/calcChain" { continue }
+        if attr(link.tag,links,"TargetMode")=="External" || !chain_invalidated(z,pages)? { return }
+        let target = attr(link.tag,links,"Target")
+        let path = if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"xl/$target") }
+        if !path.ends_with(".xml") || path.contains("..") || path.contains("\\") { fail .File }
+        let types = xml_part(z,"[Content_Types].xml")?
+        for part in elements(types,"Override")? {
+            if attr(part.tag,types,"PartName")!="/$path" { continue }
+            if attr(part.tag,types,"ContentType")!="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml" { fail .File }
+            let _ = element(xml_part(z,path)?,"calcChain")?
+            if !z.remove(path) { fail .File }
+            store_part(mut z,"[Content_Types].xml",splice(types,part.tag.start,part.end,""))?
+            store_part(mut z,file,splice(links,link.tag.start,link.end,""))?
+            return
+        }
+        fail .File
+    }
+}
+
+test "Editing scalar inputs preserves the chain while removing an ordinary formula invalidates it" {
+    let p = page("Calc")
+    put(mut p,0,"1")
+    put(mut p,1,"=A1+2")
+    recalc(mut p)
+    let z = zip.Archive.from_bytes(pack([p])?)?
+    let file = "xl/_rels/workbook.xml.rels"
+    store_part(mut z,file,append_xml(xml_part(z,file)?,"Relationships","<Relationship Id='rId90' Target='/xl/deps.xml' Type='$DOC_REL/calcChain'/>")?)?
+    let types = "[Content_Types].xml"
+    store_part(mut z,types,append_xml(xml_part(z,types)?,"Types","<Override PartName='/xl/deps.xml' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml'/>")?)?
+    store_part(mut z,"xl/deps.xml","<calcChain><c r='B1' i='1'/></calcChain>")?
+    store_part(mut z,"xl/calcChain.xml","<unrelated/>")?
+    let bytes = z.to_bytes()
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+    assert workbook_bytes(b)?==bytes
+    let extra = page("Note")
+    put(mut extra,0,"=SUM(17,25)")
+    recalc(mut extra)
+    b.pages.push(move extra)
+    let appended = zip.Archive.from_bytes(workbook_bytes(b)?)?
+    assert xml_part(appended,"xl/deps.xml")?==xml_part(z,"xl/deps.xml")?
+    put(mut b.pages[0],0,"7")
+    recalc(mut b.pages[0])
+    let same = zip.Archive.from_bytes(workbook_bytes(b)?)?
+    assert xml_part(same,"xl/deps.xml")?==xml_part(z,"xl/deps.xml")?
+    put(mut b.pages[0],1,"")
+    recalc(mut b.pages[0])
+    let next = zip.Archive.from_bytes(workbook_bytes(b)?)?
+    assert next.find("xl/deps.xml").is_none()
+    assert !xml_part(next,file)?.contains("calcChain")
+    assert !xml_part(next,types)?.contains("calcChain")
+    assert xml_part(next,"xl/calcChain.xml")?=="<unrelated/>"
+}

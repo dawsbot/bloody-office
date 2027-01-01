@@ -4,6 +4,7 @@ namespace sheets
 // and new tabs once, retaining unrelated ZIP entries across successive saves.
 priv fn patch_workbook(b: Book) -> Vec<u8> fails { Invalid } {
     let .Ok(z) = try zip.Archive.from_bytes_with(b.original_xlsx,xlsx_limits()) else { fail .File }
+    invalidate_chain(mut z,b.pages)?
     let formatting = false
     let adding = false
     for p in b.pages {
@@ -94,6 +95,7 @@ priv fn patch_sheet(data: [u8], p: Page) -> std.bytes.Bytes fails { Invalid } {
 
 priv fn patch_formatted(data: [u8], p: Page, move styles: Map<u64,u64>) -> std.bytes.Bytes fails { Invalid } {
     let ids = p.changed_cells.clone()
+    let broken = shared_breaks(p,mut ids)?
     for id in styles.keys_view() { let _ = ids.insert(id) }
     if p.worksheet_path.is_empty() {
         for id in p.data.raw.keys_view() { let _ = ids.insert(id) }
@@ -201,7 +203,7 @@ priv fn patch_formatted(data: [u8], p: Page, move styles: Map<u64,u64>) -> std.b
             if pos > start.start {
                 edits.out.truncate(opening_pos)
             } else { edits.out.push_bytes(data[pos..start.start]) }
-            replace_cell(mut edits.out,p,cell_id,start,buf,edits.styles.lookup(cell_id))
+            replace_cell(mut edits.out,p,cell_id,start,buf,edits.styles.lookup(cell_id),.None)
             replacing = true
             continue
         }
@@ -219,7 +221,10 @@ priv fn patch_formatted(data: [u8], p: Page, move styles: Map<u64,u64>) -> std.b
         if edits.next >= edits.ids.len() || edits.ids[edits.next] != id { continue }
         edits.next += 1
         let style = edits.styles.lookup(id)
-        if !p.changed_cells.contains(id) && !p.data.shapes.contains(id) && !p.data.spills.contains(id) && !rewrite_child(p,id) && style is .Some(index) {
+        let member = p.shared.members.lookup(id)
+        let refresh = member is .Some(tag) && (broken.contains(tag.group) ||
+            (!p.shared.opaque.contains(tag.group) && p.data.cache.contains(id) && (p.refresh_cache || !p.changed_cells.is_empty())))
+        if !refresh && !p.changed_cells.contains(id) && !p.data.shapes.contains(id) && !p.data.spills.contains(id) && !rewrite_child(p,id) && style is .Some(index) {
             // A format-only change must leave the original payload intact,
             // including rich text, shared formulas and cached errors.
             opening_pos = edits.out.len()
@@ -235,7 +240,7 @@ priv fn patch_formatted(data: [u8], p: Page, move styles: Map<u64,u64>) -> std.b
             pos = t.end
             continue
         }
-        replace_cell(mut edits.out,p,id,t,buf,style)
+        replace_cell(mut edits.out,p,id,t,buf,style,shared_output(p,id,broken))
         pos = t.end
         replacing = t.kind is .StartTag
     }
@@ -246,7 +251,7 @@ priv fn patch_formatted(data: [u8], p: Page, move styles: Map<u64,u64>) -> std.b
 
 // Keep style and metadata attributes. The previous type may no longer
 // describe the value (for instance, when replacing shared text with a number).
-priv fn replace_cell(mut out: std.bytes.Bytes, p: Page, id: u64, t: xml.Token, data: [u8], style: Option<u64>) {
+priv fn replace_cell(mut out: std.bytes.Bytes, p: Page, id: u64, t: xml.Token, data: [u8], style: Option<u64>,shared: Option<SharedTag>) {
     let end = if t.kind is .EmptyTag { t.end-2 } else { t.end-1 }
     let pos = t.start
     let attrs = t.attrs(data)
@@ -262,7 +267,7 @@ priv fn replace_cell(mut out: std.bytes.Bytes, p: Page, id: u64, t: xml.Token, d
     }
     out.push_bytes(data[pos..end])
     if style is .Some(index) { out.push_str(" s=\"$index\"") }
-    cell_content(mut out,p,id)
+    cell_payload(mut out,p,id,shared)
 }
 
 test "save merges new rows, edits and clears without removing worksheet features" {
