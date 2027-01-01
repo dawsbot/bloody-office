@@ -25,16 +25,18 @@ Review menus.
 | Windows shortcuts | 131 | 3 | 14 |
 | Mac shortcuts | 93 | 8 | 5 |
 
-This change added 27 Windows shortcuts and 27 Mac shortcuts. F4 used to only
-toggle references and now also repeats the last action. It also added the
-Insert Cells and Delete Cells choices, row and column selection, and Home's
-two-letter key tips. Before the change the counts were:
+This change added AutoFit, Insert Function and the Function Library,
+Calculation Options with Calculate Sheet, Move or Copy Sheet and Tab Color,
+page breaks with Page Break Preview and Scale to Fit, Subtotal, Advanced
+Filter, indent and orientation, and the Cell Styles gallery. It also added
+Ctrl+F1, F8, Shift+F8, End mode and the Mac font size shortcuts. Some rows
+were split, so the totals differ. Before the change the counts were:
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands | 70 | 17 | 50 |
-| Windows shortcuts | 96 | 4 | 48 |
-| Mac shortcuts | 59 | 9 | 36 |
+| Ribbon commands | 71 | 18 | 48 |
+| Windows shortcuts | 123 | 4 | 21 |
+| Mac shortcuts | 86 | 9 | 9 |
 
 ## File (Backstage)
 
