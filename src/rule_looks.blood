@@ -1,0 +1,195 @@
+namespace sheets
+
+// The non-fill parts of a conditional format's differential style (dxf):
+// font color, bold, italic, underline, strikethrough, borders and number
+// format. Flags are 0 when the dxf leaves the property alone, 1 off, 2 on.
+// Edges use CellEdges.visible's base-5 weights (left, right, top, bottom).
+@derive(std.Eq)
+priv struct RuleLook {
+    ink: Option<u32> = .None,
+    bold: u64 = 0,
+    italic: u64 = 0,
+    underline: u64 = 0,
+    strike: u64 = 0,
+    edges: u64 = 0,
+    edge_ink: u32 = 0x465466,
+    format: str = "",
+}
+
+priv fn look_empty(look: RuleLook) -> bool {
+    look.ink.is_none() && look.bold==0 && look.italic==0 && look.underline==0 && look.strike==0 && look.edges==0 && look.format.is_empty()
+}
+
+priv fn look_flag(node: str, name: str) -> u64 {
+    let .Ok(e) = try element(node,name) else { return 0 }
+    let value = attr(e.tag,node,"val")
+    if value=="0" || value=="false" || value=="none" { 1 } else { 2 }
+}
+
+priv fn read_rule_look(node: str, known: Vec<str>) -> RuleLook {
+    let look = RuleLook {}
+    if (try element(node,"font")) is .Ok(f) {
+        let font = node[f.tag.start..f.end].clone()
+        look.bold = look_flag(font,"b")
+        look.italic = look_flag(font,"i")
+        look.underline = look_flag(font,"u")
+        look.strike = look_flag(font,"strike")
+        if (try element(font,"color")) is .Ok(c) { look.ink = xml_rule_rgb(attr(c.tag,font,"rgb")) }
+    }
+    if (try element(node,"numFmt")) is .Ok(n) {
+        let code = attr(n.tag,node,"formatCode")
+        let id = std.num.parse_u64(attr(n.tag,node,"numFmtId")) ?? 0
+        look.format = if !code.is_empty() { code } else if id>0 && id<known.len() { known[id].clone() } else { "" }
+    }
+    if (try element(node,"border")) is .Ok(b) {
+        let border = node[b.tag.start..b.end].clone()
+        let unit: u64 = 1
+        for side in ["left","right","top","bottom"] {
+            if (try element(border,side)) is .Ok(e) {
+                let weight = edge_weight(attr(e.tag,border,"style"))
+                look.edges += weight*unit
+                if weight>0 && e.tag.kind is .StartTag {
+                    let inner = border[e.tag.start..e.end].clone()
+                    if (try element(inner,"color")) is .Ok(c) && xml_rule_rgb(attr(c.tag,inner,"rgb")) is .Some(rgb) { look.edge_ink = rgb }
+                }
+            }
+            unit *= 5
+        }
+    }
+    look
+}
+
+// One look per dxf, indexed by dxfId.
+priv fn rule_looks(z: zip.Archive) -> Vec<RuleLook> fails { Invalid } {
+    let styles = xml_part(z,style_path(z)?)?
+    let known = built_in_formats()
+    let result: Vec<RuleLook> = []
+    for node in records(styles,"dxfs","dxf")? { result.push(read_rule_look(node,known)) }
+    result
+}
+
+priv fn rule_look(p: Page, rule: Rule) -> Option<RuleLook> {
+    let .Some(i) = rule.look else { return .None }
+    if i<p.rule_looks.len() { .Some(p.rule_looks[i].clone()) } else { .None }
+}
+
+// The editor's font, border and number format choices for a rule.
+priv fn editor_look(ed: RuleEditor) -> Option<RuleLook> {
+    let look = RuleLook {
+        ink: rule_rgb(ed.ink),
+        bold: if ed.bold { 2 } else { 0 },
+        italic: if ed.italic { 2 } else { 0 },
+        underline: if ed.underline { 2 } else { 0 },
+        strike: if ed.strike { 2 } else { 0 },
+        edges: if ed.border { 1+5+25+125 } else { 0 },
+        format: ed.format.clone(),
+    }
+    if look_empty(look) { .None } else { .Some(look) }
+}
+
+// Properties already set by a higher-priority rule win, as in Excel.
+priv fn apply_look(mut v: Visual, p: Page, index: Option<u64>) {
+    let .Some(i) = index else { return }
+    if i>=p.rule_looks.len() { return }
+    let look = p.rule_looks[i]
+    if !v.has_ink && look.ink is .Some(rgb) { v.ink = rgb
+        v.has_ink = true }
+    if v.bold==0 { v.bold = look.bold }
+    if v.italic==0 { v.italic = look.italic }
+    if v.underline==0 { v.underline = look.underline }
+    if v.strike==0 { v.strike = look.strike }
+    if v.edges==0 && look.edges!=0 { v.edges = look.edges
+        v.edge_ink = look.edge_ink }
+    if v.format==0 && !look.format.is_empty() { v.format = i+1 }
+}
+
+// Apply a rule's differential font to the cell's own face and bold flag.
+priv fn styled_face(effect: Visual, mut face: CellFont, bold: bool) -> bool {
+    if effect.has_ink { face.ink = .Some(effect.ink) }
+    if effect.italic>0 { face.italic = effect.italic==2 }
+    if effect.underline>0 { face.underline = effect.underline==2 }
+    if effect.strike>0 { face.strike = effect.strike==2 }
+    if effect.bold>0 { effect.bold==2 } else { bold }
+}
+
+priv fn rule_value_text(p: Page, k: u64, effect: Visual, fallback: str) -> str {
+    if effect.format==0 || effect.format>p.rule_looks.len() { return fallback.clone() }
+    let pattern = p.rule_looks[effect.format-1].format
+    let .Num(n) = value_at(p,k) else { return fallback.clone() }
+    number_text(n,pattern) ?? fallback.clone()
+}
+
+priv fn look_xml(look: RuleLook) -> str {
+    let out = ""
+    let font = ""
+    for (name,flag) in [("b",look.bold),("i",look.italic),("strike",look.strike)] {
+        if flag==2 { font.push("<$name/>") } else if flag==1 { font.push("<$name val='0'/>") }
+    }
+    if look.underline==2 { font.push("<u/>") } else if look.underline==1 { font.push("<u val='none'/>") }
+    if look.ink is .Some(rgb) { font.push("<color rgb='FF${rule_hex(rgb)}'/>") }
+    if !font.is_empty() { out.push("<font>$font</font>") }
+    if !look.format.is_empty() { out.push("<numFmt numFmtId='${look_format_id(look.format)}' formatCode='${escaped_attr(look.format)}'/>") }
+    out
+}
+
+priv fn look_border_xml(look: RuleLook) -> str {
+    if look.edges==0 { return "" }
+    let out = "<border>"
+    let unit: u64 = 1
+    for side in ["left","right","top","bottom"] {
+        let weight = look.edges/unit%5
+        unit *= 5
+        if weight==0 { continue }
+        out.push("<$side style='${edge_style(weight)}'><color rgb='FF${rule_hex(look.edge_ink)}'/></$side>")
+    }
+    out.push("</border>")
+    out
+}
+
+// dxf number formats carry their own code; keep the id stable per code.
+priv fn look_format_id(code: str) -> u64 {
+    let known = built_in_formats()
+    for i in 1..known.len() { if known[i]==code { return i } }
+    let h: u64 = 0
+    for c in code.chars() {
+        let n: u32 = c
+        h = (h*31+n.to_u64())%20000
+    }
+    300+h
+}
+
+// Replace the font, numFmt and border of a dxf node with the look's.
+priv fn restyle_dxf(node: str, look: RuleLook) -> str fails { Invalid } {
+    let out = node.clone()
+    for name in ["font","numFmt","border"] {
+        if (try element(out,name)) is .Ok(e) { out = replace_element(out,e,"") }
+    }
+    let head = look_xml(look)
+    if !head.is_empty() {
+        let start = element(out,"dxf")?.tag
+        if start.kind is .EmptyTag { out = "<dxf>$head</dxf>" } else { out = splice(out,start.end,start.end,head) }
+    }
+    let border = look_border_xml(look)
+    if !border.is_empty() { out = insert_xml(out,"dxf",["protection","extLst"],border)? }
+    out
+}
+
+test "dxf fonts, borders and number formats read and write back" {
+    let node = "<dxf><font><b/><i val='0'/><strike/><u/><color rgb='FF9C0006'/></font><numFmt numFmtId='170' formatCode='0.0%'/><fill><patternFill><bgColor rgb='FFFFC7CE'/></patternFill></fill><border><left style='thin'><color rgb='FF112233'/></left><bottom style='double'/></border></dxf>"
+    let look = read_rule_look(node,built_in_formats())
+    assert look.bold==2 && look.italic==1 && look.strike==2 && look.underline==2
+    assert look.ink==.Some(0x9c0006) && look.format=="0.0%" && look.edge_ink==0x112233
+    assert look.edges==1+4*125
+    let again = read_rule_look(restyle_dxf(node,look)?,built_in_formats())
+    assert again==look
+    let plain = read_rule_look(restyle_dxf("<dxf><fill/></dxf>",RuleLook { bold: 2, format: "0.00" })?,built_in_formats())
+    assert plain.bold==2 && plain.format=="0.00" && plain.edges==0
+    let v = Visual {}
+    let p = page("Looks")
+    p.rule_looks = [look.clone(),RuleLook { bold: 1, ink: .Some(0x00ff00) }]
+    apply_look(mut v,p,.Some(0))
+    apply_look(mut v,p,.Some(1))
+    assert v.bold==2 && v.ink==0x9c0006 && v.format==1
+    let face = CellFont {}
+    assert styled_face(v,mut face,false) && face.strike && !face.italic && face.ink==.Some(0x9c0006)
+}

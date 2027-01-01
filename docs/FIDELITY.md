@@ -136,8 +136,19 @@ main-namespace rules unchanged.
 | [x] | Icon sets (all 3, 4 and 5 icon sets), `gte`, reverse, show icon only, custom x14 icons | Unverified |
 | [x] | x14 conditional formats and unsupported rules round trip unchanged | Unverified in Excel, tested in Sheets |
 | [x] | x14 rule ranges and formulas follow row and column inserts and deletes, Cut and Paste and Insert/Delete Cells; saved and reopened | Unverified |
-| [ ] | Differential font colors, borders and number formats (only the fill is drawn) | Not started |
+| [x] | Differential font color, bold, italic, underline, strikethrough, borders and number format, imported and set in Rule Colors | Unverified (`--rule-imports` covers a font-only dxf; lab unavailable) |
 | [ ] | Editing imported read-only rules in Manage Rules | Not started |
+
+A rule's differential style is drawn property by property: the first
+rule by priority that sets a property (fill, font color, bold, italic,
+underline, strikethrough, borders, number format) wins it, and later rules
+may still set the others. A dxf with no fill no longer paints the default
+pink. Only RGB colors are read; theme and indexed colors in a dxf are
+ignored. Borders draw with one color and the dxf weight; dashed styles
+draw solid. Print preview and the backstage thumbnail still use the fill
+only. Rule Colors sets font color, Bold, Italic, Underline, Strike, a thin
+border on all sides and a number format for new rules and for Apply
+Colors.
 
 Icons are drawn as text glyphs in Excel's colors, not Excel's bitmaps. The
 standard deviation rule uses the population standard deviation; Excel's
