@@ -49,6 +49,16 @@ try {
             throw 'Nested array or unrelated edits lost'
         }
         Write-Output 'Verified eight spills including an unsupported nested formula and formatted result'
+        foreach ($address in 'AX1','AZ1') {
+            $cell = $data.Range($address)
+            if ($cell.HorizontalAlignment -ne -4108 -or $cell.NumberFormat -ne '0.00' -or $cell.Borders.Item(7).LineStyle -ne 1) {
+                throw "Missing disjoint formatting at $address"
+            }
+        }
+        $cleared = $data.Range('AY1')
+        if (!$cleared.HasFormula -or $cleared.Value2 -ne 6 -or $cleared.NumberFormat -ne 'General' -or
+            $cleared.Borders.Item(8).LineStyle -ne -4142) { throw "Clear Formats $($cleared.Formula2) value $($cleared.Value2) format $($cleared.NumberFormat) top $($cleared.Borders.Item(8).LineStyle)" }
+        Write-Output 'Verified disjoint styles and cleared formatting on a live formula'
         if (!$data.Columns.Item(36).Hidden -or $data.Columns.Item(37).Hidden -or !$data.Columns.Item(38).Hidden) {
             throw 'Column visibility mismatch'
         }
