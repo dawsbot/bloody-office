@@ -10,8 +10,13 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export BLOOD_NO_VERDICT_CACHE=1
 unset SHEETS_PROBE_IN SHEETS_PROBE_OUT
-SHEETS_PROBE_OUT="$work/input.xlsx" blood test -k 'Excel workbook round trip'
-python3 - "$host" "$work" <<'PY'
+case ${1:-} in
+    "") probe='Excel workbook round trip'; runner=verify-workbook.ps1 ;;
+    --pivots) probe='Excel pivot axes round trip'; runner=verify-pivots.ps1 ;;
+    *) echo "Usage: $0 [--pivots]" >&2; exit 2 ;;
+esac
+SHEETS_PROBE_OUT="$work/input.xlsx" blood test -k "$probe"
+python3 - "$host" "$work" "$runner" <<'PY'
 import base64
 from pathlib import Path
 import subprocess
@@ -20,7 +25,7 @@ import sys
 work = Path(sys.argv[2])
 payload = base64.b64encode((work / "input.xlsx").read_bytes()).decode()
 lines = ["& {", "try {", f"$payload = '{payload}'"]
-lines.extend(Path("scripts/verify-workbook.ps1").read_text().splitlines())
+lines.extend((Path("scripts") / sys.argv[3]).read_text().splitlines())
 lines.extend(["} catch { Write-Output $_.Exception.Message; Write-Output $_.ScriptStackTrace; exit 1 }", "}", "", ""])
 cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
        "-o", "ConnectTimeout=10", "--", sys.argv[1],
@@ -35,4 +40,4 @@ for line in result.stdout.decode(errors="replace").splitlines():
 if result.returncode or not saved.exists():
     sys.exit("Windows Excel workbook verification failed")
 PY
-SHEETS_PROBE_IN="$work/saved.xlsx" blood test -k 'Excel workbook round trip'
+SHEETS_PROBE_IN="$work/saved.xlsx" blood test -k "$probe"

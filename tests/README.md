@@ -1,6 +1,6 @@
 # Formula compatibility
 
-Run `blood test -k compatibility --show-output` from the repository root. The fixtures contain 16,952 distinct formulas, including 16,675 checked in desktop Excel. They compare scalar results with an absolute numeric tolerance of 1e-9 and exact text or error codes. These counts measure targeted examples, not the percentage of Excel functionality implemented.
+Run `blood test -k compatibility --show-output` from the repository root. The fixtures contain 17,064 distinct formulas, including 16,787 checked in desktop Excel. They compare scalar results with an absolute numeric tolerance of 1e-9 and exact text or error codes. These counts measure targeted examples, not the percentage of Excel functionality implemented.
 
 | Fixture | Cases | Source of expected results |
 |---|---:|---|
@@ -24,6 +24,7 @@ Run `blood test -k compatibility --show-output` from the repository root. The fi
 | [criteria_arrays.tsv](criteria_arrays.tsv) | 127 | Vector criteria, resized target ranges, blanks and full-row and column references. |
 | [date_coercion.tsv](date_coercion.tsv) | 132 | Text dates, fractional clock values, serial numbers and invalid input. |
 | [general_digits.tsv](general_digits.tsv) | 90 | Decimal and scientific notation in text, arrays and complex numbers. |
+| [descriptive_arrays.tsv](descriptive_arrays.tsv) | 112 | Descriptive statistics, unsorted bins, array parameters and aligned full-column samples. |
 | [coverage.tsv](coverage.tsv) | 7,113 | Seeded Python calculations and fixed expectations covering arithmetic, dates, text, arrays, lookups, aggregation and logical branches. |
 | [statistics.tsv](statistics.tsv) | 116 | Python statistics, quantiles and rank calculations |
 | [text.tsv](text.tsv) | 146 | Text, character encoding and number parsing |
@@ -87,7 +88,7 @@ Run `dist/Sheets.app/Contents/MacOS/BloodySheets --verify-formulas` from the rep
 
 ### Verify all fixtures in Microsoft Excel
 
-Sheets and Excel for Windows 16.0.20729.20116 matched on 16,671 of 16,675 formulas with 4 known differences. The check covers formula outputs. The [native-only list](native-only.txt) records fixtures that run in both Sheets executables and are excluded from these Excel totals. It includes the 50 [EUROCONVERT examples](euroconvert.tsv) because the lab has no active Euro Currency Tools add-in. It also includes four [FORMATNUMBER value tests](preferred.tsv) because the lab returns `#NAME?` for this function. Japanese width conversion is checked locally. The US Excel checks use the lab’s language settings. Random functions are tested for shape, bounds and integer behavior. The [inventory](functions.md) counts each function or method separately and distinguishes native from Excel comparisons. The TODAY case checks for a whole date serial after 2020. These comparisons do not test every argument combination or Excel’s rendering of exported workbooks.
+Sheets and Excel for Windows 16.0.20729.20116 matched on 16,783 of 16,787 formulas with 4 known differences. The check covers formula outputs. The [native-only list](native-only.txt) records fixtures that run in both Sheets executables and are excluded from these Excel totals. It includes the 50 [EUROCONVERT examples](euroconvert.tsv) because the lab has no active Euro Currency Tools add-in. It also includes four [FORMATNUMBER value tests](preferred.tsv) because the lab returns `#NAME?` for this function. Japanese width conversion is checked locally. The US Excel checks use the lab’s language settings. Random functions are tested for shape, bounds and integer behavior. The [inventory](functions.md) counts each function or method separately and distinguishes native from Excel comparisons. The TODAY case checks for a whole date serial after 2020. These comparisons do not test every argument combination or Excel’s rendering of exported workbooks.
 
 Run `./scripts/verify-excel.sh` from the repository root to run the local Blood checks and all fixtures in desktop Excel over SSH. The runner needs Python 3, an online Windows host with activated Excel, and a trusted SSH connection with key authentication. Configure each clone once with `git config --local sheets.excelHost user@host` or set `EXCEL_SSH_HOST` for one run. Do not commit the host or credentials.
 
@@ -96,6 +97,8 @@ The runner streams the verification script and test inputs to Windows PowerShell
 The synthetic examples adapt techniques from [Microsoft SUMPRODUCT](https://support.microsoft.com/en-us/excel/functions/sumproduct-function), [Excel operator precedence](https://support.microsoft.com/en-us/excel/the-order-in-which-excel-performs-operations-in-formulas), [Exceljet multiple criteria](https://exceljet.net/formulas/count-rows-with-multiple-or-criteria), [INDEX and MATCH](https://exceljet.net/formulas/index-and-match-two-column-lookup) and [dynamic arrays](https://exceljet.net/articles/new-excel-functions).
 
 ### Verify exported workbooks
+
+Run `./scripts/verify-workbook.sh --pivots` to refresh six layouts in desktop Excel, check grouped values, weighted averages and four multi-field GETPIVOTDATA lookups, then save, reopen and reimport the results in Sheets.
 
 Run `./scripts/verify-workbook.sh` with the same SSH configuration. It generates a synthetic workbook in a temporary directory and sends only that workbook to the lab. Excel opens the file with macros and events disabled, recalculates the formulas, refreshes the native PivotTable and checks all three bar chart values. The runner also checks 14 modern formulas on the first sheet, including LET, XLOOKUP, MINIFS and TEXTJOIN, before and after Excel saves the file. Excel also checks that SEQUENCE and SORT produce live two-column spills and that SUM(J1#) totals the spilled range. Sheets then imports the saved copy and checks the same results. Changing B2 from 12 to 20 and back must move the PivotTable and both SUM results from 37 to 45 and back.
 

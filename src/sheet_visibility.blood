@@ -1,0 +1,123 @@
+namespace sheets
+
+@derive(Copy,Eq)
+priv enum SheetState { Visible, Hidden, VeryHidden }
+
+priv fn neighbor_sheet(pages: Vec<Page>,start: u64,forward: bool) -> u64 {
+    let i = start
+    while (forward && i+1<pages.len()) || (!forward && i>0) {
+        i = if forward { i+1 } else { i-1 }
+        if pages[i].state is .Visible { return i }
+    }
+    start
+}
+
+priv fn opening_sheet(pages: Vec<Page>) -> u64 fails { Invalid } {
+    let active = pages[0].opening_tab
+    if active<pages.len() && pages[active].state is .Visible { return active }
+    for i in 0..pages.len() { if pages[i].state is .Visible { return i } }
+    fail .File
+}
+
+priv fn read_sheet_states(mut pages: Vec<Page>,workbook: str) fails { Invalid } {
+    let nodes = elements(workbook,"sheet")?
+    if nodes.len()!=pages.len() { fail .File }
+    for i in 0..nodes.len() {
+        pages[i].state = match attr(nodes[i].tag,workbook,"state") {
+            "" | "visible" => .Visible,
+            "hidden" => .Hidden,
+            "veryHidden" => .VeryHidden,
+            _ => fail .File,
+        }
+    }
+    for e in elements(workbook,"workbookView")? {
+        pages[0].opening_tab = std.num.parse_u64(attr(e.tag,workbook,"activeTab")) ?? 0
+        break
+    }
+    pages[0].opening_tab = opening_sheet(pages)?
+}
+
+priv fn hidden_choices(b: Book) -> Vec<str> {
+    let choices: Vec<str> = []
+    if !b.pages[0].structure_locked {
+        for p in b.pages { if p.state is .Hidden { choices.push(p.name.clone()) } }
+    }
+    choices
+}
+
+priv fn set_sheet_state(mut b: Book,show: str) {
+    if block_structure(mut b) { return }
+    let i = b.tab
+    if show.is_empty() {
+        let next = neighbor_sheet(b.pages,i,true)
+        if next==i { next = neighbor_sheet(b.pages,i,false) }
+        if next==i { b.info = "Keep at least one worksheet visible"
+            return }
+        b.pages[i].state = .Hidden
+        b.tab = next
+        b.info = "Hid ${b.pages[i].name}"
+    } else {
+        i = for n in 0..b.pages.len() {
+            if b.pages[n].state is .Hidden && b.pages[n].name==show { break n }
+        } else { return }
+        b.pages[i].state = .Visible
+        b.tab = i
+        b.info = "Unhid $show"
+    }
+    b.pages[i].state_changed = true
+    b.pages[0].opening_tab = b.tab
+    b.gesture = .None
+    b.context_menu = false
+    b.picker = ""
+    b.dirty = true
+}
+
+// Preserve sheet identifiers, relationship paths and all other attributes.
+// Change the saved active tab and remove stale grouped selections when hiding.
+priv fn save_sheet_states(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
+    let changed = for p in pages {
+        if p.state_changed || (p.worksheet_path.is_empty() && !(p.state is .Visible)) { break true }
+    } else { false }
+    if !changed { return }
+    let active = opening_sheet(pages)?
+    let text = xml_part(z,"xl/workbook.xml")?
+    if workbook_structure_locked(text)? { fail .File }
+    let nodes = elements(text,"sheet")?
+    if nodes.len()!=pages.len() { fail .File }
+    for n in 0..nodes.len() {
+        let i = nodes.len()-1-n
+        if !pages[i].state_changed && !pages[i].worksheet_path.is_empty() { continue }
+        let state = match pages[i].state { .Visible => "visible", .Hidden => "hidden", .VeryHidden => "veryHidden" }
+        text = set_text_attr(text,nodes[i].tag,"state",state)
+    }
+    let views = elements(text,"workbookView")?
+    if views.is_empty() {
+        let view = "<workbookView activeTab='$active'/>"
+        if elements(text,"bookViews")?.is_empty() {
+            text = insert_xml(text,"workbook",["sheets"],"<bookViews>$view</bookViews>")?
+        } else { text = append_xml(text,"bookViews",view)? }
+    } else {
+        for n in 0..views.len() {
+            let i = views.len()-1-n
+            let old = std.num.parse_u64(attr(views[i].tag,text,"activeTab")) ?? 0
+            if i==0 || old>=pages.len() || !(pages[old].state is .Visible) {
+                text = set_attr(text,views[i].tag,"activeTab",active)
+            }
+        }
+    }
+    store_part(mut z,"xl/workbook.xml",text)?
+    for i in 0..pages.len() {
+        let sheet = xml_part(z,paths[i])?
+        if !sheet.contains("tabSelected") { continue }
+        let windows = elements(sheet,"sheetView")?
+        let update = false
+        for n in 0..windows.len() {
+            let tag = windows[windows.len()-1-n].tag
+            if tag.attr_qualified(sheet,"tabSelected").is_none() { continue }
+            if pages[i].state is .Visible && (std.num.parse_u64(attr(tag,sheet,"workbookViewId")) ?? 0)!=0 { continue }
+            sheet = set_attr(sheet,tag,"tabSelected",if active==i { 1 } else { 0 })
+            update = true
+        }
+        if update { store_part(mut z,paths[i],sheet)? }
+    }
+}

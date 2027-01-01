@@ -1,0 +1,193 @@
+namespace sheets
+
+// Each level keeps one shared-item dictionary. Keep the original spelling
+// for display and sort complete tuples so children stay under their parents.
+priv struct AxisLevel {
+    title: str,
+    labels: Map<str,str> = Map.new(),
+    keys: Vec<str> = [],
+    indices: Map<str,u64> = Map.new(),
+    entries: Vec<str> = [],
+}
+
+priv struct PivotAxis {
+    levels: Vec<AxisLevel> = [],
+    groups: Vec<str> = [],
+    positions: Map<str,u64> = Map.new(),
+    records: Vec<str> = [],
+}
+
+priv struct PivotLayout {
+    rows: PivotAxis,
+    cols: PivotAxis,
+    measures: Vec<str>,
+    header: u64,
+    right: u64,
+    bottom: u64,
+}
+
+priv fn pivot_axis(source: Page, r: Rect, start: u64, count: u64) -> PivotAxis fails { Invalid } {
+    let axis = PivotAxis {}
+    for i in 0..r.b-r.t { axis.records.push("") }
+    for x in start..start+count {
+        let level = AxisLevel { title: shown(source,r.t*16384+x) }
+        for i in 0..r.b-r.t {
+            let text = shown(source,(i+r.t+1)*16384+x)
+            if text.is_empty() || text.contains("\n") || text.len()>1024 { fail .File }
+            let key = std.text.upper(text)
+            if !level.labels.contains(key) {
+                level.labels.insert(key.clone(),text)
+                level.keys.push(key.clone())
+            }
+            if x>start { axis.records[i].push("\n") }
+            axis.records[i].push(key)
+            level.entries.push(key.clone())
+        }
+        level.keys.sort()
+        for j in 0..level.keys.len() { level.indices.insert(level.keys[j].clone(),j) }
+        axis.levels.push(move level)
+    }
+    for record in axis.records {
+        if !axis.positions.contains(record) {
+            axis.positions.insert(record.clone(),0)
+            axis.groups.push(record.clone())
+        }
+    }
+    axis.groups.sort()
+    for i in 0..axis.groups.len() { axis.positions.insert(axis.groups[i].clone(),i) }
+    axis
+}
+
+priv fn pivot_layout(source: Page, spec: Report) -> PivotLayout fails { Invalid } {
+    let r = spec.range
+    let n = spec.rows+spec.cols
+    if spec.rows==0 || n>r.r-r.l || r.b<=r.t || r.b-r.t>10000 { fail .File }
+    let rows = pivot_axis(source,r,r.l,spec.rows)?
+    let cols = pivot_axis(source,r,r.l+spec.rows,spec.cols)?
+    let measures: Vec<str> = []
+    for x in r.l+n..=r.r { measures.push(shown(source,r.t*16384+x)) }
+    let header = 1+spec.cols+(if spec.cols>0 && measures.len()>1 { 1 } else { 0 })
+    let bottom = header+rows.groups.len()
+    let right = spec.rows+measures.len()*(cols.groups.len()+(if spec.cols==0 { 0 } else { 1 }))-1
+    if right>=16384 || (right+1)*(bottom+1)>200000 { fail .File }
+    PivotLayout { rows,cols,measures,header,right,bottom }
+}
+
+priv fn axis_item(axis: PivotAxis, group: u64, field: u64) -> str {
+    let key = axis.groups[group].split("\n")[field]
+    axis.levels[field].labels.get(key) ?? ""
+}
+
+priv fn matrix_headers(mut p: Page,spec: Report,layout: PivotLayout) {
+    let width = layout.measures.len()
+    let caption = pivot_label(spec.mode)
+    for x in 0..spec.rows {
+        put(mut p,(layout.header-1)*16384+x,layout.rows.levels[x].title)
+    }
+    if spec.cols>0 {
+        for j in 0..spec.cols { put(mut p,spec.rows+j,layout.cols.levels[j].title) }
+        if width==1 { put(mut p,0,"$caption of ${layout.measures[0]}") }
+        else { put(mut p,spec.rows+spec.cols,"Values") }
+    }
+    for y in 0..layout.rows.groups.len() {
+        for x in 0..spec.rows {
+            put(mut p,(layout.header+y)*16384+x,axis_item(layout.rows,y,x))
+        }
+    }
+    for j in 0..layout.cols.groups.len() {
+        for m in 0..width {
+            let x = spec.rows+j*width+m
+            for i in 0..spec.cols { put(mut p,(i+1)*16384+x,axis_item(layout.cols,j,i)) }
+            if width>1 || spec.cols==0 {
+                put(mut p,(layout.header-1)*16384+x,"$caption of ${layout.measures[m]}")
+            }
+        }
+    }
+    if spec.cols>0 {
+        for m in 0..width {
+            let x = layout.right+1-width+m
+            put(mut p,16384+x,if width==1 { "Grand Total" } else { "Total $caption of ${layout.measures[m]}" })
+            for y in layout.header..layout.bottom { let _ = p.bold.insert(y*16384+x) }
+        }
+    }
+    put(mut p,layout.bottom*16384,"Grand Total")
+    for x in 0..=layout.right {
+        let _ = p.bold.insert(layout.bottom*16384+x)
+        for y in 0..layout.header { let _ = p.bold.insert(y*16384+x) }
+    }
+}
+
+@derive(Copy)
+priv struct PivotSum { total: f64 = 0.0, count: u64 = 0 }
+
+priv fn matrix_add(mut totals: Map<u64,PivotSum>,k: u64,v: f64,mode: u64) {
+    let a = totals.lookup(k) ?? PivotSum {}
+    a.total = pivot_combine(a.total,v,a.count,mode)
+    a.count += 1
+    totals.insert(k,a)
+}
+
+priv fn matrix_report(source: Page,spec: Report,name: str) -> Page fails { Invalid } {
+    let layout = pivot_layout(source,spec)?
+    let p = page(name)
+    p.report = .Some(spec.clone())
+    matrix_headers(mut p,spec,layout)
+    let totals = Map.new()
+    let r = spec.range
+    let width = layout.measures.len()
+    for i in 0..r.b-r.t {
+        let y = layout.header+(layout.rows.positions.get(layout.rows.records[i]) ?? 0)
+        let col = layout.cols.positions.get(layout.cols.records[i]) ?? 0
+        for m in 0..width {
+            let .Num(value) = value_at(source,(r.t+1+i)*16384+r.l+spec.rows+spec.cols+m) else { fail .File }
+            let x = spec.rows+col*width+m
+            matrix_add(mut totals,y*16384+x,value,spec.mode)
+            matrix_add(mut totals,layout.bottom*16384+x,value,spec.mode)
+            if spec.cols>0 {
+                let last_col = layout.right+1-width+m
+                matrix_add(mut totals,y*16384+last_col,value,spec.mode)
+                matrix_add(mut totals,layout.bottom*16384+last_col,value,spec.mode)
+            }
+        }
+    }
+    totals.for_each { k,v => put(mut p,k,display(.Num(pivot_finish(v.total,v.count,spec.mode)))) }
+    let dimensions: Vec<str> = []
+    for level in layout.rows.levels { dimensions.push(level.title.clone()) }
+    for level in layout.cols.levels { dimensions.push(level.title.clone()) }
+    p.data.pivots.insert(0,PivotView { dimensions,area: rect(0,layout.bottom*16384+layout.right), category: layout.rows.levels[0].title.clone(),measures: layout.measures.clone(),rows: spec.rows,cols: spec.cols })
+    recalc(mut p)
+    p
+}
+
+priv fn axis_choices(b: Book) -> Vec<str> {
+    let p = b.pages[b.tab]
+    let r = selection(p)
+    let rows = b.picker=="pivotRows"
+    let start = r.l+(if rows { 0 } else { b.pivot_rows })
+    let labels: Vec<str> = []
+    if !rows { labels.push("0 None") }
+    if start>=r.r { return labels }
+    for x in start..std.num.min(start+12,r.r) {
+        let name = shown(p,r.t*16384+x)
+        labels.push("${x-start+1} $name")
+    }
+    labels
+}
+
+priv fn pick_axis(mut b: Book,value: str) {
+    let choices = axis_choices(b)
+    for i in 0..choices.len() {
+        if value!=choices[i] { continue }
+        if b.picker=="pivotRows" {
+            b.pivot_rows = i+1
+            b.pivot_cols = 0
+        } else { b.pivot_cols = i }
+        let r = selection(b.pages[b.tab])
+        let n = b.pivot_rows+b.pivot_cols
+        if r.l+n<=r.r {
+            let values = shown(b.pages[b.tab],r.t*16384+r.l+n)
+            b.info = "${b.pivot_rows} row fields  •  ${b.pivot_cols} column fields  •  Values start at $values"
+        }
+        break
+    }
+}

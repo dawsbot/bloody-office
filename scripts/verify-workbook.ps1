@@ -219,6 +219,16 @@ try {
             }
         }
         Write-Output 'Verified 40 duplicate, unique, top/bottom count and percent, and average display formats'
+        $expectedVertical = @(-4160,-4108,-4107)
+        $expectedHorizontal = @(-4131,-4108,-4152)
+        for ($j = 0; $j -lt 3; $j++) {
+            $probe = $metrics.Cells.Item(2,28+$j)
+            if (!$probe.WrapText -or $probe.VerticalAlignment -ne $expectedVertical[$j] -or
+                $probe.HorizontalAlignment -ne $expectedHorizontal[$j] -or [math]::Abs($probe.RowHeight-90) -gt 1) {
+                throw "Alignment mismatch $($probe.Address()) got $($probe.WrapText), $($probe.VerticalAlignment), $($probe.HorizontalAlignment), $($probe.RowHeight)"
+            }
+        }
+        Write-Output 'Verified Wrap Text, row height and vertical and horizontal alignment'
         $multi = $book.Worksheets.Item(5).PivotTables(1)
         if (!$multi.RefreshTable()) { throw 'Multi-value pivot refresh' }
         $fields = $multi.DataFields()
