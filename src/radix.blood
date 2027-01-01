@@ -1,0 +1,133 @@
+namespace sheets
+
+// BASE and DECIMAL support arbitrary radices. Excel's legacy BIN/OCT/HEX
+// converters instead use signed two's complement fields of exactly ten digits.
+priv fn radix_text(n: u64,radix: u32,width: u64) -> str fails { Fault } {
+    if radix<2 || radix>36 { fail .Num }
+    let digits = std.text.ascii_upper_str(std.bigint.BigInt.from_u64(n).to_str_radix(radix))
+    if width<=digits.len() { return digits }
+    let out = std.text.repeat("0",width-digits.len())
+    out.push(digits)
+    out
+}
+
+priv fn radix_general(name: str,arg: Atom,base: Atom,places: Atom) -> Atom fails { Fault } {
+    let b = math_count(number(base)?)?
+    if b<2 || b>36 { fail .Num }
+    let radix = b.to_u32()
+    if name=="BASE" {
+        let n = math_count(number(arg)?)?
+        let width = math_count(number(places)?)?
+        if width>255 { fail .Num }
+        return .Text(radix_text(n,radix,width)?)
+    }
+    let text = as_text(arg).trim()
+    if text.is_empty() { return .Num(0.0) }
+    if text.len()>255 || text.starts_with("-") || text.starts_with("+") { fail .Num }
+    if radix<2 || radix>36 { fail .Num }
+    let .Ok(big) = try std.bigint.BigInt.parse_radix(text,radix) else { fail .Num }
+    let n = big.to_f64()
+    if !n.is_finite() { fail .Num }
+    .Num(n)
+}
+
+priv fn radix_parameters(code: str) -> (u8,i64) {
+    match code {
+        "BIN" => (2,1024),
+        "OCT" => (8,1073741824),
+        "HEX" => (16,1099511627776),
+        _ => (10,0),
+    }
+}
+
+priv fn radix_legacy(name: str,arg: Atom,places: Atom) -> Atom fails { Fault } {
+    let (source,src_mod) = radix_parameters(name[0..3])
+    let (target,dst_mod) = radix_parameters(name[4..7])
+    let value: i64 = 0
+    if source==10 {
+        let n = std.f64.trunc(number(arg)?)
+        if !n.is_finite() || n.abs()>1099511627776.0 { fail .Num }
+        value = n.to_i64()
+    } else {
+        let digits = as_text(arg)
+        if digits.len()>10 || digits.starts_with("+") || source<2 || source>36 { fail .Num }
+        let n = if digits.is_empty() { 0 } else { std.num.parse_u64_radix(digits,source) ?? std.u64.MAX }
+        if n>=src_mod.to_u64() { fail .Num }
+        value = n.to_i64()
+        if value>=src_mod/2 { value -= src_mod }
+    }
+    if target==10 { return .Num(value.to_f64()) }
+    if value< -(dst_mod/2) || value>=dst_mod/2 { fail .Num }
+    let width: u64 = 0
+    if value<0 {
+        value += dst_mod
+        width = 10
+    } else if !(places is .Blank) {
+        width = math_count(number(places)?)?
+        if width==0 || width>10 { fail .Num }
+    }
+    let out = radix_text(value.to_u64(),target.to_u32(),width)?
+    if width>0 && out.len()>width { fail .Num }
+    .Text(out)
+}
+
+priv fn bit_result(name: str,x: f64,y: f64) -> Atom fails { Fault } {
+    let a = math_count(x)?
+    let limit = std.u64.mask_below(48)
+    if a>limit { fail .Num }
+    if name=="BITLSHIFT" || name=="BITRSHIFT" {
+        if !y.is_finite() || y.abs()>53.0 { fail .Num }
+        let shift = y.abs().to_u64()
+        if shift>53 { fail .Num }
+        if (name=="BITLSHIFT")==(y<0.0) { return .Num((a>>shift).to_f64()) }
+        if a>(limit>>shift) { fail .Num }
+        return .Num((a<<shift).to_f64())
+    }
+    let b = math_count(y)?
+    if b>limit { fail .Num }
+    let bits = match name {
+        "BITAND" => a&b,
+        "BITOR" => a|b,
+        _ => a^b,
+    }
+    .Num(bits.to_f64())
+}
+
+priv fn radix_grid(name: str,args: Vec<Grid>,min_args: u64,max_args: u64) -> Grid fails { Fault } {
+    if args.len()<min_args || args.len()>max_args { fail .Syntax }
+    let shape: u64 = 0
+    for j in 1..args.len() {
+        if args[j].items.len()==1 { continue }
+        if args[shape].items.len()!=1 && !aligned(args[shape],args[j]) { fail .Value }
+        shape = j
+    }
+    let items: Vec<Atom> = []
+    let v: Vec<Atom> = [.Blank,.Blank,.Blank]
+    for i in 0..args[shape].items.len() {
+        for j in 0..args.len() {
+            let g = args[j]
+            v[j] = g.items[if g.items.len()==1 { 0 } else { i }].clone()
+        }
+        if name.starts_with("BIT") { items.push(bit_result(name,number(v[0])?,number(v[1])?)?) }
+        else if name=="BASE" || name=="DECIMAL" { items.push(radix_general(name,v[0],v[1],v[2])?) }
+        else { items.push(radix_legacy(name,v[0],v[1])?) }
+    }
+    Grid { width: args[shape].width, items }
+}
+
+priv fn check_radix() -> bool {
+    let p = page("Bases")
+    put(mut p,0,"=HEX2DEC(DEC2HEX(-42))")
+    put(mut p,1,"=BASE(255,16,4)")
+    put(mut p,2,"=SUM(BITXOR({1,2},3))")
+    put(mut p,3,"=BITLSHIFT(1,48)")
+    put(mut p,4,"=DECIMAL(\"ZZ\",36)")
+    put(mut p,5,"=BIN2OCT(1111111111)")
+    recalc(mut p)
+    shown(p,0)=="-42" && shown(p,1)=="00FF" && shown(p,2)=="3" &&
+        shown(p,3)=="#NUM!" && shown(p,4)=="1295" && shown(p,5)=="7777777777"
+}
+
+test "radix conversion and bit width" { assert check_radix() }
+
+test "Radix formula compatibility" { provide { std.sys.Host } { check_cases("tests/radix.tsv",237)? } }

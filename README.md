@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[8,557 formula results matched Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
+**[9,337 formula results matched Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
 
 - **Edit** with F2. Type `=SU` and click the SUM suggestion. The current argument turns bold green as you type at the end of a formula, including inside nested functions. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. The formula preview and grid use matching colors. F4 cycles the trailing cell or both ends of a range through absolute and mixed references. It also toggles anchors on whole rows, columns and spill references.
 - **Select** by dragging. Drag the right edge of a column header or the bottom edge of a row header to resize. Drag across column letters or row numbers to select whole columns or rows. When a formula expects a reference, the same gesture inserts a range like `B:D` or `3:5`. Clear visits only populated cells, even for whole columns. Clear, Bold and Fill each undo in one step across all selected ranges. The limit is 200,000 populated cells for Clear and 200,000 selected cells for copy and formatting. Shift extends a selection. Command-click or Ctrl-click adds another rectangle for Bold, Highlight or Clear. Right-click shows cell actions in the toolbar. Drag the lower-right handle down or right to fill. Scrolling moves the viewport independently of the selection.
@@ -114,7 +114,7 @@ In implementation order. Each box covers the full item.
 - [x] Verify an exported workbook in desktop Excel before and after saving and reopening, including 14 modern formula results and scoped LET variables.
 - [x] Add reference picking, a color-coded formula preview, completion suggestions, common argument hints and F4.
 - [x] Add pointer selection, fill handle, vertical trackpad scrolling, multi-range formatting and context actions.
-- [x] Compare over 8,557 formula results with Excel and publish a function inventory.
+- [x] Compare over 9,337 formula results with Excel and publish a function inventory.
 - [x] Add calculated columns, totals, table styles and value filters.
 - [x] Add color scales, data bars, arrow icons and formula rules.
 - [x] Add multiple value fields, category grouping, aggregation choices and native category slicers.
@@ -142,6 +142,7 @@ In implementation order. Each box covers the full item.
 - Use imported workbook and worksheet names for static ranges, such as `=SUM(OrdersTotal)`. Excel tables support column and current-row references like `=SUM(Orders[Amount])` and `=[@Units]*[@Price]`. Dynamic named formulas remain unsupported.
 - **3D references** such as `=SUM(Jan:Mar!B2:B10)` include both endpoints and every worksheet between them. Use a cell, rectangle, whole row or whole column directly inside SUM, AVERAGE, COUNT, COUNTA, MIN or MAX. Quote names with spaces together, as in `=MAX('Jan Sales:Mar Sales'!B2)`.
 - **Large totals** such as `=SUM(A:Z)` and `=COUNT(Jan:Mar!A:Z)` skip unused cells in sparse ranges. The six aggregate functions above still track the whole range for edits. Dense ranges and array expressions remain subject to calculation limits.
+- Split text with TEXTBEFORE, TEXTAFTER and TEXTSPLIT. Provide an explicit padding value for uneven TEXTSPLIT rows. Missing padding currently gives a single `#N/A`. Engineering functions cover base conversions, bitwise operations and complex arithmetic with i or j.
 - Statistics include AVERAGEIF, rank, percentile, quartile, covariance and simple linear regression. Financial functions include PMT, PV, FV, IPMT, PPMT, NPV, IRR and RATE. Iterative rates can converge differently on unusual cash flows.
 - Use FIND for case-sensitive text searches and SEARCH for wildcards. CHAR and CODE use Windows-1252. DOLLAR uses US currency conventions. Mathematical functions include combinatorics, trigonometry and rounding to multiples.
 - Use `STDEV.S` and `VAR.S` for samples, or `STDEV.P` and `VAR.P` for populations. Legacy names `STDEV`, `VAR`, `STDEVP` and `VARP` are also supported.
@@ -152,7 +153,7 @@ In implementation order. Each box covers the full item.
 
 ### Check against desktop Excel
 
-Run `./scripts/verify-excel.sh` for the 8,557 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run `./scripts/verify-excel.sh` for the 9,337 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 

@@ -1,0 +1,135 @@
+namespace sheets
+
+priv struct TextDelimiter { value: str, chars: u64, row: bool }
+
+priv fn text_option(args: Vec<Grid>,index: u64,default_value: f64) -> f64 fails { Fault } {
+    if index>=args.len() || args[index].items.is_empty() { return default_value }
+    numeric(args[index])?
+}
+
+priv fn delimiters(args: Vec<Grid>,split: bool,fold: bool) -> Vec<TextDelimiter> fails { Fault } {
+    let out: Vec<TextDelimiter> = []
+    let limit: u64 = if split && args.len()>=3 { 3 } else { 2 }
+    for j in 1..limit {
+        for item in args[j].items {
+            let value = as_text(item)
+            if value.is_empty() && split { fail .Value }
+            let chars = std.text.char_count(value)
+            if fold { value = std.text.upper(value) }
+            out.push(TextDelimiter { value, chars, row: j==2 })
+        }
+    }
+    if out.is_empty() { fail .Value }
+    out
+}
+
+// Preserve original character offsets when matching case-insensitively.
+priv fn text_offsets(text: str) -> Vec<u64> {
+    let offsets: Vec<u64> = [0]
+    let i: u64 = 0
+    while i<text.len() {
+        i += std.text.decode_char(text,i).len
+        offsets.push(i)
+    }
+    offsets
+}
+
+priv fn delimiter_at(mut sh: Sheet,text: str,offsets: Vec<u64>,tokens: Vec<TextDelimiter>,at: u64,back: bool,fold: bool) -> Option<u64> fails { Fault } {
+    for j in 0..tokens.len() {
+        let token = tokens[j]
+        charge(mut sh,1)?
+        if back && at<token.chars { continue }
+        let first = if back { at-token.chars } else { at }
+        let end = first+token.chars
+        if end>=offsets.len() { continue }
+        if !fold && offsets[end]-offsets[first]!=token.value.len() { continue }
+        charge(mut sh,token.chars)?
+        let candidate = text[offsets[first]..offsets[end]]
+        if (if fold { std.text.upper(candidate)==token.value } else { candidate==token.value }) { return .Some(j) }
+    }
+    .None
+}
+
+priv fn text_side(mut sh: Sheet,before: bool,args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()<2 || args.len()>6 { fail .Syntax }
+    let text = as_text(one(args[0])?)
+    let instance = std.f64.trunc(text_option(args,2,1.0)?)
+    let mode = text_option(args,3,0.0)?
+    let edge = text_option(args,4,0.0)?
+    if instance==0.0 || mode!=0.0 && mode!=1.0 || edge!=0.0 && edge!=1.0 { fail .Value }
+    if text.is_empty() { return scalar(.Text("")) }
+    let fold = mode==1.0
+    let tokens = delimiters(args,false,fold)?
+    let offsets = text_offsets(text)
+    let count = offsets.len()-1
+    if instance.abs()>count.to_f64() { fail .Value }
+    let left = instance.abs().to_u64()
+    let back = instance<0.0
+    let at = if back { count } else { 0 }
+    while (if back { at>0 } else { at<count }) {
+        let token = delimiter_at(mut sh,text,offsets,tokens,at,back,fold)?
+        let step: u64 = 1
+        if token is .Some(j) {
+            step = tokens[j].chars
+            if left==1 || step==0 {
+                let first = if back { at-step } else { at }
+                if before { return scalar(.Text(text[0..offsets[first]].clone())) }
+                return scalar(.Text(text[offsets[first+step]..text.len()].clone()))
+            }
+            left -= 1
+        }
+        at = if back { at-step } else { at+step }
+    }
+    if edge==1.0 && left==1 { return scalar(.Text(if before!=back { text } else { "" })) }
+    if args.len()==6 && !args[5].items.is_empty() { return args[5].clone() }
+    fail .Missing
+}
+
+priv fn split_text(mut sh: Sheet,args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()<2 || args.len()>6 { fail .Syntax }
+    let text = as_text(one(args[0])?)
+    let ignore = text_option(args,3,0.0)?!=0.0
+    let mode = text_option(args,4,0.0)?
+    if mode!=0.0 && mode!=1.0 { fail .Value }
+    let tokens = delimiters(args,true,mode==1.0)?
+    let offsets = text_offsets(text)
+    let fields: Vec<Vec<Atom>> = []
+    let row: Vec<Atom> = []
+    let width: u64 = 0
+    let start: u64 = 0
+    let at: u64 = 0
+    while at<offsets.len() {
+        let end = at+1==offsets.len()
+        let step: u64 = 1
+        let line = end
+        if !end {
+            let .Some(j) = delimiter_at(mut sh,text,offsets,tokens,at,false,mode==1.0)? else {
+                at += 1
+                continue
+            }
+            step = tokens[j].chars
+            line = tokens[j].row
+        }
+        if !ignore || offsets[at]!=start { row.push(.Text(text[start..offsets[at]].clone())) }
+        if line && !row.is_empty() {
+            width = std.num.max(width,row.len())
+            fields.push(std.mem.take(mut row))
+        }
+        if end { break }
+        at += step
+        start = offsets[at]
+    }
+    if width==0 { fail .Empty }
+    if width>16384 || width*fields.len()>200000 { fail .Limit }
+    charge(mut sh,width*fields.len())?
+    let items: Vec<Atom> = []
+    for line in fields {
+        for a in line { items.push(a.clone()) }
+        if line.len()<width {
+            if args.len()<6 || args[5].items.is_empty() { fail .Missing }
+            let pad = one(args[5])?
+            for i in line.len()..width { items.push(pad.clone()) }
+        }
+    }
+    Grid { width, items }
+}

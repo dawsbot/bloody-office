@@ -61,6 +61,7 @@ try {
             }
             $actual = $cell.Value2
             if ($actual -is [int]) { $actual = $cell.Text }
+            if ($actual -is [bool]) { $actual = $actual.ToString().ToUpperInvariant() }
             $total++
             $ok = if ($actual -is [double]) {
                 $number = 0.0

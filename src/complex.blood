@@ -1,0 +1,217 @@
+namespace sheets
+
+// A real-only operand has no preferred unit and can combine with either i or j.
+@derive(Copy)
+priv struct ComplexValue { re: f64 = 0.0, im: f64 = 0.0, unit: u8 = 0 }
+
+priv fn complex_component(s: str,imaginary: bool) -> f64 fails { Fault } {
+    if imaginary && (s=="+" || s.is_empty()) { return 1.0 }
+    if imaginary && s=="-" { return -1.0 }
+    let .Ok(n) = try std.num.parse_f64(s) else { fail .Num }
+    if !n.is_finite() { fail .Num }
+    n
+}
+
+priv fn complex_input(atom: Atom) -> ComplexValue fails { Fault } {
+    if atom is .Bool(_) { fail .Value }
+    if atom is .Blank { return ComplexValue {} }
+    if atom is .Num(n) { return ComplexValue { re: n } }
+    let text = as_text(atom).trim()
+    if !text.ends_with("i") && !text.ends_with("j") { return ComplexValue { re: complex_component(text,false)? } }
+    let end = text.len()-1
+    let unit = text.byte(end)
+    // A sign following E belongs to a decimal exponent, not the next component.
+    for i in 1..end {
+        if text.byte(i)!=43 && text.byte(i)!=45 { continue }
+        if text.byte(i-1)==69 || text.byte(i-1)==101 { continue }
+        return ComplexValue { re: complex_component(text[0..i],false)?, im: complex_component(text[i..end],true)?, unit }
+    }
+    ComplexValue { im: complex_component(text[0..end],true)?, unit }
+}
+
+priv fn complex_digits(x: f64) -> str {
+    if x==0.0 { return "0" }
+    let exp = std.f64.floor(std.f64.log10(x.abs()))
+    if exp>=-4.0 && exp<15.0 {
+        let digits = (14.0-exp).to_u8()
+        let s = ""
+        if digits<=18 { std.text.push_f64_trimmed(mut s,x,digits) }
+        return s
+    }
+    let sci = std.text.fmt_f64_sci(x,14).split("e")
+    let mantissa = sci[0]
+    let end = mantissa.len()
+    while end>0 && mantissa.byte(end-1)==48 { end -= 1 }
+    if end>0 && mantissa.byte(end-1)==46 { end -= 1 }
+    "${mantissa[0..end]}E${sci[1]}"
+}
+
+priv fn complex_output(z: ComplexValue) -> Atom fails { Fault } {
+    if !z.re.is_finite() || !z.im.is_finite() { fail .Num }
+    let s = if z.re!=0.0 || z.im==0.0 { complex_digits(z.re) } else { "" }
+    if z.im!=0.0 {
+        if z.im<0.0 { s.push("-") }
+        else if z.re!=0.0 { s.push("+") }
+        if z.im.abs()!=1.0 { s.push(complex_digits(z.im.abs())) }
+        s.push(if z.unit==106 { "j" } else { "i" })
+    }
+    .Text(s)
+}
+
+priv fn complex_unit(a: ComplexValue,b: ComplexValue) -> u8 fails { Fault } {
+    if a.unit!=0 && b.unit!=0 && a.unit!=b.unit { fail .Value }
+    if a.unit!=0 { a.unit } else { b.unit }
+}
+
+priv fn complex_product(a: ComplexValue,b: ComplexValue) -> ComplexValue fails { Fault } {
+    ComplexValue { re: a.re*b.re-a.im*b.im, im: a.im*b.re+a.re*b.im, unit: complex_unit(a,b)? }
+}
+
+// Divide by the larger component first to avoid squaring an extreme divisor.
+priv fn complex_quotient(a: ComplexValue,b: ComplexValue) -> ComplexValue fails { Fault } {
+    let unit = complex_unit(a,b)?
+    if b.re==0.0 && b.im==0.0 { fail .Num }
+    if b.re.abs()>=b.im.abs() {
+        let ratio = b.im/b.re
+        let den = b.re+b.im*ratio
+        return ComplexValue { re: (a.re+a.im*ratio)/den, im: (a.im-a.re*ratio)/den, unit }
+    }
+    let ratio = b.re/b.im
+    let den = b.im+b.re*ratio
+    ComplexValue { re: (a.re*ratio+a.im)/den, im: (a.im*ratio-a.re)/den, unit }
+}
+
+priv fn complex_power(z: ComplexValue,p: f64) -> ComplexValue fails { Fault } {
+    if z.re==0.0 && z.im==0.0 && p<=0.0 { fail .Num }
+    if p.abs()<=1024.0 && std.f64.trunc(p)==p {
+        let k = p.abs().to_u64()
+        let base = z
+        let result = ComplexValue { re: 1.0 }
+        while k>0 {
+            if k%2==1 { result = complex_product(result,base)? }
+            k /= 2
+            if k>0 { base = complex_product(base,base)? }
+        }
+        if p<0.0 { return complex_quotient(ComplexValue { re: 1.0 },result)? }
+        return result
+    }
+    let r = std.f64.pow(std.f64.hypot(z.re,z.im),p)
+    let theta = p*std.f64.atan2(z.im,z.re)
+    ComplexValue { re: r*std.f64.cos(theta), im: r*std.f64.sin(theta), unit: z.unit }
+}
+
+priv fn complex_root(z: ComplexValue) -> ComplexValue {
+    let r = std.f64.hypot(z.re,z.im)
+    if r==0.0 { return z }
+    let mag = std.f64.sqrt(0.5*r+0.5*z.re.abs())
+    if z.re>=0.0 {
+        return ComplexValue { re: mag, im: z.im/(2.0*mag), unit: z.unit }
+    }
+    ComplexValue { re: z.im.abs()/(2.0*mag), im: if z.im<0.0 { -mag } else { mag }, unit: z.unit }
+}
+
+priv fn complex_trig(name: str,z: ComplexValue) -> ComplexValue fails { Fault } {
+    let x = z.re
+    let y = z.im
+    let unit = z.unit
+    match name {
+        "IMSIN" => ComplexValue { re: std.f64.sin(x)*std.f64.cosh(y), im: std.f64.cos(x)*std.f64.sinh(y), unit },
+        "IMCOS" => ComplexValue { re: std.f64.cos(x)*std.f64.cosh(y), im: -std.f64.sin(x)*std.f64.sinh(y), unit },
+        _ => fail .Syntax,
+    }
+}
+
+priv fn complex_scalar(name: str,args: Vec<Atom>) -> Atom fails { Fault } {
+    if name=="COMPLEX" {
+        let suffix = if args[2] is .Blank { "i" } else { as_text(args[2]) }
+        if suffix!="i" && suffix!="j" { fail .Value }
+        return complex_output(ComplexValue { re: number(args[0])?, im: number(args[1])?, unit: suffix.byte(0) })?
+    }
+    let z = complex_input(args[0])?
+    if name=="IMREAL" { return .Num(z.re) }
+    if name=="IMAGINARY" { return .Num(z.im) }
+    if name=="IMABS" { return .Num(std.f64.hypot(z.re,z.im)) }
+    if name=="IMARGUMENT" {
+        if z.re==0.0 && z.im==0.0 { fail .DivZero }
+        return .Num(std.f64.atan2(z.im,z.re))
+    }
+    let unit = z.unit
+    let v = match name {
+        "IMSUB" => {
+            let b = complex_input(args[1])?
+            ComplexValue { re: z.re-b.re, im: z.im-b.im, unit: complex_unit(z,b)? }
+        },
+        "IMDIV" => complex_quotient(z,complex_input(args[1])?)?,
+        "IMPOWER" => complex_power(z,number(args[1])?)?,
+        "IMCONJUGATE" => ComplexValue { re: z.re, im: -z.im, unit },
+        "IMSQRT" => complex_root(z),
+        "IMEXP" => {
+            let e = std.f64.exp(z.re)
+            ComplexValue { re: e*std.f64.cos(z.im), im: e*std.f64.sin(z.im), unit }
+        },
+        "IMLN" | "IMLOG10" | "IMLOG2" => {
+            let r = std.f64.hypot(z.re,z.im)
+            if r==0.0 { fail .Num }
+            let scale = if name=="IMLOG10" { std.f64.ln(10.0) } else if name=="IMLOG2" { std.f64.ln(2.0) } else { 1.0 }
+            ComplexValue { re: std.f64.ln(r)/scale, im: std.f64.atan2(z.im,z.re)/scale, unit }
+        },
+        "IMSIN" | "IMCOS" => complex_trig(name,z)?,
+        _ => complex_circular(name,z)?,
+    }
+    complex_output(v)?
+}
+
+priv fn complex_total(name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+    let product = name=="IMPRODUCT"
+    let out = ComplexValue { re: if product { 1.0 } else { 0.0 } }
+    for g in args {
+        for a in g.items {
+            if a is .Blank { continue }
+            let b = complex_input(a)?
+            if product { out = complex_product(out,b)? }
+            else {
+                out.unit = complex_unit(out,b)?
+                out.re += b.re
+                out.im += b.im
+            }
+        }
+    }
+    scalar(complex_output(out)?)
+}
+
+priv fn complex_grid(name: str,args: Vec<Grid>,min_args: u64,max_args: u64) -> Grid fails { Fault } {
+    if args.len()<min_args || args.len()>max_args { fail .Syntax }
+    let shape: u64 = 0
+    for j in 1..args.len() {
+        if args[j].items.len()==1 { continue }
+        if args[shape].items.len()!=1 && !aligned(args[shape],args[j]) { fail .Value }
+        shape = j
+    }
+    let items: Vec<Atom> = []
+    let v: Vec<Atom> = [.Blank,.Blank,.Blank]
+    for i in 0..args[shape].items.len() {
+        for j in 0..args.len() {
+            let g = args[j]
+            v[j] = g.items[if g.items.len()==1 { 0 } else { i }].clone()
+        }
+        items.push(complex_scalar(name,v)?)
+    }
+    Grid { width: args[shape].width, items }
+}
+
+priv fn check_complex() -> bool {
+    let p = page("Complex")
+    put(mut p,0,"=COMPLEX(2,-1,\"j\")")
+    put(mut p,1,"=IMABS(\"3+4i\")")
+    put(mut p,2,"=IMSUM(\"i\",\"2-i\")")
+    put(mut p,3,"=IMAGINARY(IMPOWER(\"2+3i\",2))")
+    put(mut p,4,"=IMDIV(\"1+i\",\"1-i\")")
+    put(mut p,5,"=IMREAL(IMSQRT(\"3+4i\"))")
+    recalc(mut p)
+    shown(p,0)=="2-j" && shown(p,1)=="5" && shown(p,2)=="2" &&
+        shown(p,3)=="12" && shown(p,4)=="i" && shown(p,5)=="2"
+}
+
+test "complex arithmetic and units" { assert check_complex() }
+
+test "Complex formula compatibility" { provide { std.sys.Host } { check_cases("tests/complex.tsv",228)? } }
