@@ -62,6 +62,8 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 
 An unchanged XLSX saves byte for byte. Before overwriting an XLSX, Sheets keeps a numbered copy beside it, such as `Budget.xlsx.backup-1.xlsx`. Editing cells, changing bold or fill, and adding tabs now update the original XLSX archive. Sheets keeps unrelated parts, including embedded charts. Some XML layouts are unsupported. If Sheets cannot safely apply an edit, the save can fail. Keep your originals.
 
+Sheets supports standard dynamic array metadata for SEQUENCE, SORT, FILTER and UNIQUE. Other metadata layouts or array expressions may not round-trip.
+
 Sheets does not run macros or follow links to other workbooks.
 
 ### Work with your data
@@ -99,6 +101,7 @@ In implementation order. Each box covers the full item.
 
 - [x] Preserve workbook features on save, including formatting, relationships and embedded content, for supported XLSX edits.
 - [ ] Support advanced references and formula-aware copy/paste, including mixed, cross-sheet, named and structured references.
+- [x] Round-trip SEQUENCE and SORT spills and spill totals with desktop Excel.
 - [ ] Expand formula coverage, spill dynamic arrays and recalculate only affected formulas.
 - [x] Create, resize and expand single-header Excel tables and static workbook ranges.
 - [x] Add numeric conditional rules, thin borders, horizontal alignment, merged cells and freeze panes.

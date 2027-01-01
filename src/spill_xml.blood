@@ -1,0 +1,118 @@
+namespace sheets
+
+// This package uses one cell metadata record for dynamic array anchors.
+// Preserve other metadata layouts without assigning their IDs to our cells.
+priv fn ensure_spill_metadata(mut z: zip.Archive, pages: Vec<Page>) fails { Invalid } {
+    let required = for p in pages {
+        if !p.data.shapes.is_empty() { break true }
+        let has_dynamic = for k in p.formulas.items_view() {
+            if dynamic_source(p.data.raw.get(k) ?? "") { break true }
+        } else { false }
+        if has_dynamic { break true }
+    } else { false }
+    if !required { return }
+    if z.find("xl/metadata.xml").is_some() {
+        if !dynamic_record(xml_part(z,"xl/metadata.xml")?) { fail .File }
+        return
+    }
+    let a = additions(z)?
+    if a.rels.contains("/sheetMetadata") { fail .File }
+    let _ = register_part(mut a,"metadata.xml","sheetMetadata")
+    let meta = "<metadata xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main' xmlns:xda='http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray'>"
+    meta.push("<metadataTypes count='1'><metadataType name='XLDAPR' minSupportedVersion='120000' copy='1' pasteAll='1' pasteValues='1' merge='1' splitFirst='1' rowColShift='1' clearFormats='1' clearComments='1' assign='1' coerce='1' cellMeta='1'/></metadataTypes>")
+    meta.push("<futureMetadata name='XLDAPR' count='1'><bk><extLst><ext uri='{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}'><xda:dynamicArrayProperties fDynamic='1' fCollapsed='0'/></ext></extLst></bk></futureMetadata>")
+    meta.push("<cellMetadata count='1'><bk><rc t='1' v='0'/></bk></cellMetadata></metadata>")
+    store_part(mut z,"xl/metadata.xml",meta)?
+    save_additions(mut z,a)?
+}
+
+priv fn dynamic_source(formula: str) -> bool {
+    let raw = std.text.ascii_upper_str(formula)
+    raw.starts_with("=SEQUENCE(") || raw.starts_with("=SORT(") || raw.starts_with("=FILTER(") || raw.starts_with("=UNIQUE(")
+}
+
+priv fn dynamic_record(meta: str) -> bool {
+    let .Ok(types) = try elements(meta,"metadataType") else { return false }
+    if types.is_empty() || attr(types[0].tag,meta,"name")!="XLDAPR" { return false }
+    let .Ok(cells) = try element(meta,"cellMetadata") else { return false }
+    if cells.tag.end>=cells.close { return false }
+    let text = meta[cells.tag.end..cells.close].clone()
+    let .Ok(records) = try elements(text,"rc") else { return false }
+    !records.is_empty() && attr(records[0].tag,text,"t")=="1" && attr(records[0].tag,text,"v")=="0"
+}
+
+priv fn spill_cache(mut out: std.bytes.Bytes, value: Atom) {
+    if value is .Text(_) { out.push_str(" t='str'") }
+    if value is .Bool(_) { out.push_str(" t='b'") }
+    out.push_str("><v>")
+    if value is .Bool(v) { out.push_str(if v { "1" } else { "0" }) }
+    else { xml.escape_text(mut out,display(value)) }
+    out.push_str("</v></c>")
+}
+
+// Excel stores the evaluated spill children as ordinary-looking cells.
+// Only discard their cached values for recognized dynamic array records.
+priv fn detach_spills(mut p: Page) {
+    let budget: u64 = 1000000
+    for k in p.imported_arrays.keys_view() {
+        let .Some(r) = p.imported_arrays.lookup(k) else { continue }
+        let n = (r.b-r.t+1)*(r.r-r.l+1)
+        if n>budget || r.t*16384+r.l!=k { continue }
+        budget -= n
+        let raw = p.data.raw.get(k) ?? ""
+        if !dynamic_source(raw) && !raw.starts_with("={") && !raw.starts_with("=LET(") && !raw.starts_with("=IF(") { continue }
+        for y in r.t..=r.b {
+            for x in r.l..=r.r {
+                let id = y*16384+x
+                if id==k || (p.data.raw.get(id) ?? "").starts_with("=") { continue }
+                if p.data.raw.remove(id).is_some() { let _ = p.imported_children.insert(id) }
+            }
+        }
+    }
+}
+
+priv fn check_spill_file() -> bool {
+    let p = page("Q1's Sales")
+    put(mut p,0,"=SEQUENCE(4,2)")
+    put(mut p,2,"keep")
+    recalc(mut p)
+    let q = page("Report")
+    put(mut q,0,"=SUM('Q1''s Sales'!A1#)")
+    recalc(mut q)
+    let sheets: Vec<Page> = [p,q]
+    recalc_links(mut sheets,false)
+    let .Ok(data) = try pack(sheets) else { return false }
+    let .Ok(pages) = try unpack(data) else { return false }
+    let b = Book { pages, original_xlsx: data }
+    if shown(b.pages[0],49153)!="8" || shown(b.pages[1],0)!="36" { return false }
+    edit(mut b.pages[0],"=SEQUENCE(2,2)")
+    recalc_links(mut b.pages,false)
+    let .Ok(saved) = try workbook_bytes(b) else { return false }
+    let .Ok(result) = try unpack(saved) else { return false }
+    shown(result[0],49153).is_empty() && shown(result[0],16385)=="4" &&
+        shown(result[0],2)=="keep" && shown(result[1],0)=="10"
+}
+
+test "dynamic spills resize after XLSX import and qualified spill references round trip" {
+    assert check_spill_file()
+    let raw = "SUM('Q1''s Sales'!A1#,Other!B2#)"
+    let encoded = workbook_formula(raw,true)
+    assert encoded=="SUM(_xlfn.ANCHORARRAY('Q1''s Sales'!A1),_xlfn.ANCHORARRAY(Other!B2))"
+    assert workbook_formula(encoded,false)==raw
+}
+
+test "single-result dynamic arrays remain expandable after editing a precedent" {
+    let p = page("Spill")
+    put(mut p,0,"3")
+    put(mut p,1,"=SEQUENCE(A1)")
+    recalc(mut p)
+    let data = pack([p])?
+    let b = Book { pages: unpack(data)?, original_xlsx: data }
+    edit(mut b.pages[0],"1")
+    let saved = workbook_bytes(b)?
+    let pages = unpack(saved)?
+    assert pages[0].imported_arrays.contains(1)
+    assert shown(pages[0],16385)==""
+    edit(mut pages[0],"4")
+    assert shown(pages[0],49153)=="4"
+}

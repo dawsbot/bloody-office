@@ -3,14 +3,19 @@ namespace sheets
 // The caller writes the opening cell tag and its attributes except type.
 priv fn cell_content(mut out: std.bytes.Bytes, p: Page, k: u64) {
     let .Some(s) = p.data.raw.lookup(k) else {
-        out.push_str("/>")
+        if p.data.spills.lookup(k) is .Some(a) { spill_cache(mut out,a) }
+        else { out.push_str("/>") }
         return
     }
     if s.starts_with("=") {
         let cached = p.data.cache.lookup(k)
         if cached is .Some(.Text(_)) { out.push_str(" t=\"str\"") }
         if cached is .Some(.Bool(_)) { out.push_str(" t=\"b\"") }
-        out.push_str("><f>")
+        if p.data.shapes.lookup(k) is .Some(area) {
+            out.push_str(" cm='1'><f t='array' ref='${area_text(area)}'>")
+        } else if dynamic_source(s) {
+            out.push_str(" cm='1'><f t='array' ref='${label(k)}'>")
+        } else { out.push_str("><f>") }
         xml.escape_text(mut out, workbook_formula(s[1..s.len()].clone(),true))
         out.push_str("</f>")
         if cached is .Some(a) {
@@ -38,6 +43,9 @@ priv fn sheet_xml(p: Page) -> std.bytes.Bytes {
     }
     for k in p.fill.items_view() {
         if !p.data.raw.contains(k) && !p.bold.contains(k) { ids.push(k) }
+    }
+    for k in p.data.spills.keys_view() {
+        if !p.data.raw.contains(k) && !p.bold.contains(k) && !p.fill.contains(k) { ids.push(k) }
     }
     ids.sort()
     let prev: u64 = 0
@@ -90,6 +98,7 @@ priv fn pack(pages: Vec<Page>) -> Vec<u8> fails { Invalid } {
     store_part(mut z,"xl/_rels/workbook.xml.rels", rel)?
     store_part(mut z,"[Content_Types].xml", types)?
     store_part(mut z,"xl/styles.xml",style_xml(styles)?)?
+    ensure_spill_metadata(mut z,pages)?
     save_sizes(mut z,pages,paths)?
     save_features(mut z,pages,paths)?
     save_definitions(mut z,pages,paths)?
@@ -120,6 +129,7 @@ priv fn scan(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str) fails { 
     let field = ""
     let text = ""
     let formula = ""
+    let metadata = false
     loop {
         let .Ok(step) = try sc.next() else { fail .File }
         let .Token { token: t } = step else { break }
@@ -145,7 +155,11 @@ priv fn scan(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str) fails { 
             }
             if tag=="col" || tag=="row" { read_size(mut p,tag,t,buf) }
             if tag == "si" { text = "" }
+            if tag=="f" && metadata && attr(t,buf,"t")=="array" {
+                if (try simple_area(attr(t,buf,"ref"))) is .Ok(r) { p.imported_arrays.insert(id,r) }
+            }
             if tag == "c" {
+                metadata = attr(t,buf,"cm")=="1"
                 let .Ok(k) = try address(attr(t,buf,"r")) else { fail .File }
                 id = k
                 kind = attr(t,buf,"t")
@@ -201,12 +215,14 @@ priv fn unpack(data: [u8]) -> Vec<Page> fails { Invalid } {
     let advanced = advanced_flags(z) ?? []
     let flags = style_flags(z) ?? []
     let masks = workbook_formats(z) ?? []
+    let dynamic = z.find("xl/metadata.xml").is_some() && dynamic_record(xml_part(z,"xl/metadata.xml") ?? "")
     for i in 0..names.len()/2 {
         let p = page(names[2*i])
         let .Some(path) = paths.lookup(names[2*i+1]) else { fail .File }
         p.worksheet_path = path.clone()
         let bytes = part(z,path)?
         scan(bytes, mut p, mut strings, "worksheet")?
+        if dynamic { detach_spills(mut p) } else { p.imported_arrays.clear() }
         read_features(mut p,std.text.from_utf8_slice(bytes) ?? "")?
         for k in p.style_ids.keys_view() {
             let id = p.style_ids.get(k) ?? 0

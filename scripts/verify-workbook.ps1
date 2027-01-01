@@ -32,6 +32,12 @@ try {
         }
         if ($failures) { throw "Modern formula failures $failures" }
         Write-Output "Verified $($expected.Count) modern formulas"
+        if (!$data.Range('J1').HasSpill -or !$data.Range('M1').HasSpill -or
+            $data.Range('K3').Value2 -ne 6 -or $data.Range('M1').Value2 -ne 5 -or
+            $data.Range('N3').Value2 -ne 2 -or $data.Range('P1').Value2 -ne 21) {
+            throw "Spill failure J1 $($data.Range('J1').Formula2) K3 $($data.Range('K3').Text) M1 $($data.Range('M1').Text) P1 $($data.Range('P1').Text)"
+        }
+        Write-Output 'Verified SEQUENCE and SORT spills and spill total'
         $pivot = $book.Worksheets.Item(2).PivotTables(1)
         $chart = $book.Worksheets.Item(3).ChartObjects(1).Chart
         $metrics = $book.Worksheets.Item(4)
