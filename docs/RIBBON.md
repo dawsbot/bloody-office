@@ -21,7 +21,7 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 85 | 21 | 34 |
+| Ribbon commands (below) | 87 | 23 | 32 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
 
@@ -42,6 +42,10 @@ A later change added Sparklines and the F11, Alt+F1, Alt+PageDown,
 Alt+PageUp and Ctrl+8 shortcuts. Before it the counts were 85 / 20 / 35
 ribbon commands, 131 / 3 / 14 Windows shortcuts and 93 / 8 / 5 Mac
 shortcuts.
+
+A later change added Create from Selection, Zoom to Selection, Workbook
+Statistics and Consolidate. Two rows were split, so the totals differ.
+Before it the ribbon counts were 85 / 21 / 34.
 
 ## File (Backstage)
 
@@ -145,7 +149,7 @@ shortcuts.
 | Function Library | Recently Used, Financial, Logical, Text, Date & Time, Lookup, Math, More | yes | New. **Formulas → Function Library** opens Insert Function at that category |
 | Defined Names | Name Manager, Define Name | yes | Workbook and sheet scope |
 | Defined Names | Use in Formula | partial | Names appear in completion |
-| Defined Names | Create from Selection | missing | |
+| Defined Names | Create from Selection | yes | Top row, left column, bottom row and right column labels; spaces and symbols become _, names that look like numbers or cell references get a _; workbook scope; one undo step |
 | Formula Auditing | Trace Precedents, Trace Dependents, Remove Arrows | yes | |
 | Formula Auditing | Show Formulas | yes | |
 | Formula Auditing | Error Checking | yes | |
@@ -172,7 +176,8 @@ shortcuts.
 | Data Tools | Remove Duplicates | yes | |
 | Data Tools | Data Validation | yes | |
 | Data Tools | Circle Invalid Data | yes | |
-| Data Tools | Consolidate, Relationships, Manage Data Model | missing | |
+| Data Tools | Consolidate | partial | Sum, Count, Average, Max, Min and Product over ranges on any sheet, by position or by top-row and left-column labels; values are written at the active cell in one undo step. Create links to source data is missing |
+| Data Tools | Relationships, Manage Data Model | missing | |
 | Forecast | What-If Analysis (Scenario Manager, Goal Seek, Data Table) | yes | |
 | Forecast | Forecast Sheet | missing | FORECAST.ETS functions work |
 | Outline | Group, Ungroup | yes | |
@@ -183,7 +188,8 @@ shortcuts.
 
 | Group | Command | Status | Notes |
 |---|---|---|---|
-| Proofing | Spelling, Thesaurus, Workbook Statistics | missing | |
+| Proofing | Workbook Statistics | yes | End of sheet, cells with data, tables, PivotTables, formulas, charts, sparklines and notes for the sheet; sheets, the same totals, defined names and macros for the workbook |
+| Proofing | Spelling, Thesaurus | missing | |
 | Accessibility | Check Accessibility | missing | |
 | Language | Translate | missing | |
 | Comments | New Comment, Delete, Previous, Next, Show Comments | missing | Threaded comments |
@@ -204,7 +210,7 @@ shortcuts.
 | Show | Gridlines | yes | |
 | Show | Formula Bar, Headings, Ruler | partial | Formula bar expands and collapses; it cannot be hidden |
 | Zoom | Zoom In, Zoom Out, 100% | yes | |
-| Zoom | Zoom to Selection | missing | |
+| Zoom | Zoom to Selection | partial | Fits the selection to the grid and scrolls it to the top; zoom stays within Sheets' 60-200% range (Excel allows 10-400%) |
 | Window | Freeze Panes, Freeze Top Row, Freeze First Column | yes | |
 | Window | New Window, Arrange All, Split, Hide, View Side by Side | missing | |
 | Macros | View Macros | yes | |

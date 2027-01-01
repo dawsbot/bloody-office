@@ -1,0 +1,205 @@
+namespace sheets
+
+// Formulas → Defined Names → Create from Selection. Labels in the chosen
+// edges of the selection name the cells beside them, with workbook scope.
+// All the names are one undo step.
+
+priv struct NameDraft {
+    area: Rect = rect(0,0),
+    top: bool = false,
+    left: bool = false,
+    bottom: bool = false,
+    right: bool = false,
+}
+
+priv fn name_label(p: Page,id: u64) -> bool {
+    let text = formatted(p,id).trim()
+    !text.is_empty() && (try std.num.parse_f64(text)).is_err()
+}
+
+// Excel's guess: a text top row and a text left column are labels.
+priv fn open_create_names(mut b: Book) {
+    let p = b.pages[b.tab]
+    let area = selection(p)
+    if area.b==area.t && area.r==area.l { area = current_region(p,p.selected) ?? area }
+    if area.b==area.t && area.r==area.l {
+        b.info = "Select labels and the cells they name"
+        return
+    }
+    let top = false
+    let left = false
+    if area.b>area.t {
+        let start = if area.r>area.l && !occupied(p,area.t*16384+area.l) { area.l+1 } else { area.l }
+        top = true
+        for x in start..=area.r {
+            if !name_label(p,area.t*16384+x) { top = false }
+        }
+    }
+    if area.r>area.l { left = name_label(p,(area.t+1)*16384+area.l) || !top }
+    b.name_draft = NameDraft { area,top,left: left && area.r>area.l }
+    b.ribbon = "Create Names"
+    b.ribbon_page = 0
+}
+
+// Replace what a name may not hold with _, as Excel does, and keep names
+// that look like cell references or numbers apart with a leading or
+// trailing underscore.
+priv fn sanitize_name(label: str) -> str {
+    let text = label.trim()
+    if text.is_empty() { return "" }
+    let out: str = ""
+    let spaced = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let keep = std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c==95 || c==46 || c==92
+        if keep {
+            out.push(text[i..i+1])
+            spaced = false
+        } else if c<128 || !spaced {
+            out.push("_")
+            spaced = c>=128
+        }
+    }
+    let first = out.byte(0)
+    if !(std.text.is_ascii_alpha(first) || first==95 || first==92) { out = "_${out}" }
+    if out.len()>255 { out = out[0..255].clone() }
+    if !allowed_identifier(std.text.upper(out)) { out.push("_") }
+    out
+}
+
+priv fn name_range(title: str,l: u64,t: u64,r: u64,b: u64) -> str {
+    if l==r && t==b { "${sheet_title(title)}!${absolute_cell(l,t)}" } else { definition_target(title,Rect { l,t,r,b }) }
+}
+
+// (name, target) pairs in Excel's order: top, left, bottom, right.
+priv fn created_names(p: Page,d: NameDraft) -> Vec<(str,str)> {
+    let a = d.area
+    let out: Vec<(str,str)> = []
+    let t = if d.top { a.t+1 } else { a.t }
+    let bottom = if d.bottom { a.b-1 } else { a.b }
+    let l = if d.left { a.l+1 } else { a.l }
+    let r = if d.right { a.r-1 } else { a.r }
+    if t>bottom+1 || l>r+1 { return out }
+    if d.top && t<=bottom {
+        for x in l..=r { out.push((sanitize_name(formatted(p,a.t*16384+x)),name_range(p.name,x,t,x,bottom))) }
+    }
+    if d.left && l<=r {
+        for y in t..=bottom { out.push((sanitize_name(formatted(p,y*16384+a.l)),name_range(p.name,l,y,r,y))) }
+    }
+    if d.bottom && t<=bottom {
+        for x in l..=r { out.push((sanitize_name(formatted(p,a.b*16384+x)),name_range(p.name,x,t,x,bottom))) }
+    }
+    if d.right && l<=r {
+        for y in t..=bottom { out.push((sanitize_name(formatted(p,y*16384+a.r)),name_range(p.name,l,y,r,y))) }
+    }
+    out
+}
+
+priv fn apply_create_names(mut b: Book) -> str {
+    let d = b.name_draft
+    if !d.top && !d.left && !d.bottom && !d.right { return "Choose where the labels are" }
+    if b.pages[0].structure_locked || b.pages[b.tab].locked { return "Workbook or sheet protected" }
+    let tab = b.tab
+    let pairs = created_names(b.pages[tab],d)
+    let start = b.pages[tab].undo.len()
+    let batch = b.pages[tab].batch+1
+    let made: u64 = 0
+    let skipped: u64 = 0
+    for (name,target) in pairs {
+        let upper = std.text.upper(name)
+        let key = ":$upper"
+        let taken = false
+        for def in b.pages[0].data.tables { if def.name==upper { taken = true } }
+        if name.is_empty() || taken || b.pages[0].name_titles.lookup(key)==.Some("") {
+            skipped += 1
+            continue
+        }
+        change_definition(mut b,key,name,target)
+        made += 1
+    }
+    merge_batches(mut b.pages[tab],start,batch)
+    if made>0 {
+        refresh_shadowed(mut b.pages)
+        recalc_links(mut b.pages,false)
+    }
+    if made==0 { "No names created" } else if skipped>0 { "Created $made names; skipped $skipped labels" } else { "Created $made names" }
+}
+
+priv fn create_names_command(mut b: Book,op: str) -> bool {
+    if !op.starts_with("cfs:") { return false }
+    if op=="cfs:open" { open_create_names(mut b) }
+    else if op=="cfs:top" { b.name_draft.top = !b.name_draft.top }
+    else if op=="cfs:left" { b.name_draft.left = !b.name_draft.left }
+    else if op=="cfs:bottom" { b.name_draft.bottom = !b.name_draft.bottom }
+    else if op=="cfs:right" { b.name_draft.right = !b.name_draft.right }
+    else if op=="cfs:apply" {
+        b.info = apply_create_names(mut b)
+        b.clip_notice = true
+        b.ribbon = "Formulas"
+        b.ribbon_page = 0
+    }
+    true
+}
+
+priv fn create_names_buttons(b: Book,mut strip: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId,accent: ui.StyleId) {
+    let d = b.name_draft
+    ribbon_button(mut strip,"cfsApply","OK",accent,.Run { op: "cfs:apply" })
+    ribbon_button(mut strip,"cfsCancel","Cancel",normal,.Ribbon { name: "Formulas" })
+    let sides: Vec<(str,str,bool)> = [("top","Top row",d.top),("left","Left column",d.left),("bottom","Bottom row",d.bottom),("right","Right column",d.right)]
+    for (key,label,on) in sides {
+        ribbon_button(mut strip,"cfs$key",if on { "✓ $label" } else { label },if on { marked } else { normal },.Run { op: "cfs:$key" })
+    }
+}
+
+priv fn create_names_sample() -> Book {
+    let p = page("Sales")
+    let rows: Vec<Vec<str>> = [["","Jan","Feb Sales"],["East","1","2"],["2024","3","4"],["A1","5","6"]]
+    for y in 0..rows.len() {
+        for x in 0..3 { if !rows[y][x].is_empty() { put(mut p,y*16384+x,rows[y][x]) } }
+    }
+    put(mut p,5*16384,"=SUM(Jan)")
+    recalc(mut p)
+    p.selected = 0
+    p.anchor = .Some(3*16384+2)
+    Book { pages: [p] }
+}
+
+test "Create from Selection sanitises labels like Excel" {
+    assert sanitize_name("Feb Sales")=="Feb_Sales"
+    assert sanitize_name("2024")=="_2024"
+    assert sanitize_name("A1")=="A1_"
+    assert sanitize_name("R")=="R_"
+    assert sanitize_name("Net (USD)")=="Net__USD_"
+    assert sanitize_name("  ")==""
+}
+
+test "Create from Selection names rows and columns in one undo step" {
+    let b = create_names_sample()
+    assert create_names_command(mut b,"cfs:open") && b.ribbon=="Create Names"
+    assert b.name_draft.top && b.name_draft.left && b.name_draft.area==rect(0,3*16384+2)
+    assert create_names_command(mut b,"cfs:apply") && b.info=="Created 5 names"
+    let names = b.pages[0].data.names
+    assert names.get(":JAN")?=="'Sales'!$$B$$2:$$B$$4"
+    assert names.get(":FEB_SALES")?=="'Sales'!$$C$$2:$$C$$4"
+    assert names.get(":EAST")?=="'Sales'!$$B$$2:$$C$$2"
+    assert names.get(":_2024")?=="'Sales'!$$B$$3:$$C$$3"
+    assert names.get(":A1_")?=="'Sales'!$$B$$4:$$C$$4"
+    recalc(mut b.pages[0])
+    assert shown(b.pages[0],5*16384)=="9"
+    assert replay(mut b.pages[0],true)
+    assert b.pages[0].data.names.is_empty()
+}
+
+test "Create from Selection uses the bottom row and right column" {
+    let b = Book { pages: [page("Q")] }
+    put(mut b.pages[0],0,"1")
+    put(mut b.pages[0],1,"Total")
+    b.pages[0].selected = 0
+    b.pages[0].anchor = .Some(1)
+    assert create_names_command(mut b,"cfs:open") && !b.name_draft.top
+    b.name_draft.left = false
+    assert create_names_command(mut b,"cfs:right") && create_names_command(mut b,"cfs:apply")
+    assert b.pages[0].data.names.get(":TOTAL")?=="'Q'!$$A$$1"
+    b.pages[0].locked = true
+    assert create_names_command(mut b,"cfs:open") && create_names_command(mut b,"cfs:apply") && b.info=="Workbook or sheet protected"
+}
