@@ -300,6 +300,7 @@ In implementation order. Each box covers the full item.
 - [x] [Run VBA macros](docs/VBA.md#run-macros) from the Macros dialog and the Immediate Window in a sandbox with Trust Center settings.
 - [x] [Debug VBA macros](docs/VBA.md#debug-macros) with breakpoints, stepping, locals, watches and the call stack, and answer MsgBox and InputBox while a macro runs.
 - [x] Run [workbook and worksheet events](docs/VBA.md#events) (Workbook_Open, Worksheet_Change, Worksheet_SelectionChange, Workbook_BeforeSave) after content is enabled.
+- [x] [Record macros](docs/VBA.md#record-macros) from the Developer or View tab, with absolute or relative references, into VBA that the interpreter replays. Sorting, fills, copy and paste and some formats are not recorded yet.
 - [x] Show [UserForms](docs/VBA.md#userforms) from macros with their designer controls and events, and keep form designers byte for byte on save.
 - [x] Match desktop Excel on the VBA language and library: 3,656 of 3,659 language cases and 1,714 of 1,717 library expressions recorded from desktop Excel match. [Known gaps](tests/vba_run/known-gaps.txt).
 - [ ] Match the Excel object model in macros. Range, Cells, Worksheets, Application, Selection, formulas, formatting and sheet operations run, but only 4 of 120 object-model cases and none of the 15 [business macros](tests/vba_real/README.md) have been checked against desktop Excel yet.
