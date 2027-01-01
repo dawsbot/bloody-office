@@ -1,8 +1,8 @@
-# Use a separate, unsaved workbook. The SSH runner provides all three TSVs in memory.
+# Use a separate, unsaved workbook. The SSH runner provides the TSV fixtures in memory.
 $ErrorActionPreference = 'Stop'
 if (!$fixtures) {
-    $fixtures = @{}
-    foreach ($name in 'excel','independent','coverage') {
+    $fixtures = [ordered]@{}
+    foreach ($name in (Get-Content -LiteralPath (Join-Path $PSScriptRoot "../tests/formulas.txt") -Encoding UTF8)) {
         $fixtures[$name] = Get-Content -LiteralPath (Join-Path $PSScriptRoot "../tests/$name.tsv") -Encoding UTF8
     }
 }
@@ -35,7 +35,7 @@ try {
     }
     $culture = [System.Globalization.CultureInfo]::InvariantCulture
     $bad = 0
-    foreach ($name in 'excel','independent','coverage') {
+    foreach ($name in $fixtures.Keys) {
         if ($name -eq 'independent') {
             for ($i = 0; $i -lt 4; $i++) {
                 $key = [double](1+3*$i)
@@ -50,8 +50,15 @@ try {
         foreach ($line in $fixtures[$name]) {
             if (!$line) { continue }
             $formula, $expected = $line.Split("`t")
-            $cell.Formula2 = $formula
-            [void]$cell.Calculate()
+            try {
+                $cell.Formula2 = $formula
+                [void]$cell.Calculate()
+            } catch {
+                $total++
+                $bad++
+                Write-Output "$name case $total $formula failed $($_.Exception.Message)"
+                continue
+            }
             $actual = $cell.Value2
             if ($actual -is [int]) { $actual = $cell.Text }
             $total++

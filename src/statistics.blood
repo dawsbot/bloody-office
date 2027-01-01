@@ -1,0 +1,111 @@
+namespace sheets
+
+priv fn sorted_numbers(g: Grid) -> Vec<f64> {
+    let values: Vec<f64> = []
+    for a in g.items { if a is .Num(x) { values.push(x) } }
+    values.sort_by { a,b => if a<b { .Less } else if a>b { .Greater } else { .Equal } }
+    values
+}
+
+priv fn position_stat(name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+    let ranking = name.starts_with("RANK")
+    let reverse = name.starts_with("PERCENTRANK")
+    if args.len()!=2 && !(args.len()==3 && (ranking || reverse)) { fail .Syntax }
+    let v = sorted_numbers(args[if ranking { 1 } else { 0 }])
+    let n = v.len()
+    let x = numeric(args[if ranking { 0 } else { 1 }])?
+    let exclusive = name.ends_with(".EXC")
+    if ranking || reverse {
+        let i: u64 = 0
+        while i<n && v[i]<x { i += 1 }
+        if ranking {
+            if i==n || v[i]!=x { fail .Missing }
+            let end = i+1
+            while end<n && v[end]==x { end += 1 }
+            let ascending = args.len()==3 && numeric(args[2])?!=0.0
+            let rank = (if ascending { i+1 } else { n-end+1 }).to_f64()
+            if name=="RANK.AVG" { rank += (end-i-1).to_f64()/2.0 }
+            return scalar(.Num(rank))
+        }
+        if n==0 { fail .Num }
+        if i==n || x<v[0] { fail .Missing }
+        let digits = if args.len()==3 { std.f64.trunc(numeric(args[2])?) } else { 3.0 }
+        if digits<1.0 { fail .Num }
+        let index = i.to_f64()
+        if x<v[i] { index -= (v[i]-x)/(v[i]-v[i-1]) }
+        if !exclusive && n==1 { fail .DivZero }
+        let p = if exclusive { (index+1.0)/(n+1).to_f64() } else { index/(n-1).to_f64() }
+        let scale = std.f64.pow(10.0,std.num.min(digits,15.0))
+        return scalar(.Num(std.f64.trunc(p*scale)/scale))
+    }
+    if n==0 { fail .Num }
+    let fraction = if name.starts_with("QUARTILE") { std.f64.trunc(x)/4.0 } else { x }
+    if fraction<0.0 || fraction>1.0 { fail .Num }
+    let index = if exclusive { fraction*(n+1).to_f64()-1.0 } else { fraction*(n-1).to_f64() }
+    if index<0.0 || index>(n-1).to_f64() { fail .Num }
+    let i = index.to_u64()
+    if i==n-1 { return scalar(.Num(v[i])) }
+    scalar(.Num(v[i]+(index-i.to_f64())*(v[i+1]-v[i])))
+}
+
+// Pair by position before removing nonnumeric cells. Removing values
+// from each array separately would match unrelated observations.
+priv fn regression_stat(name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+    let forecast = name=="FORECAST" || name=="FORECAST.LINEAR"
+    let start: u64 = if forecast { 1 } else { 0 }
+    if args.len()!=start+2 { fail .Syntax }
+    let y = args[start]
+    let x = args[start+1]
+    if y.items.len()!=x.items.len() { fail .Missing }
+    let xs = Moments {}
+    let ys = Moments {}
+    let cross: f64 = 0.0
+    for j in 0..y.items.len() {
+        let .Num(a) = x.items[j] else { continue }
+        let .Num(b) = y.items[j] else { continue }
+        let dx = a-xs.mean
+        observe(mut xs,a)
+        observe(mut ys,b)
+        cross += dx*(b-ys.mean)
+    }
+    if name=="COVAR" || name.starts_with("COVARIANCE.") {
+        let divisor = if name=="COVARIANCE.S" { xs.count-1.0 } else { xs.count }
+        if divisor<=0.0 { fail .DivZero }
+        return scalar(.Num(cross/divisor))
+    }
+    if xs.m2==0.0 { fail .DivZero }
+    let slope = cross/xs.m2
+    if name=="SLOPE" { return scalar(.Num(slope)) }
+    if name=="INTERCEPT" { return scalar(.Num(ys.mean-slope*xs.mean)) }
+    if forecast { return scalar(.Num(ys.mean+slope*(numeric(args[0])?-xs.mean))) }
+    if name=="STEYX" {
+        if xs.count<=2.0 { fail .DivZero }
+        return scalar(.Num(std.f64.sqrt(std.num.max(0.0,ys.m2-cross*slope)/(xs.count-2.0))))
+    }
+    if ys.m2==0.0 { fail .DivZero }
+    let r = cross/std.f64.sqrt(xs.m2)/std.f64.sqrt(ys.m2)
+    scalar(.Num(if name=="RSQ" { r*r } else { r }))
+}
+
+test "statistics compatibility" {
+    provide { std.sys.Host } { check_cases("tests/statistics.tsv",116)? }
+}
+
+priv fn check_statistics() -> bool {
+    let p = page("Statistics")
+    let checks: Vec<Vec<str>> = [
+        ["=PERCENTILE.INC({1,2,3,4},0.5)","2.5"],
+        ["=QUARTILE.EXC({1,2,3,4},1)","1.25"],
+        ["=PERCENTRANK.EXC({10,20,30},25)","0.625"],
+        ["=RANK.AVG(4,{2,4,4,5})","2.5"],
+        ["=FORECAST.LINEAR(7,{4,6,8},{1,2,3})","16"],
+        ["=COVARIANCE.S({1,2,3},{2,4,6})","2"],
+        ["=AVERAGEIF(B1:B2,\">0\")","#DIV/0!"],
+    ]
+    for i in 0..checks.len() { put(mut p,i*16384,checks[i][0]) }
+    recalc(mut p)
+    for i in 0..checks.len() { if shown(p,i*16384)!=checks[i][1] { return false } }
+    true
+}
+
+test "rank and regression native checks" { assert check_statistics() }

@@ -22,7 +22,7 @@ if implemented!=set(hints):
     raise ValueError(f"Completion mismatch {implemented.symmetric_difference(hints)}")
 cases = Counter()
 formulas = set()
-for fixture in ("excel","independent","coverage"):
+for fixture in (root/"tests/formulas.txt").read_text().splitlines():
     for line in (root/f"tests/{fixture}.tsv").read_text().splitlines():
         formula = line.split("\t")[0]
         if formula in formulas:
@@ -30,6 +30,8 @@ for fixture in ("excel","independent","coverage"):
         formulas.add(formula)
         cases.update(set(re.findall(r'\b([A-Z][A-Z0-9.]*)\(',re.sub(r'"[^"]*"','',formula))))
 print(len(catalog), len(implemented), len(cases), len(formulas), implemented-catalog, cases.keys()-implemented)
+if implemented-set(cases):
+    raise ValueError(f"Missing fixture calls: {implemented-set(cases)}")
 out = ["# Excel function coverage","",
        f"[Microsoft alphabetical index]({url}) covers {len(catalog)} entries including aliases and entity methods. The dispatcher recognizes {len(implemented)} functions. {len(cases)} appear in the {len(formulas):,} formula fixtures.",
        "", "Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL supports codes 1 through 11 and 101 through 111 for direct ranges.",

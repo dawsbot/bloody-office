@@ -1,0 +1,281 @@
+namespace sheets
+
+priv fn fin_arg(args: Vec<Grid>, at: u64, fallback: f64) -> f64 fails { Fault } {
+    if at>=args.len() { return fallback }
+    numeric(args[at])?
+}
+
+priv fn fin_result(value: f64) -> Grid fails { Fault } {
+    if !value.is_finite() { fail .Num }
+    scalar(.Num(value))
+}
+
+// Growth and the accumulated value of a unit payment. expm1 keeps small
+// positive rates from losing significant digits in the annuity factor.
+priv fn fin_factors(rate: f64, periods: f64, due: bool) -> (f64,f64) {
+    if rate==0.0 { return (1.0,periods) }
+    let growth = std.f64.pow(1.0+rate,periods)
+    let change = if rate> -1.0 { std.f64.expm1(std.f64.log1p(rate)*periods) } else { growth-1.0 }
+    (growth,change/rate*(if due { 1.0+rate } else { 1.0 }))
+}
+
+priv fn fin_payment(rate: f64, n: f64, pv: f64, fv: f64, due: bool) -> f64 fails { Fault } {
+    let (growth,factor) = fin_factors(rate,n,due)
+    if factor==0.0 { fail .DivZero }
+    -(pv*growth+fv)/factor
+}
+
+priv fn fin_balance(rate: f64, n: f64, pv: f64, payment: f64, due: bool) -> f64 {
+    let (growth,factor) = fin_factors(rate,n,due)
+    pv*growth+payment*factor
+}
+
+// Solve the annuity balance by Newton iteration. Derivative of the payment
+// series at zero is the sum of the period indices.
+priv fn fin_rate(n: f64, payment: f64, pv: f64, fv: f64, due: bool, guess: f64) -> f64 fails { Fault } {
+    if n<=0.0 { fail .Num }
+    let r = guess
+    for _ in 0..64 {
+        if !r.is_finite() || r<= -1.0 { fail .Num }
+        let (growth,series) = fin_factors(r,n,false)
+        let dg = n*growth/(1.0+r)
+        let ds = if r.abs()<1e-10 { n*(n-1.0)*0.5 } else { (dg-series)/r }
+        let multiplier = if due { 1.0+r } else { 1.0 }
+        let balance = pv*growth+payment*series*multiplier+fv
+        let slope = pv*dg+payment*(ds*multiplier+(if due { series } else { 0.0 }))
+        if slope==0.0 { fail .Num }
+        let step = balance/slope
+        if step.abs()<1e-13 { return r-step }
+        r -= step
+    }
+    fail .Num
+}
+
+priv fn fin_loan(name: str,args: Vec<Grid>) -> f64 fails { Fault } {
+    let detail = name=="IPMT" || name=="PPMT"
+    let cumulative = name=="CUMIPMT" || name=="CUMPRINC"
+    let min: u64 = if cumulative { 6 } else if detail { 4 } else { 3 }
+    let max: u64 = if cumulative || detail || name=="RATE" { 6 } else { 5 }
+    if args.len()<min || args.len()>max { fail .Syntax }
+    let a = numeric(args[0])?
+    let b = numeric(args[1])?
+    let c = numeric(args[2])?
+    let d = fin_arg(args,3,0.0)?
+    let e = fin_arg(args,4,0.0)?
+    let f = fin_arg(args,5,if name=="RATE" { 0.1 } else { 0.0 })?
+    let due = if detail || cumulative { f!=0.0 } else { e!=0.0 }
+    if name=="RATE" { return fin_rate(a,b,c,d,due,f)? }
+    if name=="NPER" {
+        if a==0.0 {
+            if b==0.0 { fail .DivZero }
+            return -(c+d)/b
+        }
+        let adjusted = if due { b*(1.0+a) } else { b }
+        let ratio = (adjusted-a*d)/(adjusted+a*c)
+        if ratio<=0.0 || a<= -1.0 { fail .Num }
+        return std.f64.ln(ratio)/std.f64.log1p(a)
+    }
+    if name=="FV" { return -fin_balance(a,b,d,c,due) }
+    if name=="PV" {
+        let (growth,factor) = fin_factors(a,b,due)
+        if growth==0.0 { fail .DivZero }
+        return -(c*factor+d)/growth
+    }
+    if name=="PMT" && b==0.0 { fail .Num }
+    if name=="PMT" { return fin_payment(a,b,c,d,due)? }
+    if cumulative {
+        let first = std.f64.trunc(d)
+        let last = std.f64.trunc(e)
+        if a<=0.0 || b<=0.0 || c<=0.0 || first<1.0 || first>last || last>b || (f!=0.0 && f!=1.0) { fail .Num }
+        let payment = fin_payment(a,b,c,0.0,due)?
+        // Principal is the change between the two outstanding balances.
+        let before = if first==1.0 { c } else { fin_balance(a,first-1.0,c,payment,due)/(if due { 1.0+a } else { 1.0 }) }
+        let after = fin_balance(a,last,c,payment,due)/(if due { 1.0+a } else { 1.0 })
+        let principal = after-before
+        if name=="CUMPRINC" { return principal }
+        return payment*(last-first+1.0)-principal
+    }
+    if b<1.0 || b>c { fail .Num }
+    let payment = fin_payment(a,c,d,e,due)?
+    let interest = if due && b==1.0 { 0.0 } else {
+        -a*fin_balance(a,b-1.0,d,payment,due)/(if due { 1.0+a } else { 1.0 })
+    }
+    if name=="IPMT" { interest } else { payment-interest }
+}
+
+priv fn fin_irr(flows: Vec<f64>, guess: f64) -> f64 fails { Fault } {
+    let positive = false
+    let negative = false
+    for v in flows {
+        if v>0.0 { positive = true }
+        if v<0.0 { negative = true }
+    }
+    if !positive || !negative { fail .Num }
+    let r = guess
+    for _ in 0..64 {
+        if r<= -1.0 || !r.is_finite() { fail .Num }
+        let value = 0.0
+        let derivative = 0.0
+        let weight = 1.0
+        for i in 0..flows.len() {
+            let amount = flows[i]*weight
+            value += amount
+            derivative -= i.to_f64()*amount/(1.0+r)
+            weight /= 1.0+r
+        }
+        if derivative==0.0 { fail .Num }
+        let step = value/derivative
+        if step.abs()<1e-13 { return r-step }
+        if step>=1.0+r { r = (r-1.0)/2.0 }
+        else { r -= step }
+    }
+    fail .Num
+}
+
+priv fn fin_flows(name: str,args: Vec<Grid>) -> f64 fails { Fault } {
+    if name=="IRR" {
+        if args.len()<1 || args.len()>2 { fail .Syntax }
+        let flows: Vec<f64> = []
+        for item in args[0].items {
+            if item is .Num(v) { flows.push(v) }
+        }
+        return fin_irr(flows,fin_arg(args,1,0.1)?)?
+    }
+    if name=="MIRR" {
+        if args.len()!=3 { fail .Syntax }
+        let expense = numeric(args[1])?
+        let reinvest = numeric(args[2])?
+        let n: f64 = 0.0
+        let pv = 0.0
+        let fv = 0.0
+        let discount = 1.0
+        for item in args[0].items {
+            let .Num(v) = item else { continue }
+            fv *= 1.0+reinvest
+            if v>0.0 { fv += v }
+            if v<0.0 { pv -= v*discount }
+            discount /= 1.0+expense
+            n += 1.0
+        }
+        if pv==0.0 || fv==0.0 || n<2.0 { fail .DivZero }
+        return std.f64.pow(fv/pv,1.0/(n-1.0))-1.0
+    }
+    if args.len()<2 { fail .Syntax }
+    let a = numeric(args[0])?
+    if name=="FVSCHEDULE" {
+        if args.len()!=2 { fail .Syntax }
+        let amount = a
+        for item in args[1].items {
+            if item is .Blank { continue }
+            let .Num(v) = item else { fail .Value }
+            amount *= 1.0+v
+        }
+        return amount
+    }
+    if a== -1.0 { fail .DivZero }
+    let sum = 0.0
+    let weight = 1.0
+    for i in 1..args.len() {
+        for item in args[i].items {
+            if item is .Num(v) {
+                weight /= 1.0+a
+                sum += v*weight
+            }
+        }
+    }
+    sum
+}
+
+priv fn fin_pairs(name: str,args: Vec<Grid>) -> f64 fails { Fault } {
+    if args.len()!=2 { fail .Syntax }
+    let a = numeric(args[0])?
+    let b = std.f64.trunc(numeric(args[1])?)
+    if name=="NOMINAL" || name=="EFFECT" {
+        if a<=0.0 || b<1.0 { fail .Num }
+        if name=="EFFECT" { return std.f64.expm1(b*std.f64.log1p(a/b)) }
+        return b*std.f64.expm1(std.f64.log1p(a)/b)
+    }
+    if b<0.0 { fail .Num }
+    if b==0.0 { fail .DivZero }
+    let base = 1.0
+    while base<b { base *= 10.0 }
+    let whole = std.f64.trunc(a)
+    whole+(a-whole)*(if name=="DOLLARDE" { base/b } else { b/base })
+}
+
+priv fn fin_growth(name: str,args: Vec<Grid>) -> f64 fails { Fault } {
+    if args.len()!=3 { fail .Syntax }
+    let a = numeric(args[0])?
+    let b = numeric(args[1])?
+    let c = numeric(args[2])?
+    if name=="SLN" {
+        if c==0.0 { fail .DivZero }
+        return (a-b)/c
+    }
+    if name=="PDURATION" {
+        if a<=0.0 || b<=0.0 || c<=0.0 { fail .Num }
+        return std.f64.ln(c/b)/std.f64.log1p(a)
+    }
+    if a<=0.0 || b==0.0 || c/b<0.0 { fail .Num }
+    std.f64.pow(c/b,1.0/a)-1.0
+}
+
+priv fn fin_asset(name: str,args: Vec<Grid>) -> f64 fails { Fault } {
+    if args.len()<4 || args.len()>5 { fail .Syntax }
+    let cost = numeric(args[0])?
+    let salvage = numeric(args[1])?
+    let life = numeric(args[2])?
+    let period = numeric(args[3])?
+    if name=="ISPMT" {
+        if args.len()!=4 { fail .Syntax }
+        if life==0.0 { fail .DivZero }
+        return cost*period*(salvage/life-1.0)
+    }
+    if life<=0.0 || period<=0.0 { fail .Num }
+    if name=="SYD" {
+        if args.len()!=4 { fail .Syntax }
+        if period>life { fail .Num }
+        return (cost-salvage)*2.0*(life-period+1.0)/(life*(life+1.0))
+    }
+    if cost<0.0 || salvage<0.0 { fail .Num }
+    if name=="DDB" {
+        let factor = fin_arg(args,4,2.0)?
+        if factor<=0.0 || period>life { fail .Num }
+        let rate = std.f64.min(1.0,factor/life)
+        let balance = if period<=1.0 { cost } else { cost*std.f64.pow(1.0-rate,period-1.0) }
+        return std.f64.max(0.0,std.f64.min(balance*rate,balance-salvage))
+    }
+    let months = std.f64.trunc(fin_arg(args,4,12.0)?)
+    let per = std.f64.trunc(period)
+    if months<1.0 || months>12.0 || per<1.0 || per>life+1.0 || (months==12.0 && per>life) { fail .Num }
+    if cost==0.0 { return 0.0 }
+    let rate = std.f64.round(1000.0*(1.0-std.f64.pow(salvage/cost,1.0/life)))/1000.0
+    let first = cost*rate*months/12.0
+    if per==1.0 { return first }
+    let amount = (cost-first)*std.f64.pow(1.0-rate,per-2.0)*rate
+    if per>life { amount*(12.0-months)/12.0 } else { amount }
+}
+
+priv fn check_finance_extra() -> bool {
+    let p = page("Finance")
+    let cases: Vec<Vec<str>> = [
+        ["=PMT(0,12,1200)","-100"],
+        ["=ROUND(IPMT(0.01,1,12,1000),2)","-10"],
+        ["=FV(0,12,-100)","1200"],
+        ["=ROUND(RATE(2,0,-100,121),5)","0.1"],
+        ["=ROUND(IRR({-100,121}),3)","0.21"],
+        ["=SYD(1000,100,5,1)","300"],
+        ["=DOLLARDE(1.125,8)","1.15625"],
+        ["=EFFECT(0,2)","#NUM!"],
+    ]
+    for i in 0..cases.len() { put(mut p,16384*i,cases[i][0]) }
+    recalc(mut p)
+    for i in 0..cases.len() { if shown(p,i*16384)!=cases[i][1] { return false } }
+    true
+}
+
+test "finance smoke test" { assert check_finance_extra() }
+
+test "Financial function compatibility" {
+    provide { std.sys.Host } { check_cases("tests/finance.tsv",132)? }
+}

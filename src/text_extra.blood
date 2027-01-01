@@ -1,0 +1,210 @@
+namespace sheets
+
+// CHAR and CODE use the Windows workbook code page on both desktops.
+priv fn character_value(name: str,arg: Atom) -> Atom fails { Fault } {
+    if name=="CHAR" || name=="UNICHAR" {
+        let code = std.f64.trunc(number(arg)?)
+        if !code.is_finite() || code<1.0 || code>1114111.0 { fail .Value }
+        if name=="CHAR" {
+            if code>255.0 { fail .Value }
+            return .Text(std.text.from_scalar(std.text.windows_1252_char(code.to_u64().to_u8())))
+        }
+        if code>=55296.0 && code<=57343.0 { fail .Missing }
+        return .Text(std.text.from_scalar(code.to_u64().to_u32()))
+    }
+    let text = as_text(arg)
+    if text.is_empty() { fail .Value }
+    let code = std.text.decode_char(text,0).c
+    if name=="UNICODE" || code<128 { return .Num(code.to_u64().to_f64()) }
+    for i in 128..256 {
+        if std.text.windows_1252_char(i.to_u8())==code { return .Num(i.to_f64()) }
+    }
+    .Num(63.0)
+}
+
+priv fn proper_text(text: str) -> str {
+    let out = ""
+    let first = true
+    for c in text.chars() {
+        let ch = std.text.from_scalar(c)
+        let lower = std.text.lower(ch)
+        let upper = std.text.upper(ch)
+        out.push(if first { upper } else { lower })
+        first = lower==upper
+    }
+    out
+}
+
+// Excel offsets count characters, never UTF-8 bytes.
+priv fn text_byte_offset(text: str,n: u64) -> u64 {
+    let at: u64 = 0
+    for i in 0..n {
+        if at==text.len() { break }
+        at += std.text.decode_char(text,at).len
+    }
+    at
+}
+
+priv fn replace_chars(args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()!=4 { fail .Syntax }
+    let text = as_text(one(args[0])?)
+    let start = std.f64.trunc(numeric(args[1])?)
+    let count = std.f64.trunc(numeric(args[2])?)
+    if start<1.0 || count<0.0 { fail .Value }
+    let first = text_byte_offset(text,std.num.min(start-1.0,text.len().to_f64()).to_u64())
+    let last = text_byte_offset(text,std.num.min(start-1.0+count,text.len().to_f64()).to_u64())
+    let out = splice(text,first,last,as_text(one(args[3])?))
+    if std.text.char_count(out)>32767 { fail .Value }
+    scalar(.Text(out))
+}
+
+// SEARCH reuses the wildcard instructions used by COUNTIF. Stop as soon as
+// the pattern matches a prefix. An implicit trailing star would rescan text.
+priv fn search_prefix(mut sh: Sheet,pattern: Vec<u32>,text: str,from: u64) -> bool fails { Fault } {
+    let at = from
+    let step: u64 = 0
+    let retry: u64 = 0
+    let saved: u64 = 0
+    while step<pattern.len() {
+        charge(mut sh,1)?
+        if pattern[step]==STAR {
+            step += 1
+            retry = step
+            saved = at
+            continue
+        }
+        if at>=text.len() { return false }
+        let ch = std.text.decode_char(text,at)
+        if pattern[step]==SINGLE || pattern[step]==ch.c {
+            step += 1
+            at += ch.len
+        } else if retry>0 && saved<text.len() {
+            saved += std.text.decode_char(text,saved).len
+            at = saved
+            step = retry
+        } else { return false }
+    }
+    true
+}
+
+priv fn locate_text(mut sh: Sheet,search: bool,args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()<2 || args.len()>3 { fail .Syntax }
+    let needle = as_text(one(args[0])?)
+    let text = as_text(one(args[1])?)
+    let start = if args.len()==3 { std.f64.trunc(numeric(args[2])?) } else { 1.0 }
+    if start<1.0 || start>std.text.char_count(text).to_f64()+1.0 { fail .Value }
+    if needle.is_empty() { return scalar(.Num(start)) }
+    if search {
+        let rule = criterion(.Text("=$needle"))
+        text = std.text.upper(text)
+        if !rule.pattern.is_empty() {
+            let i = start.to_u64()-1
+            let at = text_byte_offset(text,i)
+            while at<text.len() {
+                if search_prefix(mut sh,rule.pattern,text,at)? { return scalar(.Num((i+1).to_f64())) }
+                if rule.pattern[0]==STAR { break }
+                i += 1
+                at += std.text.decode_char(text,at).len
+            }
+            fail .Value
+        }
+        needle = std.text.upper(needle)
+    }
+    let .Ok(at) = try text.find_from(needle,text_byte_offset(text,start.to_u64()-1)) else { fail .Value }
+    scalar(.Num(std.text.char_count(text[0..at]).to_f64()+1.0))
+}
+
+priv fn decimal_text(name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()>3 || name=="DOLLAR" && args.len()>2 { fail .Syntax }
+    let n = numeric(args[0])?
+    let digits = if args.len()>1 { std.f64.trunc(numeric(args[1])?) } else { 2.0 }
+    if digits< -308.0 || digits>15.0 { fail .Value }
+    let pattern = if args.len()==3 && numeric(args[2])?!=0.0 { "0" } else { "#,##0" }
+    if digits>0.0 {
+        pattern.push(".")
+        for j in 0..digits.to_u64() { pattern.push("0") }
+    } else if digits<0.0 {
+        let scale = std.f64.pow(10.0,-digits)
+        n = std.f64.round(n/scale)*scale
+    }
+    if name=="FIXED" { return scalar(.Text(number_text(n,pattern)?)) }
+    let text = number_text(n.abs(),pattern)?
+    let currency = "$"
+    currency.push(text)
+    scalar(.Text(if n<0.0 { "($currency)" } else { currency }))
+}
+
+priv fn parse_text_number(name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()>3 || name=="VALUE" && args.len()!=1 { fail .Syntax }
+    let text = as_text(one(args[0])?).trim()
+    if name=="VALUE" {
+        if text.contains(":") { return scalar(.Num(parse_clock(text)?)) }
+        if text.starts_with("$") { text = text[1..text.len()].trim() }
+        if text.starts_with("(") && text.ends_with(")") { text = "-${text[1..text.len()-1]}" }
+    } else {
+        text = text.replace(" ","")
+        if text.is_empty() { return scalar(.Num(0.0)) }
+    }
+    let decimal = if args.len()>1 { as_text(one(args[1])?) } else { "." }
+    let group = if args.len()>2 { as_text(one(args[2])?) } else { "," }
+    decimal = decimal[0..text_byte_offset(decimal,1)].clone()
+    group = group[0..text_byte_offset(group,1)].clone()
+    if decimal==group || decimal.is_empty() { fail .Value }
+    let end = text.len()
+    while end>0 && text.byte(end-1)==37 { end -= 1 }
+    let raw = ""
+    let seen = false
+    for c in text[0..end].chars() {
+        let ch = std.text.from_scalar(c)
+        if ch==decimal {
+            if seen { fail .Value }
+            seen = true
+            raw.push(".")
+        } else if ch==group {
+            if seen { fail .Value }
+        } else if (c>=48 && c<=57) || c==45 || c==43 || c==69 || c==101 {
+            raw.push(ch)
+        } else { fail .Value }
+    }
+    let .Ok(n) = try std.num.parse_f64(raw) else { fail .Value }
+    if !n.is_finite() { fail .Num }
+    for i in end..text.len() { n /= 100.0 }
+    scalar(.Num(n))
+}
+
+priv fn unary_text(name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+    if args.len()!=1 { fail .Syntax }
+    let out: Vec<Atom> = []
+    for arg in args[0].items {
+        if name=="T" { out.push(if arg is .Text(_) { arg.clone() } else { .Text("") }) }
+        else if name=="PROPER" { out.push(.Text(proper_text(as_text(arg)))) }
+        else { out.push(character_value(name,arg)?) }
+    }
+    Grid { width: args[0].width, items: out }
+}
+
+priv fn check_text_extra() -> bool {
+    let p = page("Text")
+    let cases: Vec<Vec<str>> = [
+        ["=UNICHAR(UNICODE(\"☃\"))","☃"],
+        ["=CHAR(CODE(\"Z\"))","Z"],
+        ["=PROPER(\"a-B2c\")","A-B2C"],
+        ["=REPLACE(\"écrit\",2,2,\"x\")","éxit"],
+        ["=SEARCH(\"t?o\",\"one two\")","5"],
+        ["=FIND(\"x\",\"aXx\")","3"],
+        ["=NUMBERVALUE(\"5.000,4\",\",\",\".\")","5000.4"],
+        ["=VALUE(\"25%\")","0.25"],
+        ["=FIXED(1350,-2)","1,400"],
+        ["=DOLLAR(1200)","$1,200.00"],
+        ["=LEN(T(3))","0"],
+    ]
+    for i in 0..cases.len() { put(mut p,i*16384,cases[i][0]) }
+    recalc(mut p)
+    for i in 0..cases.len() { if shown(p,i*16384)!=cases[i][1] { return false } }
+    true
+}
+
+test "Text formula compatibility" {
+    provide { std.sys.Host } { check_cases("tests/text.tsv",58)? }
+    assert check_text_extra()
+}

@@ -17,8 +17,10 @@ def encode(data):
     return base64.b64encode(data).decode('ascii')
 
 # Pass data separately from the PowerShell source. Leave no files on the lab PC.
-lines = ['& {', 'try {', '$fixtures = @{}']
-for name in ('excel', 'independent', 'coverage'):
+lines = ['& {', 'try {', '$fixtures = [ordered]@{}']
+for name in Path('tests/formulas.txt').read_text().splitlines():
+    if not name.isidentifier():
+        sys.exit("Invalid fixture name")
     raw = Path(f'tests/{name}.tsv').read_bytes()
     lines.append(f"$fixtures['{name}'] = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encode(raw)}')) -split '\\r?\\n'")
 lines.extend(Path('scripts/verify-excel.ps1').read_text().splitlines())
