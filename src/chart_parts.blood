@@ -1,0 +1,146 @@
+namespace sheets
+
+priv const CHART_NS: str = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+priv const RICH_NS: str = "http://schemas.openxmlformats.org/drawingml/2006/main"
+
+priv struct ChartDetails {
+    path: str = "",
+    title: str = "",
+    legend: str = "",
+    title_link: bool = false,
+    title_changed: bool = false,
+    legend_changed: bool = false,
+}
+
+priv fn has_chart_edits(p: Page) -> bool {
+    for c in p.charts { if c.title_changed || c.legend_changed { return true } }
+    false
+}
+
+// Only follow internal relationships in the package. Ignore dangling or
+// external objects without making the worksheet unreadable.
+priv fn chart_relationships(z: zip.Archive,path: str,kind: str) -> Vec<str> fails { Invalid } {
+    let dir = std.path.parent_in(.Posix,path) ?? ""
+    let name = std.path.file_name_in(.Posix,path) ?? ""
+    let links = xml_part(z,"$dir/_rels/$name.rels")?
+    let paths: Vec<str> = []
+    for e in elements(links,"Relationship")? {
+        if attr(e.tag,links,"Type")!="$DOC_REL/$kind" || attr(e.tag,links,"TargetMode")=="External" { continue }
+        let target = attr(e.tag,links,"Target")
+        let part_name = if target.starts_with("/") { target[1..target.len()].clone() }
+            else { std.path.normalize_in(.Posix,"$dir/$target") }
+        let prefix = if kind=="drawing" { "xl/drawings/" } else { "xl/charts/" }
+        if part_name.starts_with(prefix) && !part_name.contains("..") && part_name.ends_with(".xml") && !paths.contains(part_name) { paths.push(part_name) }
+        if paths.len()>=128 { break }
+    }
+    paths
+}
+
+// Axis titles lie inside plotArea. Select only the chart title preceding
+// that element. Work from the original bytes to preserve unrelated XML.
+priv fn chart_title_node(text: str) -> Option<Element> fails { Invalid } {
+    let root = element(text,"chart")?
+    let plot = element(text,"plotArea")?
+    for t in elements(text,"title")? {
+        if t.tag.start>=root.tag.end && t.end<=plot.tag.start { return .Some(t.clone()) }
+    }
+    .None
+}
+
+priv fn chart_details(text: str,path: str) -> ChartDetails fails { Invalid } {
+    let _ = element(text,"chartSpace")?
+    let info = ChartDetails { path: path.clone() }
+    if chart_title_node(text)? is .Some(title) {
+        let node = text[title.tag.start..title.end]
+        info.title_link = !elements(node,"strRef")?.is_empty()
+        for span in elements(node,if info.title_link { "v" } else { "t" })? {
+            if span.tag.kind is .StartTag { info.title.push(xml.decode(node[span.tag.end..span.close])) }
+        }
+    }
+    for legend in elements(text,"legend")? {
+        let node = text[legend.tag.start..legend.end]
+        info.legend = "r"
+        for pos in elements(node,"legendPos")? { info.legend = attr(pos.tag,node,"val") }
+    }
+    info
+}
+
+priv fn read_charts(z: zip.Archive,path: str) -> Vec<ChartDetails> {
+    let charts: Vec<ChartDetails> = []
+    let seen = std.Set.new<str>()
+    let drawings = chart_relationships(z,path,"drawing") ?? []
+    for drawing in drawings {
+        let parts = chart_relationships(z,drawing,"chart") ?? []
+        for file in parts {
+            if !seen.insert(file.clone()) { continue }
+            let .Ok(text) = try xml_part(z,file) else { continue }
+            if (try chart_details(text,file)) is .Ok(detail) { charts.push(detail.clone()) }
+            if charts.len()>=128 { return charts }
+        }
+    }
+    charts
+}
+
+priv fn set_chart_title(text: str,title: str) -> str fails { Invalid } {
+    let old = chart_title_node(text)?
+    let rich = "<c:tx xmlns:c='$CHART_NS' xmlns:a='$RICH_NS'><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>${escaped_attr(title)}</a:t></a:r></a:p></c:rich></c:tx>"
+    let node = "<c:title xmlns:c='$CHART_NS'>$rich<c:overlay val='0'/></c:title>"
+    let result = text.clone()
+    if old is .Some(t) {
+        let part = text[t.tag.start..t.end].clone()
+        if !elements(part,"strRef")?.is_empty() { fail .File }
+        if title.is_empty() { result = replace_element(text,t,"") }
+        else if t.tag.kind is .EmptyTag { result = replace_element(text,t,node) }
+        else {
+            // Keep the original title layout, shape and first run styling.
+            let spans = elements(part,"t")?
+            if spans.len()==1 && spans[0].tag.kind is .StartTag {
+                part = splice(part,spans[0].tag.end,spans[0].close,escaped_attr(title))
+            } else if (try element(part,"tx")) is .Ok(tx) { part = replace_element(part,tx,rich) }
+            else { part = insert_xml(part,"title",["layout","overlay","spPr","txPr","extLst"],rich)? }
+            result = replace_element(text,t,part)
+        }
+    } else if !title.is_empty() {
+        result = insert_xml(text,"chart",["autoTitleDeleted","pivotFmts","view3D","floor","sideWall","backWall","plotArea"],node)?
+    }
+    let deleted = if title.is_empty() { 1 } else { 0 }
+    if (try element(result,"autoTitleDeleted")) is .Ok(flag) { return set_attr(result,flag.tag,"val",deleted) }
+    insert_xml(result,"chart",["pivotFmts","view3D","floor","sideWall","backWall","plotArea"],"<c:autoTitleDeleted xmlns:c='$CHART_NS' val='$deleted'/>")?
+}
+
+priv fn set_chart_legend(text: str,position: str) -> str fails { Invalid } {
+    if !position.is_empty() && position!="b" && position!="t" && position!="l" && position!="r" { fail .File }
+    let tag = "<c:legendPos xmlns:c='$CHART_NS' val='$position'/>"
+    let node = "<c:legend xmlns:c='$CHART_NS'>$tag<c:overlay val='0'/></c:legend>"
+    if (try element(text,"legend")) is .Ok(old) {
+        if position.is_empty() { return replace_element(text,old,"") }
+        if old.tag.kind is .EmptyTag { return replace_element(text,old,node) }
+        let part = text[old.tag.start..old.end].clone()
+        if (try element(part,"legendPos")) is .Ok(pos) {
+            part = set_text_attr(part,pos.tag,"val",position)
+        } else { part = splice(part,old.tag.end-old.tag.start,old.tag.end-old.tag.start,tag) }
+        // Explicit placement supersedes the old manual position.
+        if (try element(part,"layout")) is .Ok(layout) { part = replace_element(part,layout,"") }
+        return replace_element(text,old,part)
+    }
+    if position.is_empty() { return text.clone() }
+    insert_xml(text,"chart",["plotVisOnly","dispBlanksAs","showDLblsOverMax","extLst"],node)?
+}
+
+priv fn apply_chart_details(source: str,c: ChartDetails) -> str fails { Invalid } {
+    let text = source.clone()
+    if c.title_changed { text = set_chart_title(text,c.title)? }
+    if c.legend_changed { text = set_chart_legend(text,c.legend)? }
+    text
+}
+
+priv fn store_charts(mut z: zip.Archive,pages: Vec<Page>) fails { Invalid } {
+    for p in pages {
+        for c in p.charts {
+            if c.path.is_empty() || !c.title_changed && !c.legend_changed { continue }
+            let original = xml_part(z,c.path)?
+            let text = apply_chart_details(original,c)?
+            store_part(mut z,c.path,text)?
+        }
+    }
+}

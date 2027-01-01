@@ -1,0 +1,109 @@
+namespace sheets
+
+test "Option or Alt Enter inserts a line in the cell or formula bar, committing text and wrap atomically" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            for inline in [true,false] {
+                let b = Book { pages: [page("Lines")] }
+                put(mut b.pages[0],0,"茶B")
+                let scene = ui.Scene.new<Msg>(1180.0,760.0)
+                defer scene.close()
+                let shell = ui.FakeShell {}
+                let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                let root = ui.key("root")
+                let bar = root.child("formula").child("input")
+                let selected = if inline { root.child("grid").child("r0").child("c0").child("editor") } else { bar }
+                let events: Vec<ui.Input> = [
+                    if inline { .Key { key: .F(2) } } else { .Focus { id: bar } },
+                    .Key { key: .Left },.Key { key: .Enter,mods: ui.Mods { opt: true } },
+                    .Commit { text: "é" },.Key { key: .Up },.Commit { text: "!" },
+                    .Key { key: .Down },.Commit { text: "?" },.Key { key: .Enter },
+                ]
+                for i in 0..events.len() {
+                    scene.input_with(mut b,events[i],{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                            move cmds })
+                    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                    if sync_formula_cursor(mut b,scene) { scene.invalidate() }
+                    if i==2 { assert scene.focused()==selected && visible_input(b.pages[0],0)=="茶\nB" }
+                    if i==3 { assert visible_input(b.pages[0],0)=="茶\néB" }
+                    if i==5 { assert visible_input(b.pages[0],0)=="茶!\néB" }
+                }
+                assert visible_input(b.pages[0],0)=="茶!\néB?" && b.pages[0].selected==16384
+                assert b.pages[0].undo.len()==1 && b.pages[0].lines.get(0)?.wrapped
+                let saved = unpack(workbook_bytes(b)?)?
+                assert visible_input(saved[0],0)=="茶!\néB?" && saved[0].lines.get(0)?.wrapped
+                assert replay(mut b.pages[0],true) && visible_input(b.pages[0],0)=="茶B" && !b.pages[0].lines.contains(0)
+                assert replay(mut b.pages[0],false) && b.pages[0].lines.get(0)?.wrapped
+            }
+        }
+    }
+}
+
+test "Multiline boundary joins, cancel and formula picking use absolute byte offsets" {
+    let b = Book { pages: [page("Lines")] }
+    let cmds = ui.Cmds.new<Msg>()
+    put(mut b.pages[0],0,"Å\n茶")
+    open_inline(mut b,mut cmds)
+    let assert .Some(merged) = formula_change(mut b.pages[0],ui.FieldChange { operation: .Backspace,selection: .{} })
+    assert merged=="Å茶"
+    draft(mut b,merged)
+    assert finish_entry(mut b,true) && visible_input(b.pages[0],0)=="Å\n茶"
+    b.pages[0].selected = 3
+    begin_entry(mut b)
+    draft(mut b,"=SUM(\nA1)")
+    position_formula(mut b.pages[0],"=SUM(\nA1)",6)
+    b.pages[0].cursor.field.select(0,2)
+    press_grid(mut b,1,false,false,false,false)
+    release_grid(mut b,mut cmds)
+    assert visible_input(b.pages[0],3)=="=SUM(\nB1)"
+    assert b.pages[0].cursor.start==6 && b.pages[0].cursor.field.selection.caret==2
+    assert b.pages[0].highlights.len()==1
+}
+
+test "Expand and collapse formula bar via mouse and shortcut, edit a chosen line, then cancel" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [page("Expansion")] }
+            put(mut b.pages[0],0,"茶\nthird\nlast")
+            let scene = ui.Scene.new<Msg>(1180.0,760.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let root = ui.key("root")
+            let panel = root.child("expanded")
+            let bar = root.child("formula")
+            for i in 0..5 {
+                let events: Vec<ui.Input> = match i {
+                    0 => menu_click(scene,bar.child("expand"),1180.0),
+                    1 => menu_click(scene,panel.child("line1").child("jump"),1180.0),
+                    2 => [.Commit { text: "!" }],
+                    3 => [.Key { key: .Char('u'),mods: ui.Mods { cmd: true,shift: true } }],
+                    _ => [.Key { key: .Escape }],
+                }
+                for ev in events {
+                    scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                            move cmds })
+                    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                    if sync_formula_cursor(mut b,scene) { scene.invalidate() }
+                }
+                if i==0 { assert b.formula_expanded && scene.rect_of(panel).is_some() && !b.pages[0].editing }
+                if i==1 { assert scene.focused()==bar.child("input") && b.pages[0].cursor.start==4 }
+                if i==2 { assert visible_input(b.pages[0],0)=="茶\n!third\nlast" }
+                if i==3 { assert !b.formula_expanded && scene.rect_of(panel).is_none() && scene.focused()==bar.child("input") }
+            }
+            assert !b.dirty && b.pages[0].undo.is_empty() && visible_input(b.pages[0],0)=="茶\nthird\nlast"
+        }
+    }
+}
+
+test "Long formula bar lines wrap at graphemes and blank lines remain selectable" {
+    let raw = "abc茶🍏z\n\nlast\n"
+    let lines = bar_lines(raw,raw.len(),214.0)
+    assert lines.active==lines.rows.len()-1 && lines.rows.len()>5
+    let text = ""
+    for line in lines.rows { text.push(raw[line.start..line.end]) }
+    assert text=="abc茶🍏zlast"
+    assert lines.rows[lines.active].start==raw.len()
+}

@@ -2,6 +2,7 @@ namespace sheets
 
 priv struct Edit { id: u64, before: str, after: str, batch: u64 = 0, move_id: u64 = 0, participants: u64 = 0, looks: Option<LookChange> = .None, layout: Option<LayoutChange> = .None }
 priv struct Page {
+    charts: Vec<ChartDetails> = [],
     name: str,
     data: Sheet,
     structure_locked: bool = false,
@@ -81,6 +82,9 @@ priv struct Page {
     walk: Option<Rect> = .None,
 }
 priv struct Book {
+    pivot_dates: str = "",
+    chart_index: u64 = 0,
+    chart_title: str = "",
     pivot_rows: u64 = 1,
     pivot_cols: u64 = 0,
     inspector: Option<VbaInspector> = .None,
@@ -94,6 +98,7 @@ priv struct Book {
     dirty: bool = false,
     original_xlsx: Vec<u8> = [],
     sheet_name: str = "",
+    painter: Option<FormatPainter> = .None,
     area_move: Option<AreaMove> = .None,
     clip_notice: bool = false,
     clipboard_text: str = "",
@@ -119,6 +124,7 @@ priv struct Book {
     go_reference: str = "",
     gridlines: bool = true,
     status_detail: bool = false,
+    formula_expanded: bool = false,
     show_formulas: bool = false,
     search: Search = Search {},
     ribbon: str = "Home",
@@ -153,7 +159,7 @@ priv enum Msg {
     Aggregate { name: str }, Add, Open, Save, SaveCopy, Csv, Tsv, Demo, Focus,
     Traverse { vertical: bool,reverse: bool }, FillEntry,
     Extend { key: ui.KeyIn, edge: bool }, Jump { key: ui.KeyIn },
-    GridReady, Tick, All, Copy, Cut, Paste, PasteValues, PasteFormats, PasteFormulas, TransposeValues, SkipBlanks, Collapse, Start { text: str },
+    ToggleBar, BarJump { id: u64, at: u64 }, LineEdit { op: str }, InCell, Painter, GridReady, Tick, All, Copy, Cut, Paste, PasteValues, PasteFormats, PasteFormulas, TransposeValues, SkipBlanks, Collapse, Start { text: str },
     FileMenu, Print, PrintRange, SaveAs, NewBook, NewExample, CloseBook, Pane { pane: FilePane },
 }
 
@@ -241,7 +247,7 @@ priv fn act(mut p: Page, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> bool {
             return true
         }
         .Jump { key } => p.selected = target(p, key, true)
-        .Focus => cmds.focus(ui.key("root").child("formula").child("input"))
+        .Focus => cmds.focus(input_key(p))
         .Left => p.selected = target(p,.Left,false)
         .Right => p.selected = target(p,.Right,false)
         .Up => p.selected = target(p,.Up,false)
@@ -292,13 +298,29 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
     let tab = b.tab
     if msg is .Tab { i } && (i>=b.pages.len() || !(b.pages[i].state is .Visible)) { return }
     if sheet_pick(mut b,msg) {
-        if b.pick_origin.is_none() { cmds.focus(ui.key("root").child("formula").child("input")) }
+        if b.pick_origin.is_none() { cmds.focus(input_key(b.pages[b.tab])) }
         return
     }
     if !(msg is .Tick) { b.clip_notice = false }
     if msg is .FillEntry { fill_entry(mut b,mut cmds)
         return }
+    if msg is .ToggleBar {
+        b.formula_expanded = !b.formula_expanded
+        if b.pages[tab].editing { cmds.focus(input_key(b.pages[tab])) }
+        else { cmds.focus(ui.key("root").child("grid")) }
+        return
+    }
+    if msg is .BarJump { id,at } { jump_formula_line(mut b,id,at,mut cmds)
+        return }
+    if msg is .LineEdit { op } { line_edit(mut b,op,mut cmds)
+        return }
+    if msg is .InCell {
+        b.painter = .None
+        open_inline(mut b,mut cmds)
+        return
+    }
     if route_entry(mut b,msg,mut cmds) { return }
+    if painter_route(mut b,msg,mut cmds) { return }
     if msg is .Traverse { vertical,reverse } {
         b.context_menu = false
         traverse(mut b.pages[tab],vertical,reverse,mut cmds)
@@ -334,7 +356,8 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         let k = b.pages[tab].selected
         if b.picker=="unhideSheet" { set_sheet_state(mut b,value)
             return }
-        if b.picker=="pivotRows" || b.picker=="pivotCols" { pick_axis(mut b,value) }
+        if b.picker=="pivotDates" { pick_date_group(mut b,value) }
+        else if b.picker=="pivotRows" || b.picker=="pivotCols" { pick_axis(mut b,value) }
         else if b.picker=="validationType" || b.picker=="validationOp" {
             validation_pick(mut b,value)
         } else if b.picker=="list" {
@@ -366,6 +389,7 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             "fontSize" => b.font_panel.points = text.clone(),
             "rulePrimary" => b.rule_editor.primary = text.clone(),
             "ruleHigh" => b.rule_editor.secondary = text.clone(),
+            "chartTitle" => b.chart_title = text.clone(),
             "sheetName" => b.sheet_name = text.clone(),
             "address" => b.go_reference = text.clone(),
             "replacement" => b.search.replacement = text.clone(),
@@ -383,6 +407,8 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         }
         return
     }
+    if msg is .Ribbon { name } && name=="Chart Design" { select_design(mut b,0) }
+    if b.ribbon=="Chart Design" && msg is .Tab { .. } | .Add | .Demo | .Open { b.ribbon = "Home" }
     if msg is .Ribbon { name } && name=="Tools" { validation_open(mut b) }
     if msg is .Ribbon { name } && name=="Go To" {
         cmds.focus(ui.key("root").child("tools").child("address"))
@@ -426,7 +452,7 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         return }
     if msg is .Run { op } {
         if op=="slicer" {
-            if b.pages[tab].report is .Some(spec) && !spec.chart && spec.rows==1 && spec.cols==0 && b.pages[tab].worksheet_path.is_empty() {
+            if b.pages[tab].report is .Some(spec) && !spec.chart && spec.rows==1 && spec.cols==0 && spec.dates.is_empty() && b.pages[tab].worksheet_path.is_empty() {
                 b.pages[tab].slicer = !b.pages[tab].slicer
                 b.dirty = true
                 b.info = if b.pages[tab].slicer { "Slicer enabled" } else { "Slicer removed" }
@@ -463,7 +489,7 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
     if msg is .Release { release_grid(mut b,mut cmds)
         return }
     if msg is .Cycle | .Complete {
-        if formula_shortcut(mut b,msg is .Complete) { cmds.focus(ui.key("root").child("formula").child("input")) }
+        if formula_shortcut(mut b,msg is .Complete) { cmds.focus(input_key(b.pages[b.tab])) }
         return
     }
     if msg is .Left | .Right | .Up | .Down | .Jump { .. } | .Extend { .. } | .Prev | .Next | .All | .Tab { .. } | .Collapse | .NewBook | .NewExample | .CloseBook | .Open | .Undo | .Redo {
@@ -593,13 +619,19 @@ pub fn main() -> u8 {
                 if path=="--verify-formulas" { return verify_formulas() }
                 if path=="--verify-ribbon" { return release_checks() }
                 if path=="--preview-fonts" { b = preview_fonts() }
-                else if path=="--preview-formula" {
+                else if path=="--preview-chart" {
+                    b = design_example()
+                    b.ribbon = "Chart Design"
+                    b.dirty = false
+                }
+                else if path=="--preview-formula" || path=="--preview-inline" {
                     put(mut b.pages[0],0,"50")
                     put(mut b.pages[0],1,"60")
                     put(mut b.pages[0],16384,"10")
                     put(mut b.pages[0],16385,"15")
                     b.pages[0].selected = 3
                     draft(mut b,"=SUM(A1:B1)-SUM(A2:B2)")
+                    b.pages[0].cursor.inline = path=="--preview-inline"
                     b.preview_focus = true
                     b.dirty = false
                 } else if path == "--profile" { b.profiling = true } else { load(mut b, path) }

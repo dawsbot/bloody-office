@@ -13,7 +13,11 @@ priv fn format_address(args: Vec<Grid>) -> Grid fails { Fault } {
     let output = ""
     if args.len()==5 {
         let title = as_text(one(args[4])?)
-        let quote = title.is_empty() || (try address(std.text.upper(title))) is .Ok(_)
+        let key = std.text.upper(title)
+        let quote = (try r1_point(key,0)) is .Ok(_)
+        for part in key.split(".") {
+            if (try address(part)) is .Ok(_) { quote = true }
+        }
         for i in 0..title.len() {
             let c = title.byte(i)
             if !std.text.is_ascii_alpha(c) && !(i>0 && std.text.is_ascii_digit(c)) && c!=95 && c!=46 { quote = true }
@@ -40,7 +44,7 @@ priv fn reference_details(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut
     let sheet = name=="SHEET" || name=="SHEETS"
     let idx: u64 = if cell_info { 1 } else { 0 }
     if parts.len()>idx+1 || parts.len()<idx || parts.len()==idx && !axis && !sheet && !cell_info { fail .Syntax }
-    let field = if cell_info { std.text.upper(as_text(one(expr(mut sh,parts[0],depth,mut env)?)?)) } else { "" }
+    let fields = if cell_info { expr(mut sh,parts[0],depth,mut env)? } else { scalar(.Blank) }
     let area = rect(current,current)
     if parts.len()==idx {
         if name=="SHEETS" { return scalar(.Num(std.num.max(sh.tabs.len(),1).to_f64())) }
@@ -54,23 +58,22 @@ priv fn reference_details(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut
         if name=="SHEETS" && source.contains("!") && sheet_span(sh,source)? is .Some(r) {
             return scalar(.Num((r.b/1048576-r.t/1048576+1).to_f64()))
         }
-        if name=="AREAS" && source.starts_with("(") && source.ends_with(")") {
-            let refs = split_args(source[1..source.len()-1],44)?
-            for part in refs { let _ = endpoint_area(mut sh,part,depth,mut env)? }
-            return scalar(.Num(refs.len().to_f64()))
-        }
-        match (try endpoint_area(mut sh,source,depth,mut env)) {
-            .Ok(r) => area = r,
+        match (try inspected_reference(mut sh,source,depth,mut env)) {
+            .Ok(info) => {
+                if name=="ISREF" { return scalar(.Bool(info.count!=0)) }
+                if info.invalid is .Some(data) { return data.clone() }
+                if name=="AREAS" { return scalar(.Num(info.count.to_f64())) }
+                if axis && info.count>1 { fail .Ref }
+                area = info.first
+            },
             .Err(e) => {
                 if e is .Limit | .Cycle { fail e }
                 if name=="ISREF" { return scalar(.Bool(false)) }
-                if name=="FORMULATEXT" && e is .Value { fail .Missing }
                 fail e
             },
         }
     }
-    if name=="ISREF" { return scalar(.Bool(true)) }
-    if name=="AREAS" || name=="SHEETS" { return scalar(.Num(1.0)) }
+    if name=="SHEETS" { return scalar(.Num(1.0)) }
     if name=="SHEET" { return scalar(.Num((area.t/1048576+1).to_f64())) }
     let row = area.t%1048576
     let k = area.t*16384+area.l
@@ -81,26 +84,21 @@ priv fn reference_details(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut
         charge(mut sh,n)?
         let items: Vec<Atom> = []
         for j in 0..n { items.push(.Num((first+j+1).to_f64())) }
-        return Grid { width: if vertical { 1 } else { n }, items }
+        return Grid { width: if vertical { 1 } else { n }, items,array_value: !parts.is_empty(),reference_metadata: true }
     }
     if sh.evaluating is .Some(owner) { sh.inputs.push_entry(owner,area) }
-    let raw = if sh.sources.is_empty() { sh.raw.get(k) ?? "" } else { sh.sources[k/TAB_SIZE].get(k%TAB_SIZE) ?? "" }
-    if name=="ISFORMULA" { return scalar(.Bool(raw.starts_with("="))) }
-    if name=="FORMULATEXT" {
-        if sh.concealed.contains(k) || !raw.starts_with("=") { fail .Missing }
-        return scalar(.Text(raw))
+    if !cell_info { return formula_metadata(mut sh,area,name=="ISFORMULA")? }
+    let items: Vec<Atom> = []
+    for field in fields.items {
+        match (try cell_field(mut sh,field,k,depth)) {
+            .Ok(a) => items.push(move a),
+            .Err(e) => {
+                if e is .Limit | .Cycle { fail e }
+                items.push(.Error(e))
+            },
+        }
     }
-    match field {
-        "ADDRESS" => scalar(.Text(absolute_cell(area.l,row))),
-        "ROW" => scalar(.Num((row+1).to_f64())),
-        "COL" => scalar(.Num((area.l+1).to_f64())),
-        "CONTENTS" => scalar(cell(mut sh,k,depth)?),
-        "TYPE" => {
-            let a = cell(mut sh,k,depth)?
-            scalar(.Text(if a is .Blank { "b" } else if a is .Text(_) { "l" } else { "v" }))
-        },
-        _ => fail .Value,
-    }
+    Grid { width: fields.width,items,array_value: fields.array_value || fields.items.len()!=1 }
 }
 
 test "address compatibility" { provide { std.sys.Host } { check_cases("tests/address.tsv",50)? } }

@@ -1,0 +1,134 @@
+namespace sheets
+
+priv fn date_group_fixture() -> Book fails { Invalid } {
+    let b = Book { pages: [page("Sales")] }
+    let days = ["2024-04-30","2024-01-01","2023-12-28","2024-04-30","2025-01-23","2025-08-10"]
+    put(mut b.pages[0],0,"When")
+    put(mut b.pages[0],1,"Amount")
+    put(mut b.pages[0],2,"Units")
+    for i in 0..days.len() {
+        let serial = parse_calendar(days[i],0.0) ?? 0
+        let k = (i+1)*16384
+        put(mut b.pages[0],k,"$serial")
+        put(mut b.pages[0],k+1,"${i+2}")
+        put(mut b.pages[0],k+2,"2")
+    }
+    recalc(mut b.pages[0])
+    b.pages[0].selected = 16384
+    b.pages[0].anchor = .Some(98304)
+    if !apply_number_format(mut b.pages[0],"yyyy-mm-dd") { fail .File }
+    for item in ["Years","Quarters","Months","Years + Quarters","Years + Months","Years + Months","Quarters + Months","Years + Quarters + Months"] {
+        b.tab = 0
+        let multi = b.pages.len()==6
+        b.pages[0].selected = 0
+        b.pages[0].anchor = .Some(if multi { 98306 } else { 98305 })
+        pick_date_group(mut b,item)
+        make_report(mut b,false,if multi { 2 } else { 0 })
+    }
+    if b.pages.len()!=9 { fail .File }
+    let formulas = [
+        "=GETPIVOTDATA(\"Amount\",'Pivot 1'!A1,\"Years (When)\",2024)",
+        "=GETPIVOTDATA(\"Amount\",'Pivot 2'!A1,\"Quarters (When)\",1)",
+        "=GETPIVOTDATA(\"Amount\",'Pivot 3'!A1,\"Months (When)\",\"Jan\")",
+        "=GETPIVOTDATA(\"Amount\",'Pivot 4'!A1,\"Years (When)\",2024,\"Quarters (When)\",\"Qtr1\")",
+        "=GETPIVOTDATA(\"Amount\",'Pivot 5'!A1,\"Years (When)\",2024,\"Months (When)\",1)",
+        "=GETPIVOTDATA(\"Units\",'Pivot 6'!A1,\"Years (When)\",2024,\"Months (When)\",4)",
+        "=GETPIVOTDATA(\"Amount\",'Pivot 7'!A1,\"Quarters (When)\",1,\"Months (When)\",1)",
+        "=GETPIVOTDATA(\"Amount\",'Pivot 8'!A1,\"Years (When)\",2024,\"Quarters (When)\",2,\"Months (When)\",\"Apr\")",
+    ]
+    for i in 0..formulas.len() { put(mut b.pages[0],4+i,formulas[i]) }
+    recalc(mut b.pages[0])
+    recalc_links(mut b.pages,false)
+    b
+}
+
+priv fn check_date_pivots() -> bool {
+    let .Ok(b) = try date_group_fixture() else { return false }
+    let expected = ["10","9","9","3","3","2","9","7"]
+    for i in 0..expected.len() { if shown(b.pages[0],4+i)!=expected[i] { return false } }
+    if shown(b.pages[1],16384)!="2023" || shown(b.pages[1],65537)!="27" { return false }
+    if shown(b.pages[2],16384)!="Qtr1" || shown(b.pages[3],32768)!="Apr" { return false }
+    if shown(b.pages[5],49153)!="Apr" || shown(b.pages[5],49154)!="7" { return false }
+    if shown(b.pages[6],49154)!="3.5" || shown(b.pages[6],98306)!="4.5" { return false }
+    put(mut b.pages[0],32769,"12")
+    recalc(mut b.pages[0])
+    b.tab = 5
+    refresh_report(mut b)
+    shown(b.pages[5],32770)=="12" && shown(b.pages[5],98306)=="36" && shown(b.pages[0],8)=="12"
+}
+
+test "Pivot dates require valid date-formatted source values" {
+    let p = page("Data")
+    put(mut p,0,"When")
+    put(mut p,1,"Amount")
+    put(mut p,16384,"44551")
+    put(mut p,16385,"2")
+    let spec = Report { tab: 0,range: rect(0,16385),chart: false,dates: "months" }
+    assert (try report_page(p,spec,"Pivot 1")).is_err()
+    p.formats.insert(16384,"m/d/yy")
+    for v in ["60","-1","not a date",""] {
+        put(mut p,16384,v)
+        assert (try report_page(p,spec,"Pivot 1")).is_err()
+    }
+    put(mut p,16384,"45292.5")
+    let q = report_page(p,spec,"Pivot 1")?
+    assert shown(q,16384)=="Jan"
+}
+
+test "Excel date groups round trip" {
+    assert check_date_pivots()
+    let b = date_group_fixture()?
+    let bytes = workbook_bytes(b)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+    }
+    let copy = Book { pages: unpack(bytes)?,original_xlsx: bytes }
+    let expected = ["10","9","9","3","3","2","9","7"]
+    let units = ["years","quarters","months","years+quarters","years+months","years+months","quarters+months","years+quarters+months"]
+    assert copy.pages.len()==9
+    for j in 0..units.len() {
+        assert copy.pages[j+1].report is .Some(r) && r.dates==units[j]
+        assert shown(copy.pages[0],4+j)==expected[j]
+    }
+    put(mut copy.pages[0],32769,"12")
+    recalc(mut copy.pages[0])
+    for i in 1..9 {
+        copy.tab = i
+        refresh_report(mut copy)
+    }
+    assert shown(copy.pages[0],4)=="19"
+    assert shown(copy.pages[0],5)=="18"
+    assert shown(copy.pages[0],8)=="12"
+    let reloaded = unpack(workbook_bytes(copy)?)?
+    assert shown(reloaded[0],8)=="12"
+}
+
+test "Choose pivot date groups in the ribbon and reset the next layout" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = date_group_fixture()?
+            b.tab = 0
+            b.pages[0].selected = 0
+            b.pages[0].anchor = .Some(98305)
+            b.ribbon = "Pivot"
+            let scene = ui.Scene.new<Msg>(1240.0,760.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let tools = ui.key("root").child("tools")
+            for button in ["pivotDates","pick4","mode0"] {
+                let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                let events = menu_click(scene,tools.child(button),1240.0)
+                assert !events.is_empty()
+                for ev in events {
+                    scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                            move cmds })
+                }
+            }
+            assert b.tab==9 && b.pivot_dates.is_empty()
+            assert b.pages[9].report is .Some(r) && r.dates=="years+quarters"
+            assert shown(b.pages[9],49153)=="Qtr2" && shown(b.pages[9],49154)=="7"
+        }
+    }
+}

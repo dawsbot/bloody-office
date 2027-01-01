@@ -1,0 +1,119 @@
+namespace sheets
+
+priv fn date_group_options() -> Vec<str> {
+    ["None","Years","Quarters","Months","Years + Quarters","Years + Months","Quarters + Months","Years + Quarters + Months"]
+}
+
+priv fn pick_date_group(mut b: Book,value: str) {
+    if !date_group_options().contains(value) { return }
+    b.pivot_dates = if value=="None" { "" } else { std.text.ascii_lower_str(value.replace(" ","")) }
+    b.pivot_rows = 1
+    b.pivot_cols = 0
+    b.info = if b.pivot_dates.is_empty() { "Date grouping off" } else { "Use a date-formatted first column and numeric values" }
+}
+
+priv fn period_title(unit: str) -> str {
+    match unit { "years" => "Years","quarters" => "Quarters",_ => "Months" }
+}
+
+priv fn period_label(unit: str,n: u64) -> str {
+    if unit=="quarters" && n>=1 && n<=4 { return "Qtr$n" }
+    if unit=="months" && n>=1 && n<=12 {
+        let months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+        return months[n-1].clone()
+    }
+    "$n"
+}
+
+priv fn period_lookup(unit: str,key: str) -> str {
+    if unit!="months" && unit!="quarters" { return key.clone() }
+    let n = std.num.parse_u64(key) ?? 0
+    if n==0 || n>12 { return key.clone() }
+    std.text.upper(period_label(unit,n))
+}
+
+priv struct GroupDates {
+    start: u64 = 2958465,
+    end: u64 = 0,
+    timestamps: Vec<str> = [],
+    ids: Map<str,u64> = Map.new(),
+    records: Vec<u64> = [],
+    years: Vec<u64> = [],
+    months: Vec<u64> = [],
+}
+
+priv fn group_dates(source: Page,r: Rect) -> GroupDates fails { Invalid } {
+    if r.b<=r.t || r.b-r.t>10000 || r.r<=r.l || r.r-r.l>12 { fail .File }
+    let dates = GroupDates {}
+    for y in r.t+1..=r.b {
+        let k = y*16384+r.l
+        let .Num(value) = value_at(source,k) else { fail .File }
+        if !value.is_finite() || value<1.0 || value>=2958465.0 { fail .File }
+        let day = value.to_u64()
+        // Excel's fictitious leap day has no valid OOXML date representation.
+        if day==60 { fail .File }
+        let fmt = std.text.ascii_lower_str(source.formats.get(k) ?? "")
+        if !fmt.contains("y") && !fmt.contains("d") { fail .File }
+        let date = serial_date(day.to_i64())
+        let .Ok(clock) = try clock_text(value,"hh:mm:ss") else { fail .File }
+        let stamp = "${std.time.format_date(date)}T$clock"
+        let id = dates.ids.get(stamp) ?? dates.ids.len()
+        if id==dates.ids.len() {
+            dates.ids.insert(stamp.clone(),id)
+            dates.timestamps.push(stamp)
+        }
+        dates.records.push(id)
+        dates.years.push(date.year.to_u64())
+        dates.months.push(date.month.to_u64())
+        dates.start = std.num.min(day,dates.start)
+        dates.end = std.num.max(day+1,dates.end)
+    }
+    if dates.end==60 { dates.end = 61 }
+    dates
+}
+
+priv fn period_key(index: u64) -> str {
+    if index<10 { "0$index" } else { "$index" }
+}
+
+// Group items have a leading and trailing sentinel. Each data row maps to
+// a 1-based group index, independent of its position in the date dictionary.
+priv fn date_layout(source: Page,spec: Report,dates: GroupDates) -> PivotLayout fails { Invalid } {
+    let r = spec.range
+    let units = spec.dates.split("+")
+    if spec.rows!=units.len() || spec.cols!=0 || spec.chart { fail .File }
+    let name = shown(source,r.t*16384+r.l)
+    let rows = PivotAxis {}
+    for i in 0..dates.records.len() { rows.records.push("") }
+    for unit in units {
+        if unit!="months" && unit!="quarters" && unit!="years" { fail .File }
+        let level = AxisLevel { title: "${period_title(unit)} ($name)" }
+        let first = if unit=="years" { serial_date(dates.start.to_i64()).year.to_u64() } else { 1 }
+        let last = if unit=="years" { serial_date((dates.end-1).to_i64()).year.to_u64() } else if unit=="months" { 12 } else { 4 }
+        for n in first..=last {
+            let key = period_key(n)
+            level.indices.insert(key.clone(),n-first+1)
+            level.labels.insert(key.clone(),period_label(unit,n))
+            level.keys.push(key)
+        }
+        for i in 0..dates.records.len() {
+            let n = if unit=="years" { dates.years[i] } else if unit=="months" { dates.months[i] } else { (dates.months[i]-1)/3+1 }
+            if !rows.records[i].is_empty() { rows.records[i].push("\n") }
+            rows.records[i].push(period_key(n))
+        }
+        rows.levels.push(move level)
+    }
+    for key in rows.records {
+        if rows.positions.contains(key) { continue }
+        rows.positions.insert(key.clone(),0)
+        rows.groups.push(key.clone())
+    }
+    rows.groups.sort()
+    for i in 0..rows.groups.len() { rows.positions.insert(rows.groups[i].clone(),i) }
+    let cols = pivot_axis(source,r,r.l,0)?
+    let measures: Vec<str> = []
+    for x in r.l+1..=r.r { measures.push(shown(source,r.t*16384+x)) }
+    let right = spec.rows+measures.len()-1
+    let bottom = rows.groups.len()+1
+    PivotLayout { rows,cols,measures,header: 1,right,bottom }
+}

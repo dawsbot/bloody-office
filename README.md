@@ -44,7 +44,7 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[17,942 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
+**[18,906 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. The [function inventory](tests/functions.md) lists the supported and missing functions separately.
 
 - **Edit** with F2. Type `=SU` and click the SUM suggestion. The current argument turns bold green as you move the caret through a formula, including inside nested functions. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. References in the formula bar have colored underlines that match their grid outlines. Select part of a formula or place the caret where an operand belongs to pick a replacement cell, range, row or column, including on another sheet. The remaining formula stays in place. F4 cycles the reference at the caret or both ends of a range through absolute and mixed references. It also toggles anchors on whole rows, columns and spill references.
 - **Enter data** with Tab to move across the selected cells or Enter to move down. Hold Shift to reverse direction. Escape cancels the draft. Press Ctrl+Enter on Windows or Command+Enter on Mac to fill all selected cells and adjust relative references. Undo reverses the fill in one step.
@@ -54,6 +54,8 @@ Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit r
 - **Clear Formats** under Home → Alignment resets direct cell styles and number formats while retaining data, formulas and conditional rules. Borders, alignment, number formats and Clear Formats work across nonadjacent areas with one Undo per command.
 - **Hide rows or columns** from Home → Cells → Hide & Unhide or by right-clicking selected headers. Use Ctrl+9 for rows or Ctrl+0 for columns on Windows. Use Command on Mac. To unhide, select across the gap and choose Unhide or add Shift to the shortcut. Hide up to 100,000 rows per action. Visibility is saved to XLSX. Undo and Redo group a hide or unhide action across selections. Each completed resize drag takes one Undo step.
 - **Zoom** with the minus and plus buttons on View or at the bottom right. Click the percentage to reset to 100%. Zoom ranges from 60% to 200% and lasts for the current session on each sheet. Page Up and Page Down still move through rows.
+- **Edit in place** by double-clicking a cell or pressing F2. Press Alt+Enter on Windows or Option+Enter on Mac for a line break. Enter commits the edit and Escape cancels it.
+- **Copy formatting** by selecting the source, clicking Home → Format Painter and dragging over the destination. To use the keyboard, move to the destination and press Enter. Escape cancels.
 - **Rename a sheet** from Home → Cells → Rename Sheet. Sheets updates direct formula references, defined names and supported table, PivotTable and chart sources. References built from text, for example with INDIRECT, need separate review.
 - **Hide a sheet** from Home → Cells → Hide & Unhide. Unhide Sheet lists ordinary hidden sheets. Excel’s VeryHidden sheets stay hidden.
 - **Home → Font** changes typeface, size, emphasis and colors. Use Ctrl+I, Ctrl+U or Ctrl+5 for italic, underline or strikethrough. Use Command on Mac. The preview supports Arial, Times New Roman and Courier New. Other imported fonts and theme colors may use a display fallback.
@@ -114,7 +116,9 @@ For a **workbook name**, select the data cells, for example B2:B4, and name them
 
 For a **PivotTable**, select up to 13 columns with unique headers. Arrange row fields first, then column fields, then numeric values. In **Insert → PivotTable** choose the number of **Rows** fields, then **Columns**, then Sum, Count, Average, Min or Max. For example, with Region, Rep, Product and Sales, choose two row fields and one column field to compare sales by product for each rep. Nested reports repeat labels, omit subtotals and support up to 200,000 output cells. **Refresh** updates the report after source edits and checks for occupied cells before expanding. Use **Add slicer** on a new single-category pivot to create a native Excel slicer. **Slice by value** changes the report totals and GETPIVOTDATA results. Single and multiple selections persist in Excel for supported single-category reports with one linked slicer. Refresh the cache in Excel first if the set of imported categories changes.
 
-For a **chart**, select labels and a numeric series, then choose **Insert → Charts**. Scatter needs numeric X values. Combo needs two numeric series after the labels. Change a new single-series chart's type on its chart tab. Charts and pivots use fixed ranges of up to 10,000 data rows. The preview shows up to 12 points.
+For date grouping, put a date-formatted column first, followed by numeric measures. In Insert → PivotTable → Dates choose years, quarters, months or a combination before creating the report.
+
+For a **chart**, select labels and a numeric series, then choose **Insert → Charts**. Scatter needs numeric X values. Combo needs two numeric series after the labels. Change a new single-series chart's type on its chart tab. Charts and pivots use fixed ranges of up to 10,000 data rows. The preview shows up to 12 points. Use Insert → Charts → Chart Design to edit the title and legend on new or imported worksheet charts. Choose Next Chart to move between charts on the sheet. Edit linked titles in their source cells.
 
 For **Goal Seek**, select a formula cell, open **Data → What-If Analysis**, enter the address of one numeric input, set lower and upper bounds and enter a target. A failed search leaves the inputs untouched. **Minimize** and **Maximize** accept up to eight comma-separated input cells with shared bounds. They use a local coordinate search and can miss a global optimum.
 
@@ -170,7 +174,10 @@ In implementation order. Each box covers the full item.
 - [x] Apply individual borders, scientific, accounting and fraction formats and adjust decimal places.
 - [x] Synchronize category selections and PivotTable totals with one linked slicer.
 - [x] Add font sizes, emphasis, font and fill colors and native desktop font selection.
-- [ ] Add date grouping and editing arbitrary imported charts.
+- [x] Group PivotTables by year, quarter and month, including nested combinations.
+- [x] Edit chart titles and legends and preserve existing series through an Excel round trip.
+- [x] Copy formatting with Format Painter and edit multiline cell values in place.
+- [ ] Edit arbitrary imported chart types, series and layouts.
 - [x] Navigate selected ranges, cancel pending edits and fill a selection with Ctrl+Enter or Command+Enter.
 - [x] Apply seven types of data validation and check them in desktop Excel.
 - [x] Index scalar dependencies across worksheets and compare incremental results with a full recalculation.
@@ -210,7 +217,7 @@ In implementation order. Each box covers the full item.
 
 ### Check against desktop Excel
 
-Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 17,942 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
+Run the packaged executable with `--preview-formula` to check reference colors on an unsaved example. Run `./scripts/verify-excel.sh` for the 18,906 formula cases and `./scripts/verify-workbook.sh` for an XLSX round trip. The workbook check edits source data in Excel, refreshes the PivotTable, checks the chart, formulas, table, name and formatting, then repeats after reopening. Sheets reads the Excel-saved copy and tests further edits. See [Windows lab setup](tests/README.md).
 
 ## 🛠 Build it
 

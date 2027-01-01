@@ -1,0 +1,116 @@
+namespace sheets
+
+test "Reference array compatibility" {
+    provide { std.sys.Host } { check_cases("tests/reference_arrays.tsv",333)? }
+}
+
+// A reference union may be nested. AREAS counts every rectangle, while
+// ISFORMULA and FORMULATEXT inspect the first one. A value array has no
+// rectangles and produces an error at each position.
+priv struct InspectedReference {
+    first: Rect = Rect { l: 0,r: 0,t: 0,b: 0 },
+    count: u64 = 1,
+    invalid: Option<Grid> = .None,
+}
+
+priv fn value_reference(g: Grid) -> InspectedReference fails { Fault } {
+    if g.origin is .Some(area) { return InspectedReference { first: area } }
+    if !g.array_value && g.items.len()==1 { fail .Value }
+    let items: Vec<Atom> = []
+    for a in g.items {
+        if a is .Error(e) { items.push(.Error(e)) }
+        else { items.push(.Error(.Value)) }
+    }
+    InspectedReference { count: 0,invalid: .Some(Grid { width: g.width,items,array_value: true }) }
+}
+
+priv fn inspected_reference(mut sh: Sheet,input: str,depth: u64,mut env: Vec<Binding>) -> InspectedReference fails { Fault } {
+    if depth>80 { fail .Limit }
+    charge(mut sh,1)?
+    let s = input.trim()
+    if !env.is_empty() && lambda_index(env,std.text.ascii_upper_str(s).replace("_XLPM.","")) is .Some(k) {
+        return value_reference(env[k].data)?
+    }
+    if s.ends_with(")") && (try s.find("(")) is .Ok(i) {
+        let name = std.text.ascii_upper_str(s[0..i].trim()).replace("_XLFN.","")
+        if name=="LET" { return value_reference(expr(mut sh,s,depth+1,mut env)?)? }
+        if i==0 || name=="IF" || name=="CHOOSE" {
+            let parts = split_args(s[i+1..s.len()-1],44)?
+            if parts.is_empty() { fail .Value }
+            if i==0 {
+                let group = inspected_reference(mut sh,parts[0],depth+1,mut env)?
+                for j in 1..parts.len() {
+                    let next = inspected_reference(mut sh,parts[j],depth+1,mut env)?
+                    if group.count==0 || next.count==0 { fail .Value }
+                    group.count += next.count
+                }
+                return group
+            }
+            // Do not calculate the selected cell. Metadata may refer to
+            // the formula itself without creating a dependency cycle.
+            let selector = branch_value(mut sh,parts[0],depth+1,mut env)?
+            if selector.items.len()!=1 || selector.array_value {
+                let grid = if name=="CHOOSE" { choice_array(mut sh,selector,parts,depth+1,mut env)? }
+                    else { branch_array(mut sh,name,scalar(.Blank),[selector],1,parts,depth+1,mut env)? }
+                return value_reference(grid)?
+            }
+            let slot = if name=="CHOOSE" { choice_index(selector.items[0],parts.len())? }
+                       else if array_switch(selector.items[0])? { 1 } else { 2 }
+            if slot>=parts.len() { fail .Value }
+            return inspected_reference(mut sh,parts[slot],depth+1,mut env)?
+        }
+    }
+    InspectedReference { first: endpoint_area(mut sh,s,depth,mut env)? }
+}
+
+priv fn formula_metadata(mut sh: Sheet,area: Rect,flag: bool) -> Grid fails { Fault } {
+    let width = area.r-area.l+1
+    reshape_charge(mut sh,width,area.b-area.t+1)?
+    let items: Vec<Atom> = []
+    for y in area.t..=area.b {
+        for x in area.l..=area.r {
+            let k = y*16384+x
+            let raw = if sh.sources.is_empty() { sh.raw.get(k) ?? "" } else { sh.sources[k/TAB_SIZE].get(k%TAB_SIZE) ?? "" }
+            if flag { items.push(.Bool(raw.starts_with("="))) }
+            else if !sh.concealed.contains(k) && raw.starts_with("=") {
+                charge(mut sh,raw.len()/16)?
+                items.push(.Text(raw))
+            } else { items.push(.Error(.Missing)) }
+        }
+    }
+    Grid { width,items,array_value: true,reference_metadata: true }
+}
+
+priv fn cell_field(mut sh: Sheet,field: Atom,k: u64,depth: u64) -> Atom fails { Fault } {
+    if field is .Error(e) { fail e }
+    let row = k%TAB_SIZE/16384
+    let col = k%16384
+    match std.text.upper(as_text(field)) {
+        "ADDRESS" => .Text(absolute_cell(col,row)),
+        "ROW" => .Num((row+1).to_f64()),
+        "COL" => .Num((col+1).to_f64()),
+        "CONTENTS" => cell(mut sh,k,depth)?,
+        "TYPE" => {
+            let a = cell(mut sh,k,depth)?
+            .Text(if a is .Blank { "b" } else if a is .Text(_) { "l" } else { "v" })
+        },
+        _ => fail .Value,
+    }
+}
+
+test "formula metadata tracks individual cross-sheet source edits" {
+    let pages: Vec<Page> = [page("Data"),page("Checks")]
+    put(mut pages[0],0,"=1+2")
+    put(mut pages[0],1,"4")
+    put(mut pages[1],0,"=ARRAYTOTEXT(ISFORMULA(Data!A1:B1),1)")
+    put(mut pages[1],1,"=ARRAYTOTEXT(FORMULATEXT(Data!A1:B1),1)")
+    for i in 0..pages.len() { recalc(mut pages[i]) }
+    recalc_links(mut pages,false)
+    assert shown(pages[1],0)=="{TRUE,FALSE}"
+    assert shown(pages[1],1)=="{\"=1+2\",#N/A}"
+    pages[0].selected = 1
+    edit(mut pages[0],"=2+2")
+    if !linked_edit(mut pages,0,1) { recalc_links(mut pages,false) }
+    assert shown(pages[1],0)=="{TRUE,TRUE}"
+    assert shown(pages[1],1)=="{\"=1+2\",\"=2+2\"}"
+}

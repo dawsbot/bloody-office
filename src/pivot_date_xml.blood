@@ -1,0 +1,99 @@
+namespace sheets
+
+priv fn date_boundary(day: u64) -> str {
+    let d = serial_date(day.to_i64())
+    "${d.month.to_u64()}/${d.day.to_u64()}/${d.year}"
+}
+
+priv fn grouped_axis_xml(level: AxisLevel,unit: str,start: str,end: str,dates: GroupDates,mut fields: str,mut controls: str) {
+    let size = level.keys.len()+2
+    fields.push("<cacheField name=\"${escaped_attr(level.title)}\" numFmtId='0' databaseField='0'><fieldGroup base='0'><rangePr groupBy='$unit' startDate='$start' endDate='$end'/><groupItems count='$size'><s v='&lt;${date_boundary(dates.start)}'/>")
+    for key in level.keys { fields.push("<s v='${level.labels.get(key) ?? ""}'/>") }
+    fields.push("<s v='&gt;${date_boundary(dates.end)}'/></groupItems></fieldGroup></cacheField>")
+    controls.push("<pivotField axis='axisRow' compact='0' outline='0' showAll='0' defaultSubtotal='0'><items count='$size'>")
+    for x in 0..size { controls.push("<item x='$x'/>") }
+    controls.push("</items><extLst><ext uri='{2946ED86-A175-432a-8AC1-64E0C546D7DE}' xmlns:x14='$X14'><x14:pivotField fillDownLabels='1'/></ext></extLst></pivotField>")
+}
+
+// Store the original date dictionary and source records. Excel derives the
+// extra grouping fields from these dates when the user refreshes the pivot.
+priv fn date_pivot_xml(source: Page,spec: Report,n: u64) -> (str,str,str) fails { Invalid } {
+    let r = spec.range
+    let dates = group_dates(source,r)?
+    let layout = date_layout(source,spec,dates)?
+    let count = dates.records.len()
+    let size = dates.timestamps.len()
+    let width = r.r-r.l
+    let field_count = width+1+spec.rows
+    let start = "${std.time.format_date(serial_date(dates.start.to_i64()))}T00:00:00"
+    let end = "${std.time.format_date(serial_date(dates.end.to_i64()))}T00:00:00"
+    let category = escaped_attr(shown(source,r.t*16384+r.l))
+    let fields = "<cacheFields count='$field_count'><cacheField name=\"$category\" numFmtId='14'><sharedItems containsSemiMixedTypes='0' containsNonDate='0' containsDate='1' containsString='0' minDate='$start' maxDate='$end' count='$size'>"
+    for stamp in dates.timestamps { fields.push("<d v='$stamp'/>") }
+    fields.push("</sharedItems><fieldGroup par='${field_count-1}'/></cacheField>")
+    let sorted = dates.timestamps.clone()
+    sorted.sort()
+    let controls = "<pivotFields count='$field_count'><pivotField compact='0' numFmtId='14' outline='0' showAll='0'><items count='${size+1}'>"
+    for stamp in sorted { controls.push("<item x='${dates.ids.get(stamp) ?? 0}'/>") }
+    controls.push("<item t='default'/></items></pivotField>")
+    let metrics = "<dataFields count='$width'>"
+    let caption = pivot_label(spec.mode)
+    let subtotal = std.text.lower(caption)
+    for m in 0..width {
+        let name = escaped_attr(layout.measures[m])
+        fields.push("<cacheField name=\"$name\" numFmtId='0'><sharedItems containsSemiMixedTypes='0' containsString='0' containsNumber='1'/></cacheField>")
+        controls.push("<pivotField dataField='1' compact='0' outline='0' showAll='0'/>")
+        metrics.push("<dataField name=\"$caption of $name\" fld='${m+1}' subtotal='$subtotal'/>")
+    }
+    metrics.push("</dataFields>")
+    let periods = spec.dates.split("+")
+    let rows = axis_items(layout.rows,"row",0,1)
+    for j in 0..spec.rows {
+        let i = spec.rows-1-j
+        grouped_axis_xml(layout.rows.levels[i],periods[i],start,end,dates,mut fields,mut controls)
+        rows = rows.replace("<field x='$i'/>","<field x='${width+1+j}'/>")
+    }
+    fields.push("</cacheFields>")
+    controls.push("</pivotFields>")
+    let records = "<pivotCacheRecords xmlns='$MAIN_XML' count='$count'>"
+    for i in 0..count {
+        records.push("<r><x v='${dates.records[i]}'/>")
+        for m in 1..=width {
+            let .Num(value) = value_at(source,(r.t+1+i)*16384+r.l+m) else { fail .File }
+            records.push("<n v='$value'/>")
+        }
+        records.push("</r>")
+    }
+    records.push("</pivotCacheRecords>")
+    let versions = "createdVersion='6' minRefreshableVersion='3'"
+    let definition = "<pivotCacheDefinition xmlns='$MAIN_XML' xmlns:r='$DOC_REL' r:id='rId1' refreshOnLoad='1' recordCount='$count' $versions refreshedVersion='8'><cacheSource type='worksheet'><worksheetSource ref='${area_text(r)}' sheet=\"${escaped_attr(source.name)}\"/></cacheSource>$fields</pivotCacheDefinition>"
+    let location = "<location ref='A1:${label(layout.bottom*16384+layout.right)}' firstHeaderRow='1' firstDataRow='1' firstDataCol='${spec.rows}'/>"
+    let cols = axis_items(layout.cols,"col",spec.rows,width)
+    // Prevent Excel from inserting a Values row above multi-measure headers.
+    let preferences = "<extLst><ext uri='{962EF5D1-5CA2-4c93-8EF4-DBF5C05439D2}' xmlns:x14='$X14'><x14:pivotTableDefinition fillDownLabelsDefault='1' hideValuesRow='1' xmlns:xm='http://schemas.microsoft.com/office/excel/2006/main'/></ext></extLst>"
+    let pivot = "<pivotTableDefinition xmlns='$MAIN_XML' name='SheetsPivot$n' cacheId='$n' dataCaption='Values' $versions updatedVersion='8' useAutoFormatting='1' compact='0' compactData='0'>$location$controls$rows$cols$metrics<pivotTableStyleInfo name='PivotStyleMedium9' showRowHeaders='1' showColHeaders='1'/>$preferences</pivotTableDefinition>"
+    (pivot,definition,records)
+}
+
+priv fn restore_date_view(xml: str,cache: str,fields: Vec<Element>,area: Rect,rows: u64,measures: Vec<str>) -> PivotView fails { Invalid } {
+    if rows>3 || measures.len()>12 || fields.len()!=1+rows+measures.len() || area.r-area.l+1!=rows+measures.len() { fail .File }
+    let axes = records(xml,"rowFields","field")?
+    if axes.len()!=rows { fail .File }
+    let units: Vec<str> = []
+    let titles: Vec<str> = []
+    let titles_for_check: Vec<str> = []
+    for i in 0..rows {
+        let id = std.num.parse_u64(attr(element(axes[i],"field")?.tag,axes[i],"x")) ?? 0
+        if id!=fields.len()-1-i { fail .File }
+        let field = cache[fields[id].tag.start..fields[id].end].clone()
+        if attr(element(field,"fieldGroup")?.tag,field,"base")!="0" { fail .File }
+        let range = element(field,"rangePr")?
+        let unit = attr(range.tag,field,"groupBy")
+        if unit!="months" && unit!="quarters" && unit!="years" { fail .File }
+        titles_for_check.push(period_title(unit))
+        units.push(unit)
+        titles.push(attr(fields[id].tag,cache,"name"))
+    }
+    if !date_group_options().contains(std.text.join(titles_for_check," + ")) { fail .File }
+    PivotView { area,category: titles[0].clone(),measures: measures.clone(),rows,dimensions: titles,dates: std.text.join(units,"+") }
+}

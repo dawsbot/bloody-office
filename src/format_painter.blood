@@ -1,0 +1,128 @@
+namespace sheets
+
+priv struct FormatPainter {
+    tab: u64,
+    source: Rect,
+    looks: Vec<CellLook>,
+}
+
+priv fn start_painter(mut b: Book) {
+    b.gesture = .None
+    b.context_menu = false
+    b.picker = ""
+    b.clip_notice = true
+    let tab = b.tab
+    let r = selection(b.pages[tab])
+    if !b.pages[tab].extra_ranges.is_empty() { b.info = "Select one source range"
+        return }
+    if (r.r-r.l+1)*(r.b-r.t+1)>200000 { b.info = "Too many source cells"
+        return }
+    let looks: Vec<CellLook> = []
+    for y in r.t..=r.b {
+        for x in r.l..=r.r { looks.push(look_at(b.pages[tab],y*16384+x)) }
+    }
+    b.painter = .Some(FormatPainter { tab,source: r,looks: move looks })
+    b.pages[tab].editing = false
+    b.pages[tab].highlights.clear()
+    b.info = "Select a destination for Format Painter"
+}
+
+priv fn paint_destination(mut p: Page,source: FormatPainter) -> str {
+    if p.locked { return "Protected sheet" }
+    let width = source.source.r-source.source.l+1
+    let height = source.source.b-source.source.t+1
+    let active = selection(p)
+    let expand = p.extra_ranges.is_empty() && active.l==active.r && active.t==active.b
+    if expand {
+        if active.l+width>16384 || active.t+height>1048576 { return "Format would exceed the worksheet" }
+        active.r += width-1
+        active.b += height-1
+    }
+    let areas = p.extra_ranges.clone()
+    areas.push(active)
+    let count: u64 = 0
+    for area in areas {
+        count += (area.r-area.l+1)*(area.b-area.t+1)
+        if count>200000 { return "Too many destination cells" }
+    }
+    let initial = p.undo.len()
+    let seen = std.Set.new<u64>()
+    p.batch += 1
+    for area in areas {
+        for y in area.t..=area.b {
+            for x in area.l..=area.r {
+                let k = y*16384+x
+                if !seen.insert(k) { continue }
+                let index = (y-area.t)%height*width+(x-area.l)%width
+                let before = look_at(p,k)
+                let after = source.looks[index].clone()
+                // A source XF may carry its own locked/hidden settings.
+                // Keep destination permissions, including inherited defaults.
+                after.permission = if before.base==after.base { before.permission } else { .Some(permission_bits(p,k)) }
+                if before==after { continue }
+                let value = p.data.raw.get(k) ?? ""
+                let looks = LookChange { before,after: after.clone() }
+                p.undo.push(Edit { id: k,before: value.clone(),after: value,batch: p.batch,looks: .Some(move looks) })
+                assign_look(mut p,k,after)
+            }
+        }
+    }
+    if expand && (width>1 || height>1) {
+        p.anchor = .Some(active.t*16384+active.l)
+        p.selected = active.b*16384+active.r
+        p.walk = .None
+    }
+    if p.undo.len()==initial { return "Formatting already matches" }
+    p.redo.clear()
+    if needs_entity_formats(p) { recalc(mut p) }
+    ""
+}
+
+priv fn finish_painter(mut b: Book) {
+    let .Some(source) = std.mem.take(mut b.painter) else { return }
+    b.gesture = .None
+    b.clip_notice = true
+    let result = paint_destination(mut b.pages[b.tab],source)
+    if !result.is_empty() { b.info = result
+        return }
+    b.dirty = true
+    b.info = "Formatting applied"
+}
+
+priv fn painter_route(mut b: Book,msg: Msg,mut cmds: ui.Cmds<Msg>) -> bool {
+    if msg is .Painter && b.painter.is_none() {
+        start_painter(mut b)
+        cmds.focus(ui.key("root").child("grid"))
+        return true
+    }
+    if b.painter.is_none() { return false }
+    if msg is .Painter | .Collapse | .CancelDrag {
+        b.painter = .None
+        b.gesture = .None
+        b.info = "Format Painter canceled"
+        cmds.focus(ui.key("root").child("grid"))
+        return true
+    }
+    if msg is .Press { id,menu,extend,.. } && !menu {
+        // Never start a series fill when painting over a fill handle.
+        press_grid(mut b,id,false,false,extend,false)
+        cmds.focus(ui.key("root").child("grid"))
+        return true
+    }
+    if msg is .Release {
+        if b.gesture.is_some() { finish_painter(mut b) }
+        return true
+    }
+    if msg is .Traverse { vertical,.. } && vertical || msg is .PasteValues | .PasteFormats {
+        finish_painter(mut b)
+        return true
+    }
+    if msg is .Tab { .. } { b.gesture = .None }
+    if !(msg is .Tick | .Drag { .. } | .Wheel { .. } | .Left | .Right | .Up | .Down | .Jump { .. } |
+        .Extend { .. } | .Prev | .Next | .All | .Tab { .. } | .Traverse { .. } | .Choose { .. } | .RibbonPage { .. }) {
+        b.painter = .None
+        b.gesture = .None
+        b.info = "Ready"
+    }
+    false
+}

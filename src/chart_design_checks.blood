@@ -1,0 +1,94 @@
+namespace sheets
+
+priv fn design_example() -> Book {
+    let b = Book { pages: [page("Sales")] }
+    for row in ["Region,Units","East,12","West,18","North,9"] {
+        let items = row.split(",")
+        let key = b.pages[0].selected
+        put(mut b.pages[0],key,items[0])
+        put(mut b.pages[0],key+1,items[1])
+        b.pages[0].selected += 16384
+    }
+    for i in 0..3 {
+        b.tab = 0
+        navigate(mut b,"A1:B4")
+        make_report(mut b,true,i)
+        select_design(mut b,0)
+        b.chart_title = "Units & region ${i+1}"
+        edit_chart(mut b,"chartTitle")
+        edit_chart(mut b,if i==0 { "chartBottom" } else { "chartRight" })
+    }
+    b
+}
+
+priv fn check_chart_design() -> bool {
+    let b = design_example()
+    if b.pages.len()!=4 { return false }
+    let .Ok(data) = try workbook_bytes(b) else { return false }
+    let .Ok(pages) = try unpack(data) else { return false }
+    if pages[1].charts.len()!=1 || pages[1].charts[0].legend!="b" { return false }
+    let copy = Book { pages: pages.clone(),tab: 1,original_xlsx: data.clone() }
+    select_design(mut copy,0)
+    if copy.chart_title!="Units & region 1" { return false }
+    copy.chart_title = "After"
+    edit_chart(mut copy,"chartTitle")
+    if !replay(mut copy.pages[1],true) || has_chart_edits(copy.pages[1]) { return false }
+    if !replay(mut copy.pages[1],false) { return false }
+    let .Ok(saved) = try workbook_bytes(copy) else { return false }
+    let .Ok(restored) = try unpack(saved) else { return false }
+    restored[1].charts.len()==1 && restored[1].charts[0].title=="After"
+}
+
+test "Chart title and legend edits survive grouped history and workbook export" {
+    assert check_chart_design()
+}
+
+test "Excel chart edits round trip" {
+    let b = design_example()
+    let bytes = workbook_bytes(b)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) {
+            bytes = std.sys.Fs.read(path)?
+            let book = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone(),tab: 1 }
+            select_design(mut book,0)
+            if std.sys.Env.var("SHEETS_EDITED").is_some() {
+                assert book.chart_title=="North < East & West"
+                assert book.pages[1].charts[0].legend=="l"
+                assert book.pages[2].charts[0].legend.is_empty() && book.pages[2].charts[0].title.is_empty()
+                return
+            }
+            assert book.chart_title=="Units & region 1"
+            book.chart_title = "North < East & West"
+            edit_chart(mut book,"chartTitle")
+            edit_chart(mut book,"chartLeft")
+            book.tab = 2
+            select_design(mut book,0)
+            book.chart_title = ""
+            edit_chart(mut book,"chartTitle")
+            edit_chart(mut book,"chartNone")
+            let next = workbook_bytes(book)?
+            let pages = unpack(next)?
+            assert pages[1].charts[0].title=="North < East & West"
+            assert pages[1].charts[0].legend=="l"
+            assert pages[2].charts[0].title.is_empty() && pages[2].charts[0].legend.is_empty()
+            if std.sys.Env.var("SHEETS_EDIT_OUT") is .Some(target) { std.sys.Fs.write_atomic(target,next)? }
+        }
+    }
+}
+
+test "Chart title editing preserves axis titles and rejects linked titles" {
+    let plot = "<c:plotArea><c:catAx><c:title><c:tx><c:rich><a:p><a:r><a:t>Axis</a:t></a:r></a:p></c:rich></c:tx></c:title></c:catAx></c:plotArea>"
+    let start = "<c:chartSpace xmlns:c='$CHART_NS' xmlns:a='$RICH_NS'><c:chart>"
+    let end = "$plot<c:legend><c:legendPos val='r'/><c:spPr/></c:legend></c:chart></c:chartSpace>"
+    let plain = "$start$end"
+    let edited = set_chart_title(plain,"North & South")?
+    assert edited.contains(plot) && chart_details(edited,"")?.title=="North & South"
+    let moved = set_chart_legend(edited,"l")?
+    assert moved.contains(plot) && moved.contains("<c:spPr/>") && chart_details(moved,"")?.legend=="l"
+    let removed = set_chart_title(moved,"")?
+    assert removed.contains(plot) && chart_details(removed,"")?.title.is_empty()
+    let link = "$start<c:title><c:tx><c:strRef><c:f>Data!A1</c:f></c:strRef></c:tx></c:title>$end"
+    assert chart_details(link,"")?.title_link
+    assert (try set_chart_title(link,"Override")) is .Err(_)
+}

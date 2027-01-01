@@ -3,19 +3,22 @@ namespace sheets
 // ui.TextField selection endpoints are UTF-8 byte offsets. Keep the field
 // only for the cell it owns, and reject delayed messages from an old cell.
 priv struct FormulaCursor {
+    inline: bool = false,
+    start: u64 = 0,
     id: u64 = 0,
     viewport: FormulaViewport = FormulaViewport {},
     field: ui.TextField = ui.TextField {},
 }
 
 priv fn cursor_matches(p: Page,raw: str) -> bool {
-    p.editing && p.cursor.id==p.selected && p.cursor.field.value==raw
+    let start = p.cursor.start
+    p.editing && p.cursor.id==p.selected && start<=raw.len() && (start==0 || raw.byte(start-1)==10) && p.cursor.field.value==raw[start..line_end_at(raw,start)]
 }
 
 priv fn formula_selection(p: Page,raw: str) -> ReferenceSpan {
     if cursor_matches(p,raw) {
         let s = p.cursor.field.selection
-        return ReferenceSpan { start: std.num.min(s.anchor,s.caret),end: std.num.max(s.anchor,s.caret) }
+        return ReferenceSpan { start: p.cursor.start+std.num.min(s.anchor,s.caret),end: p.cursor.start+std.num.max(s.anchor,s.caret) }
     }
     ReferenceSpan { start: raw.len(),end: raw.len() }
 }
@@ -27,23 +30,29 @@ priv fn formula_bar(p: Page,tab: u64,raw: str,input: ui.StyleId,mut v: ui.View<M
         v.text_field("input","Value or formula",p.cursor.field,spec) { move change => .FormulaChange { tab,id,change } }
     } else {
         let field = ui.TextField { rev: p.cursor.field.rev }
-        field.set(raw)
+        field.set(raw[0..line_end_at(raw,0)])
         v.text_field("input","Value or formula",field,spec) { move change => .FormulaChange { tab,id,change } }
     }
+    editor_keys(mut v,raw)
 }
 
 priv fn position_formula(mut p: Page,text: str,at: u64) {
     p.cursor.id = p.selected
-    p.cursor.field.set(text)
-    p.cursor.field.select(at,at)
+    let start = line_start_at(text,at)
+    p.cursor.start = start
+    p.cursor.field.set(text[start..line_end_at(text,start)])
+    p.cursor.field.select(at-start,at-start)
 }
 
 priv fn formula_change(mut p: Page,change: ui.FieldChange) -> Option<str> {
     let id = p.selected
     let raw = visible_input(p,id)
-    if !cursor_matches(p,raw) { position_formula(mut p,raw,raw.len()) }
+    if !cursor_matches(p,raw) { position_formula(mut p,raw,line_end_at(raw,0)) }
+    if boundary_change(mut p,raw,change) is .Some(text) { return .Some(text) }
     let action = p.cursor.field.apply_change(change)
-    if action is .Changed { return .Some(p.cursor.field.value.clone()) }
+    if action is .Changed {
+        return .Some(splice(raw,p.cursor.start,line_end_at(raw,p.cursor.start),p.cursor.field.value))
+    }
     if action is .Handled {
         p.editing = true
         p.highlights = formula_ranges(raw,p.name)
@@ -73,7 +82,7 @@ priv fn formula_insert(mut b: Book,text: str,suffix: str) {
         begin_entry(mut b)
         draft(mut b,text)
     }
-    b.pages[b.tab].cursor.field.select(at,at)
+    position_formula(mut b.pages[b.tab],text,at)
 }
 
 priv fn formula_shortcut(mut b: Book,complete: bool) -> bool {
@@ -106,21 +115,24 @@ priv fn formula_shortcut(mut b: Book,complete: bool) -> bool {
 // pointer selection. Mirror the committed selection before the next gesture.
 priv fn sync_formula_cursor(mut b: Book,scene: ui.Scene<Msg>) -> bool {
     if b.pick_origin.is_some() || b.inspector.is_some() || b.pages.is_empty() { return false }
-    let field = ui.key("root").child("formula").child("input")
-    if scene.focused()!=field { return false }
+    let field = scene.focused()
+    let bar = ui.key("root").child("formula").child("input")
+    if field!=bar && field!=input_key(b.pages[b.tab]) { return false }
     let .Some(c) = scene.eph.caret else { return false }
     if c.field!=field { return false }
     let anchor = c.at
     if scene.eph.selection is .Some(sel) && sel.field==field { anchor = sel.anchor }
+    let changed = field==bar && inline_active(b.pages[b.tab])
+    if changed { b.pages[b.tab].cursor.inline = false }
     let p = b.pages[b.tab]
     let raw = visible_input(p,p.selected)
-    if !can_edit(p,p.selected) || !raw.starts_with("=") || anchor.to_u64()>raw.len() || c.at.to_u64()>raw.len() { return false }
-    if raw.contains("\n") || raw.contains("\r") { return false }
+    if !can_edit(p,p.selected) || concealed(p,p.selected) || p.data.spills.contains(p.selected) || anchor.to_u64()>raw.len() || c.at.to_u64()>raw.len() { return false }
+    if raw.contains("\r") { return false }
     if cursor_matches(p,raw) {
-        if p.cursor.field.selection.anchor==anchor.to_u64() && p.cursor.field.selection.caret==c.at.to_u64() { return false }
+        if p.cursor.field.selection.anchor==anchor.to_u64() && p.cursor.field.selection.caret==c.at.to_u64() { return changed }
     } else {
         let highlights = formula_ranges(raw,p.name)
-        position_formula(mut b.pages[b.tab],raw,raw.len())
+        position_formula(mut b.pages[b.tab],raw,line_end_at(raw,0))
         b.pages[b.tab].editing = true
         b.pages[b.tab].highlights = move highlights
     }
