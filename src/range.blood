@@ -100,7 +100,47 @@ priv fn table(p: Page, s: Rect, tsv: bool) -> std.bytes.Bytes {
     out
 }
 
+priv struct CopyPlan { rows: Vec<u64> = [], cols: Vec<u64> = [] }
+
+// A disjoint selection can be compacted if the selected cells cover every
+// intersection of the included rows and columns exactly once.
+priv fn copy_plan(p: Page) -> CopyPlan fails { Invalid } {
+    let areas = p.extra_ranges.clone()
+    areas.push(selection(p))
+    let plan = CopyPlan {}
+    let rows: std.Set<u64> = std.Set.new()
+    let cols: std.Set<u64> = std.Set.new()
+    let ids: std.Set<u64> = std.Set.new()
+    for r in areas {
+        if (r.b-r.t+1)*(r.r-r.l+1)+ids.len()>200000 { fail .File }
+        for y in r.t..=r.b {
+            if rows.insert(y) { plan.rows.push(y) }
+            for x in r.l..=r.r {
+                if cols.insert(x) { plan.cols.push(x) }
+                if !ids.insert(y*16384+x) { fail .File }
+            }
+        }
+    }
+    if plan.rows.len()*plan.cols.len()!=ids.len() { fail .File }
+    plan.rows.sort()
+    plan.cols.sort()
+    plan
+}
+
+priv fn copy_text(p: Page, plan: CopyPlan) -> str {
+    let text = ""
+    for y in plan.rows {
+        if y!=plan.rows[0] { text.push("\r\n") }
+        for x in plan.cols {
+            if x!=plan.cols[0] { text.push("\t") }
+            text.push(shown(p,y*16384+x))
+        }
+    }
+    text
+}
+
 priv fn clear_copy(mut b: Book) {
+    b.copied_ids.clear()
     b.copied_values.clear()
     b.copied_styles.clear()
     b.copied_formulas.clear()
@@ -108,15 +148,15 @@ priv fn clear_copy(mut b: Book) {
     b.cutting = false
 }
 
-priv fn snapshot_copy(mut b: Book, s: Rect, text: str, cutting: bool) {
+priv fn snapshot_copy(mut b: Book, plan: CopyPlan, text: str, cutting: bool) {
     clear_copy(mut b)
     b.cutting = cutting
     b.clipboard_text = text.replace("\r\n","\n")
-    b.copy_origin = s.t*16384+s.l
-    for y in s.t..=s.b {
+    for y in plan.rows {
         let row: Vec<str> = []
-        for x in s.l..=s.r {
+        for x in plan.cols {
             let id = y*16384+x
+            b.copied_ids.push(id)
             row.push(shown(b.pages[b.tab],id))
             b.copied_styles.push(look_at(b.pages[b.tab],id))
             if b.pages[b.tab].data.raw.lookup(id) is .Some(f) && f.starts_with("=") {
@@ -193,7 +233,7 @@ priv fn paste_text(mut b: Book, text: str, msg: Msg) {
                     return }
                 let value = cells[y][x].clone()
                 if internal && !values && !formats {
-                    let src = b.copy_origin+y*16384+x
+                    let src = b.copied_ids[y*width+x]
                     if b.copied_formulas.lookup(src) is .Some(f) {
                         value = if b.cutting { f.clone() } else { translate_formula(f,src,k) }
                     }
@@ -246,19 +286,20 @@ priv fn paste_text(mut b: Book, text: str, msg: Msg) {
 
 priv fn clipboard(mut b: Book, msg: Msg) needs { ui.WindowHost } {
     let i = b.tab
-    let s = selection(b.pages[i])
     if msg is .Paste | .PasteValues | .PasteFormats | .PasteFormulas | .TransposeValues | .SkipBlanks {
         let .Some(text) = ui.engine.host_clipboard_read(b.host) else { return }
         paste_text(mut b,text,msg)
         b.ribbon = "Home"
     } else {
-        if !b.pages[i].extra_ranges.is_empty() { b.info = "Copy or cut one rectangle at a time"
+        if msg is .Cut && !b.pages[i].extra_ranges.is_empty() { b.info = "Cut one rectangle at a time"
             return }
-        if (s.r-s.l+1)*(s.b-s.t+1)>200000 { b.info = "Selection too large"
-            return }
-        let text = table(b.pages[i], s, true).to_str() ?? ""
+        let .Ok(plan) = try copy_plan(b.pages[i]) else {
+            b.info = "Select aligned, non-overlapping ranges up to 200,000 cells"
+            return
+        }
+        let text = copy_text(b.pages[i],plan)
         if !ui.engine.host_clipboard_write(b.host, text) { return }
-        snapshot_copy(mut b,s,text,msg is .Cut)
+        snapshot_copy(mut b,plan,text,msg is .Cut)
         if msg is .Cut {
             b.dirty = format_range(mut b.pages[i], Msg.Clear)
         }
@@ -281,7 +322,7 @@ priv fn check_paste() -> bool {
     put(mut b.pages[0],16384,"2")
     put(mut b.pages[0],1,"5")
     recalc(mut b.pages[0])
-    snapshot_copy(mut b,rect(0,1),"3\t5",false)
+    snapshot_copy(mut b,CopyPlan { rows: [0], cols: [0,1] },"3\t5",false)
     b.pages[0].selected = 2
     b.pages[0].anchor = .Some(5)
     b.pages[0].extra_ranges.push(rect(16386,16387))
@@ -323,7 +364,7 @@ priv fn check_paste_styles() -> bool {
     let _ = b.pages[0].fill.insert(1)
     recalc(mut b.pages[0])
     let text = table(b.pages[0],rect(0,1),true).to_str() ?? ""
-    snapshot_copy(mut b,rect(0,1),text,false)
+    snapshot_copy(mut b,CopyPlan { rows: [0], cols: [0,1] },text,false)
     let _ = b.pages[0].bold.remove(0)
     b.tab = 1
     put(mut b.pages[1],0,"=6+1")
@@ -348,4 +389,37 @@ priv fn check_paste_styles() -> bool {
 
 test "paste styles and formulas independently with single step undo and XLSX reopening" {
     assert check_paste_styles()
+}
+
+priv fn check_multi_copy() -> bool {
+    let b = Book { pages: [page("Grid")] }
+    put(mut b.pages[0],0,"10")
+    put(mut b.pages[0],2,"=A1+1")
+    put(mut b.pages[0],32768,"20")
+    put(mut b.pages[0],32770,"=A3+1")
+    let _ = b.pages[0].bold.insert(2)
+    recalc(mut b.pages[0])
+    navigate(mut b,"C3,A1,C1,A3")
+    let .Ok(plan) = try copy_plan(b.pages[0]) else { return false }
+    let text = copy_text(b.pages[0],plan)
+    if text!="10\t11\r\n20\t21" { return false }
+    snapshot_copy(mut b,plan,text,false)
+    navigate(mut b,"E5")
+    paste_text(mut b,text,.Paste)
+    if !b.pages[0].bold.contains(65541) || shown(b.pages[0],81924)!="20" { return false }
+    if (b.pages[0].data.raw.get(65541) ?? "")!="=D5+1" || (b.pages[0].data.raw.get(81925) ?? "")!="=D6+1" { return false }
+    navigate(mut b,"C1:C3,A1:A3")
+    let .Ok(cols) = try copy_plan(b.pages[0]) else { return false }
+    if cols.cols.len()!=2 || cols.rows.len()!=3 { return false }
+    navigate(mut b,"A3:C3,A1:C1")
+    let .Ok(rows) = try copy_plan(b.pages[0]) else { return false }
+    if rows.cols.len()!=3 || rows.rows.len()!=2 { return false }
+    navigate(mut b,"A1:B2,B2:C3")
+    if (try copy_plan(b.pages[0])).is_ok() { return false }
+    navigate(mut b,"A1,C3")
+    (try copy_plan(b.pages[0])).is_err()
+}
+
+test "copy aligned disjoint areas in grid order with original source offsets" {
+    assert check_multi_copy()
 }
