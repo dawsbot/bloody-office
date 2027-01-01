@@ -1,0 +1,125 @@
+namespace sheets
+
+priv struct NameBox {
+    editing: bool = false,
+    draft: str = "",
+    first: Option<u64> = .None,
+}
+
+// Resolve reference-valued definitions on demand. Regular navigation
+// does not need an evaluation snapshot or a copy of workbook values.
+priv fn box_reference(b: Book,input: str) -> Option<(u64,Rect)> {
+    let sh = validation_sheet(b)
+    sh.evaluating = .Some(b.tab*TAB_SIZE+b.pages[b.tab].selected)
+    sh.fuel = 5000000
+    let scope: Vec<Binding> = []
+    let .Ok(r) = try endpoint_area(mut sh,input,0,mut scope) else { return .None }
+    let tab = r.t/1048576
+    if tab>=b.pages.len() || r.b/1048576!=tab { return .None }
+    .Some((tab,local_area(r)))
+}
+
+priv fn box_names(b: Book) -> Vec<str> {
+    let items: Vec<str> = []
+    let prefix = "${b.tab}:"
+    for key in b.pages[0].data.names.keys_view() {
+        if !key.starts_with(":") && !key.starts_with(prefix) { continue }
+        let title = manager_title(b.pages[0],key)
+        if title.is_empty() { continue }
+        if key.starts_with(":") && b.pages[0].data.names.contains("$prefix${key[1..key.len()]}") { continue }
+        items.push(title)
+    }
+    for def in b.pages[0].data.tables { items.push(def.title.clone()) }
+    items.sort()
+    items
+}
+
+priv fn submit_box(mut b: Book,input: str) -> bool {
+    let title = input.trim()
+    if title.is_empty() { return true }
+    let name = std.text.upper(title)
+    if allowed_identifier(name) && !b.pages[0].data.names.contains(":$name") && !b.pages[0].data.names.contains("${b.tab}:$name") {
+        let table = for t in b.pages[0].data.tables { if t.name==name { break true } } else { false }
+        if !table {
+            if !b.pages[b.tab].extra_ranges.is_empty() {
+                b.info = "Select one range to define a name"
+                return false
+            }
+            let old = b.range_name.clone()
+            let local = b.sheet_name_scope
+            b.range_name = title.clone()
+            b.sheet_name_scope = false
+            let ok = define_selection(mut b,false)
+            b.sheet_name_scope = local
+            b.range_name = old
+            return ok
+        }
+    }
+    let .Ok(parts) = try split_args(title,44) else { b.info = "Check the name or address"
+        return false }
+    let tab: Option<u64> = .None
+    for part in parts {
+        let .Ok((i,_)) = try destination(b,part) else { b.info = "Enter a valid name or reference"
+            return false }
+        if !(b.pages[i].state is .Visible) || tab.is_some() && tab!=.Some(i) {
+            b.info = "Select ranges on one visible sheet"
+            return false
+        }
+        tab = .Some(i)
+    }
+    navigate(mut b,title)
+    true
+}
+
+priv fn box_action(mut b: Book,op: str,text: str,mut cmds: ui.Cmds<Msg>) {
+    if op=="begin" {
+        b.name_box = NameBox { editing: true }
+        cmds.focus(ui.key("root").child("formula").child("addressBox"))
+        return
+    }
+    if op=="type" {
+        if b.name_box.editing { b.name_box.draft = text.clone() }
+        return
+    }
+    if op=="menu" && b.name_box.first.is_none() { b.name_box = NameBox { first: .Some(0) }
+        return }
+    if op=="back" || op=="more" {
+        let first = b.name_box.first ?? 0
+        b.name_box.first = .Some(if op=="more" { first+4 } else { first-std.num.min(4,first) })
+        return
+    }
+    if op=="enter" || op=="choose" {
+        let value = if op=="enter" { b.name_box.draft.clone() } else { text.clone() }
+        if !submit_box(mut b,value) { b.clip_notice = true
+            return }
+    }
+    b.name_box = NameBox {}
+    cmds.focus(ui.key("root").child("grid"))
+}
+
+priv fn box_field(b: Book,mut v: ui.View<Msg>,id: u64,marked: ui.StyleId,input: ui.StyleId) {
+    if b.name_box.editing {
+        v.field("addressBox",label(id),b.name_box.draft,ui.FieldSpec { style: input,w: .Fixed(74.0),h: .Fixed(28.0) }) { move text => .NameBox { op: "type",text } }
+        v.on_key(.Enter,ui.Mods {},.NameBox { op: "enter",text: "" })
+        v.on_key(.Escape,ui.Mods {},.NameBox { op: "cancel",text: "" })
+    } else {
+        v.button_box("id",label(id),.Fixed(74.0),.Fixed(28.0),marked,.NameBox { op: "begin",text: "" })
+    }
+    v.button_box("namesMenu","▾",.Fixed(21.0),.Fixed(28.0),marked,.NameBox { op: "menu",text: "" })
+}
+
+priv fn box_list(b: Book,mut v: ui.View<Msg>,normal: ui.StyleId,marked: ui.StyleId) {
+    let names = box_names(b)
+    let first = b.name_box.first ?? 0
+    let end = std.num.min(names.len(),first+4)
+    v.row("boxList",ui.Box { h: .Fixed(36.0),pad: ui.Insets.xy(8.0,3.0),gap: 3.0 }) { mut v =>
+        if first>0 { v.button_box("back","‹",.Fixed(28.0),.Fill,normal,.NameBox { op: "back",text: "" }) }
+        for i in first..end {
+            v.button_box("name$i",names[i],.Fill,.Fill,marked,.NameBox { op: "choose",text: names[i].clone() })
+        }
+        if end<names.len() { v.button_box("more","›",.Fixed(28.0),.Fill,normal,.NameBox { op: "more",text: "" }) }
+        v.button_box("go","Go To…",.Fixed(85.0),.Fill,normal,.Ribbon { name: "Go To" })
+        v.button_box("manager","Name Manager",.Fixed(125.0),.Fill,normal,.Ribbon { name: "Names" })
+        v.button_box("close","Close",.Fixed(62.0),.Fill,normal,.NameBox { op: "cancel",text: "" })
+    }
+}

@@ -12,7 +12,7 @@ priv fn cell_payload(mut out: std.bytes.Bytes,p: Page,k: u64,shared: Option<Shar
         return
     }
     if s.starts_with("=") {
-        let cached = p.data.cache.lookup(k)
+        let cached = formula_value(p,k)
         if cached is .Some(.Error(_)) { out.push_str(" t='e'") }
         if cached is .Some(.Text(_)) { out.push_str(" t=\"str\"") }
         if cached is .Some(.Bool(_)) { out.push_str(" t=\"b\"") }
@@ -32,16 +32,20 @@ priv fn cell_payload(mut out: std.bytes.Bytes,p: Page,k: u64,shared: Option<Shar
         if cached is .Some(a) {
             out.push_str("<v>")
             if a is .Bool(b) { out.push_str(if b { "1" } else { "0" }) }
-            else { xml.escape_text(mut out,display(a)) }
+            else { xml.escape_text(mut out,stored_value(a)) }
             out.push_str("</v>")
         }
+    } else if cell_constant(s) is .Some(a) {
+        spill_cache(mut out,a)
+        return
     } else if (try std.num.parse_f64(s)) is .Ok(n) && n.is_finite() && !(s.starts_with("0") && s.len() > 1 && !s.starts_with("0.")) {
         out.push_str("><v>$s</v>")
     } else {
         out.push_str(" t=\"inlineStr\"><is><t xml:space=\"preserve\">")
-        xml.escape_text(mut out, s)
+        let label = input_label(s)
+        xml.escape_text(mut out,label)
         out.push_str("</t>")
-        write_reading(mut out,p,k,s)
+        write_reading(mut out,p,k,label)
         out.push_str("</is>")
     }
     out.push_str("</c>")
@@ -158,6 +162,7 @@ priv fn scan_readings(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str,
     let metadata = false
     let array_formula = false
     let in_cell = false
+    let string_data = false
     loop {
         let .Ok(step) = try sc.next() else { fail .File }
         let .Token { token: t } = step else { break }
@@ -205,6 +210,7 @@ priv fn scan_readings(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str,
             }
             if tag == "c" {
                 in_cell = true
+                string_data = false
                 array_formula = false
                 metadata = attr(t,buf,"cm")=="1"
                 let .Ok(k) = try address(attr(t,buf,"r")) else { fail .File }
@@ -215,6 +221,7 @@ priv fn scan_readings(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str,
                 let style = attr(t,buf,"s")
                 if !style.is_empty() { p.style_ids.insert(k,std.num.parse_u64(style) ?? 0) }
             }
+            if in_cell && (tag=="t" || tag=="v") { string_data = true }
             field = tag.clone()
         }
         if t.kind is .EndTag | .EmptyTag {
@@ -229,7 +236,6 @@ priv fn scan_readings(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str,
                 in_cell = false
                 if p.shared.members.lookup(id) is .Some(tag) {
                     if tag.leader==formula.is_empty() { let _ = p.shared.opaque.insert(tag.group) }
-                    if formula.is_empty() && text.starts_with("=") { text = "'$text" }
                 }
                 if !formula.is_empty() {
                     let body = workbook_formula(formula,false)
@@ -240,6 +246,17 @@ priv fn scan_readings(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str,
                     if index >= strings.len() { fail .File }
                     text = strings[index].clone()
                     if shared.lookup(index) is .Some(reading) { p.data.readings.insert(id,reading) }
+                }
+                if formula.is_empty() {
+                    if kind=="b" && (text=="1" || text=="0") {
+                        text = if text=="1" { "TRUE" } else { "FALSE" }
+                    }
+                    // Only an actual formula node can introduce a formula.
+                    // This applies after resolving shared and rich text runs.
+                    if text.starts_with("=") || text.starts_with("'") ||
+                        string_data && (kind=="s" || kind=="inlineStr" || kind=="str") {
+                        text = label_input(text)
+                    }
                 }
                 if !text.is_empty() { p.data.raw.insert(id, text.clone()) }
             }

@@ -1,0 +1,163 @@
+namespace sheets
+
+@derive(Copy)
+priv struct AxisLimits {
+    allowed: bool = false,
+    minimum: Option<f64> = .None,
+    maximum: Option<f64> = .None,
+    changed: bool = false,
+}
+
+priv fn fixed_limits(s: AxisLimits) -> bool {
+    s.allowed && (s.minimum.is_some() || s.maximum.is_some())
+}
+
+priv fn bound_text(n: Option<f64>) -> str {
+    if n is .Some(value) { display(.Num(value)) } else { "" }
+}
+
+priv fn bound_pair(s: AxisLimits,lower: f64,upper: f64) -> (f64,f64) {
+    if !fixed_limits(s) { return (lower,upper) }
+    let low = s.minimum ?? lower
+    let high = s.maximum ?? upper
+    if low>=high {
+        if s.minimum.is_some() { high = low+std.num.max(1.0,low.abs()*0.1) }
+        else { low = high-std.num.max(1.0,high.abs()*0.1) }
+    }
+    (low,high)
+}
+
+priv fn parse_bound(input: str) -> Option<f64> fails { Invalid } {
+    let text = input.trim()
+    if text.is_empty() { return .None }
+    let .Ok(value) = try std.num.parse_f64(text) else { fail .File }
+    if !value.is_finite() || value.abs()>1.0e150 { fail .File }
+    .Some(value)
+}
+
+priv fn load_limits(text: str,node: Element) -> AxisLimits fails { Invalid } {
+    if text[node.tag.local_start..node.tag.name_end]!="valAx" { fail .File }
+    let axis = text[node.tag.start..node.end]
+    let scale = element(axis,"scaling")?
+    let part = axis[scale.tag.start..scale.end]
+    if chart_child(part,"logBase")?.is_some() { fail .File }
+    if chart_child(part,"orientation")? is .Some(dir) && attr(dir.tag,part,"val")=="maxMin" { fail .File }
+    let s = AxisLimits { allowed: true }
+    if chart_child(part,"min")? is .Some(field) { s.minimum = parse_bound(attr(field.tag,part,"val"))? }
+    if chart_child(part,"max")? is .Some(field) { s.maximum = parse_bound(attr(field.tag,part,"val"))? }
+    if s.minimum is .Some(a) && s.maximum is .Some(b) && a>=b { fail .File }
+    s
+}
+
+priv fn write_bound(part: str,key: str,value: Option<f64>) -> str fails { Invalid } {
+    let raw = bound_text(value)
+    if chart_child(part,key)? is .Some(node) {
+        if value.is_none() { return replace_element(part,node,"") }
+        return set_text_attr(part,node.tag,"val",raw)
+    }
+    if value.is_none() { return part.clone() }
+    chart_insert(part,"scaling",["min","extLst"],"<c:$key xmlns:c='$CHART_NS' val='$raw'/>")?
+}
+
+priv fn patch_limits(text: str,s: AxisLimits,value: bool) -> str fails { Invalid } {
+    let node = main_axis(text,value)?
+    let axis = text[node.tag.start..node.end]
+    let scale = element(axis,"scaling")?
+    let part = write_bound(axis[scale.tag.start..scale.end].clone(),"max",s.maximum)?
+    part = write_bound(part,"min",s.minimum)?
+    replace_element(text,node,replace_element(axis,scale,part))
+}
+
+priv fn open_bounds(mut b: Book,horizontal: bool) {
+    if b.chart_index>=b.pages[b.tab].charts.len() { return }
+    let e = b.pages[b.tab].charts[b.chart_index].extras
+    b.horizontal_bound = horizontal && e.x_bounds.allowed
+    let s = if b.horizontal_bound { e.x_bounds } else { e.bounds }
+    b.bound_min = bound_text(s.minimum)
+    b.bound_max = bound_text(s.maximum)
+    b.ribbon_page = 0
+    b.info = "Leave a bound blank for automatic scaling"
+}
+
+priv fn apply_bounds(mut b: Book,action: str) {
+    if action=="chartBoundsSide" { open_bounds(mut b,!b.horizontal_bound)
+        return }
+    let tab = b.tab
+    let n = b.chart_index
+    let p = b.pages[tab]
+    if p.locked || n>=p.charts.len() { b.info = "Chart unavailable"
+        return }
+    let before = p.charts[n].clone()
+    let s = if b.horizontal_bound { before.extras.x_bounds } else { before.extras.bounds }
+    if !s.allowed { return }
+    let reset = action=="chartBoundsAuto"
+    let .Ok(low) = try parse_bound(if reset { "" } else { b.bound_min.clone() }) else { b.info = "Use a number or leave Minimum blank"
+        return }
+    let .Ok(high) = try parse_bound(if reset { "" } else { b.bound_max.clone() }) else { b.info = "Use a number or leave Maximum blank"
+        return }
+    if low is .Some(a) && high is .Some(z) && a>=z {
+        b.info = "Minimum must be less than Maximum"
+        return
+    }
+    if low==s.minimum && high==s.maximum { open_bounds(mut b,b.horizontal_bound)
+        return }
+    let after = before.clone()
+    let next = AxisLimits { allowed: true,minimum: low,maximum: high,changed: true }
+    if b.horizontal_bound { after.extras.x_bounds = next } else { after.extras.bounds = next }
+    if !after.path.is_empty() && (try check_chart_edit(b,after)).is_err() {
+        b.info = "This axis cannot be edited safely"
+        return
+    }
+    let id = p.selected
+    b.pages[tab].charts[n] = after.clone()
+    record_layout(mut b.pages[tab],id,.ChartChange { n,before,after })
+    b.dirty = true
+    open_bounds(mut b,b.horizontal_bound)
+    b.info = "Axis bounds updated"
+}
+
+priv fn bound_commands(b: Book,mut v: ui.View<Msg>,mut strip: RibbonStrip,input: ui.StyleId,normal: ui.StyleId,accent: ui.StyleId) {
+    if b.chart_index>=b.pages[b.tab].charts.len() { return }
+    let e = b.pages[b.tab].charts[b.chart_index].extras
+    let name = if e.x_bounds.allowed { if b.horizontal_bound { "X axis" } else { "Y axis" } } else { "Value axis" }
+    v.text_box("axisName",name,.Fixed(88.0),.Fixed(30.0),normal)
+    if v.width()>820.0 { v.text("lowLabel","Minimum",normal) }
+    v.field("minBound","Minimum",b.bound_min,ui.FieldSpec { style: input,h: .Fixed(30.0) }) { move text => .Setting { key: "boundMin",text } }
+    if v.width()>820.0 { v.text("highLabel","Maximum",normal) }
+    v.field("maxBound","Maximum",b.bound_max,ui.FieldSpec { style: input,h: .Fixed(30.0) }) { move text => .Setting { key: "boundMax",text } }
+    ribbon_button(mut strip,"setBounds","Apply",accent,.ViewOption { name: "chartBoundsApply" })
+    ribbon_button(mut strip,"resetBounds","Automatic",normal,.ViewOption { name: "chartBoundsAuto" })
+    if e.x_bounds.allowed { ribbon_button(mut strip,"boundsSide",if b.horizontal_bound { "Y Axis" } else { "X Axis" },normal,.ViewOption { name: "chartBoundsSide" }) }
+}
+
+priv fn axis_fraction(value: f64,low: f64,high: f64) -> f32 {
+    if value<=low || high<=low { return 0.0 }
+    if value>=high { return 1.0 }
+    ((value-low)/(high-low)).to_f32()
+}
+
+priv fn bound_labels(c: ChartDetails) -> str {
+    let labels: Vec<str> = []
+    let e = c.extras
+    for i in 0..2 {
+        let s = if i==0 { e.x_bounds } else { e.bounds }
+        if !fixed_limits(s) { continue }
+        let prefix = if i==0 { "X " } else if e.x_bounds.allowed { "Y " } else { "" }
+        let low = if s.minimum.is_some() { bound_text(s.minimum) } else { "Auto" }
+        let high = if s.maximum.is_some() { bound_text(s.maximum) } else { "Auto" }
+        labels.push("$prefix$low to $high")
+    }
+    std.text.join(labels," • ")
+}
+
+priv fn bounded_line(mut ctx: ui.canvas.Ctx,prev: ui.canvas.Pt,next: ui.canvas.Pt,a: f64,b: f64,low: f64,high: f64,ink: ui.Color) {
+    if a<low && b<low || a>high && b>high { return }
+    let left = prev
+    let right = next
+    if a!=b {
+        let delta = next.x-prev.x
+        if a<low || a>high { left.x = prev.x+delta*((std.num.clamp(a,low,high)-a)/(b-a)).to_f32() }
+        if b<low || b>high { right.x = prev.x+delta*((std.num.clamp(b,low,high)-a)/(b-a)).to_f32() }
+    }
+    ctx.line(left,right,ui.canvas.StrokeStyle { width: 2.0,ink })
+}

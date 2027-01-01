@@ -1,0 +1,135 @@
+namespace sheets
+
+priv fn limit_charts() -> Book {
+    let b = grouped_charts()
+    for tab in 1..=5 {
+        b.tab = tab
+        select_design(mut b,0)
+        open_bounds(mut b,false)
+        b.bound_min = "-2.5"
+        b.bound_max = "30"
+        edit_chart(mut b,"chartBoundsApply")
+        if tab==3 {
+            edit_chart(mut b,"chartBoundsSide")
+            b.bound_min = "0.5"
+            b.bound_max = "4.5"
+            edit_chart(mut b,"chartBoundsApply")
+        }
+    }
+    b
+}
+
+priv fn edit_limits(mut b: Book) fails { Invalid } {
+    for tab in 1..=5 {
+        b.tab = tab
+        select_design(mut b,0)
+        open_bounds(mut b,false)
+        let n = b.pages[tab].undo.len()
+        b.bound_min = ""
+        b.bound_max = "40"
+        edit_chart(mut b,if tab==4 { "chartBoundsAuto" } else { "chartBoundsApply" })
+        if b.pages[tab].undo.len()!=n+1 { fail .File }
+        if tab==3 {
+            edit_chart(mut b,"chartBoundsSide")
+            b.bound_min = "-1"
+            b.bound_max = "6"
+            edit_chart(mut b,"chartBoundsApply")
+        }
+    }
+}
+
+priv fn check_chart_bounds() -> bool {
+    let .Ok(bytes) = try workbook_bytes(limit_charts()) else { return false }
+    let .Ok(pages) = try unpack(bytes) else { return false }
+    if pages[3].charts[0].extras.x_bounds.maximum!=.Some(4.5) { return false }
+    let b = Book { pages,original_xlsx: bytes }
+    if (try edit_limits(mut b)).is_err() { return false }
+    let .Ok(data) = try workbook_bytes(b) else { return false }
+    let .Ok(result) = try unpack(data) else { return false }
+    let e = result[3].charts[0].extras
+    if e.bounds.minimum.is_some() || e.bounds.maximum!=.Some(40.0) || e.x_bounds.minimum!=.Some(-1.0) { return false }
+    if fixed_limits(result[4].charts[0].extras.bounds) { return false }
+    replay(mut b.pages[4],true) && b.pages[4].charts[0].extras.bounds.minimum==.Some(-2.5) && replay(mut b.pages[4],false)
+}
+
+test "Excel chart bounds round trip" {
+    let bytes = workbook_bytes(limit_charts())?
+    let edited = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+        edited = std.sys.Env.var("SHEETS_EDITED").is_some()
+    }
+    let pages = unpack(bytes)?
+    assert pages.len()==7
+    for tab in 1..=5 {
+        let e = pages[tab].charts[0].extras
+        assert e.bounds.allowed && e.x_bounds.allowed==(tab==3)
+        if edited {
+            assert e.bounds.minimum.is_none()
+            if tab==4 { assert e.bounds.maximum.is_none() } else { assert e.bounds.maximum==.Some(40.0) }
+        } else {
+            assert e.bounds.minimum==.Some(-2.5) && e.bounds.maximum==.Some(30.0)
+        }
+        if tab==3 { assert e.x_bounds.minimum==.Some(if edited { -1.0 } else { 0.5 }) }
+    }
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_EDIT_OUT") is .Some(path) {
+            let b = Book { pages,original_xlsx: bytes }
+            edit_limits(mut b)?
+            std.sys.Fs.write_atomic(path,workbook_bytes(b)?)?
+        }
+    }
+}
+
+test "Axis bounds preserve scaling metadata, reject invalid pairs and allow one automatic bound" {
+    assert check_chart_bounds()
+    let b = limit_charts()
+    b.dirty = false
+    open_bounds(mut b,false)
+    for raw in ["xyz","30","40","1e307"] {
+        b.bound_min = raw.clone()
+        edit_chart(mut b,"chartBoundsApply")
+        assert !b.dirty
+    }
+    b.pages[b.tab].locked = true
+    edit_chart(mut b,"chartBoundsAuto")
+    assert !b.dirty
+    let (low,high) = bound_pair(AxisLimits { allowed: true,minimum: .Some(100.0) },0.0,20.0)
+    assert low==100.0 && high>low
+    let raw = "<c:scaling><c:orientation val='minMax'/><c:min val='0'/><c:extLst/></c:scaling>"
+    let out = write_bound(raw,"max",.Some(21.0))?
+    assert out.contains("<c:orientation val='minMax'/><c:max") && out.contains("<c:min val='0'/><c:extLst/>")
+    let log = "<c:valAx><c:scaling><c:logBase val='10'/></c:scaling></c:valAx>"
+    assert (try load_limits(log,element(log,"valAx")?)).is_err()
+}
+
+test "Scatter chart horizontal bounds support native pointer and keyboard editing" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = chart_source_book()?
+            b.tab = 3
+            select_design(mut b,0)
+            b.ribbon = "Chart Design"
+            navigate(mut b,"A1:B3")
+            let scene = ui.Scene.new<Msg>(1470.0,780.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let tools = ui.key("root").child("tools")
+            for key in ["chartElements","axisBounds","boundsSide","minBound","type","setBounds"] {
+                let events: Vec<ui.Input> = if key=="type" { [.Key { key: .Char('a'),mods: ui.Mods { cmd: true } },.Commit { text: "1.25" }] }
+                    else { menu_click(scene,tools.child(key),1470.0) }
+                assert !events.is_empty()
+                for ev in events {
+                    scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                            move cmds })
+                    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                }
+                if key=="type" { assert b.bound_min=="1.25" }
+            }
+            assert b.pages[3].charts[0].extras.x_bounds.minimum==.Some(1.25)
+        }
+    }
+}

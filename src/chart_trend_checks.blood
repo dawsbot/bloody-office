@@ -1,0 +1,126 @@
+namespace sheets
+
+priv fn trend_charts() -> Book {
+    let b = table_charts()
+    for tab in 1..=5 {
+        b.tab = tab
+        select_design(mut b,0)
+        edit_chart(mut b,"chartTrendToggle")
+        edit_chart(mut b,"chartTrendEquation")
+        edit_chart(mut b,"chartTrendSquared")
+    }
+    b
+}
+
+priv fn adjust_trends(mut b: Book) fails { Invalid } {
+    for tab in 1..=5 {
+        b.tab = tab
+        select_design(mut b,0)
+        let before = b.pages[tab].undo.len()
+        edit_chart(mut b,if tab==4 { "chartTrendToggle" } else { "chartTrendEquation" })
+        if b.pages[tab].undo.len()!=before+1 { fail .File }
+        if tab!=3 { edit_chart(mut b,if tab==4 { "chartTable" } else { "chartKeys" }) }
+    }
+}
+
+priv fn check_trendlines() -> bool {
+    let .Ok(data) = try workbook_bytes(trend_charts()) else { return false }
+    let .Ok(pages) = try unpack(data) else { return false }
+    let b = Book { pages,original_xlsx: data }
+    if (try adjust_trends(mut b)).is_err() { return false }
+    if !replay(mut b.pages[3],true) || !b.pages[3].charts[0].series[0].trend.equation || !replay(mut b.pages[3],false) { return false }
+    let .Ok(out) = try workbook_bytes(b) else { return false }
+    let .Ok(after) = try unpack(out) else { return false }
+    for tab in 1..=5 {
+        let t = after[tab].charts[0].series[0].trend
+        if t.active==(tab==4) || t.equation || t.squared==(tab==4) { return false }
+    }
+    true
+}
+
+test "Excel trendline round trip" {
+    let bytes = workbook_bytes(trend_charts())?
+    let edited = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+        edited = std.sys.Env.var("SHEETS_EDITED").is_some()
+    }
+    let pages = unpack(bytes)?
+    assert pages.len()==7
+    for tab in 1..=5 {
+        let c = pages[tab].charts[0]
+        let t = c.series[0].trend
+        assert t.active==(!edited || tab!=4) && t.equation!=edited && t.squared==t.active
+        assert c.extras.table==(tab!=3 && (!edited || tab!=4))
+        if c.extras.table { assert c.extras.table_keys==((tab==2)==edited) }
+    }
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_EDIT_OUT") is .Some(path) {
+            let b = Book { pages,original_xlsx: bytes }
+            adjust_trends(mut b)?
+            std.sys.Fs.write_atomic(path,workbook_bytes(b)?)?
+        }
+    }
+}
+
+test "Linear chart trendlines fit category positions and actual scatter coordinates" {
+    assert check_trendlines()
+    let p = page("Sample")
+    for j in 1..=4 {
+        put(mut p,j*16384,"${j*2}")
+        put(mut p,j*16384+1,"${j*6+7}")
+    }
+    let xy = sample_fit(p,1,4,true) ?? TrendFit { slope: 0.0,constant: 0.0,r2: 0.0 }
+    let ordinal = sample_fit(p,1,4,false) ?? TrendFit { slope: 0.0,constant: 0.0,r2: 0.0 }
+    assert xy.slope==3.0 && xy.constant==7.0 && xy.r2==1.0
+    assert ordinal.slope==6.0 && ordinal.constant==7.0
+    assert sample_fit(p,1,1,false).is_none()
+}
+
+test "Linear chart trendline edits preserve style and avoid stacking and existing nonlinear fits" {
+    let raw = "<c:ser><c:trendline><c:spPr/><c:trendlineType val='linear'/><c:dispEq val='0'/><c:extLst/></c:trendline><c:val/></c:ser>"
+    let t = read_trend(raw)?
+    t.changed = true
+    t.equation = true
+    t.squared = true
+    let changed = patch_trend(raw,t)?
+    assert changed.contains("<c:spPr/>") && changed.contains("<c:extLst/>") && read_trend(changed)?.equation
+    assert (try read_trend(raw.replace("linear","poly"))).is_err()
+    let b = trend_charts()
+    b.tab = 1
+    edit_chart(mut b,"chartStack")
+    assert b.pages[1].charts[0].bars.grouping=="clustered"
+    b.tab = 6
+    edit_chart(mut b,"chartTrendToggle")
+    assert !has_trends(b.pages[6].charts[0])
+}
+
+test "Trendline controls and switching series follow native pointer events" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = grouped_charts()
+            b.tab = 1
+            select_design(mut b,0)
+            b.ribbon = "Chart Design"
+            navigate(mut b,"A1:B3")
+            let scene = ui.Scene.new<Msg>(1470.0,780.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let tools = ui.key("root").child("tools")
+            for key in ["chartElements","trendNext","trend","equation","squared"] {
+                let events = menu_click(scene,tools.child(key),1470.0)
+                assert !events.is_empty()
+                for ev in events {
+                    scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                            move cmds })
+                    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                }
+            }
+            let t = trend_at(b.pages[1].charts[0],1)
+            assert t.active && t.equation && t.squared
+        }
+    }
+}

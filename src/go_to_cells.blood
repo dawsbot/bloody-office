@@ -1,0 +1,188 @@
+namespace sheets
+
+priv fn special_include(mut used: Rect,id: u64) {
+    used.r = std.num.max(used.r,id%16384)
+    used.b = std.num.max(used.b,id/16384)
+}
+
+priv fn special_used(p: Page) -> Rect {
+    let area = print_used(p)
+    for id in p.style_ids.keys_view() { special_include(mut area,id) }
+    for id in p.notes.items.keys_view() { special_include(mut area,id) }
+    for id in p.hyperlinks.cells.keys_view() { special_include(mut area,id) }
+    for id in p.formats.keys_view() { special_include(mut area,id) }
+    for id in p.lines.keys_view() { special_include(mut area,id) }
+    for id in p.alignments.keys_view() { special_include(mut area,id) }
+    for id in p.fonts.keys_view() { special_include(mut area,id) }
+    for id in p.bold.items_view() { special_include(mut area,id) }
+    for id in p.fill.items_view() { special_include(mut area,id) }
+    for id in p.bordered.items_view() { special_include(mut area,id) }
+    area
+}
+
+priv fn special_runs(hidden: Vec<u64>,low: u64,high: u64,mut budget: u64) -> Vec<(u64,u64)> fails { Invalid } {
+    let out: Vec<(u64,u64)> = []
+    let start = low
+    let i = validation_lower_index(hidden,low)
+    while i<hidden.len() && hidden[i]<=high {
+        move_charge(mut budget,1)?
+        if hidden[i]>start { out.push((start,hidden[i]-1)) }
+        start = hidden[i]+1
+        i += 1
+    }
+    if start<=high { out.push((start,high)) }
+    out
+}
+
+priv fn special_visible(p: Page,scope: Vec<Rect>,mut budget: u64) -> Vec<Rect> fails { Invalid } {
+    let rows = p.data.manual_hidden.items_view().to_vec()
+    let cols = p.hidden_cols.items_view().to_vec()
+    for y in p.data.filtered.items_view() { rows.push(y) }
+    rows.sort()
+    cols.sort()
+    let out: Vec<Rect> = []
+    for a in scope {
+        let ys = special_runs(rows,a.t,a.b,mut budget)?
+        let xs = special_runs(cols,a.l,a.r,mut budget)?
+        if out.len()+ys.len()*xs.len()>8192 { fail .File }
+        for y in ys {
+            for x in xs { out.push(Rect { l: x.0,r: x.1,t: y.0,b: y.1 }) }
+        }
+    }
+    out
+}
+
+priv fn add_special_blank(mut out: Vec<Rect>,mut previous: Map<u64,u64>,a: Rect) fails { Invalid } {
+    if previous.lookup(a.l) is .Some(i) && out[i].r==a.r && out[i].b+1==a.t { out[i].b = a.b }
+    else {
+        if out.len()>=8192 { fail .File }
+        previous.insert(a.l,out.len())
+        out.push(a)
+    }
+}
+
+// The blank selection is the complement of populated rows within the
+// used rectangle. Jump directly over long stretches of empty rows.
+priv fn special_blanks(p: Page,scope: Vec<Rect>,mut budget: u64) -> Vec<Rect> fails { Invalid } {
+    let used = special_used(p)
+    let clipped: Vec<Rect> = []
+    special_clip(mut clipped,used,scope,mut budget)?
+    move_charge(mut budget,p.data.raw.len()+p.data.spills.len())?
+    let ids = p.data.raw.keys_view().to_vec()
+    for id in p.data.spills.keys_view() { ids.push(id) }
+    ids.sort()
+    let out: Vec<Rect> = []
+    for a in clipped {
+        let previous: Map<u64,u64> = Map.new()
+        let row = a.t
+        let i = validation_lower_index(ids,line_anchor(a))
+        while i<ids.len() && ids[i]/16384<=a.b {
+            let y = ids[i]/16384
+            let start = a.l
+            if y>row { add_special_blank(mut out,mut previous,Rect { t: row,b: y-1,..a })? }
+            while i<ids.len() && ids[i]/16384==y {
+                move_charge(mut budget,1)?
+                let x = ids[i]%16384
+                i += 1
+                if x<start || x>a.r { continue }
+                if x>start { add_special_blank(mut out,mut previous,Rect { t: y,b: y,l: start,r: x-1 })? }
+                start = x+1
+            }
+            if start<=a.r { add_special_blank(mut out,mut previous,Rect { t: y,b: y,l: start,r: a.r })? }
+            row = y+1
+        }
+        if row<=a.b { add_special_blank(mut out,mut previous,Rect { t: row,..a })? }
+    }
+    out
+}
+
+priv fn special_class(p: Page,id: u64) -> u64 {
+    if p.formulas.contains(id) && !p.data.cache.contains(id) && shown(p,id).starts_with("#") { return 16 }
+    match value_at(p,id) {
+        .Num(_) => 1,
+        .Bool(_) => 4,
+        .Error(_) => 16,
+        _ => 2,
+    }
+}
+
+priv fn special_sparse(ids: Vec<u64>) -> Vec<Rect> fails { Invalid } {
+    let sorted = ids.clone()
+    sorted.sort()
+    let out: Vec<Rect> = []
+    let index: Map<u64,u64> = Map.new()
+    for piece in validation_pieces(sorted,index,true) {
+        if out.len()>=8192 { fail .File }
+        out.push(piece.area)
+    }
+    out
+}
+
+priv fn special_values(p: Page,kind: str,mask: u64,scope: Vec<Rect>,mut budget: u64) -> Vec<Rect> fails { Invalid } {
+    let ids: Vec<u64> = []
+    let notes = kind=="Notes"
+    let formulas = kind=="Formulas"
+    let keys = if notes { p.notes.items.keys_view().to_vec() }
+        else if formulas { p.formulas.items_view().to_vec() } else { p.data.raw.keys_view().to_vec() }
+    for id in keys {
+        if !notes && formulas!=p.formulas.contains(id) { continue }
+        move_charge(mut budget,scope.len())?
+        for a in scope {
+            if !contains_cell(a,id) { continue }
+            if notes || mask==23 || mask/special_class(p,id)%2==1 { ids.push(id) }
+            break
+        }
+    }
+    special_sparse(ids)?
+}
+
+priv fn special_cells(p: Page,kind: str,mask: u64) -> Vec<Rect> fails { Invalid } {
+    if kind=="Last" {
+        let used = special_used(p)
+        let id = used.b*16384+used.r
+        return [rect(id,id)]
+    }
+    if kind=="Array" {
+        if active_spill(p) is .Some(a) { return [a] }
+        return []
+    }
+    if kind=="Region" {
+        let .Some(a) = current_region(p,p.selected) else { fail .File }
+        return [a]
+    }
+    let budget: u64 = 16000000
+    let scope = special_areas(special_scope(p),mut budget)?
+    match kind {
+        "Notes" | "Constants" | "Formulas" => special_values(p,kind,mask,scope,mut budget)?,
+        "Rows" | "Cols" => special_differences(p,scope,kind=="Rows",mut budget)?,
+        "Blanks" => special_blanks(p,scope,mut budget)?,
+        "Visible" => special_visible(p,scope,mut budget)?,
+        _ => special_rules(p,kind)?,
+    }
+}
+
+priv fn special_types(mut b: Book,kind: str) {
+    let bit: u64 = match kind {
+        "Numbers" => 1,"Text" => 2,"Logicals" => 4,"Errors" => 16,_ => 0,
+    }
+    if bit!=0 {
+        if b.special_types/bit%2==1 { b.special_types -= bit }
+        else { b.special_types += bit }
+        return
+    }
+    b.special_types = 23
+    b.ribbon = "Go To $kind"
+    b.ribbon_page = 0
+}
+
+priv fn special_type_buttons(b: Book,mut buttons: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId,accent: ui.StyleId) {
+    let kind = if b.ribbon=="Go To Formulas" { "Formulas" } else { "Constants" }
+    let names = ["Numbers","Text","Logicals","Errors"]
+    let bits = [1u64,2,4,16]
+    for i in 0..4 {
+        let checked = b.special_types/bits[i]%2==1
+        let name = names[i]
+        ribbon_button(mut buttons,"type$i",if checked { "✓ $name" } else { name.clone() },if checked { marked } else { normal },.Run { op: "specialType:$name" })
+    }
+    ribbon_button(mut buttons,"select","Select $kind",accent,.Run { op: "special:$kind" })
+}

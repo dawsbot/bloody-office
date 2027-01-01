@@ -51,6 +51,9 @@ Use `=@C1:C5` for the cell in column C on the formula’s row. Some Excel files 
 The [function inventory](tests/functions.md) lists the supported and missing functions separately.
 
 - **Edit** with F2. Type `=SU` and click the SUM suggestion. The current argument turns bold green as you move the caret through a formula, including inside nested functions. After the opening parenthesis, drag from A1 through B1 to insert the reference. Type `,D1)` to finish. References in the formula bar have colored underlines that match their grid outlines. Select part of a formula or place the caret where an operand belongs to pick a replacement cell, range, row or column, including on another sheet. The remaining formula stays in place. F4 cycles the reference at the caret or both ends of a range through absolute and mixed references. It also toggles anchors on whole rows, columns and spill references.
+- **Name Box** beside the formula bar accepts references, including `Orders[Cost]` and `D1#`. Select a range, type an unused name and press Enter to define a workbook name. Choose a name from the dropdown to jump to it.
+- **Go To Special** selects constants or formulas by type, blanks, visible cells, notes, row and column differences, or same-sheet precedents and dependents. Dependency selection follows explicit references, static named ranges, tables and spills.
+- **Text** format preserves leading zeros and formulas entered as text. An initial apostrophe also forces literal input. General cells retain logical values and classic errors as typed constants. Like Excel, saving turns a transient `#GETTING_DATA` into `#N/A` on disk.
 - **Enter data** with Tab to move across the selected cells or Enter to move down. Hold Shift to reverse direction. Escape cancels the draft. Press Ctrl+Enter on Windows or Command+Enter on Mac to fill all selected cells and adjust relative references. Undo reverses the fill in one step.
 - **Select** by dragging. Drag the right edge of a column header or the bottom edge of a row header to resize. Drag across column letters or row numbers to select whole columns or rows. When a formula expects a reference, the same gesture inserts a range like `B:D` or `3:5`. Clear visits only populated cells, even for whole columns. Clear, Bold and Fill each undo in one step across all selected ranges. The limit is 200,000 populated cells for Clear and 200,000 selected cells for copy and formatting. Shift extends a selection. Command-click or Ctrl-click adds another rectangle for Bold, Highlight or Clear. Right-click shows cell actions in the toolbar. Drag the lower-right handle down or right to fill. Scrolling moves the viewport independently of the selection.
 - **AutoSum** with Alt+= on Windows or Command+Shift+T on Mac. Select a blank cell below or to the right of a run of numbers, or select the range to total. Formulas also offers Average, Count Numbers, Min and Max. Ctrl+D and Ctrl+R (Command on Mac) fill down and right.
@@ -247,6 +250,9 @@ In implementation order. Each box covers the full item.
 - [x] Extend 3D references with 199 Excel-verified combinations.
 - [x] Manage worksheet-scoped names with shadowing, deletion and Undo.
 - [x] Select validation and conditional formatting with Go To Special.
+- [x] Select by cell type, row or column differences and same-sheet dependencies.
+- [x] Navigate or define ranges with the editable Name Box.
+- [x] Add linear trendlines with equations and R², chart data tables and editable value-axis bounds on supported charts. Scatter charts also support X bounds. Logarithmic and reversed scales remain read-only.
 - [x] Create radar charts, format supported series colors and show chart data tables.
 - [x] Add bubble charts, switch standard 2D chart types and edit imported 3D and radar source ranges.
 - [x] Circle invalid data and move supported validation and conditional formats with Cut.

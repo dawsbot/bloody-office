@@ -1,0 +1,99 @@
+namespace sheets
+
+// Excel recognizes logical values and the eight legacy errors as direct
+// entries. Newer errors such as #SPILL! require a formula to produce them.
+priv fn cell_constant(text: str) -> Option<Atom> {
+    if text.len()<4 || text.len()>13 { return .None }
+    let c = text.byte(0)
+    if c==35 && literal_fault(text) is .Some(e) && !(e is .Field | .Spill | .Empty | .Blocked) {
+        return .Some(.Error(e))
+    }
+    if (c==84 || c==116) && std.text.ascii_upper_str(text)=="TRUE" { return .Some(.Bool(true)) }
+    if (c==70 || c==102) && std.text.ascii_upper_str(text)=="FALSE" { return .Some(.Bool(false)) }
+    .None
+}
+
+// Formula evaluation can fail before recording an atom. Keep these
+// answers typed for UI reads and XLSX without changing evaluator caching.
+priv fn formula_value(p: Page,k: u64) -> Option<Atom> {
+    if p.data.cache.lookup(k) is .Some(a) { return .Some(a) }
+    if p.formulas.contains(k) && p.answers.lookup(k) is .Some(answer) && answer.starts_with("#") && literal_fault(answer) is .Some(e) {
+        return .Some(.Error(e))
+    }
+    .None
+}
+
+// Excel saves the transient #GETTING_DATA state as #N/A, including
+// directly entered error constants. Keep literal text unchanged.
+priv fn stored_value(a: Atom) -> str {
+    if a is .Error(.GettingData) { return "#N/A" }
+    display(a)
+}
+
+priv fn effective_alignment(p: Page,k: u64) -> u64 {
+    let alignment = p.alignments.get(k) ?? 0
+    if alignment==0 && (p.data.raw.contains(k) || p.data.spills.contains(k)) && value_at(p,k) is .Bool(_) | .Error(_) { return 2 }
+    alignment
+}
+
+test "Excel constant cells round trip" {
+    let pages: Vec<Page> = [page("Labels"),page("Checks")]
+    let inputs = ["true","False","#n/a","#DIV/0!","#VALUE!","#REF!","#NULL!","#NAME?","#NUM!","#GETTING_DATA","'TRUE","'#N/A","True ","#SPILL!","true","#n/a","=TRUE","=NA()","=\"TRUE\""]
+    let expected: Vec<Atom> = [
+        .Bool(true),.Bool(false),.Error(.Missing),.Error(.DivZero),.Error(.Value),.Error(.Ref),.Error(.Null),.Error(.Name),.Error(.Num),.Error(.Missing),
+        .Text("TRUE"),.Text("#N/A"),.Text("True "),.Text("#SPILL!"),.Text("true"),.Text("#n/a"),.Bool(true),.Error(.Missing),.Text("TRUE"),
+    ]
+    for i in 0..inputs.len() {
+        let k = i*16384
+        pages[0].selected = k
+        if i==14 || i==15 { assert apply_number_format(mut pages[0],"@") }
+        edit(mut pages[0],inputs[i])
+        put(mut pages[1],k,"=Labels!A${i+1}")
+        put(mut pages[1],k+1,"=TYPE(Labels!A${i+1})")
+        put(mut pages[1],k+2,"=ISFORMULA(Labels!A${i+1})")
+        put(mut pages[1],k+3,"=ISERROR(Labels!A${i+1})")
+    }
+    put(mut pages[1],4,"=COUNT(Labels!A:A)")
+    put(mut pages[1],5,"=COUNTA(Labels!A:A)")
+    put(mut pages[1],6,"=SUM(Labels!A1:A2)")
+    put(mut pages[1],7,"=Labels!A1+1")
+    for i in 0..2 { recalc(mut pages[i]) }
+    recalc_links(mut pages,false)
+    assert value_at(pages[0],9*16384)==.Error(.GettingData)
+    let saved = pack(pages)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,saved)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { saved = std.sys.Fs.read(path)? }
+    }
+    pages = unpack(saved)?
+    for i in 0..expected.len() {
+        let k = i*16384
+        let a = expected[i]
+        assert value_at(pages[0],k)==a
+        assert value_at(pages[1],k)==a
+        assert formatted(pages[0],k)==display(a)
+        assert shown(pages[1],k+1)==(if a is .Bool(_) { "4" } else if a is .Error(_) { "16" } else { "2" })
+        assert value_at(pages[1],k+2)==.Bool(i>=16)
+        assert value_at(pages[1],k+3)==.Bool(a is .Error(_))
+    }
+    assert shown(pages[1],4)=="0" && shown(pages[1],5)=="19" && shown(pages[1],6)=="0" && shown(pages[1],7)=="2"
+    pages[0].selected = 0
+    edit(mut pages[0],"FALSE")
+    if !linked_edit(mut pages,0,0) { recalc_links(mut pages,false) }
+    assert value_at(pages[1],0)==.Bool(false) && shown(pages[1],7)=="1"
+}
+
+test "Logical values use label masks and error constants bypass them" {
+    let p = page("Sheet1")
+    for i in 0..3 {
+        p.formats.insert(i,"0;0;0;\"text:\"@")
+    }
+    put(mut p,0,"TRUE")
+    put(mut p,1,"#N/A")
+    put(mut p,2,"'#N/A")
+    put(mut p,3,"=CELL(\"prefix\",A1)&CELL(\"prefix\",B1)&CELL(\"prefix\",C1)")
+    recalc(mut p)
+    assert formatted(p,0)=="text:TRUE" && formatted(p,1)=="#N/A" && formatted(p,2)=="text:#N/A"
+    assert effective_alignment(p,0)==2 && effective_alignment(p,1)==2 && effective_alignment(p,2)==0
+    assert shown(p,3)=="'"
+}

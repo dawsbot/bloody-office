@@ -1,0 +1,132 @@
+namespace sheets
+
+// Trace the references written in formulas, including unevaluated IF
+// branches. INDIRECT's string and OFFSET's calculated target are not edges.
+priv fn trace_references(p: Page,sh: Sheet,raw: str,mut budget: u64) -> Vec<Rect> fails { Invalid } {
+    move_charge(mut budget,raw.len()+1)?
+    let spans: Vec<ReferenceSpan> = []
+    let areas = scan_draft(raw,p.name,mut spans)
+    for j in 0..spans.len() {
+        let at = spans[j].end
+        if at<raw.len() && raw.byte(at)==35 && p.data.shapes.lookup(line_anchor(areas[j])) is .Some(a) {
+            areas[j] = a
+        }
+    }
+    if sh.names.is_empty() && sh.tables.is_empty() { return areas }
+    let i: u64 = 1
+    while i<raw.len() {
+        let c = raw.byte(i)
+        if c==34 { i = move_quote(raw,i)
+            continue }
+        if c!=39 && c!=91 && !reference_char(c) { i += 1
+            continue }
+        let start = i
+        i = if c==39 { move_quote(raw,i) } else { move_word_end(raw,i) }
+        if i<raw.len() && raw.byte(i)==33 { i = move_word_end(raw,i+1) }
+        else if c==39 { continue }
+        if i<raw.len() && raw.byte(i)==91 { i = move_quote(raw,i) }
+        let next = line_skip_spaces(raw,i)
+        if next<raw.len() && raw.byte(next)==40 { continue }
+        if start>0 && raw.byte(start-1)==93 { continue }
+        let token = raw[start..i].clone()
+        if formula_target(sh,token) is .Some(target) {
+            move_charge(mut budget,target.len())?
+            if (try named_area(target,p.name)) is .Ok(a) { areas.push(a) }
+        } else if !sh.tables.is_empty() {
+            move_charge(mut budget,sh.tables.len())?
+            if (try table_area(sh,token)) is .Ok(a) && a.t/1048576==(sh.evaluating ?? 0)/TAB_SIZE {
+                areas.push(local_area(a))
+            }
+        }
+    }
+    areas
+}
+
+priv struct TraceIndex {
+    points: Map<u64,Vec<Rect>> = Map.new(),
+    spans: Vec<(Rect,Rect)> = [],
+}
+
+priv fn trace_edge(mut index: TraceIndex,source: Rect,target: Rect) {
+    if source.l==source.r && source.t==source.b { index.points.push_entry(line_anchor(source),target) }
+    else { index.spans.push((source,target)) }
+}
+
+priv fn build_trace(b: Book,precedents: bool,mut budget: u64) -> TraceIndex fails { Invalid } {
+    let p = b.pages[b.tab]
+    let sh = blank()
+    sh.names = b.pages[0].data.names.clone()
+    sh.tables = b.pages[0].data.tables.clone()
+    for tab in 0..b.pages.len() { sh.tabs.insert(std.text.upper(b.pages[tab].name),tab) }
+    let index = TraceIndex {}
+    for id in p.formulas.items_view() {
+        if concealed(p,id) { continue }
+        let .Some(raw) = p.data.raw.lookup(id) else { continue }
+        sh.evaluating = .Some(b.tab*TAB_SIZE+id)
+        let owner = p.data.shapes.get(id) ?? rect(id,id)
+        for a in trace_references(p,sh,raw,mut budget)? {
+            if precedents { trace_edge(mut index,owner,a) }
+            else { trace_edge(mut index,a,owner) }
+        }
+    }
+    index
+}
+
+priv struct TraceQueue {
+    seen: std.Set<u64> = std.Set.new(),
+    wide: std.Set<(u64,u64)> = std.Set.new(),
+    todo: Vec<Rect> = [],
+}
+
+priv fn trace_add(mut queue: TraceQueue,a: Rect) {
+    let first = line_anchor(a)
+    let last = a.b*16384+a.r
+    let added = if first==last { queue.seen.insert(first) } else { queue.wide.insert((first,last)) }
+    if added { queue.todo.push(a) }
+}
+
+priv fn trace_point(index: TraceIndex,k: u64,mut queue: TraceQueue,mut budget: u64) fails { Invalid } {
+    if index.points.get_view(k) is .Some(areas) {
+        move_charge(mut budget,areas.len())?
+        for a in areas { trace_add(mut queue,a) }
+    }
+}
+
+// A whole column remains one rectangle. Small queries look up point
+// references directly. Large queries scan only the indexed formula edges.
+priv fn trace_expand(index: TraceIndex,source: Rect,mut queue: TraceQueue,mut budget: u64) fails { Invalid } {
+    let size = (source.r-source.l+1)*(source.b-source.t+1)
+    move_charge(mut budget,index.spans.len()+std.num.min(index.points.len(),size)+1)?
+    if size<=index.points.len() {
+        for y in source.t..=source.b {
+            for x in source.l..=source.r { trace_point(index,y*16384+x,mut queue,mut budget)? }
+        }
+    } else {
+        for k in index.points.keys_view() {
+            if contains_cell(source,k) { trace_point(index,k,mut queue,mut budget)? }
+        }
+    }
+    for (a,target) in index.spans {
+        if intersects(a,source) { trace_add(mut queue,target) }
+    }
+}
+
+priv fn special_dependencies(b: Book,kind: str) -> Vec<Rect> fails { Invalid } {
+    let budget: u64 = 16000000
+    let index = build_trace(b,kind.ends_with("Precedents"),mut budget)?
+    let queue = TraceQueue {}
+    trace_expand(index,selection(b.pages[b.tab]),mut queue,mut budget)?
+    for a in b.pages[b.tab].extra_ranges { trace_expand(index,a,mut queue,mut budget)? }
+    if !kind.starts_with("Direct") {
+        let i: u64 = 0
+        while i<queue.todo.len() {
+            let source = queue.todo[i]
+            trace_expand(index,source,mut queue,mut budget)?
+            i += 1
+        }
+    }
+    let out = special_sparse(queue.seen.items_view().to_vec())?
+    if queue.wide.is_empty() { return out }
+    for (first,last) in queue.wide.items_view() { out.push(rect(first,last)) }
+    special_areas(out,mut budget)?
+}

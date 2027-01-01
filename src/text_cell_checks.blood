@@ -1,0 +1,108 @@
+namespace sheets
+
+test "Quoted and Text-format input remains literal through editing and undo" {
+    let b = Book { pages: [page("Entry")] }
+    assert apply_number_format(mut b.pages[0],"@")
+    begin_entry(mut b)
+    draft(mut b,"=A2+")
+    assert visible_input(b.pages[0],0)=="=A2+" && formula_slot(b.pages[0]).prefix.is_empty()
+    draft(mut b,"=A2+5")
+    assert finish_entry(mut b,false)
+    assert !b.pages[0].formulas.contains(0) && shown(b.pages[0],0)=="=A2+5"
+    assert value_at(b.pages[0],0)==.Text("=A2+5")
+    begin_entry(mut b)
+    draft(mut b,"01234")
+    assert finish_entry(mut b,true)
+    assert shown(b.pages[0],0)=="=A2+5"
+    edit(mut b.pages[0],"0001")
+    assert value_at(b.pages[0],0)==.Text("0001")
+    assert replay(mut b.pages[0],true) && shown(b.pages[0],0)=="=A2+5"
+    assert replay(mut b.pages[0],false) && shown(b.pages[0],0)=="0001"
+    b.pages[0].selected = 1
+    edit(mut b.pages[0],"'")
+    put(mut b.pages[0],2,"=COUNTA(B1)")
+    put(mut b.pages[0],3,"=COUNTBLANK(B1)")
+    put(mut b.pages[0],4,"=ISBLANK(B1)")
+    recalc(mut b.pages[0])
+    assert value_at(b.pages[0],1)==.Text("")
+    assert shown(b.pages[0],2)=="1" && shown(b.pages[0],3)=="1" && shown(b.pages[0],4)=="FALSE"
+}
+
+test "Pasting calculated text as values keeps labels out of the formula evaluator" {
+    let b = Book { pages: [page("Entry")] }
+    put(mut b.pages[0],0,"=\"=1+2\"")
+    put(mut b.pages[0],1,"=\"01234\"")
+    put(mut b.pages[0],2,"=\"'prefix\"")
+    put(mut b.pages[0],3,"'123")
+    recalc(mut b.pages[0])
+    navigate(mut b,"A1:D1")
+    let plan = copy_plan(b.pages[0])?
+    let text = copy_text(b.pages[0],plan)
+    assert text=="=1+2\t01234\t'prefix\t123"
+    snapshot_copy(mut b,plan,text,false)
+    navigate(mut b,"A2")
+    paste_text(mut b,text,.PasteValues)
+    for j in 0..4 {
+        assert value_at(b.pages[0],16384+j)==value_at(b.pages[0],j)
+        assert !b.pages[0].formulas.contains(16384+j)
+    }
+}
+
+test "Excel text cells round trip" {
+    let pages: Vec<Page> = [page("Labels"),page("Checks")]
+    let inputs = ["'00123","'=1+2","''leading","'  123  ","=\"00123\"","=\"=1+2\"","=2+3","1E3","=\"'text\"","'FALSE","'#DIV/0!","'0.00E+00"]
+    let expected = ["00123","=1+2","'leading","  123  ","00123","=1+2","=2+3","1E3","'text","FALSE","#DIV/0!","0.00E+00"]
+    for i in 0..inputs.len() {
+        let k = i*16384
+        pages[0].selected = k
+        if i==6 || i==7 { assert apply_number_format(mut pages[0],"@") }
+        else if i<=5 { assert apply_number_format(mut pages[0],"0.00") }
+        edit(mut pages[0],inputs[i])
+        put(mut pages[1],k,"=Labels!A${i+1}")
+        put(mut pages[1],k+1,"=TYPE(Labels!A${i+1})")
+        put(mut pages[1],k+2,"=ISFORMULA(Labels!A${i+1})")
+        put(mut pages[1],k+3,"=LEN(Labels!A${i+1})")
+    }
+    put(mut pages[1],4,"=COUNT(Labels!A:A)")
+    put(mut pages[1],5,"=COUNTA(Labels!A:A)")
+    put(mut pages[1],6,"=SUM(Labels!A:A)")
+    put(mut pages[1],7,"=Labels!A1+1")
+    for i in 0..2 { recalc(mut pages[i]) }
+    recalc_links(mut pages,false)
+    let saved = pack(pages)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,saved)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { saved = std.sys.Fs.read(path)? }
+    }
+    pages = unpack(saved)?
+    for i in 0..expected.len() {
+        let k = i*16384
+        assert formatted(pages[0],k)==expected[i] && shown(pages[1],k)==expected[i]
+        assert value_at(pages[0],k)==.Text(expected[i].clone())
+        assert shown(pages[1],k+1)=="2"
+        assert shown(pages[1],k+2)==(if i==4 || i==5 || i==8 { "TRUE" } else { "FALSE" })
+        assert shown(pages[1],k+3)=="${expected[i].len()}"
+    }
+    assert pages[0].formats.lookup(6*16384)==.Some("@") && pages[0].formats.lookup(7*16384)==.Some("@")
+    assert shown(pages[1],4)=="0" && shown(pages[1],5)=="12" && shown(pages[1],6)=="0" && shown(pages[1],7)=="124"
+    pages[0].selected = 0
+    edit(mut pages[0],"'00077")
+    if !linked_edit(mut pages,0,0) { recalc_links(mut pages,false) }
+    assert shown(pages[1],0)=="00077" && shown(pages[1],7)=="78"
+}
+
+test "XLSX string payloads cannot introduce a formula through a cached value" {
+    let p = page("Labels")
+    let shared: Vec<str> = ["00123","=7+8","'quote",""]
+    let data = "<worksheet><sheetData><row r='1'><c r='A1' t='s'><v>0</v></c><c r='B1' t='s'><v>1</v></c><c r='C1' t='s'><v>2</v></c><c r='D1' t='s'><v>3</v></c><c r='E1' t='str'><v>=1+2</v></c><c r='F1' t='inlineStr'><is><r><t>=1</t></r><r><t>+2</t></r></is></c><c r='G1' t='str'><f>&quot;00123&quot;</f><v>00123</v></c></row></sheetData></worksheet>"
+    scan(std.bytes.of_str(data),mut p,mut shared,"worksheet")?
+    recalc(mut p)
+    let expected = ["00123","=7+8","'quote","","=1+2","=1+2","00123"]
+    let loaded = unpack(pack([p])?)?
+    for i in 0..expected.len() {
+        assert value_at(loaded[0],i)==.Text(expected[i].clone())
+        assert loaded[0].formulas.contains(i)==(i==6)
+    }
+    let csv = delimited(std.bytes.of_str("'quoted,plain\r\n"),false)?
+    assert shown(csv,0)=="'quoted"
+}
