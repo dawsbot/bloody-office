@@ -76,5 +76,25 @@ for i in range(1, 13):
     ]:
         assert "="+formula not in cases and "="+formula not in seen
         cases["="+formula] = expected
-assert len(cases) == 4740
+# Slice plain Python lists independently of the spreadsheet evaluator.
+for i in range(100):
+    start = i - 50
+    grid = [[start + r*4 + c for c in range(4)] for r in range(5)]
+    source = f"SEQUENCE(5,4,{start})"
+    a = 1+i%4
+    b = 1+i%3
+    rows = a if i%2 else -a
+    cols = b if i%5 else -b
+    take = grid[:a] if rows>0 else grid[-a:]
+    drop = grid[a:] if rows>0 else grid[:-a]
+    for formula, expected in [
+        (f"SUM(TAKE({source},{rows},{cols}))", sum(sum(r[:b] if cols>0 else r[-b:]) for r in take)),
+        (f"SUM(DROP({source},{rows},{cols}))", sum(sum(r[b:] if cols>0 else r[:-b]) for r in drop)),
+        (f"SUM(CHOOSECOLS({source},{a},-1,{a}))", sum(2*r[a-1]+r[-1] for r in grid)),
+        (f"SUM(CHOOSEROWS({source},-{a},1))", sum(grid[-a])+sum(grid[0])),
+        (f"INDEX(TRANSPOSE({source}),{b},{a})", grid[a-1][b-1]),
+    ]:
+        assert "="+formula not in cases and "="+formula not in seen
+        cases["="+formula] = expected
+assert len(cases) == 5240
 (tests/"coverage.tsv").write_text("".join(f"{f}\t{v}\n" for f,v in cases.items()))

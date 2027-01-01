@@ -1,6 +1,6 @@
 # Excel function coverage
 
-[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 82 functions. 72 appear in the 5,508 formula fixtures.
+[Microsoft alphabetical index](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical) covers 533 entries including aliases and entity methods. The dispatcher recognizes 87 functions. 77 appear in the 6,008 formula fixtures.
 
 Counts include nested calls. A passing example verifies its final result. It does not establish support for every argument, error, branch or Excel version. SUBTOTAL currently supports codes 9 and 109 for direct ranges.
 
@@ -82,8 +82,8 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `CHISQ.TEST` | Missing | 0 |
 | `CHITEST` | Missing | 0 |
 | `CHOOSE` | Missing | 0 |
-| `CHOOSECOLS` | Missing | 0 |
-| `CHOOSEROWS` | Missing | 0 |
+| `CHOOSECOLS` | Implemented | 100 |
+| `CHOOSEROWS` | Implemented | 100 |
 | `CLEAN` | Implemented | 12 |
 | `CODE` | Missing | 0 |
 | `COLUMN` | Missing | 0 |
@@ -156,7 +156,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `DOLLARDE` | Missing | 0 |
 | `DOLLARFR` | Missing | 0 |
 | `DPRODUCT` | Missing | 0 |
-| `DROP` | Missing | 0 |
+| `DROP` | Implemented | 100 |
 | `DSTDEV` | Missing | 0 |
 | `DSTDEVP` | Missing | 0 |
 | `DSUM` | Missing | 0 |
@@ -267,7 +267,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `IMSUB` | Missing | 0 |
 | `IMSUM` | Missing | 0 |
 | `IMTAN` | Missing | 0 |
-| `INDEX` | Implemented | 198 |
+| `INDEX` | Implemented | 298 |
 | `INDIRECT` | Implemented | 0 |
 | `INFO` | Missing | 0 |
 | `INT` | Implemented | 190 |
@@ -433,7 +433,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `SEC` | Missing | 0 |
 | `SECH` | Missing | 0 |
 | `SECOND` | Missing | 0 |
-| `SEQUENCE` | Implemented | 182 |
+| `SEQUENCE` | Implemented | 682 |
 | `SERIESSUM` | Missing | 0 |
 | `SHEET` | Missing | 0 |
 | `SHEETS` | Missing | 0 |
@@ -460,7 +460,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `STOCKHISTORY` | Missing | 0 |
 | `SUBSTITUTE` | Implemented | 12 |
 | `SUBTOTAL` | Implemented | 0 |
-| `SUM` | Implemented | 397 |
+| `SUM` | Implemented | 797 |
 | `SUMIF` | Implemented | 195 |
 | `SUMIFS` | Implemented | 25 |
 | `SUMPRODUCT` | Implemented | 24 |
@@ -477,7 +477,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `T.INV` | Missing | 0 |
 | `T.INV.2T` | Missing | 0 |
 | `T.TEST` | Missing | 0 |
-| `TAKE` | Missing | 0 |
+| `TAKE` | Implemented | 100 |
 | `TAN` | Missing | 0 |
 | `TANH` | Missing | 0 |
 | `TBILLEQ` | Missing | 0 |
@@ -496,7 +496,7 @@ Regenerate with `python3 scripts/audit-functions.py`.
 | `TODAY` | Implemented | 0 |
 | `TOROW` | Missing | 0 |
 | `TRANSLATE` | Missing | 0 |
-| `TRANSPOSE` | Missing | 0 |
+| `TRANSPOSE` | Implemented | 100 |
 | `TREND` | Missing | 0 |
 | `TRIM` | Implemented | 12 |
 | `TRIMMEAN` | Missing | 0 |

@@ -37,7 +37,14 @@ try {
             $data.Range('N3').Value2 -ne 2 -or $data.Range('P1').Value2 -ne 21) {
             throw "Spill failure J1 $($data.Range('J1').Formula2) K3 $($data.Range('K3').Text) M1 $($data.Range('M1').Text) P1 $($data.Range('P1').Text)"
         }
-        Write-Output 'Verified SEQUENCE and SORT spills and spill total'
+        foreach ($anchor in 'R1','U1','W1','Z1','AC1') {
+            if (!$data.Range($anchor).HasSpill) { throw "Missing spill at $anchor $($data.Range($anchor).Formula2)" }
+        }
+        $outputs = @{R1=3; S2=6; U1=2; U3=6; W1=2; X1=1; Z1=5; AA2=2; AE1=5; AE2=6}
+        foreach ($cell in $outputs.Keys) {
+            if ($data.Range($cell).Value2 -ne $outputs[$cell]) { throw "Unexpected spill value at $cell $($data.Range($cell).Text)" }
+        }
+        Write-Output 'Verified seven spills and spill total'
         $pivot = $book.Worksheets.Item(2).PivotTables(1)
         $chart = $book.Worksheets.Item(3).ChartObjects(1).Chart
         $metrics = $book.Worksheets.Item(4)
