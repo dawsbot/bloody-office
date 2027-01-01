@@ -1,9 +1,9 @@
 namespace sheets
 
 @derive(Copy, Eq)
-priv enum VbaSearchPane { Closed, Find, GoTo }
+priv enum VbaSearchPane { Closed, Find, GoTo, Replace }
 
-priv enum VbaSearchAction { Show(VbaSearchPane), Text(str), Next, Previous }
+priv enum VbaSearchAction { Show(VbaSearchPane), Text(str), Next, Previous, ReplaceText(str), ReplaceOne, ReplaceAll }
 
 @derive(Copy)
 priv struct VbaMatch { line: u64, column: u64, length: u64 }
@@ -11,6 +11,7 @@ priv struct VbaMatch { line: u64, column: u64, length: u64 }
 priv struct VbaSearch {
     pane: VbaSearchPane = .Closed,
     query: str = "",
+    replacement: str = "",
     target: str = "",
     hits: Vec<VbaMatch> = [],
     selected: u64 = 0,
@@ -22,6 +23,8 @@ priv fn vba_select_match(mut state: VbaInspector) {
     if state.search.selected>=state.search.hits.len() { return }
     let hit = state.search.hits[state.search.selected]
     vba_jump(mut state,hit.line,hit.column)
+    state.anchor_line = hit.line
+    state.anchor_column = hit.column+hit.length
 }
 
 // Build once per query or module, never on redraw. Count non-overlapping
@@ -56,7 +59,7 @@ priv fn vba_find_matches(mut state: VbaInspector) {
         }
         if state.search.truncated { break }
     }
-    if state.search.pane==.Find { vba_select_match(mut state) }
+    if state.search.pane is .Find | .Replace { vba_select_match(mut state) }
 }
 
 priv fn vba_search_action(mut state: VbaInspector,action: VbaSearchAction) {
@@ -67,6 +70,14 @@ priv fn vba_search_action(mut state: VbaInspector,action: VbaSearchAction) {
         return
     }
     if state.search.pane==.Closed { return }
+    if action is .ReplaceText(text) {
+        state.search.replacement = text.clone()
+        return
+    }
+    if action is .ReplaceOne | .ReplaceAll {
+        vbe_replace_matches(mut state,action is .ReplaceAll)
+        return
+    }
     if action is .Text(text) {
         if state.search.pane==.GoTo { state.search.target = text.clone() }
         else {
@@ -109,13 +120,54 @@ priv fn vba_search_action(mut state: VbaInspector,action: VbaSearchAction) {
 
 priv fn vba_search_route(mut b: Book,action: VbaSearchAction,mut cmds: ui.Cmds<Msg>) {
     if move std.mem.take(mut b.inspector) is .Some(state) {
+        let was = state.search.pane
+        let before = state.lines.clone()
         vba_search_action(mut state,action)
         let pane = state.search.pane
-        if pane!=.Closed && !(action is .Text(_)) {
-            cmds.focus(ui.key("vba").child("search").child(if pane==.Find { "query" } else { "line" }))
+        if pane!=.Closed && !(action is .Text(_) | .ReplaceText(_)) {
+            cmds.focus(ui.key("vba").child("search").child(if pane==.GoTo { "line" } else { "query" }))
         }
+        if pane==.Closed && was!=.Closed { cmds.focus(vbe_source_key()) }
+        let changed = state.lines!=before
+        if changed { vbe_reparse(mut state) }
         b.inspector = .Some(move state)
+        if changed { vbe_sync(mut b) }
     }
+}
+
+// Replace the selected match, or every match, then select the next one.
+// Replace All is one undo step.
+priv fn vbe_replace_matches(mut state: VbaInspector,all: bool) {
+    if state.search.query.is_empty() || state.search.hits.is_empty() { return }
+    let with = state.search.replacement.clone()
+    if all {
+        let hits = state.search.hits.clone()
+        if !vbe_can_edit(mut state,hits[0].line) { return }
+        let header = vbe_header_lines(state.lines)
+        vbe_remember(mut state,0)
+        let done: u64 = 0
+        let k = hits.len()
+        while k>0 {
+            k -= 1
+            let h = hits[k]
+            if h.line<=header { continue }
+            vbe_replace(mut state,h.line,h.column,h.line,h.column+h.length,with)
+            done += 1
+        }
+        state.typing = 0
+        vba_find_matches(mut state)
+        state.notice = "Replaced $done ${if done==1 { "match" } else { "matches" }}"
+        return
+    }
+    let hit = state.search.hits[std.num.min(state.search.selected,state.search.hits.len()-1)]
+    let (l1,c1,l2,c2) = vbe_range(state)
+    if vbe_has_selection(state) && l1==hit.line && l2==hit.line && c1==hit.column && c2==hit.column+hit.length {
+        if !vbe_edit_range(mut state,l1,c1,l2,c2,with,0) { return }
+        state.typing = 0
+        vba_find_matches(mut state)
+        return
+    }
+    vba_search_action(mut state,.Next)
 }
 
 priv fn vba_search_label(search: VbaSearch) -> str {
@@ -127,7 +179,8 @@ priv fn vba_search_label(search: VbaSearch) -> str {
 }
 
 priv fn vba_search_view(state: VbaInspector,styles: VbaInspectorStyles,mut v: ui.View<Msg>) {
-    let find = state.search.pane==.Find
+    let find = state.search.pane is .Find | .Replace
+    let replacing = state.search.pane==.Replace
     let field = v.style(ui.Style {
         pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,
         border: color(if state.search.invalid { 0xa42a20 } else { 0x107c41 }),border_w: 1.0,
@@ -156,35 +209,61 @@ priv fn vba_search_view(state: VbaInspector,styles: VbaInspectorStyles,mut v: ui
         }
         v.button_styled("close","Close",styles.button,.InspectSearch { action: .Show(.Closed) })
     }
+    if replacing {
+        v.row("replace",ui.Box { h: .Fixed(40.0),gap: 8.0,align: .Center,pad: ui.Insets.xy(10.0,4.0),style: styles.plain }) { mut v =>
+            v.field("with","Replace with",state.search.replacement,spec) { move text => .InspectSearch { action: .ReplaceText(text) } }
+            v.button_styled("one","Replace",styles.button,.InspectSearch { action: .ReplaceOne })
+            v.button_styled("all","Replace All",styles.button,.InspectSearch { action: .ReplaceAll })
+        }
+    }
 }
 
-// Use the raw source column to locate a match, then expand tabs for display.
-// A repeated match on the same line gets its own visible selection.
-priv fn vba_draw_code(mut v: ui.View<Msg>,state: VbaInspector,i: u64,shown: str,ink: ui.StyleId,styles: VbaInspectorStyles) {
-    if state.search.pane==.Find && state.search.selected<state.search.hits.len() {
-        let hit = state.search.hits[state.search.selected]
-        if hit.line==i+1 && hit.column==state.column && hit.line==state.line {
-            let raw = state.lines[i]
-            let first = text_byte_offset(raw,hit.column-1)
-            let after = text_byte_offset(raw,hit.column-1+hit.length)
-            let from = std.text.char_count(raw[0..first].clone().replace("\t","    "))
-            let to = from+std.text.char_count(raw[first..after].clone().replace("\t","    "))
-            if to>state.left && from<state.left+320 {
-                let start = text_byte_offset(shown,if from>state.left { from-state.left } else { 0 })
-                let end = text_byte_offset(shown,to-state.left)
-                if end>start {
-                    let mark = v.style(ui.Style { bg: color(0x075832),color: color(0xffffff),font: ui.Font { face: ui.FACE_MONO,size_pt: 13.0 } })
-                    v.row("code",ui.Box { h: .Fill,style: styles.active,align: .Center }) { mut v =>
-                        if start>0 { v.text_box("prefix",shown[0..start],.Hug,.Fill,ink) }
-                        v.row("match",ui.Box { w: .Hug,h: .Fill,style: mark,align: .Center }) { mut v =>
-                            v.text("word",shown[start..end],mark)
-                        }
-                        if end<shown.len() { v.text_box("suffix",shown[end..shown.len()],.Fill,.Fill,ink) }
-                    }
-                    return
+// Draw one code row: text runs before, inside and after the selection,
+// with the caret laid over them. Columns are visual (tabs take four) and
+// relative to the horizontal scroll position.
+priv fn vba_draw_code(mut v: ui.View<Msg>,state: VbaInspector,i: u64,shown: str,ink: ui.StyleId,styles: VbaInspectorStyles,cw: f32) {
+    let raw = state.lines[i]
+    let n = std.text.char_count(shown)
+    let left = state.left
+    let from = n
+    let to = n
+    let eol = false
+    if vbe_has_selection(state) {
+        let (l1,c1,l2,c2) = vbe_range(state)
+        if i+1>=l1 && i+1<=l2 {
+            let a = if i+1==l1 { vbe_visual(raw,c1) } else { 0 }
+            let z = if i+1==l2 { vbe_visual(raw,c2) } else { vbe_visual(raw,vbe_chars(raw)+1) }
+            eol = i+1<l2
+            from = std.num.min(if a>left { a-left } else { 0 },n)
+            to = std.num.min(if z>left { z-left } else { 0 },n)
+        }
+    }
+    let caret = state.line==i+1 && state.column>0
+    let at = if caret { vbe_visual(raw,state.column) } else { 0 }
+    v.stack("code",ui.Box { h: .Fill }) { mut v =>
+        v.row("text",ui.Box { h: .Fill,align: .Center }) { mut v =>
+            let a = text_byte_offset(shown,from)
+            let z = text_byte_offset(shown,to)
+            if a>0 { v.text_box("prefix",shown[0..a],.Hug,.Fill,ink) }
+            // Text boxes don't paint a background, so the selection is a styled row.
+            if z>a {
+                v.row("match",ui.Box { w: .Hug,h: .Fill,style: styles.selected,align: .Center }) { mut v =>
+                    v.text_box("text",shown[a..z],.Hug,.Fill,styles.selected)
                 }
+            }
+            if eol {
+                v.row("eol",ui.Box { w: .Hug,h: .Fill,style: styles.selected,align: .Center }) { mut v =>
+                    v.text_box("text"," ",.Hug,.Fill,styles.selected)
+                }
+            }
+            if z<shown.len() { v.text_box("suffix",shown[z..shown.len()],.Hug,.Fill,ink) }
+            v.spacer("end",.Fill,.Fill)
+        }
+        if caret && at>=left {
+            v.row("cursor",ui.Box { h: .Fill }) { mut v =>
+                v.spacer("offset",.Fixed((at-left).to_f32()*cw),.Fill)
+                v.rect("caret",ui.Box { w: .Fixed(2.0),h: .Fill,style: styles.caret })
             }
         }
     }
-    v.button_box("code",shown,.Fill,.Fill,ink,.Inspect { action: .Line(i+1) })
 }

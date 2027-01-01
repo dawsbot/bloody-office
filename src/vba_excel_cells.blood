@@ -1,0 +1,333 @@
+namespace sheets
+
+// Cell values as VBA sees them. Reads map the app's atoms to Variants
+// (Double, String, Boolean, Empty, CVErr and Date or Currency by number
+// format). Writes turn Variants into the text a user would type, so
+// entry parsing, formulas and recalculation stay the app's.
+
+@derive(Copy, Eq)
+priv enum VbaXlRead { Value, Value2, Formula, FormulaR1C1, Text }
+
+priv fn vba_xl_fault_code(e: Fault) -> i64 {
+    match e {
+        .Null => 2000, .DivZero => 2007, .Value | .LookupIndex | .Syntax | .Cycle | .Limit => 2015,
+        .Ref => 2023, .Name => 2029, .Num => 2036, .Missing => 2042, .GettingData => 2043,
+        .Spill => 2045, .Blocked => 2047, .Field => 2049, .Empty => 2050,
+    }
+}
+
+priv fn vba_xl_code_text(code: i64) -> str {
+    match code {
+        2000 => "#NULL!", 2007 => "#DIV/0!", 2015 => "#VALUE!", 2023 => "#REF!", 2029 => "#NAME?",
+        2036 => "#NUM!", 2042 => "#N/A", 2043 => "#GETTING_DATA", _ => "#VALUE!",
+    }
+}
+
+// The cell's number format, or the format its formula result prefers.
+priv fn vba_xl_mask(p: Page,k: u64) -> str {
+    let mask = p.formats.lookup(k) ?? ""
+    if mask.is_empty() || mask=="General" {
+        if p.data.preferred.lookup(k) is .Some(pref) { return pref }
+    }
+    mask
+}
+
+priv fn vba_xl_currency_mask(mask: str) -> bool {
+    if mask.is_empty() || mask=="General" || mask=="@" { return false }
+    let quoted = false
+    for i in 0..mask.len() {
+        let c = mask.byte(i)
+        if c==34 { quoted = !quoted }
+        if !quoted && c==36 { return true }
+    }
+    false
+}
+
+// Excel serials before 1 March 1900 count the phantom 29 February.
+priv fn vba_xl_serial_to_date(x: VbaExcel,n: f64) -> f64 {
+    if !x.pages.is_empty() && x.pages[0].data.date1904 { return n+1462.0 }
+    if n>=1.0 && n<61.0 { return n+1.0 }
+    n
+}
+
+priv fn vba_xl_date_to_serial(x: VbaExcel,d: f64) -> f64 {
+    if !x.pages.is_empty() && x.pages[0].data.date1904 { return d-1462.0 }
+    if d>=2.0 && d<61.0 { return d-1.0 }
+    d
+}
+
+priv fn vba_xl_read_cell(x: VbaExcel,tab: u64,k: u64,mode: VbaXlRead) -> VbaValue {
+    let p = x.pages[tab]
+    if mode==.Formula || mode==.FormulaR1C1 {
+        let raw = p.data.raw.lookup(k) ?? ""
+        if raw.starts_with("=") {
+            if mode==.FormulaR1C1 { return vba_str(vba_xl_to_r1c1(raw,k/16384,k%16384)) }
+            return vba_str(raw)
+        }
+        if raw.is_empty() { return vba_str("") }
+        if raw.starts_with("'") { return vba_str(input_label(raw)) }
+        return vba_str(raw)
+    }
+    if mode==.Text { return vba_str(formatted(p,k)) }
+    match value_at(p,k) {
+        .Blank => vba_empty(),
+        .Num(n) => {
+            if mode==.Value {
+                let mask = vba_xl_mask(p,k)
+                if !mask.is_empty() && mask!="General" {
+                    let kind = entry_format(mask)
+                    if kind==.Date || kind==.Time { return vba_date(vba_xl_serial_to_date(x,n)) }
+                    if vba_xl_currency_mask(mask) && vba_fits(.Currency,n) { return vba_currency_scaled(vba_round_even(n*10000.0).to_i64()) }
+                }
+            }
+            vba_double(n)
+        },
+        .Text(t) => vba_str(t),
+        .Bool(b) => vba_bool(b),
+        .Error(e) => vba_error_value(vba_xl_fault_code(e)),
+        .Picture(pic) => vba_str(pic.alt),
+        .Entity { title, .. } => vba_str(title),
+    }
+}
+
+// Value, Value2, Formula or Text of a whole area: a scalar for one cell,
+// otherwise a 1-based two-dimensional array.
+priv fn vba_xl_read_area(mut rt: VbaRuntime,tab: u64,r: Rect,mode: VbaXlRead) -> VbaValue fails { VbaError } {
+    vba_xl_flush(mut rt.excel)
+    let rows = r.b-r.t+1
+    let cols = r.r-r.l+1
+    if rows==1 && cols==1 { return vba_xl_read_cell(rt.excel,tab,r.t*16384+r.l,mode) }
+    if rows*cols>16000000 { fail vba_fail(7) }
+    if mode==.Text {
+        // Text of several cells is their common text, or Null.
+        let first = vba_xl_read_cell(rt.excel,tab,r.t*16384+r.l,mode).s
+        for y in r.t..=r.b {
+            for c in r.l..=r.r { if formatted(rt.excel.pages[tab],y*16384+c)!=first { return vba_null() } }
+        }
+        return vba_str(first)
+    }
+    let items: Vec<VbaValue> = Vec.with_capacity(rows*cols)
+    let p = rt.excel.pages[tab]
+    let sparse = rows*cols>65536
+    for y in r.t..=r.b {
+        for c in r.l..=r.r {
+            let k = y*16384+c
+            if sparse && !occupied(p,k) { items.push(if mode==.Value || mode==.Value2 { vba_empty() } else { vba_str("") })
+                continue }
+            items.push(vba_xl_read_cell(rt.excel,tab,k,mode))
+        }
+    }
+    vba_temp_array(mut rt,VbaArray { lower: [1,1], upper: [rows.to_i64(),cols.to_i64()], items })?
+}
+
+// The text a user would type for a value, and the number format Excel
+// gives the cell when it was General.
+priv fn vba_xl_input_of(x: VbaExcel,tab: u64,k: u64,v: VbaValue) -> (str,str) fails { VbaError } {
+    let p = x.pages[tab]
+    match v.tag {
+        .Empty | .Null => ("",""),
+        .Missing => fail vba_fail(449),
+        .Boolean => (if v.i!=0 { "TRUE" } else { "FALSE" },""),
+        .Byte | .Integer | .Long | .LongLong => ("${v.i}",""),
+        .Single | .Double => {
+            if !v.f.is_finite() { fail vba_fail(6) }
+            (display(.Num(v.f)),"")
+        },
+        .Currency => (display(.Num(v.i.to_f64()/10000.0)),"$$#,##0.00"),
+        .Date => {
+            let serial = vba_xl_date_to_serial(x,v.f)
+            let mask = if v.f.abs()<1.0 && v.f!=0.0 { "h:mm:ss" } else if v.f!=std.f64.floor(v.f) { "m/d/yyyy h:mm" } else { "m/d/yyyy" }
+            (display(.Num(serial)),mask)
+        },
+        .Error => (vba_xl_code_text(v.i),""),
+        .String => {
+            let text = v.s.clone()
+            if text.is_empty() { return ("","") }
+            if text.starts_with("=") { return (text,"") }
+            let input = typed_input(p,k,text)
+            if entry_literal(p,k,input) is .Some(stamp) { return (stamp.serial.clone(),stamp.mask.clone()) }
+            (input,"")
+        },
+        .Object | .Array => fail vba_fail(13),
+    }
+}
+
+// Store input text in one cell. Automatic calculation runs before the next
+// read; manual calculation still evaluates a newly entered formula.
+priv fn vba_xl_put(mut x: VbaExcel,tab: u64,k: u64,raw: str,mask: str) fails { VbaError } {
+    if x.pages[tab].locked && !can_edit(x.pages[tab],k) {
+        fail vba_xl_error(1004,"The cell or chart you're trying to change is on a protected sheet.")
+    }
+    if !mask.is_empty() {
+        let old = x.pages[tab].formats.lookup(k) ?? ""
+        if old.is_empty() || old=="General" {
+            x.pages[tab].formats.insert(k,mask.clone())
+            let _ = x.pages[tab].format_edits.insert(k)
+        }
+    }
+    let before = x.pages[tab].data.raw.lookup(k) ?? ""
+    if before==raw { return }
+    put(mut x.pages[tab],k,raw)
+    let _ = x.pages[tab].data.cache.remove(k)
+    let _ = x.pages[tab].answers.remove(k)
+    x.dirty.push(tab*TAB_SIZE+k)
+    if raw.starts_with("=") || before.starts_with("=") { x.formula_dirty = true }
+    if !vba_xl_automatic(x) && raw.starts_with("=") {
+        let _ = x.pages[tab].formulas.insert(k)
+        calculate(mut x.pages[tab],[k])
+    }
+}
+
+// Write a value, formula or array into an area. One-dimensional arrays
+// fill each row; cells beyond an array's bounds receive #N/A as in Excel.
+priv fn vba_xl_write_area(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,r: Rect,move value: VbaValue,mode: VbaXlRead) fails { VbaError } {
+    let v = if value.tag==.Object { vba_xl_scalar(prog,mut rt,value)? } else { value }
+    let rows = r.b-r.t+1
+    let cols = r.r-r.l+1
+    if v.tag!=.Array {
+        let (text,mask) = vba_xl_write_text(prog,mut rt,tab,r.t*16384+r.l,v.clone(),mode)?
+        if rows*cols>4000000 {
+            if text.is_empty() { vba_xl_clear(mut rt.excel,tab,r,false)?
+                return }
+            fail vba_fail(7)
+        }
+        let origin = r.t*16384+r.l
+        for y in r.t..=r.b {
+            for c in r.l..=r.r {
+                let k = y*16384+c
+                let raw = if text.starts_with("=") && k!=origin { translate_formula(text,origin,k) } else { text.clone() }
+                vba_xl_put(mut rt.excel,tab,k,raw,mask)?
+            }
+        }
+        return
+    }
+    let a = rt.arrays[v.i.to_u64()].clone()
+    if a.lower.len()>2 || a.lower.is_empty() { fail vba_fail(13) }
+    let two = a.lower.len()==2
+    let arows: u64 = if two { (a.upper[0]-a.lower[0]+1).to_u64() } else { 1 }
+    let acols: u64 = if two { (a.upper[1]-a.lower[1]+1).to_u64() } else { (a.upper[0]-a.lower[0]+1).to_u64() }
+    if rows*cols>4000000 { fail vba_fail(7) }
+    for y in 0..rows {
+        for c in 0..cols {
+            let k = (r.t+y)*16384+r.l+c
+            // A single row or column repeats across the other dimension.
+            let ay = if arows==1 { 0 } else { y }
+            let ac = if acols==1 && two { 0 } else { c }
+            let item = if ay<arows && ac<acols { a.items[ay*acols+ac].clone() } else { vba_error_value(2042) }
+            let (text,mask) = vba_xl_write_text(prog,mut rt,tab,k,item,mode)?
+            vba_xl_put(mut rt.excel,tab,k,text,mask)?
+        }
+    }
+}
+
+priv fn vba_xl_write_text(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,k: u64,move v: VbaValue,mode: VbaXlRead) -> (str,str) fails { VbaError } {
+    let item = if v.tag==.Object { vba_xl_scalar(prog,mut rt,v)? } else { v }
+    if item.tag==.Array { fail vba_fail(13) }
+    if mode==.FormulaR1C1 && item.tag==.String && item.s.starts_with("=") {
+        return (vba_xl_from_r1c1(item.s,k/16384,k%16384)?,"")
+    }
+    vba_xl_input_of(rt.excel,tab,k,item)?
+}
+
+// ClearContents, or Clear with formats. Large areas visit only populated cells.
+priv fn vba_xl_clear(mut x: VbaExcel,tab: u64,r: Rect,formats: bool) fails { VbaError } {
+    let keys: Vec<u64> = []
+    let cells = (r.r-r.l+1)*(r.b-r.t+1)
+    if cells<=x.pages[tab].data.raw.len()+x.pages[tab].formats.len() {
+        for y in r.t..=r.b { for c in r.l..=r.r { keys.push(y*16384+c) } }
+    } else {
+        for k in x.pages[tab].data.raw.keys_view() { if contains_cell(r,k) { keys.push(k) } }
+        if formats {
+            for k in x.pages[tab].formats.keys_view() { if contains_cell(r,k) { keys.push(k) } }
+            for k in x.pages[tab].fonts.keys_view() { if contains_cell(r,k) { keys.push(k) } }
+            for k in x.pages[tab].bold.items_view() { if contains_cell(r,k) { keys.push(k) } }
+        }
+    }
+    for k in keys {
+        vba_xl_put(mut x,tab,k,"","")?
+        if formats { assign_look(mut x.pages[tab],k,CellLook {}) }
+    }
+}
+
+// Cells used by values, spills or formats: Worksheet.UsedRange.
+priv fn vba_xl_used(p: Page) -> Rect {
+    let found = false
+    let r = Rect { l: 0, t: 0, r: 0, b: 0 }
+    for k in p.data.raw.keys_view() {
+        if !found { r = rect(k,k)
+            found = true }
+        else { r = Rect { l: std.num.min(r.l,k%16384), t: std.num.min(r.t,k/16384), r: std.num.max(r.r,k%16384), b: std.num.max(r.b,k/16384) } }
+    }
+    for k in p.data.spills.keys_view() {
+        if !found { r = rect(k,k)
+            found = true }
+        else { r = Rect { l: std.num.min(r.l,k%16384), t: std.num.min(r.t,k/16384), r: std.num.max(r.r,k%16384), b: std.num.max(r.b,k/16384) } }
+    }
+    for k in p.formats.keys_view() {
+        if !found { r = rect(k,k)
+            found = true }
+        else { r = Rect { l: std.num.min(r.l,k%16384), t: std.num.min(r.t,k/16384), r: std.num.max(r.r,k%16384), b: std.num.max(r.b,k/16384) } }
+    }
+    r
+}
+
+// Ctrl+arrow movement for Range.End.
+priv fn vba_xl_end(p: Page,row: u64,col: u64,direction: i64) -> (u64,u64) fails { VbaError } {
+    let dr: i64 = if direction== -4162 { -1 } else if direction== -4121 { 1 } else { 0 }
+    let dc: i64 = if direction== -4159 { -1 } else if direction== -4161 { 1 } else { 0 }
+    if dr==0 && dc==0 { fail vba_xl_fail() }
+    let r = row.to_i64()
+    let c = col.to_i64()
+    if !vba_xl_inside(r+dr,c+dc) { return (row,col) }
+    let here = occupied(p,(r*16384+c).to_u64())
+    let next = occupied(p,((r+dr)*16384+c+dc).to_u64())
+    if here && next {
+        // Walk to the last filled cell of this run.
+        while vba_xl_inside(r+dr,c+dc) && occupied(p,((r+dr)*16384+c+dc).to_u64()) {
+            r += dr
+            c += dc
+        }
+        return (r.to_u64(),c.to_u64())
+    }
+    // Skip blanks to the next filled cell, or stop at the edge. Long gaps
+    // on sparse sheets scan the populated cells instead of every blank.
+    let span = if dr!=0 { VBA_XL_ROWS } else { VBA_XL_COLS }
+    if p.data.raw.len()+p.data.spills.len()<span/8 {
+        let best: Option<i64> = .None
+        for k in p.data.raw.keys_view() { best = vba_xl_nearest(best,k,r,c,dr,dc) }
+        for k in p.data.spills.keys_view() { best = vba_xl_nearest(best,k,r,c,dr,dc) }
+        if best is .Some(b) {
+            if dr!=0 { return (b.to_u64(),col) }
+            return (row,b.to_u64())
+        }
+        if dr>0 { return (VBA_XL_ROWS-1,col) }
+        if dr<0 { return (0,col) }
+        if dc>0 { return (row,VBA_XL_COLS-1) }
+        return (row,0)
+    }
+    r += dr
+    c += dc
+    while !occupied(p,(r*16384+c).to_u64()) && vba_xl_inside(r+dr,c+dc) {
+        r += dr
+        c += dc
+    }
+    (r.to_u64(),c.to_u64())
+}
+
+// The closest populated cell strictly beyond (r, c) in the direction of travel.
+priv fn vba_xl_nearest(best: Option<i64>,k: u64,r: i64,c: i64,dr: i64,dc: i64) -> Option<i64> {
+    let y = (k/16384).to_i64()
+    let x = (k%16384).to_i64()
+    let along = if dr!=0 { y } else { x }
+    if dr!=0 && x!=c || dc!=0 && y!=r { return best }
+    let from = if dr!=0 { r } else { c }
+    let step = dr+dc
+    if step>0 && along<=from || step<0 && along>=from { return best }
+    let .Some(b) = best else { return .Some(along) }
+    if step>0 && along<b || step<0 && along>b { return .Some(along) }
+    best
+}
+
+priv fn vba_xl_inside(r: i64,c: i64) -> bool {
+    r>=0 && c>=0 && r<VBA_XL_ROWS.to_i64() && c<VBA_XL_COLS.to_i64()
+}

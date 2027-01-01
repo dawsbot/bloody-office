@@ -1,0 +1,693 @@
+namespace sheets
+
+// Range object members. A Range keeps its sheet id and first area in the
+// object's host reference; `module` says whether it enumerates cells, rows
+// or columns (Range.Rows and Range.Columns).
+
+priv fn vba_xl_shift(r: Rect,dr: i64,dc: i64,rows: u64,cols: u64) -> Rect fails { VbaError } {
+    let t = r.t.to_i64()+dr
+    let l = r.l.to_i64()+dc
+    if t<0 || l<0 || rows==0 || cols==0 { fail vba_xl_fail() }
+    let b = t+rows.to_i64()-1
+    let rr = l+cols.to_i64()-1
+    if b>=VBA_XL_ROWS.to_i64() || rr>=VBA_XL_COLS.to_i64() { fail vba_xl_fail() }
+    Rect { l: l.to_u64(), t: t.to_u64(), r: rr.to_u64(), b: b.to_u64() }
+}
+
+// Column letters or a number, as Cells(1, "B") and Columns("B") accept.
+priv fn vba_xl_column_arg(prog: VbaProgram,mut rt: VbaRuntime,v: VbaValue) -> i64 fails { VbaError } {
+    let s = vba_xl_scalar(prog,mut rt,v.clone())?
+    if s.tag==.String {
+        if vba_xl_point(s.s) is .Some(p) && p.row.is_none() {
+            if p.col is .Some(c) { return c.to_i64()+1 }
+        }
+        if (try vba_parse_number(s.s)).is_err() { fail vba_xl_fail() }
+    }
+    vba_to_tag(s,.Long)?.i
+}
+
+// Cells(row, col), Cells(n) or Item relative to an area.
+priv fn vba_xl_item(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,r: Rect,kind: u64,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let .Some(first) = vba_arg(args,0,"ROWINDEX") else { fail vba_fail(449) }
+    let second = vba_arg(args,1,"COLUMNINDEX")
+    let width = (r.r-r.l+1).to_i64()
+    if second is .Some(cv) {
+        let row = vba_xl_long(prog,mut rt,first)?
+        let col = vba_xl_column_arg(prog,mut rt,cv)?
+        return vba_xl_range(mut rt,tab,vba_xl_shift(r,row-1,col-1,1,1)?,VBA_XL_CELLS)?
+    }
+    if kind==VBA_XL_COLUMN_LIST {
+        let col = vba_xl_column_arg(prog,mut rt,first)?
+        return vba_xl_range(mut rt,tab,vba_xl_shift(r,0,col-1,r.b-r.t+1,1)?,VBA_XL_CELLS)?
+    }
+    let n = vba_xl_long(prog,mut rt,first)?
+    if kind==VBA_XL_ROW_LIST { return vba_xl_range(mut rt,tab,vba_xl_shift(r,n-1,0,1,r.r-r.l+1)?,VBA_XL_CELLS)? }
+    if n<1 { fail vba_xl_fail() }
+    let index = n-1
+    vba_xl_range(mut rt,tab,vba_xl_shift(r,index/width,index%width,1,1)?,VBA_XL_CELLS)?
+}
+
+// Range("A1"), Range("A1:B2"), Range(cell1, cell2) relative to `base`,
+// the sheet for Application.Range or the first cell of Range.Range.
+priv fn vba_xl_range_args(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,base: Rect,args: Vec<VbaArg>,relative: bool) -> VbaValue fails { VbaError } {
+    let .Some(a) = vba_arg(args,0,"CELL1") else { fail vba_fail(449) }
+    let b = vba_arg(args,1,"CELL2")
+    let (ta,areas_a) = vba_xl_area_of(prog,mut rt,tab,a)?
+    if b is .Some(bv) {
+        let (tb,areas_b) = vba_xl_area_of(prog,mut rt,tab,bv)?
+        if ta!=tb { fail vba_xl_fail() }
+        let x = areas_a[0]
+        let y = areas_b[0]
+        let r = Rect { l: std.num.min(x.l,y.l), t: std.num.min(x.t,y.t), r: std.num.max(x.r,y.r), b: std.num.max(x.b,y.b) }
+        if relative { r = vba_xl_shift(base,r.t.to_i64(),r.l.to_i64(),r.b-r.t+1,r.r-r.l+1)? }
+        return vba_xl_range(mut rt,ta,r,VBA_XL_CELLS)?
+    }
+    if relative {
+        let moved: Vec<Rect> = []
+        for r in areas_a { moved.push(vba_xl_shift(base,r.t.to_i64(),r.l.to_i64(),r.b-r.t+1,r.r-r.l+1)?) }
+        return vba_xl_areas_range(mut rt,ta,moved)?
+    }
+    vba_xl_areas_range(mut rt,ta,areas_a)?
+}
+
+// A range argument: a Range object or reference text.
+priv fn vba_xl_area_of(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,v: VbaValue) -> (u64,Vec<Rect>) fails { VbaError } {
+    if vba_xl_is_range(rt,v) {
+        let h = v.i.to_u64()
+        return (vba_xl_tab_of(rt,rt.objects[h].host.sheet)?,vba_xl_all_areas(rt,h))
+    }
+    let text = vba_xl_text(prog,mut rt,v)?
+    vba_xl_resolve(rt.excel,tab,text,0)?
+}
+
+priv fn vba_xl_count(rt: VbaRuntime,h: u64) -> u64 {
+    let kind = rt.objects[h].module
+    let n: u64 = 0
+    for r in vba_xl_all_areas(rt,h) {
+        n += if kind==VBA_XL_ROW_LIST { r.b-r.t+1 } else if kind==VBA_XL_COLUMN_LIST { r.r-r.l+1 } else { (r.b-r.t+1)*(r.r-r.l+1) }
+    }
+    n
+}
+
+priv fn vba_xl_count_value(n: u64) -> VbaValue {
+    if n<=2147483647 { vba_long(n.to_i64()) } else { vba_double(n.to_f64()) }
+}
+
+priv fn vba_xl_address(prog: VbaProgram,mut rt: VbaRuntime,h: u64,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let row_abs = if vba_arg(args,0,"ROWABSOLUTE") is .Some(v) { vba_xl_truth(prog,mut rt,v)? } else { true }
+    let col_abs = if vba_arg(args,1,"COLUMNABSOLUTE") is .Some(v) { vba_xl_truth(prog,mut rt,v)? } else { true }
+    let style = if vba_arg(args,2,"REFERENCESTYLE") is .Some(v) { vba_xl_long(prog,mut rt,v)? } else { 1 }
+    let external = if vba_arg(args,3,"EXTERNAL") is .Some(v) { vba_xl_truth(prog,mut rt,v)? } else { false }
+    let origin_row: u64 = 0
+    let origin_col: u64 = 0
+    if vba_arg(args,4,"RELATIVETO") is .Some(v) {
+        if vba_xl_is_range(rt,v) {
+            let o = rt.objects[v.i.to_u64()].host
+            origin_row = o.row-1
+            origin_col = o.col-1
+        }
+    }
+    let parts: Vec<str> = []
+    for r in vba_xl_all_areas(rt,h) {
+        parts.push(if style== -4150 { vba_xl_r1_address(r,row_abs,col_abs,origin_row,origin_col) } else { vba_xl_a1_address(r,row_abs,col_abs) })
+    }
+    let text = std.text.join(parts,",")
+    if external {
+        let tab = vba_xl_tab_of(rt,rt.objects[h].host.sheet)?
+        let sheet = rt.excel.pages[tab].name.clone()
+        let qualified = vba_xl_quote_sheet("[${rt.excel.name}]$sheet")
+        text = "$qualified!$text"
+    }
+    vba_str(text)
+}
+
+priv fn vba_xl_has_formula(rt: VbaRuntime,tab: u64,r: Rect) -> VbaValue {
+    let p = rt.excel.pages[tab]
+    let any = false
+    let all = true
+    let cells = (r.r-r.l+1)*(r.b-r.t+1)
+    if cells>1000000 {
+        let count: u64 = 0
+        for k in p.data.raw.keys_view() {
+            if contains_cell(r,k) && (p.data.raw.lookup(k) ?? "").starts_with("=") { any = true
+                count += 1 }
+        }
+        if !any { return vba_bool(false) }
+        return if count==cells { vba_bool(true) } else { vba_null() }
+    }
+    for y in r.t..=r.b {
+        for c in r.l..=r.r {
+            let f = (p.data.raw.lookup(y*16384+c) ?? "").starts_with("=")
+            if f { any = true } else { all = false }
+        }
+    }
+    if all { vba_bool(true) } else if any { vba_null() } else { vba_bool(false) }
+}
+
+priv fn vba_xl_number_format(rt: VbaRuntime,tab: u64,r: Rect) -> VbaValue {
+    let p = rt.excel.pages[tab]
+    let first = p.formats.lookup(r.t*16384+r.l) ?? "General"
+    if first.is_empty() { first = "General" }
+    if (r.r-r.l+1)*(r.b-r.t+1)>1000000 { return vba_str(first) }
+    for y in r.t..=r.b {
+        for c in r.l..=r.r {
+            let m = p.formats.lookup(y*16384+c) ?? "General"
+            if (if m.is_empty() { "General" } else { m })!=first { return vba_null() }
+        }
+    }
+    vba_str(first)
+}
+
+priv fn vba_xl_range_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let (tab,r) = vba_xl_target(rt,h)?
+    let kind = rt.objects[h].module
+    let rows = r.b-r.t+1
+    let cols = r.r-r.l+1
+    match key {
+        "" => {
+            if args.len()>0 { return vba_xl_item(prog,mut rt,tab,r,kind,args)? }
+            vba_xl_read_area(mut rt,tab,r,.Value)?
+        },
+        "VALUE" => vba_xl_read_area(mut rt,tab,r,.Value)?,
+        "VALUE2" => vba_xl_read_area(mut rt,tab,r,.Value2)?,
+        "TEXT" => vba_xl_read_area(mut rt,tab,r,.Text)?,
+        "FORMULA" | "FORMULA2" | "FORMULALOCAL" | "FORMULA2LOCAL" => vba_xl_read_area(mut rt,tab,r,.Formula)?,
+        "FORMULAR1C1" | "FORMULA2R1C1" | "FORMULAR1C1LOCAL" => vba_xl_read_area(mut rt,tab,r,.FormulaR1C1)?,
+        "HASFORMULA" => vba_xl_has_formula(rt,tab,r),
+        "NUMBERFORMAT" | "NUMBERFORMATLOCAL" => vba_xl_number_format(rt,tab,r),
+        "ROW" => vba_long((r.t+1).to_i64()),
+        "COLUMN" => vba_long((r.l+1).to_i64()),
+        "COUNT" => vba_xl_count_value(vba_xl_count(rt,h)),
+        "COUNTLARGE" => vba_double(vba_xl_count(rt,h).to_f64()),
+        "ROWS" => {
+            let list = vba_xl_range(mut rt,tab,r,VBA_XL_ROW_LIST)?
+            if args.is_empty() { return list }
+            vba_xl_item(prog,mut rt,tab,r,VBA_XL_ROW_LIST,args)?
+        },
+        "COLUMNS" => {
+            let list = vba_xl_range(mut rt,tab,r,VBA_XL_COLUMN_LIST)?
+            if args.is_empty() { return list }
+            vba_xl_item(prog,mut rt,tab,r,VBA_XL_COLUMN_LIST,args)?
+        },
+        "CELLS" => {
+            if args.is_empty() { return vba_xl_range(mut rt,tab,r,VBA_XL_CELLS)? }
+            vba_xl_item(prog,mut rt,tab,r,VBA_XL_CELLS,args)?
+        },
+        "ITEM" => vba_xl_item(prog,mut rt,tab,r,kind,args)?,
+        "RANGE" => vba_xl_range_args(prog,mut rt,tab,r,args,true)?,
+        "ADDRESS" | "ADDRESSLOCAL" => vba_xl_address(prog,mut rt,h,args)?,
+        "OFFSET" => {
+            let dr = if vba_arg(args,0,"ROWOFFSET") is .Some(v) { vba_xl_long(prog,mut rt,v)? } else { 0 }
+            let dc = if vba_arg(args,1,"COLUMNOFFSET") is .Some(v) { vba_xl_long(prog,mut rt,v)? } else { 0 }
+            vba_xl_range(mut rt,tab,vba_xl_shift(r,dr,dc,rows,cols)?,kind)?
+        },
+        "RESIZE" => {
+            let nr = if vba_arg(args,0,"ROWSIZE") is .Some(v) { vba_xl_long(prog,mut rt,v)? } else { rows.to_i64() }
+            let nc = if vba_arg(args,1,"COLUMNSIZE") is .Some(v) { vba_xl_long(prog,mut rt,v)? } else { cols.to_i64() }
+            if nr<1 || nc<1 { fail vba_xl_fail() }
+            vba_xl_range(mut rt,tab,vba_xl_shift(r,0,0,nr.to_u64(),nc.to_u64())?,VBA_XL_CELLS)?
+        },
+        "END" => {
+            let .Some(d) = vba_arg(args,0,"DIRECTION") else { fail vba_fail(449) }
+            let dir = vba_xl_long(prog,mut rt,d)?
+            vba_xl_flush(mut rt.excel)
+            let (y,c) = vba_xl_end(rt.excel.pages[tab],r.t,r.l,dir)?
+            vba_xl_range(mut rt,tab,Rect { l: c, r: c, t: y, b: y },VBA_XL_CELLS)?
+        },
+        "CURRENTREGION" => {
+            vba_xl_flush(mut rt.excel)
+            let block = current_region(rt.excel.pages[tab],r.t*16384+r.l) ?? Rect { l: r.l, r: r.l, t: r.t, b: r.t }
+            vba_xl_range(mut rt,tab,block,VBA_XL_CELLS)?
+        },
+        "ENTIREROW" => vba_xl_range(mut rt,tab,Rect { l: 0, r: VBA_XL_COLS-1, t: r.t, b: r.b },VBA_XL_ROW_LIST)?,
+        "ENTIRECOLUMN" => vba_xl_range(mut rt,tab,Rect { l: r.l, r: r.r, t: 0, b: VBA_XL_ROWS-1 },VBA_XL_COLUMN_LIST)?,
+        "AREAS" => {
+            let areas = vba_xl_all_areas(rt,h)
+            if args.is_empty() {
+                if areas.len()==1 { return vba_xl_range(mut rt,tab,r,VBA_XL_CELLS)? }
+                return vba_object(h)
+            }
+            let n = vba_xl_long(prog,mut rt,args[0].value)?
+            if n<1 || n.to_u64()>areas.len() { fail vba_fail(9) }
+            vba_xl_range(mut rt,tab,areas[(n-1).to_u64()],VBA_XL_CELLS)?
+        },
+        "WORKSHEET" | "PARENT" => vba_xl_sheet(mut rt,tab)?,
+        "APPLICATION" => vba_xl_app(mut rt)?,
+        "CREATOR" => vba_long(1480803660),
+        "FONT" => vba_xl_object(mut rt,"FONT",0,rt.objects[h].host)?,
+        "INTERIOR" => vba_xl_object(mut rt,"INTERIOR",0,rt.objects[h].host)?,
+        "SELECT" => {
+            if tab!=rt.excel.active { fail vba_xl_error(1004,"Select method of Range class failed") }
+            vba_xl_select(mut rt.excel,tab,r,r.t*16384+r.l)
+            vba_bool(true)
+        },
+        "ACTIVATE" => {
+            if tab!=rt.excel.active { fail vba_xl_error(1004,"Activate method of Range class failed") }
+            let current = selection(rt.excel.pages[tab])
+            if contains_cell(current,r.t*16384+r.l) && rows*cols==1 {
+                vba_xl_select(mut rt.excel,tab,current,r.t*16384+r.l)
+            } else { vba_xl_select(mut rt.excel,tab,r,r.t*16384+r.l) }
+            vba_bool(true)
+        },
+        "CLEARCONTENTS" => {
+            for a in vba_xl_all_areas(rt,h) { vba_xl_clear(mut rt.excel,tab,a,false)? }
+            vba_bool(true)
+        },
+        "CLEAR" => {
+            for a in vba_xl_all_areas(rt,h) { vba_xl_clear(mut rt.excel,tab,a,true)? }
+            vba_bool(true)
+        },
+        "CLEARFORMATS" => {
+            for a in vba_xl_all_areas(rt,h) {
+                if (a.r-a.l+1)*(a.b-a.t+1)>4000000 { continue }
+                for y in a.t..=a.b { for c in a.l..=a.r { assign_look(mut rt.excel.pages[tab],y*16384+c,CellLook {}) } }
+            }
+            vba_bool(true)
+        },
+        "COPY" | "CUT" => {
+            let cut = key=="CUT"
+            if vba_arg(args,0,"DESTINATION") is .Some(d) {
+                let (dtab,dest) = vba_xl_area_of(prog,mut rt,tab,d)?
+                vba_xl_copy(mut rt.excel,tab,r,dtab,dest[0].t,dest[0].l,cut,true,true)?
+                rt.excel.cut_copy = 0
+                return vba_bool(true)
+            }
+            rt.excel.cut_copy = if cut { 2 } else { 1 }
+            rt.excel.handles.insert("#CLIP",h)
+            vba_bool(true)
+        },
+        "PASTESPECIAL" => {
+            let mode = if vba_arg(args,0,"PASTE") is .Some(v) { vba_xl_long(prog,mut rt,v)? } else { -4104 }
+            vba_xl_paste(mut rt,tab,r,mode)?
+            vba_bool(true)
+        },
+        "INSERT" | "DELETE" => {
+            vba_xl_lines(mut rt,tab,r,kind,key=="INSERT",args)?
+            vba_bool(true)
+        },
+        "SORT" => {
+            vba_xl_sort(prog,mut rt,tab,r,args)?
+            vba_bool(true)
+        },
+        "FIND" => vba_xl_find(prog,mut rt,tab,r,args)?,
+        "SPECIALCELLS" => {
+            let .Some(t) = vba_arg(args,0,"TYPE") else { fail vba_fail(449) }
+            let kind_code = vba_xl_long(prog,mut rt,t)?
+            vba_xl_special(mut rt,tab,r,kind_code)?
+        },
+        "CALCULATE" => {
+            vba_xl_recalc_dirty(mut rt.excel)
+            vba_bool(true)
+        },
+        "AUTOFIT" | "SHOW" => vba_bool(true),
+        "MERGECELLS" => vba_bool(false),
+        "HIDDEN" => {
+            let p = rt.excel.pages[tab]
+            if kind==VBA_XL_COLUMN_LIST || r.t==0 && r.b==VBA_XL_ROWS-1 { return vba_bool(p.hidden_cols.contains(r.l)) }
+            vba_bool(p.data.manual_hidden.contains(r.t))
+        },
+        "FILLDOWN" | "FILLRIGHT" => {
+            vba_xl_tool(mut rt.excel,tab,r,r.t*16384+r.l,if key=="FILLDOWN" { Tool.FillDown } else { Tool.FillRight })?
+            vba_bool(true)
+        },
+        _ => fail vba_fail(438),
+    }
+}
+
+priv fn vba_xl_range_set(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>,move value: VbaValue) fails { VbaError } {
+    let (tab,r) = vba_xl_target(rt,h)?
+    if key.is_empty() && args.len()>0 {
+        let item = vba_xl_item(prog,mut rt,tab,r,rt.objects[h].module,args)?
+        let (t2,r2) = vba_xl_target(rt,item.i.to_u64())?
+        vba_xl_write_area(prog,mut rt,t2,r2,value,.Value)?
+        return
+    }
+    match key {
+        "" | "VALUE" | "VALUE2" | "FORMULA" | "FORMULA2" | "FORMULALOCAL" | "FORMULA2LOCAL" => {
+            for a in vba_xl_all_areas(rt,h) { vba_xl_write_area(prog,mut rt,tab,a,value.clone(),.Value)? }
+        },
+        "FORMULAR1C1" | "FORMULA2R1C1" | "FORMULAR1C1LOCAL" => {
+            for a in vba_xl_all_areas(rt,h) { vba_xl_write_area(prog,mut rt,tab,a,value.clone(),.FormulaR1C1)? }
+        },
+        "NUMBERFORMAT" | "NUMBERFORMATLOCAL" => {
+            let mask = vba_xl_text(prog,mut rt,value)?
+            if (try number_text(1.0,mask)).is_err() && mask!="General" && mask!="@" {
+                fail vba_xl_error(1004,"Unable to set the NumberFormat property of the Range class")
+            }
+            for a in vba_xl_all_areas(rt,h) {
+                if (a.r-a.l+1)*(a.b-a.t+1)>4000000 { fail vba_fail(7) }
+                for y in a.t..=a.b {
+                    for c in a.l..=a.r {
+                        let k = y*16384+c
+                        if mask=="General" { let _ = rt.excel.pages[tab].formats.remove(k) }
+                        else { rt.excel.pages[tab].formats.insert(k,mask.clone()) }
+                        let _ = rt.excel.pages[tab].format_edits.insert(k)
+                    }
+                }
+            }
+        },
+        "HIDDEN" => {
+            let hide = vba_xl_truth(prog,mut rt,value)?
+            let kind = rt.objects[h].module
+            if kind==VBA_XL_COLUMN_LIST || r.t==0 && r.b==VBA_XL_ROWS-1 {
+                for c in r.l..=r.r { let _ = if hide { rt.excel.pages[tab].hidden_cols.insert(c) } else { rt.excel.pages[tab].hidden_cols.remove(c) } }
+            } else if kind==VBA_XL_ROW_LIST || r.l==0 && r.r==VBA_XL_COLS-1 {
+                for y in r.t..=r.b { let _ = if hide { rt.excel.pages[tab].data.manual_hidden.insert(y) } else { rt.excel.pages[tab].data.manual_hidden.remove(y) } }
+            } else { fail vba_xl_error(1004,"Unable to set the Hidden property of the Range class") }
+        },
+        "COLUMNWIDTH" | "ROWHEIGHT" | "WRAPTEXT" | "HORIZONTALALIGNMENT" | "VERTICALALIGNMENT" | "MERGECELLS" | "LOCKED" => {},
+        _ => fail vba_fail(438),
+    }
+}
+
+// Select an area with an active cell, in the app's own selection model.
+priv fn vba_xl_select(mut x: VbaExcel,tab: u64,r: Rect,active: u64) {
+    x.pages[tab].extra_ranges.clear()
+    x.pages[tab].walk = .Some(r)
+    x.pages[tab].anchor = .Some(r.t*16384+r.l)
+    x.pages[tab].selected = active
+}
+
+// Copy values, formulas (with relative references moved) and formats.
+priv fn vba_xl_copy(mut x: VbaExcel,tab: u64,r: Rect,dtab: u64,dt: u64,dl: u64,cut: bool,values: bool,looks: bool) fails { VbaError } {
+    let rows = r.b-r.t+1
+    let cols = r.r-r.l+1
+    if dt+rows>VBA_XL_ROWS || dl+cols>VBA_XL_COLS { fail vba_xl_fail() }
+    let src = x.pages[tab]
+    let keys: Vec<u64> = []
+    if rows*cols<=src.data.raw.len()+src.formats.len()+src.fonts.len()+src.bold.len() {
+        for y in r.t..=r.b { for c in r.l..=r.r { keys.push(y*16384+c) } }
+    } else {
+        let seen: std.Set<u64> = std.Set.new()
+        for k in src.data.raw.keys_view() { if contains_cell(r,k) && seen.insert(k) { keys.push(k) } }
+        for k in src.formats.keys_view() { if contains_cell(r,k) && seen.insert(k) { keys.push(k) } }
+        for k in src.fonts.keys_view() { if contains_cell(r,k) && seen.insert(k) { keys.push(k) } }
+    }
+    let raws: Vec<str> = []
+    let styles: Vec<CellLook> = []
+    for k in keys {
+        raws.push(src.data.raw.lookup(k) ?? "")
+        styles.push(look_at(src,k))
+    }
+    if cut { vba_xl_clear(mut x,tab,r,looks)? }
+    let target = Rect { l: dl, t: dt, r: dl+cols-1, b: dt+rows-1 }
+    if !cut && values && rows*cols<=4000000 && keys.len()<rows*cols {
+        // Blank source cells clear the destination.
+        for y in target.t..=target.b { for c in target.l..=target.r { vba_xl_put(mut x,dtab,y*16384+c,"","")? } }
+    }
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let d = (dt+k/16384-r.t)*16384+dl+k%16384-r.l
+        if values {
+            let raw = if cut { raws[i].clone() } else { translate_formula(raws[i],k,d) }
+            vba_xl_put(mut x,dtab,d,raw,"")?
+        }
+        if looks { assign_look(mut x.pages[dtab],d,styles[i]) }
+    }
+}
+
+priv fn vba_xl_paste(mut rt: VbaRuntime,tab: u64,r: Rect,mode: i64) fails { VbaError } {
+    let .Some(src) = rt.excel.handles.lookup("#CLIP") else { fail vba_xl_error(1004,"PasteSpecial method of Range class failed") }
+    if rt.excel.cut_copy==0 || src>=rt.objects.len() { fail vba_xl_error(1004,"PasteSpecial method of Range class failed") }
+    let (stab,sr) = vba_xl_target(rt,src)?
+    let cut = rt.excel.cut_copy==2
+    if mode== -4163 {
+        // Values only.
+        vba_xl_flush(mut rt.excel)
+        let rows = sr.b-sr.t+1
+        let cols = sr.r-sr.l+1
+        if rows*cols>4000000 { fail vba_fail(7) }
+        let items: Vec<str> = []
+        for y in sr.t..=sr.b {
+            for c in sr.l..=sr.r {
+                let v = vba_xl_read_cell(rt.excel,stab,y*16384+c,.Value2)
+                let (raw,_) = vba_xl_input_of(rt.excel,tab,0,v)?
+                items.push(raw)
+            }
+        }
+        for i in 0..items.len() {
+            let k = (r.t+i/cols)*16384+r.l+i%cols
+            if k/16384>=VBA_XL_ROWS { break }
+            vba_xl_put(mut rt.excel,tab,k,items[i],"")?
+        }
+        return
+    }
+    let values = mode!= -4122
+    let looks = mode== -4104 || mode== -4122
+    vba_xl_copy(mut rt.excel,stab,sr,tab,r.t,r.l,cut,values,looks)?
+    if cut { rt.excel.cut_copy = 0 }
+}
+
+// Run one of the app's grid tools on an area through a temporary Book.
+priv fn vba_xl_tool(mut x: VbaExcel,tab: u64,r: Rect,active: u64,tool: Tool) fails { VbaError } {
+    vba_xl_flush(mut x)
+    x.dirty.clear()
+    let saved_sel = x.pages[tab].selected
+    let saved_anchor = x.pages[tab].anchor
+    let saved_walk = x.pages[tab].walk
+    let saved_extra = std.mem.take(mut x.pages[tab].extra_ranges)
+    x.pages[tab].walk = .Some(r)
+    x.pages[tab].anchor = .Some(r.t*16384+r.l)
+    x.pages[tab].selected = active
+    let b = Book { pages: std.mem.take(mut x.pages), tab }
+    grid_tool(mut b,tool)
+    x.pages = std.mem.take(mut b.pages)
+    x.pages[tab].selected = saved_sel
+    x.pages[tab].anchor = saved_anchor
+    x.pages[tab].walk = saved_walk
+    x.pages[tab].extra_ranges = saved_extra
+    if b.info!="Ready" && !b.info.starts_with("Sorted") { fail vba_xl_error(1004,b.info) }
+}
+
+// Insert or delete entire rows or columns with the app's structural edit,
+// which rewrites references like Excel.
+priv fn vba_xl_lines(mut rt: VbaRuntime,tab: u64,r: Rect,kind: u64,insert: bool,args: Vec<VbaArg>) fails { VbaError } {
+    let whole_rows = r.l==0 && r.r==VBA_XL_COLS-1
+    let whole_cols = r.t==0 && r.b==VBA_XL_ROWS-1
+    let rows_first = kind==VBA_XL_ROW_LIST || whole_rows && kind!=VBA_XL_COLUMN_LIST
+    if !rows_first && !whole_cols {
+        fail vba_xl_error(1004,"${if insert { "Insert" } else { "Delete" }} method of Range class failed: only entire rows or columns can be shifted")
+    }
+    let tool = if rows_first { if insert { Tool.InsertRow } else { Tool.RemoveRow } } else { if insert { Tool.InsertCol } else { Tool.RemoveCol } }
+    vba_xl_tool(mut rt.excel,tab,r,r.t*16384+r.l,tool)?
+}
+
+// Range.Sort with up to three keys and an optional header row.
+priv fn vba_xl_sort(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,r: Rect,args: Vec<VbaArg>) fails { VbaError } {
+    let levels: Vec<SortLevel> = []
+    let names = ["KEY1","KEY2","KEY3"]
+    let orders = ["ORDER1","ORDER2","ORDER3"]
+    let key_at: Vec<u64> = [0,2,5]
+    let order_at: Vec<u64> = [1,4,6]
+    for i in 0..3 {
+        let .Some(kv) = vba_arg(args,key_at[i],names[i]) else { continue }
+        let (_,areas) = vba_xl_area_of(prog,mut rt,tab,kv)?
+        let col = areas[0].l
+        if col<r.l || col>r.r { fail vba_xl_error(1004,"The sort reference is not valid.") }
+        let order = if vba_arg(args,order_at[i],orders[i]) is .Some(o) { vba_xl_long(prog,mut rt,o)? } else { 1 }
+        levels.push(SortLevel { col, descending: order==2 })
+    }
+    if levels.is_empty() { levels.push(SortLevel { col: r.l }) }
+    let header = if vba_arg(args,7,"HEADER") is .Some(hv) { vba_xl_long(prog,mut rt,hv)?==1 } else { false }
+    let area = r
+    if area.t==0 && area.b==VBA_XL_ROWS-1 || area.l==0 && area.r==VBA_XL_COLS-1 {
+        vba_xl_flush(mut rt.excel)
+        let used = vba_xl_used(rt.excel.pages[tab])
+        area = Rect { l: std.num.max(area.l,used.l), t: std.num.max(area.t,used.t), r: std.num.min(area.r,used.r), b: std.num.min(area.b,used.b) }
+    }
+    vba_xl_flush(mut rt.excel)
+    let b = Book { pages: std.mem.take(mut rt.excel.pages), tab }
+    b.sort_dialog = .Some(SortDialog { levels, header, area, tab })
+    grid_tool(mut b,.CustomSort)
+    rt.excel.pages = std.mem.take(mut b.pages)
+    if !b.info.starts_with("Sorted") && b.info!="Ready" { fail vba_xl_error(1004,b.info) }
+}
+
+// Range.Find: the first match after the After cell in row or column order,
+// wrapping around, or Nothing.
+priv fn vba_xl_find(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,r: Rect,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let .Some(what) = vba_arg(args,0,"WHAT") else { fail vba_fail(449) }
+    let needle = vba_xl_text(prog,mut rt,what)?
+    let look_in = if vba_arg(args,2,"LOOKIN") is .Some(v) { vba_xl_long(prog,mut rt,v)? } else { -4123 }
+    let whole = if vba_arg(args,3,"LOOKAT") is .Some(v) { vba_xl_long(prog,mut rt,v)?==1 } else { false }
+    let by_cols = if vba_arg(args,4,"SEARCHORDER") is .Some(v) { vba_xl_long(prog,mut rt,v)?==2 } else { false }
+    let backward = if vba_arg(args,5,"SEARCHDIRECTION") is .Some(v) { vba_xl_long(prog,mut rt,v)?==2 } else { false }
+    let case = if vba_arg(args,6,"MATCHCASE") is .Some(v) { vba_xl_truth(prog,mut rt,v)? } else { false }
+    let after = r.t*16384+r.l
+    if vba_arg(args,1,"AFTER") is .Some(v) {
+        if vba_xl_is_range(rt,v) {
+            let o = rt.objects[v.i.to_u64()].host
+            after = (o.row-1)*16384+o.col-1
+        }
+    }
+    vba_xl_flush(mut rt.excel)
+    let p = rt.excel.pages[tab]
+    let hits: Vec<u64> = []
+    let target = if case { needle.clone() } else { std.text.lower(needle) }
+    for k in p.data.raw.keys_view() {
+        if !contains_cell(r,k) { continue }
+        let text = if look_in== -4123 { input_label(p.data.raw.lookup(k) ?? "") } else { formatted(p,k) }
+        if vba_xl_cell_matches(text,target,whole,case) { hits.push(vba_xl_find_order(k,by_cols)) }
+    }
+    for k in p.data.spills.keys_view() {
+        if contains_cell(r,k) && look_in!= -4123 && vba_xl_cell_matches(formatted(p,k),target,whole,case) { hits.push(vba_xl_find_order(k,by_cols)) }
+    }
+    if hits.is_empty() { return vba_nothing() }
+    // Order cells by rows or columns, then take the first after `after`.
+    hits.sort()
+    let start = vba_xl_find_order(after,by_cols)
+    let pick = if backward { hits[hits.len()-1] } else { hits[0] }
+    if backward {
+        for i in 0..hits.len() {
+            let o = hits[hits.len()-1-i]
+            if o<start { pick = o
+                break }
+        }
+    } else {
+        for o in hits { if o>start { pick = o
+            break } }
+    }
+    if by_cols { pick = (pick%VBA_XL_ROWS)*16384+pick/VBA_XL_ROWS }
+    vba_xl_range(mut rt,tab,rect(pick,pick),VBA_XL_CELLS)?
+}
+
+priv fn vba_xl_find_order(k: u64,by_cols: bool) -> u64 { if by_cols { (k%16384)*VBA_XL_ROWS+k/16384 } else { k } }
+
+priv fn vba_xl_cell_matches(text: str,target: str,whole: bool,case: bool) -> bool {
+    let t = if case { text.clone() } else { std.text.lower(text) }
+    if whole { return t==target }
+    t.contains(target)
+}
+
+// SpecialCells: the last cell, constants, formulas or blanks as areas.
+priv fn vba_xl_special(mut rt: VbaRuntime,tab: u64,r: Rect,kind: i64) -> VbaValue fails { VbaError } {
+    vba_xl_flush(mut rt.excel)
+    let p = rt.excel.pages[tab]
+    let used = vba_xl_used(p)
+    if kind==11 { return vba_xl_range(mut rt,tab,Rect { l: used.r, r: used.r, t: used.b, b: used.b },VBA_XL_CELLS)? }
+    let area = Rect { l: std.num.max(r.l,used.l), t: std.num.max(r.t,used.t), r: std.num.min(r.r,used.r), b: std.num.min(r.b,used.b) }
+    let areas: Vec<Rect> = []
+    if area.l<=area.r && area.t<=area.b && (area.r-area.l+1)*(area.b-area.t+1)<=4000000 {
+        for y in area.t..=area.b {
+            let run: Option<u64> = .None
+            for c in area.l..=area.r+1 {
+                let hit = false
+                if c<=area.r {
+                    let raw = p.data.raw.lookup(y*16384+c) ?? ""
+                    hit = if kind== -4123 { raw.starts_with("=") } else if kind==2 { !raw.is_empty() && !raw.starts_with("=") }
+                        else if kind==4 { raw.is_empty() && !p.data.spills.contains(y*16384+c) } else { false }
+                }
+                if hit && run.is_none() { run = .Some(c) }
+                if !hit && run is .Some(s) {
+                    areas.push(Rect { l: s, r: c-1, t: y, b: y })
+                    run = .None
+                }
+            }
+        }
+    }
+    if areas.is_empty() { fail vba_xl_error(1004,"No cells were found.") }
+    // Merge identical column spans on consecutive rows.
+    let merged: Vec<Rect> = []
+    for a in areas {
+        let n = merged.len()
+        if n>0 && merged[n-1].l==a.l && merged[n-1].r==a.r && merged[n-1].b+1==a.t { merged[n-1].b = a.b }
+        else { merged.push(a) }
+    }
+    vba_xl_areas_range(mut rt,tab,merged)?
+}
+
+// Font and Interior of a range: the first cell answers reads, writes
+// apply to every cell.
+priv fn vba_xl_style_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let o = rt.objects[h]
+    let tab = vba_xl_tab_of(rt,o.host.sheet)?
+    let k = (o.host.row-1)*16384+o.host.col-1
+    let p = rt.excel.pages[tab]
+    let face = p.fonts.get(k) ?? CellFont {}
+    if o.class=="FONT" {
+        return match key {
+            "BOLD" => vba_bool(p.bold.contains(k)),
+            "ITALIC" => vba_bool(face.italic),
+            "UNDERLINE" => vba_long(if face.underline { 2 } else { -4142 }),
+            "STRIKETHROUGH" => vba_bool(face.strike),
+            "SIZE" => vba_double(face.half_points.to_f64()/2.0),
+            "NAME" => vba_str(if face.family==0 { "Calibri" } else { family_name(face.family) }),
+            "COLOR" => vba_double(vba_xl_bgr(face.ink ?? 0).to_f64()),
+            "COLORINDEX" => vba_long(if face.ink.is_none() { -4105 } else { 1 }),
+            _ => fail vba_fail(438),
+        }
+    }
+    match key {
+        "COLOR" => vba_double(if p.fill.contains(k) { vba_xl_bgr(face.paper ?? 0xffedcb) } else { 16777215 }.to_f64()),
+        "COLORINDEX" => vba_long(if p.fill.contains(k) { 1 } else { -4142 }),
+        "PATTERN" => vba_long(if p.fill.contains(k) { 1 } else { -4142 }),
+        _ => fail vba_fail(438),
+    }
+}
+
+priv fn vba_xl_bgr(rgb: u32) -> u64 {
+    let v = rgb.to_u64()
+    ((v>>16)&255)+(v&65280)+((v&255)<<16)
+}
+
+priv fn vba_xl_style_set(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,move value: VbaValue) fails { VbaError } {
+    let o = rt.objects[h].clone()
+    let tab = vba_xl_tab_of(rt,o.host.sheet)?
+    let r = vba_xl_host_rect(o.host)
+    if (r.r-r.l+1)*(r.b-r.t+1)>4000000 { fail vba_fail(7) }
+    let v = vba_xl_scalar(prog,mut rt,value)?
+    for y in r.t..=r.b {
+        for c in r.l..=r.r {
+            let k = y*16384+c
+            let look = look_at(rt.excel.pages[tab],k)
+            if o.class=="FONT" {
+                match key {
+                    "BOLD" => { look.bold = vba_truth(v)?
+                        look.change_bold = true },
+                    "ITALIC" => { look.face.italic = vba_truth(v)?
+                        look.face.set_italic = true },
+                    "UNDERLINE" => {
+                        let n = if v.tag==.Boolean { if v.i!=0 { 2 } else { -4142 } } else { vba_to_tag(v,.Long)?.i }
+                        look.face.underline = n!= -4142
+                        look.face.set_underline = true
+                    },
+                    "STRIKETHROUGH" => { look.face.strike = vba_truth(v)?
+                        look.face.set_strike = true },
+                    "SIZE" => { look.face.half_points = std.num.clamp(vba_round_even(vba_num(v)?*2.0),2.0,818.0).to_u64()
+                        look.face.set_size = true },
+                    "COLOR" => { look.face.ink = .Some(vba_xl_rgb(vba_num(v)?))
+                        look.face.set_ink = true },
+                    "NAME" => {
+                        let name = std.text.lower(vba_text(v)?)
+                        look.face.family = if name=="times new roman" { 2 } else if name=="courier new" { 3 } else if name=="arial" { 1 } else { 0 }
+                        look.face.set_family = true
+                    },
+                    "COLORINDEX" => {},
+                    _ => fail vba_fail(438),
+                }
+            } else {
+                match key {
+                    "COLOR" => {
+                        look.face.paper = .Some(vba_xl_rgb(vba_num(v)?))
+                        look.fill = true
+                        look.change_fill = true
+                    },
+                    "COLORINDEX" | "PATTERN" => {
+                        if vba_to_tag(v,.Long)?.i== -4142 {
+                            look.face.paper = .None
+                            look.fill = false
+                            look.change_fill = true
+                        }
+                    },
+                    _ => fail vba_fail(438),
+                }
+            }
+            assign_look(mut rt.excel.pages[tab],k,look)
+        }
+    }
+}
+
+priv fn vba_xl_rgb(n: f64) -> u32 {
+    let v = std.num.clamp(n,0.0,16777215.0).to_u64()
+    (((v&255)<<16)+(v&65280)+((v>>16)&255)).to_u32()
+}

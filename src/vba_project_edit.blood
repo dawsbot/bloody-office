@@ -1,0 +1,282 @@
+namespace sheets
+
+// Module text, inserted and removed modules flow from the Visual Basic
+// view into the workbook's macro session. Runs, the Macros dialog and the
+// Immediate Window read `b.macros.sources`, and saving as .xlsm writes them
+// with xlsm_write_project, so edits take effect before the file is saved.
+
+// Projects up to this size re-parse on every edit. Larger ones re-parse
+// when the caret leaves a line and before anything runs or saves.
+priv const VBE_LIVE_PARSE_BYTES: u64 = 65536
+
+priv fn vbe_kind(m: VbaInspectorModule) -> VbaModuleKind {
+    vba_source_kind(VbaSource { name: m.name.clone(),text: m.source.clone(),class_module: m.class_module })
+}
+
+// Store the caret module's lines back into its source when they differ.
+priv fn vbe_store(mut state: VbaInspector) {
+    if state.module>=state.project.modules.len() || state.lines.is_empty() { return }
+    if vbe_lines_of(state.project.modules[state.module].source)==state.lines { return }
+    state.project.modules[state.module].source = vbe_source_of(state.lines)
+}
+
+priv fn vbe_state_sources(state: VbaInspector) -> Vec<VbaSource> {
+    let out: Vec<VbaSource> = []
+    for i in 0..state.project.modules.len() {
+        let m = state.project.modules[i]
+        let text = if i==state.module && !state.lines.is_empty() && state.workbook { vbe_source_of(state.lines) } else { m.source.clone() }
+        out.push(VbaSource { name: m.name.clone(),text,class_module: m.class_module })
+    }
+    out
+}
+
+// Refresh procedures, diagnostics and declared names from the text.
+priv fn vbe_reparse(mut state: VbaInspector) {
+    vbe_store(mut state)
+    let fresh = vba_inspect_sources(vbe_state_sources(state))
+    state.pending = false
+    if fresh.modules.len()!=state.project.modules.len() {
+        state.project.error = fresh.error.clone()
+        return
+    }
+    state.project.error = ""
+    for i in 0..fresh.modules.len() {
+        state.project.modules[i].procedures = fresh.modules[i].procedures.clone()
+        state.project.modules[i].diagnostics = fresh.modules[i].diagnostics.clone()
+        state.project.modules[i].names = fresh.modules[i].names.clone()
+    }
+    let issues = state.project.modules[state.module].diagnostics.len()
+    if state.issue_page*3>=issues { state.issue_page = 0 }
+}
+
+// Copy the inspector's project into the workbook. A project created in
+// this session is the user's own, so its macros run without a prompt.
+priv fn vbe_sync(mut b: Book) {
+    let .Some(state) = b.inspector else { return }
+    if !state.workbook { return }
+    let sources = vbe_state_sources(state)
+    let created = !macro_has_project(b.macros) && !package_has_vba(b.original_xlsx)
+    b.macros.macros = macro_list(sources)
+    b.macros.sources = move sources
+    b.macros.edited = true
+    // Event handlers are looked up again from the edited modules.
+    b.macros.events = .None
+    if created {
+        b.macros.enabled = true
+        b.macros.bar = false
+        b.macros.prompt = false
+    }
+    b.dirty = true
+    if move std.mem.take(mut b.inspector) is .Some(s) {
+        s.template = false
+        b.inspector = .Some(move s)
+    }
+}
+
+// Bring diagnostics and the workbook's project up to date before a run,
+// a save or leaving the editor.
+priv fn vbe_flush(mut b: Book) {
+    let .Some(state) = b.inspector else { return }
+    if !state.pending { return }
+    if move std.mem.take(mut b.inspector) is .Some(s) {
+        vbe_reparse(mut s)
+        b.inspector = .Some(move s)
+    }
+    vbe_sync(mut b)
+}
+
+// ThisWorkbook and one document module per sheet, as the Visual Basic
+// Editor lists them for a workbook that has no code yet.
+priv fn vbe_template(pages: Vec<Page>) -> Vec<VbaSource> {
+    let out: Vec<VbaSource> = [vba_document("ThisWorkbook",VBA_BASE_WORKBOOK)]
+    for i in 0..pages.len() { out.push(vba_document("Sheet${i+1}",VBA_BASE_SHEET)) }
+    out
+}
+
+priv fn vbe_valid_name(name: str) -> bool {
+    if name.is_empty() || name.len()>31 || !std.text.is_ascii_alpha(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c!=95 { return false }
+    }
+    vbe_keyword_case(name).is_empty()
+}
+
+priv fn vbe_name_taken(state: VbaInspector,name: str,except: u64) -> bool {
+    for i in 0..state.project.modules.len() {
+        if i!=except && std.text.upper(state.project.modules[i].name)==std.text.upper(name) { return true }
+    }
+    false
+}
+
+// Rewrite the VB_Name attribute, the only place a module's name is kept.
+priv fn vbe_rename_lines(lines: Vec<str>,name: str) -> Vec<str> {
+    let out = lines.clone()
+    let header = vbe_header_lines(lines)
+    for i in 0..header {
+        let lower = std.text.ascii_lower_str(lines[i].trim())
+        if lower.starts_with("attribute vb_name") {
+            out[i] = "Attribute VB_Name = \"$name\""
+            return out
+        }
+    }
+    let fresh: Vec<str> = ["Attribute VB_Name = \"$name\""]
+    for row in lines { fresh.push(row.clone()) }
+    fresh
+}
+
+priv fn vbe_add_module(mut state: VbaInspector,class: bool) {
+    vbe_store(mut state)
+    let stem = if class { "Class" } else { "Module" }
+    let n: u64 = 1
+    while vbe_name_taken(state,"$stem$n",std.u64.MAX) { n += 1 }
+    let name = "$stem$n"
+    let source = vba_module_header(name,if class { .Class } else { .Standard },"")
+    state.project.modules.push(VbaInspectorModule { name: name.clone(),source,class_module: class })
+    state.histories.push(VbaHistory {})
+    let index = state.project.modules.len()-1
+    vba_show_module(mut state,index)
+    // vbe_lines_of gives the header-only source an empty line for the caret.
+    state.line = state.lines.len()
+    state.column = 1
+    state.notice = "Inserted $name"
+}
+
+priv fn vbe_remove_module(mut state: VbaInspector) {
+    let index = state.module
+    if index>=state.project.modules.len() { return }
+    let name = state.project.modules[index].name.clone()
+    let kept: Vec<VbaInspectorModule> = []
+    let histories: Vec<VbaHistory> = []
+    vbe_history(mut state)
+    for i in 0..state.project.modules.len() {
+        if i==index { continue }
+        kept.push(state.project.modules[i].clone())
+        histories.push(state.histories[i].clone())
+    }
+    state.project.modules = move kept
+    state.histories = move histories
+    state.lines.clear()
+    state.removing = false
+    if state.project.modules.is_empty() {
+        state.module = 0
+        return
+    }
+    state.module = std.num.min(index,state.project.modules.len()-1)
+    let next = state.module
+    state.module = std.u64.MAX
+    vba_show_module(mut state,next)
+    state.notice = "Removed $name"
+}
+
+priv fn vbe_rename(mut state: VbaInspector) -> bool {
+    let name = state.rename.trim()
+    let index = state.module
+    if index>=state.project.modules.len() { return false }
+    let current = state.project.modules[index].clone()
+    if name==current.name { return false }
+    if vbe_kind(current) is .Document | .Form {
+        state.notice = "Sheet, workbook and form modules keep their names"
+        return false
+    }
+    if !vbe_valid_name(name) {
+        state.notice = "A module name starts with a letter, has up to 31 letters, digits or underscores and is not a keyword"
+        return false
+    }
+    if vbe_name_taken(state,name,index) {
+        state.notice = "Another module is named $name"
+        return false
+    }
+    vbe_remember(mut state,0)
+    state.lines = vbe_rename_lines(state.lines,name)
+    state.project.modules[index].name = name.clone()
+    state.project.modules[index].source = vbe_source_of(state.lines)
+    state.notice = "Renamed ${current.name} to $name"
+    true
+}
+
+// Module list operations. Returns true when the project changed.
+priv fn vbe_project_op(mut state: VbaInspector,op: VbaEditOp) -> bool {
+    if !state.workbook {
+        state.notice = "Open the workbook to change its project"
+        return false
+    }
+    match op {
+        .AddModule(class) => {
+            vbe_add_module(mut state,class)
+            true
+        },
+        .Remove => {
+            if state.module<state.project.modules.len() && vbe_kind(state.project.modules[state.module]) is .Document | .Form {
+                state.notice = "Sheet, workbook and form modules cannot be removed"
+            } else { state.removing = state.module<state.project.modules.len() }
+            false
+        },
+        .CancelRemove => {
+            state.removing = false
+            false
+        },
+        .ConfirmRemove => {
+            if !state.removing { return false }
+            vbe_remove_module(mut state)
+            true
+        },
+        .RenameText(text) => {
+            state.rename = text.clone()
+            false
+        },
+        .Rename => vbe_rename(mut state),
+        _ => false,
+    }
+}
+
+priv fn vbe_source_key() -> ui.Id { ui.key("vba").child("body").child("viewer").child("source") }
+
+// Route one editor message. Clipboard access needs the window host.
+priv fn vbe_route(mut b: Book,op: VbaEditOp,rows: u64,cols: u64,mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost } {
+    let .Some(state) = std.mem.take(mut b.inspector) else { return }
+    let changed = false
+    let project = false
+    if op is .AddModule(_) | .Remove | .ConfirmRemove | .CancelRemove | .RenameText(_) | .Rename {
+        changed = vbe_project_op(mut state,op)
+        project = changed
+        if op is .AddModule(_) | .ConfirmRemove | .Rename { cmds.focus(vbe_source_key()) }
+    } else if op is .Copy | .Cut {
+        let text = vbe_selected_text(state)
+        if !text.is_empty() {
+            if !ui.engine.host_clipboard_write(b.host,text) { state.notice = "Cannot write to clipboard" }
+            else if op is .Cut { changed = vbe_edit(mut state,.Insert(""),rows) }
+        }
+    } else if op is .Paste {
+        if ui.engine.host_clipboard_read(b.host) is .Some(text) {
+            vbe_ensure_caret(mut state)
+            changed = vbe_insert(mut state,text.replace("\r\n","\n").replace("\r","\n"),0)
+        } else { state.notice = "Cannot read clipboard" }
+    } else {
+        let line = state.line
+        changed = vbe_edit(mut state,op,rows)
+        if changed && (state.line!=line || vbe_state_bytes(state)<VBE_LIVE_PARSE_BYTES) { project = true }
+        else if changed { state.pending = true }
+        else if state.pending && state.line!=line { project = true }
+    }
+    if !(op is .RenameText(_) | .Remove | .CancelRemove | .AddModule(_) | .ConfirmRemove) { vbe_reveal(mut state,rows,cols) }
+    if project { vbe_reparse(mut state) }
+    b.inspector = .Some(move state)
+    if project { vbe_sync(mut b) }
+    else if changed { b.dirty = true }
+}
+
+priv fn vbe_state_bytes(state: VbaInspector) -> u64 {
+    let n: u64 = 0
+    for m in state.project.modules { n += m.source.len() }
+    n
+}
+
+priv fn vbe_remove_view(state: VbaInspector,styles: VbaInspectorStyles,mut v: ui.View<Msg>) {
+    let name = state.project.modules[state.module].name
+    v.row("remove",ui.Box { h: .Fixed(40.0),gap: 8.0,align: .Center,pad: ui.Insets.xy(12.0,4.0),style: styles.warning }) { mut v =>
+        v.text_box("question","Remove $name from the project? Its code is deleted when you save. Undo cannot bring it back.",.Fill,.Fill,styles.warning)
+        v.button_styled("yes","Remove",styles.chosen,.VbaEdit { op: .ConfirmRemove,rows: 20,cols: 80 })
+        v.button_styled("no","Cancel",styles.button,.VbaEdit { op: .CancelRemove,rows: 20,cols: 80 })
+    }
+}

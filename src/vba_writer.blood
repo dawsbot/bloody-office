@@ -153,3 +153,571 @@ priv fn xlsm_replace_sources(xlsm: Vec<u8>,sources: Vec<VbaSource>) -> Vec<u8> f
     if (try macro_strip_signatures(mut z,path)).is_err() { fail .Malformed }
     z.to_bytes()
 }
+
+// ---------------------------------------------------------------------------
+// Adding, removing and creating modules.
+//
+// A project is described by its complete module list. Modules that keep
+// their name keep their dir records and designer storages. A name that is
+// new adds a standard or class module; a name that is gone removes one.
+// Renaming is a removal followed by an addition. Document modules and forms
+// cannot be added or removed here, because they are bound to sheets,
+// the workbook or designer storages outside the module stream.
+
+@derive(Copy, Eq)
+priv enum VbaModuleKind { Standard, Class, Document, Form }
+
+priv const VBA_BASE_WORKBOOK: str = "0{00020819-0000-0000-C000-000000000046}"
+priv const VBA_BASE_SHEET: str = "0{00020820-0000-0000-C000-000000000046}"
+priv const VBA_BASE_CLASS: str = "0{FCFB3D2A-A0FA-1068-A738-08002B3371B5}"
+
+// The VB_Base attribute value of a module's source, without quotes.
+priv fn vba_source_base(text: str) -> str {
+    for raw in text.replace("\r\n","\n").replace("\r","\n").split("\n") {
+        let line = raw.trim()
+        if !std.text.ascii_lower_str(line).starts_with("attribute ") { break }
+        let rest = line[10..line.len()].trim()
+        if !std.text.ascii_lower_str(rest).starts_with("vb_base") { continue }
+        let .Ok(eq) = try rest.find("=") else { continue }
+        let value = rest[eq+1..rest.len()].trim()
+        if value.len()>=2 && value.starts_with("\"") && value.ends_with("\"") { return std.text.upper(value[1..value.len()-1]) }
+    }
+    ""
+}
+
+// Document modules carry the workbook or worksheet base class. Forms name a
+// designer class after the project GUID; ordinary classes name the class
+// base or none.
+priv fn vba_source_kind(source: VbaSource) -> VbaModuleKind {
+    if !source.class_module { return .Standard }
+    let base = vba_source_base(source.text)
+    if base.starts_with("0{0002081") || base.starts_with("0{0002082") { return .Document }
+    if base.is_empty() || base==VBA_BASE_CLASS { return .Class }
+    .Form
+}
+
+priv fn vba_push_record(mut out: Vec<u8>,kind: u64,data: [u8]) {
+    let head: Vec<u8> = Vec.filled(6,0)
+    head.put_u16_le(0,kind.to_u16())
+    head.put_u32_le(2,data.len().to_u32())
+    out.push_bytes(head.view_of())
+    out.push_bytes(data)
+}
+
+priv fn vba_utf16le_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for unit in std.utf16.utf8_to_utf16(text) {
+        let u = unit.to_u64()
+        out.push((u%256).to_u8())
+        out.push((u/256).to_u8())
+    }
+    out
+}
+
+// MS-OVBA 2.3.4.2.3. One MODULE record set with the source at offset 0
+// and no compiled cache. Classes are private to the project.
+priv fn vba_dir_module_record(name: str,kind: VbaModuleKind,stream: str,cp: u64) -> Vec<u8> fails { VbaImportError } {
+    let out: Vec<u8> = []
+    vba_push_record(mut out,25,vba_encode(name,cp)?.view_of())
+    vba_push_record(mut out,71,vba_utf16le_bytes(name).view_of())
+    vba_push_record(mut out,26,vba_encode(stream,cp)?.view_of())
+    vba_push_record(mut out,50,vba_utf16le_bytes(stream).view_of())
+    vba_push_record(mut out,28,[])
+    vba_push_record(mut out,72,[])
+    let zero: Vec<u8> = [0,0,0,0]
+    vba_push_record(mut out,49,zero.view_of())
+    vba_push_record(mut out,30,zero.view_of())
+    let cookie: Vec<u8> = [255,255]
+    vba_push_record(mut out,44,cookie.view_of())
+    vba_push_record(mut out,if kind==.Standard { 33 } else { 34 },[])
+    if kind==.Class { vba_push_record(mut out,40,[]) }
+    vba_push_record(mut out,43,[])
+    out
+}
+
+priv struct VbaDirBlock { name: str,stream: str,bytes: Vec<u8>,offset_at: u64 }
+
+priv struct VbaDirLayout { codepage: u64,head: Vec<u8>,blocks: Vec<VbaDirBlock>,tail: Vec<u8> }
+
+// Split a decompressed dir stream into the project information and
+// references, one byte range per module, and the terminator.
+priv fn vba_dir_layout(dir: Vec<u8>) -> VbaDirLayout fails { VbaImportError } {
+    let pos: u64 = 0
+    let (cp,count) = vba_dir_header(dir,mut pos)?
+    // PROJECTMODULES (8 bytes) and PROJECTCOOKIE (8 bytes) end the header.
+    if pos<16 { fail .Malformed }
+    let layout = VbaDirLayout { codepage: cp,head: dir.slice(0,pos-16),blocks: [],tail: [] }
+    for _ in 0..count {
+        let start = pos
+        let first = vba_expect(dir,mut pos,25)?
+        let name = vba_decode(dir.view_range(first.at,first.end),cp)?
+        let stream = ""
+        let offset_at = std.u64.MAX
+        loop {
+            let rec = vba_record(dir,mut pos)?
+            if rec.kind==43 { break }
+            if rec.kind==71 { name = vba_unicode(dir.view_range(rec.at,rec.end))? }
+            if rec.kind==26 && stream.is_empty() { stream = vba_decode(dir.view_range(rec.at,rec.end),cp)? }
+            if rec.kind==50 && rec.end>rec.at { stream = vba_unicode(dir.view_range(rec.at,rec.end))? }
+            if rec.kind==49 {
+                if rec.end-rec.at!=4 { fail .Malformed }
+                offset_at = rec.at-start
+            }
+        }
+        if stream.is_empty() || offset_at==std.u64.MAX { fail .Malformed }
+        layout.blocks.push(VbaDirBlock { name,stream,bytes: dir.slice(start,pos),offset_at })
+    }
+    let end = vba_expect(dir,mut pos,16)?
+    if end.at!=end.end || pos!=dir.len() { fail .Malformed }
+    layout.tail = dir.slice(pos-6,pos)
+    layout
+}
+
+priv fn vba_dir_join(layout: VbaDirLayout) -> Vec<u8> {
+    let out = layout.head.clone()
+    let count: Vec<u8> = [0,0]
+    count.put_u16_le(0,layout.blocks.len().to_u16())
+    vba_push_record(mut out,15,count.view_of())
+    let cookie: Vec<u8> = [255,255]
+    vba_push_record(mut out,19,cookie.view_of())
+    for b in layout.blocks { out.push_bytes(b.bytes.view_of()) }
+    out.push_bytes(layout.tail.view_of())
+    out
+}
+
+// MS-OVBA 2.3.3. PROJECTwm lists every module name in MBCS and UTF-16.
+priv fn vba_name_map(names: Vec<str>,cp: u64) -> Vec<u8> fails { VbaImportError } {
+    let out: Vec<u8> = []
+    for name in names {
+        out.push_bytes(vba_encode(name,cp)?.view_of())
+        out.push(0)
+        out.push_bytes(vba_utf16le_bytes(name).view_of())
+        out.push(0)
+        out.push(0)
+    }
+    out.push(0)
+    out.push(0)
+    out
+}
+
+priv fn vba_project_key(line: str) -> str {
+    let .Ok(eq) = try line.find("=") else { return "" }
+    std.text.ascii_lower_str(line[0..eq].trim())
+}
+
+priv fn vba_project_value(line: str) -> str {
+    let .Ok(eq) = try line.find("=") else { return "" }
+    let value = line[eq+1..line.len()].trim()
+    if (try value.find("/")) is .Ok(slash) { value = value[0..slash].clone() }
+    std.text.upper(value)
+}
+
+// Edit the PROJECT stream: drop module lines and workspace windows of
+// removed modules, then list added ones after the last module line.
+priv fn vba_project_text(text: str,removed: std.Set<str>,added: Vec<(str,VbaModuleKind)>) -> str fails { VbaImportError } {
+    let lines = text.replace("\r\n","\n").split("\n")
+    let out: Vec<str> = []
+    let section = ""
+    let insert_at: u64 = std.u64.MAX
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.starts_with("[") { section = std.text.ascii_lower_str(trimmed) }
+        let key = vba_project_key(trimmed)
+        if section.is_empty() {
+            let module = key=="module" || key=="class" || key=="document" || key=="baseclass"
+            if module && removed.contains(vba_project_value(trimmed)) {
+                if key!="module" && key!="class" { fail .Unsupported }
+                continue
+            }
+            if module || key=="package" || key=="id" && insert_at==std.u64.MAX { insert_at = out.len()+1 }
+        } else if section=="[workspace]" && !key.is_empty() && removed.contains(std.text.upper(trimmed[0..trimmed.find("=") ?? 0].trim())) {
+            continue
+        }
+        out.push(line.clone())
+    }
+    if insert_at==std.u64.MAX { insert_at = 0 }
+    let extra: Vec<str> = []
+    for a in added {
+        let (name,kind) = a
+        extra.push(if kind==.Class { "Class=$name" } else { "Module=$name" })
+    }
+    let joined: Vec<str> = []
+    for i in 0..out.len() {
+        if i==insert_at { for e in extra { joined.push(e.clone()) } }
+        joined.push(out[i].clone())
+    }
+    if insert_at>=out.len() { for e in extra { joined.push(e.clone()) } }
+    std.text.join(joined,"\r\n")
+}
+
+// Rebuild a project from its complete module list. See the section
+// comment above for how names decide what is kept, added and removed.
+priv fn vba_project_update(bin: Vec<u8>,sources: Vec<VbaSource>) -> Vec<u8> fails { VbaImportError } {
+    let current = vba_project_sources(bin)?
+    let entries = cfb_entries(bin)?
+    let dir_index = std.u64.MAX
+    let project_index = std.u64.MAX
+    for i in 0..entries.len() {
+        let key = std.text.upper(entries[i].path)
+        if key=="VBA/DIR" { dir_index = i }
+        if key=="PROJECT" { project_index = i }
+    }
+    if dir_index==std.u64.MAX || project_index==std.u64.MAX { fail .Malformed }
+    let layout = vba_dir_layout(vba_expand(entries[dir_index].data,0,2097152)?)?
+    let cp = layout.codepage
+    if layout.blocks.len()!=current.len() { fail .Malformed }
+    if sources.len()>256 { fail .Limit }
+    let wanted: Map<str,u64> = Map.new()
+    for i in 0..sources.len() {
+        let key = std.text.upper(sources[i].name)
+        if key.is_empty() || wanted.contains(key) { fail .Malformed }
+        wanted.insert(key,i)
+    }
+    let kept: Vec<VbaDirBlock> = []
+    let removed: std.Set<str> = std.Set.new()
+    let dropped: std.Set<str> = std.Set.new()
+    let existing: std.Set<str> = std.Set.new()
+    let texts: Map<str,Vec<u8>> = Map.new()
+    for m in 0..layout.blocks.len() {
+        let block = layout.blocks[m].clone()
+        let key = std.text.upper(block.name)
+        let .Some(s) = wanted.lookup(key) else {
+            if vba_source_kind(current[m]) is .Document | .Form { fail .Unsupported }
+            let _ = removed.insert(key)
+            let _ = dropped.insert(std.text.upper("VBA/${block.stream}"))
+            continue
+        }
+        let _ = existing.insert(key)
+        let text = vba_module_text(current[m].text,sources[s].text)
+        texts.insert(std.text.upper("VBA/${block.stream}"),vba_compress(vba_encode(text,cp)?.view_of())?)
+        block.bytes.put_u32_le(block.offset_at,0)
+        kept.push(move block)
+    }
+    let streams: std.Set<str> = std.Set.new()
+    for e in entries {
+        let key = std.text.upper(e.path)
+        if !dropped.contains(key) { let _ = streams.insert(key) }
+    }
+    let added: Vec<(str,VbaModuleKind)> = []
+    let fresh: Vec<CfbEntry> = []
+    for s in sources {
+        if existing.contains(std.text.upper(s.name)) { continue }
+        let kind = vba_source_kind(s)
+        if kind is .Document | .Form { fail .Unsupported }
+        // A new module's stream takes its name unless a kept entry has it.
+        let stream = s.name.clone()
+        let n: u64 = 1
+        while streams.contains(std.text.upper("VBA/$stream")) {
+            stream = "${s.name}$n"
+            n += 1
+        }
+        let _ = streams.insert(std.text.upper("VBA/$stream"))
+        kept.push(VbaDirBlock { name: s.name.clone(),stream: stream.clone(),bytes: vba_dir_module_record(s.name,kind,stream,cp)?,offset_at: 0 })
+        let text = vba_module_text("Attribute VB_Name = \"${s.name}\"\r\n",s.text)
+        fresh.push(CfbEntry { path: "VBA/$stream",data: vba_compress(vba_encode(text,cp)?.view_of())? })
+        added.push((s.name.clone(),kind))
+    }
+    let names: Vec<str> = []
+    for b in kept { names.push(b.name.clone()) }
+    layout.blocks = move kept
+    let project = vba_decode(entries[project_index].data.view_of(),cp)?
+    let project_text = vba_project_text(project,removed,added)?
+    let rebuilt: Vec<CfbEntry> = []
+    let found: u64 = 0
+    let has_map = false
+    for e in entries {
+        let key = std.text.upper(e.path)
+        if key.starts_with("VBA/__SRP_") || dropped.contains(key) { continue }
+        let next = e.clone()
+        if key=="VBA/_VBA_PROJECT" { next.data = vba_stale_project() }
+        else if key=="VBA/DIR" { next.data = vba_compress(vba_dir_join(layout).view_of())? }
+        else if key=="PROJECT" { next.data = vba_encode(project_text,cp)? }
+        else if key=="PROJECTWM" {
+            next.data = vba_name_map(names,cp)?
+            has_map = true
+        } else if texts.lookup(key) is .Some(data) {
+            next.data = data
+            found += 1
+        }
+        rebuilt.push(move next)
+    }
+    if found!=existing.len() { fail .Malformed }
+    if !has_map { rebuilt.push(CfbEntry { path: "PROJECTwm",data: vba_name_map(names,cp)? }) }
+    for e in fresh { rebuilt.push(e.clone()) }
+    let out = cfb_write(rebuilt)?
+    let check = vba_project_sources(out)?
+    if check.len()!=sources.len() { fail .Malformed }
+    out
+}
+
+// MS-OVBA 2.4.3.2 data encryption for the CMG, DPB and GC properties.
+// The key is the byte sum of the project ID text. No password is set.
+priv fn vba_encrypt(id: str,data: [u8],seed: u64) -> str {
+    let s = seed%256
+    let key: u64 = 0
+    for i in 0..id.len() { key = (key+id.byte(i).to_u64())%256 }
+    let out: Vec<u8> = [s.to_u8(),(s^2).to_u8(),(s^key).to_u8()]
+    let unencrypted = key
+    let e1 = s^key
+    let e2 = s^2
+    let plain: Vec<u8> = []
+    for i in 0..(s&6)/2 { plain.push(((seed/256+i*37)%256).to_u8()) }
+    let length: Vec<u8> = [0,0,0,0]
+    length.put_u32_le(0,data.len().to_u32())
+    plain.push_bytes(length.view_of())
+    plain.push_bytes(data)
+    for byte in plain {
+        let b = byte.to_u64()
+        let enc = b^((e2+unencrypted)%256)
+        out.push(enc.to_u8())
+        e2 = e1
+        e1 = enc
+        unencrypted = b
+    }
+    std.text.upper(std.enc.hex_str(out.view_of()))
+}
+
+@overflow(wrap)
+priv fn vba_fnv(text: str,basis: u64) -> u64 {
+    let h = basis
+    for i in 0..text.len() {
+        h = h^text.byte(i).to_u64()
+        h = h*1099511628211
+    }
+    h
+}
+
+priv fn vba_guid(seed: u64,more: u64) -> str {
+    let hex = std.text.upper(std.enc.hex_str(vba_u64_bytes(seed).view_of()))
+    hex.push(std.text.upper(std.enc.hex_str(vba_u64_bytes(more).view_of())))
+    "{${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-A${hex[17..20]}-${hex[20..32]}}"
+}
+
+priv fn vba_u32_bytes(v: u64) -> Vec<u8> {
+    let out: Vec<u8> = [0,0,0,0]
+    out.put_u32_le(0,v.to_u32())
+    out
+}
+
+priv fn vba_u64_bytes(v: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(8,0)
+    out.put_u64_le(0,v)
+    out
+}
+
+// The OLE Automation and Office references Excel adds to every project.
+priv fn vba_default_references(cp: u64) -> Vec<u8> fails { VbaImportError } {
+    let out: Vec<u8> = []
+    let refs: Vec<(str,str)> = [
+        ("stdole","*\\G{00020430-0000-0000-C000-000000000046}#2.0#0#C:\\Windows\\System32\\stdole2.tlb#OLE Automation"),
+        ("Office","*\\G{2DF8D04C-5BFA-101B-BDE5-00AA0044DE52}#2.0#0#C:\\Program Files\\Common Files\\Microsoft Shared\\OFFICE16\\MSO.DLL#Microsoft Office 16.0 Object Library"),
+    ]
+    for r in refs {
+        let (name,libid) = r
+        vba_push_record(mut out,22,vba_encode(name,cp)?.view_of())
+        vba_push_record(mut out,62,vba_utf16le_bytes(name).view_of())
+        // REFERENCEREGISTERED: size, libid, then two reserved fields.
+        let body: Vec<u8> = [0,0,0,0]
+        let lib = vba_encode(libid,cp)?
+        body.put_u32_le(0,lib.len().to_u32())
+        body.push_bytes(lib.view_of())
+        for _ in 0..6 { body.push(0) }
+        vba_push_record(mut out,13,body.view_of())
+    }
+    out
+}
+
+// A complete project for a workbook that has none: PROJECT, PROJECTwm,
+// VBA/dir, a stale VBA/_VBA_PROJECT and one stream per module. Document
+// modules must already name the workbook and sheet code names.
+priv fn vba_project_new(sources: Vec<VbaSource>,seed: u64) -> Vec<u8> fails { VbaImportError } {
+    let cp: u64 = 1252
+    if sources.is_empty() || sources.len()>256 { fail .Limit }
+    let id = vba_guid(seed,vba_fnv("project",seed))
+    let head: Vec<u8> = []
+    vba_push_record(mut head,1,vba_u32_bytes(3).view_of())
+    vba_push_record(mut head,74,vba_u32_bytes(6).view_of())
+    vba_push_record(mut head,2,vba_u32_bytes(1033).view_of())
+    vba_push_record(mut head,20,vba_u32_bytes(1033).view_of())
+    let page: Vec<u8> = [0,0]
+    page.put_u16_le(0,cp.to_u16())
+    vba_push_record(mut head,3,page.view_of())
+    vba_push_record(mut head,4,std.bytes.of_str("VBAProject").view_of())
+    vba_push_record(mut head,5,[])
+    vba_push_record(mut head,64,[])
+    vba_push_record(mut head,6,[])
+    vba_push_record(mut head,61,[])
+    vba_push_record(mut head,7,vba_u32_bytes(0).view_of())
+    vba_push_record(mut head,8,vba_u32_bytes(0).view_of())
+    // PROJECTVERSION: reserved size 4, then major (u32) and minor (u16).
+    let version: Vec<u8> = [9,0,4,0,0,0,0,0,0,0,0,0]
+    version.put_u32_le(6,1)
+    head.push_bytes(version.view_of())
+    vba_push_record(mut head,12,[])
+    vba_push_record(mut head,60,[])
+    head.push_bytes(vba_default_references(cp)?.view_of())
+    let layout = VbaDirLayout { codepage: cp,head,blocks: [],tail: [16,0,0,0,0,0] }
+    let entries: Vec<CfbEntry> = [CfbEntry { path: "",storage: true },CfbEntry { path: "VBA",storage: true }]
+    let lines: Vec<str> = ["ID=\"$id\""]
+    let workspace: Vec<str> = []
+    let names: Vec<str> = []
+    let seen: std.Set<str> = std.Set.new()
+    for s in sources {
+        if s.name.is_empty() || !seen.insert(std.text.upper(s.name)) { fail .Malformed }
+        let kind = vba_source_kind(s)
+        if kind==.Form { fail .Unsupported }
+        lines.push(if kind==.Document { "Document=${s.name}/&H00000000" } else if kind==.Class { "Class=${s.name}" } else { "Module=${s.name}" })
+        workspace.push(if kind==.Document { "${s.name}=0, 0, 0, 0, C" } else { "${s.name}=0, 0, 0, 0, " })
+        layout.blocks.push(VbaDirBlock { name: s.name.clone(),stream: s.name.clone(),bytes: vba_dir_module_record(s.name,kind,s.name,cp)?,offset_at: 0 })
+        let text = vba_module_text("Attribute VB_Name = \"${s.name}\"\r\n",s.text)
+        entries.push(CfbEntry { path: "VBA/${s.name}",data: vba_compress(vba_encode(text,cp)?.view_of())? })
+        names.push(s.name.clone())
+    }
+    let key = vba_fnv(id,seed)
+    let cmg: Vec<u8> = [0,0,0,0]
+    let dpb: Vec<u8> = [0]
+    let gc: Vec<u8> = [255]
+    for l in ["Name=\"VBAProject\"","HelpContextID=\"0\"","VersionCompatible32=\"393222000\"",
+        "CMG=\"${vba_encrypt(id,cmg.view_of(),key%65536)}\"",
+        "DPB=\"${vba_encrypt(id,dpb.view_of(),key/65536%65536)}\"",
+        "GC=\"${vba_encrypt(id,gc.view_of(),key/4294967296%65536)}\"",
+        "","[Host Extender Info]","&H00000001={3832D640-CF90-11CF-8E43-00A0C911005A};VBE;&H00000000","","[Workspace]"] { lines.push(l.clone()) }
+    for w in workspace { lines.push(w.clone()) }
+    lines.push("")
+    entries.push(CfbEntry { path: "PROJECT",data: vba_encode(std.text.join(lines,"\r\n"),cp)? })
+    entries.push(CfbEntry { path: "PROJECTwm",data: vba_name_map(names,cp)? })
+    entries.push(CfbEntry { path: "VBA/dir",data: vba_compress(vba_dir_join(layout).view_of())? })
+    entries.push(CfbEntry { path: "VBA/_VBA_PROJECT",data: vba_stale_project() })
+    let out = cfb_write(entries)?
+    if vba_project_sources(out)?.len()!=sources.len() { fail .Malformed }
+    out
+}
+
+// The attribute header Excel writes for a new module of each kind.
+priv fn vba_module_header(name: str,kind: VbaModuleKind,base: str) -> str {
+    let text = "Attribute VB_Name = \"$name\"\r\n"
+    if kind==.Standard { return text }
+    let document = kind==.Document
+    text.push("Attribute VB_Base = \"${if base.is_empty() { VBA_BASE_CLASS } else { base }}\"\r\n")
+    text.push("Attribute VB_GlobalNameSpace = False\r\nAttribute VB_Creatable = False\r\n")
+    text.push(if document { "Attribute VB_PredeclaredId = True\r\nAttribute VB_Exposed = True\r\n" }
+        else { "Attribute VB_PredeclaredId = False\r\nAttribute VB_Exposed = False\r\n" })
+    text.push(if document { "Attribute VB_TemplateDerived = False\r\nAttribute VB_Customizable = True\r\n" }
+        else { "Attribute VB_TemplateDerived = False\r\nAttribute VB_Customizable = False\r\n" })
+    text
+}
+
+priv fn vba_document(name: str,base: str) -> VbaSource {
+    VbaSource { name: name.clone(),text: vba_module_header(name,.Document,base),class_module: true }
+}
+
+// Set the codeName attribute on the first element with this name. When
+// there is none, `parent` says where to add it as the first child.
+priv fn vba_set_code_name(xml_text: str,name: str,value: str,parent: Option<str>) -> str fails { VbaImportError } {
+    let .Ok(found) = try elements(xml_text,name) else { fail .Malformed }
+    if found.is_empty() {
+        let .Some(outer) = parent else { fail .Malformed }
+        let .Ok(root) = try elements(xml_text,outer) else { fail .Malformed }
+        if root.len()!=1 || root[0].tag.kind is .EmptyTag { fail .Malformed }
+        return splice(xml_text,root[0].tag.end,root[0].tag.end,"<$name codeName=\"$value\"/>")
+    }
+    let tag = found[0].tag
+    if tag.attr(xml_text,"codeName") is .Some(a) { return splice(xml_text,a.value_start,a.value_end,value) }
+    splice(xml_text,tag.name_end,tag.name_end," codeName=\"$value\"")
+}
+
+priv fn vba_unique_name(taken: std.Set<str>,stem: str,first: u64) -> str {
+    let n = first
+    while taken.contains(std.text.upper("$stem$n")) { n += 1 }
+    "$stem$n"
+}
+
+// Add a new project to a package that has none. Document modules follow
+// the workbook: ThisWorkbook, then one per worksheet in tab order, and the
+// workbook XML gets the matching codeName attributes.
+priv fn xlsm_add_project(mut z: zip.Archive,sources: Vec<VbaSource>,seed: u64) fails { VbaImportError } {
+    let .Ok(workbook) = try xml_part(z,"xl/workbook.xml") else { fail .Malformed }
+    let .Ok(rels) = try xml_part(z,"xl/_rels/workbook.xml.rels") else { fail .Malformed }
+    let .Ok(links) = try elements(rels,"Relationship") else { fail .Malformed }
+    let .Ok(sheets) = try elements(workbook,"sheet") else { fail .Malformed }
+    let targets: Map<str,str> = Map.new()
+    let ids: std.Set<str> = std.Set.new()
+    for link in links {
+        let _ = ids.insert(attr(link.tag,rels,"Id"))
+        if attr(link.tag,rels,"Type").ends_with("/worksheet") { targets.insert(attr(link.tag,rels,"Id"),macro_target("xl",attr(link.tag,rels,"Target"))) }
+    }
+    let taken: std.Set<str> = std.Set.new()
+    for s in sources { let _ = taken.insert(std.text.upper(s.name)) }
+    let book: Option<VbaSource> = .None
+    let pages: Vec<VbaSource> = []
+    let others: Vec<VbaSource> = []
+    for s in sources {
+        if vba_source_kind(s)!=.Document { others.push(s.clone()) }
+        else if vba_source_base(s.text)==VBA_BASE_WORKBOOK && book.is_none() { book = .Some(s.clone()) }
+        else if vba_source_base(s.text)==VBA_BASE_SHEET { pages.push(s.clone()) }
+    }
+    let workbook_module = book ?? vba_document(if taken.contains("THISWORKBOOK") { vba_unique_name(taken,"ThisWorkbook",1) } else { "ThisWorkbook" },VBA_BASE_WORKBOOK)
+    let _ = taken.insert(std.text.upper(workbook_module.name))
+    let final: Vec<VbaSource> = [workbook_module.clone()]
+    let next = 0
+    for sheet in sheets {
+        let rid = attr(sheet.tag,workbook,"id")
+        let .Some(path) = targets.lookup(rid) else { continue }
+        let module = if next<pages.len() { pages[next].clone() } else {
+            let name = vba_unique_name(taken,"Sheet",next+1)
+            let _ = taken.insert(std.text.upper(name))
+            vba_document(name,VBA_BASE_SHEET)
+        }
+        next += 1
+        let .Ok(text) = try xml_part(z,path) else { fail .Malformed }
+        let edited = vba_set_code_name(text,"sheetPr",module.name,.Some("worksheet"))?
+        if (try store_part(mut z,path,edited)).is_err() { fail .Malformed }
+        final.push(move module)
+    }
+    for s in others { final.push(s.clone()) }
+    let has_pr = (try elements(workbook,"workbookPr")) is .Ok(found) && !found.is_empty()
+    let edited = if has_pr { vba_set_code_name(workbook,"workbookPr",workbook_module.name,.None)? } else {
+        // workbookPr follows fileVersion and fileSharing when present.
+        let .Ok(roots) = try elements(workbook,"workbook") else { fail .Malformed }
+        if roots.len()!=1 { fail .Malformed }
+        let at = roots[0].tag.end
+        for before in ["fileSharing","fileVersion"] {
+            if (try elements(workbook,before)) is .Ok(found) && !found.is_empty() {
+                at = found[0].end
+                break
+            }
+        }
+        splice(workbook,at,at,"<workbookPr codeName=\"${workbook_module.name}\"/>")
+    }
+    if (try store_part(mut z,"xl/workbook.xml",edited)).is_err() { fail .Malformed }
+    let bin = vba_project_new(final,seed)?
+    if (try z.put("xl/vbaProject.bin",bin.view_of(),.Deflated)).is_err() { fail .Malformed }
+    let rid = vba_unique_name(ids,"rIdVba",1)
+    let .Ok(more) = try append_xml(rels,"Relationships","<Relationship Id=\"$rid\" Type=\"http://schemas.microsoft.com/office/2006/relationships/vbaProject\" Target=\"vbaProject.bin\"/>") else { fail .Malformed }
+    if (try store_part(mut z,"xl/_rels/workbook.xml.rels",more)).is_err() { fail .Malformed }
+    let .Ok(types) = try xml_part(z,"[Content_Types].xml") else { fail .Malformed }
+    let .Ok(typed) = try append_xml(types,"Types","<Override PartName=\"/xl/vbaProject.bin\" ContentType=\"application/vnd.ms-office.vbaProject\"/>") else { fail .Malformed }
+    if (try store_part(mut z,"[Content_Types].xml",typed)).is_err() { fail .Malformed }
+}
+
+// Write the session's complete module list into a macro-enabled package.
+// An existing project is updated, with any signature removed; a package
+// without one gets a new project.
+priv fn xlsm_write_project(xlsm: Vec<u8>,sources: Vec<VbaSource>,seed: u64) -> Vec<u8> fails { VbaImportError } {
+    let .Ok(z) = try zip.Archive.from_bytes_with(xlsm.view_of(),xlsx_limits()) else { fail .Malformed }
+    let located = try vba_part(z)
+    if located is .Err(e) {
+        if !(e is .Missing) { fail e }
+        if sources.is_empty() { return xlsm.clone() }
+        xlsm_add_project(mut z,sources,seed)?
+        return z.to_bytes()
+    }
+    let .Ok(index) = located else { fail .Malformed }
+    let path = z.entries()[index].path.clone()
+    let limits = zip.Options { max_entry_bytes: VBA_FILE_LIMIT,max_inflate_bytes: VBA_FILE_LIMIT }
+    let .Ok(bin) = try z.bytes_at(index,limits) else { fail .Malformed }
+    let rebuilt = vba_project_update(bin,sources)?
+    if (try z.put(path,rebuilt.view_of(),.Deflated)).is_err() { fail .Malformed }
+    if (try macro_strip_signatures(mut z,path)).is_err() { fail .Malformed }
+    z.to_bytes()
+}

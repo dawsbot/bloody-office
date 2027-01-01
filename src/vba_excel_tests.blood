@@ -1,0 +1,329 @@
+namespace sheets
+
+// Pages from a compact spec: a line naming a sheet starts a page, and
+// "A1=text" lines put cell input on the latest page.
+priv fn vba_xl_test_pages(spec: str) -> Vec<Page> {
+    let pages: Vec<Page> = []
+    for line in spec.split("\n") {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let .Ok(eq) = try t.find("=") else {
+            pages.push(page(t))
+            continue
+        }
+        if pages.is_empty() { pages.push(page("Sheet1")) }
+        let n = pages.len()-1
+        let .Ok(k) = try address(t[0..eq].trim().clone()) else { continue }
+        put(mut pages[n],k,t[eq+1..t.len()].clone())
+    }
+    if pages.is_empty() { pages.push(page("Sheet1")) }
+    pages
+}
+
+priv struct VbaXlSession { prog: VbaProgram, out: VbaOutcome, rt: VbaRuntime }
+
+// The comparison helper module, kept identical to tests/vba_excel/Describe.bas.
+priv fn vba_xl_describe_module() -> str {
+    r#"Attribute VB_Name = "Describe"
+' Describe any value as TypeName:Text so desktop Excel and the Sheets
+' interpreter can be compared as plain strings. Arrays list their bounds
+' and elements, objects their type, dates their serial number.
+Public Function D(v) As String
+    Dim s As String, i As Long, j As Long, n As Long
+    If IsObject(v) Then
+        If v Is Nothing Then
+            D = "Nothing"
+        Else
+            D = "Obj:" & TypeName(v)
+        End If
+        Exit Function
+    End If
+    If IsArray(v) Then
+        n = Dims(v)
+        If n = 1 Then
+            s = "A(" & LBound(v) & " To " & UBound(v) & ")["
+            For i = LBound(v) To UBound(v)
+                If i > LBound(v) Then s = s & "|"
+                s = s & D(v(i))
+            Next
+        ElseIf n = 2 Then
+            s = "A(" & LBound(v, 1) & " To " & UBound(v, 1) & ", " & LBound(v, 2) & " To " & UBound(v, 2) & ")["
+            For i = LBound(v, 1) To UBound(v, 1)
+                For j = LBound(v, 2) To UBound(v, 2)
+                    If i > LBound(v, 1) Or j > LBound(v, 2) Then s = s & "|"
+                    s = s & D(v(i, j))
+                Next
+            Next
+        Else
+            s = "A" & n & "["
+        End If
+        D = s & "]"
+        Exit Function
+    End If
+    If IsNull(v) Then
+        D = "Null"
+    ElseIf IsEmpty(v) Then
+        D = "Empty"
+    ElseIf IsError(v) Then
+        D = CStr(v)
+    ElseIf VarType(v) = vbDate Then
+        D = "Date:" & CDbl(v)
+    Else
+        D = TypeName(v) & ":" & CStr(v)
+    End If
+End Function
+
+Public Function Dims(v) As Long
+    Dim n As Long, x As Long
+    On Error GoTo Done
+    For n = 1 To 60
+        x = UBound(v, n)
+    Next
+Done:
+    Dims = n - 1
+End Function
+
+' Run a statement list's error into text: Err.Number and Description.
+Public Function E() As String
+    E = "Err " & Err.Number & ": " & Err.Description
+End Function
+"#
+}
+
+test "VBA Excel describe helper matches the Excel fixture module" {
+    provide { std.sys.Host } { assert std.sys.Fs.read_text("tests/vba_excel/Describe.bas")?==vba_xl_describe_module() }
+}
+
+priv fn vba_xl_session(spec: str,code: str,name: str) -> VbaXlSession {
+    let prog = vba_program([VbaSource { name: "Module1.bas", text: code.clone() },VbaSource { name: "Describe.bas", text: vba_xl_describe_module() }])
+    let started = try vba_start(prog)
+    let .Ok(rt) = started else { return VbaXlSession { prog: prog.clone(), out: VbaOutcome { ok: false, error_description: "start failed" }, rt: VbaRuntime {} } }
+    rt.excel = vba_excel_from_pages(vba_xl_test_pages(spec))
+    let out = vba_call_macro(prog,mut rt,name,[])
+    VbaXlSession { prog, out, rt }
+}
+
+// Run Function T against a workbook and describe its result.
+priv fn vba_xl_eval(spec: str,code: str) -> str {
+    let s = vba_xl_session(spec,code,"T")
+    if !s.out.ok { return "Error ${s.out.error_number}: ${s.out.error_description}" }
+    vba_describe(s.prog,s.rt,s.out.value)
+}
+
+priv fn vba_xl_fn(body: str) -> str { "Function T()\n$body\nEnd Function" }
+
+priv fn vba_xl_shown(s: VbaXlSession,tab: u64,cell: str) -> str {
+    let k = address(cell) ?? 0
+    shown(s.rt.excel.pages[tab],k)
+}
+
+test "VBA Excel reads cells as Variants" {
+    let spec = "Sheet1\nA1=5\nA2=hello\nA3=TRUE\nA5=#N/A\nB1==A1*2\nB2==1/0\nB3==A2&\"!\""
+    assert vba_xl_eval(spec,vba_xl_fn("T = Range(\"A1\").Value"))=="Double:5"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Range(\"A2\")"))=="String:hello"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Cells(3, 1).Value"))=="Boolean:True"
+    assert vba_xl_eval(spec,vba_xl_fn("T = IsEmpty(Range(\"A4\").Value)"))=="Boolean:True"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Range(\"A5\").Value"))=="Error:Error 2042"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Range(\"B1\").Value"))=="Double:10"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Range(\"B2\").Value + 1"))=="Error 13: Type mismatch"
+    assert vba_xl_eval(spec,vba_xl_fn("T = IsError(Range(\"B2\")) & CStr(Range(\"B2\"))"))=="String:TrueError 2007"
+    assert vba_xl_eval(spec,vba_xl_fn("T = [B3]"))=="String:hello!"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Range(\"A1\") + Cells(1, 2)"))=="Double:15"
+}
+
+test "VBA Excel writes values, formulas and recalculates dependents" {
+    let code = "Sub M()\nRange(\"A1\").Value = 3\nRange(\"A2\").Formula = \"=A1*10\"\nCells(3, 1) = \"12\"\nRange(\"A4\") = \"abc\"\nRange(\"B1\").Value = Range(\"A2\").Value + 1\nRange(\"A1\") = 4\nRange(\"B2\").Value = Range(\"A2\").Value\nRange(\"C1\").Value = \"'007\"\nRange(\"C2\").Value = True\nEnd Sub"
+    let s = vba_xl_session("Sheet1",code,"M")
+    assert s.out.ok
+    assert vba_xl_shown(s,0,"A2")=="40"
+    assert vba_xl_shown(s,0,"B1")=="31"
+    assert vba_xl_shown(s,0,"B2")=="40"
+    assert value_at(s.rt.excel.pages[0],address("A3")?)==.Num(12.0)
+    assert value_at(s.rt.excel.pages[0],address("A4")?)==.Text("abc")
+    assert value_at(s.rt.excel.pages[0],address("C1")?)==.Text("007")
+    assert value_at(s.rt.excel.pages[0],address("C2")?)==.Bool(true)
+}
+
+test "VBA Excel multi-cell Value arrays read and write" {
+    let spec = "Sheet1\nA1=1\nB1=2\nA2=x\nB2==A1+B1"
+    assert vba_xl_eval(spec,vba_xl_fn("T = D(Range(\"A1:B2\").Value)"))=="String:A(1 To 2, 1 To 2)[Double:1|Double:2|String:x|Double:3]"
+    let code = "Function T()\nDim a(1 To 2, 1 To 3)\na(1, 1) = 1: a(1, 2) = \"b\": a(1, 3) = 2.5\na(2, 1) = \"=A1+C1\": a(2, 2) = Empty: a(2, 3) = False\nRange(\"A1:C2\").Value = a\nRange(\"E1:G1\").Value = Array(7, 8, 9)\nRange(\"E3:F4\").Value = 0\nRange(\"H1:H3\").Value = Array(1, 2)\nT = Range(\"A2\").Value & \"|\" & Range(\"F1\").Value & \"|\" & Application.WorksheetFunction.Sum(Range(\"E3:F4\")) & \"|\" & CStr(Range(\"H1\").Value) & \"|\" & Range(\"A1:C2\").Count\nEnd Function"
+    assert vba_xl_eval("Sheet1",code)=="String:3.5|8|0|1|6"
+}
+
+test "VBA Excel navigation: Offset, Resize, End, CurrentRegion and Address" {
+    let spec = "Sheet1\nA1=h\nB1=h2\nA2=1\nB2=2\nA3=3\nB3=4\nA10=z"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Range(\"A1\").Offset(1, 1).Address"))=="String:$$B$$2"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Range(\"A1\").Resize(2, 3).Address(False, False)"))=="String:A1:C2"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Range(\"A1\").End(xlDown).Row & Range(\"A3\").End(xlDown).Row & Range(\"A10\").End(xlDown).Row"))=="String:3101048576"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Cells(Rows.Count, 1).End(xlUp).Row & \",\" & Cells(1, Columns.Count).End(xlToLeft).Column"))=="String:10,2"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Range(\"B2\").CurrentRegion.Address"))=="String:$$A$$1:$$B$$3"
+    assert vba_xl_eval(spec,vba_xl_fn("T = ActiveSheet.UsedRange.Address"))=="String:$$A$$1:$$B$$10"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Range(\"B2\").EntireRow.Address & Range(\"B2\").EntireColumn.Address & Cells.Address"))=="String:$$2:$$2$$B:$$B$$1:$$1048576"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Range(\"C3\").Address(RowAbsolute:=False) & \" \" & Range(\"C3\").Address(ReferenceStyle:=xlR1C1)"))=="String:$$C3 R3C3"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Range(\"A1\", \"C4\").Address & Range(Cells(2, 2), Cells(3, 4)).Address & Range(\"B2:C3\").Cells(2, 2).Address & Range(\"B2:C3\").Range(\"A2\").Address"))=="String:$$A$$1:$$C$$4$$B$$2:$$D$$3$$C$$3$$B$$3"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Range(\"A1:B3\").Rows.Count & Range(\"A1:B3\").Columns.Count & Range(\"A1:B3\").Rows(2).Address & Columns(\"B:C\").Address & Rows(4).Address"))=="String:32$$A$$2:$$B$$2$$B:$$C$$4:$$4"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Range(\"A1\").Offset(-1, 0).Address"))=="Error 1004: Application-defined or object-defined error"
+}
+
+test "VBA Excel For Each over cells, rows and worksheets" {
+    let spec = "Sheet1\nA1=1\nB1=2\nA2=3\nB2=4\nData\nA1=9"
+    let code = "Function T()\nDim c, r, ws, s\nFor Each c In Range(\"A1:B2\")\ns = s & c.Value & c.Address(0, 0) & \";\"\nNext\nFor Each r In Range(\"A1:B2\").Rows\ns = s & r.Row & \"/\"\nNext\nFor Each ws In Worksheets\ns = s & ws.Name & ws.Index\nNext\nT = s & Worksheets.Count & Sheets(\"data\").Range(\"A1\").Value & Worksheets(2).Cells(1, 1) + 1\nEnd Function"
+    assert vba_xl_eval(spec,code)=="String:1A1;2B1;3A2;4B2;1/2/Sheet11Data22910"
+}
+
+test "VBA Excel TypeName, Is and object variables" {
+    let code = "Function T()\nDim r As Range, ws As Worksheet\nSet ws = ActiveSheet\nSet r = ws.Range(\"A1\")\nr.Value = 5\nT = TypeName(r) & TypeName(ws) & TypeName(Application) & TypeName(ActiveWorkbook) & TypeName(Worksheets) & (ws Is Worksheets(1)) & (TypeOf r Is Range) & r.Worksheet.Name & r.Parent.Name & Application.Version\nEnd Function"
+    assert vba_xl_eval("Sheet1",code)=="String:RangeWorksheetApplicationWorkbookSheetsTrueTrueSheet1Sheet116.0"
+}
+
+test "VBA Excel selection, ActiveCell and activation" {
+    let code = "Function T()\nRange(\"B2:C4\").Select\nRange(\"C3\").Activate\nT = Selection.Address & ActiveCell.Address\nWorksheets.Add After:=Worksheets(1)\nT = T & ActiveSheet.Name & Worksheets.Count & Worksheets(2).Name\nWorksheets(1).Activate\nActiveCell.Value = 7\nT = T & Range(\"C3\").Value\nEnd Function"
+    assert vba_xl_eval("Sheet1",code)=="String:$$B$$2:$$C$$4$$C$$3Sheet22Sheet27"
+    assert vba_xl_eval("Sheet1",vba_xl_fn("Worksheets.Add\nT = Worksheets(1).Name & ActiveSheet.Index"))=="String:Sheet21"
+    assert vba_xl_eval("Sheet1\nSheet2",vba_xl_fn("Worksheets(2).Range(\"A1\").Select"))=="Error 1004: Select method of Range class failed"
+}
+
+test "VBA Excel worksheet structure: rename, delete, copy and cross-sheet formulas" {
+    let spec = "Sheet1\nA1=2\nReport\nA1==Sheet1!A1*3"
+    let code = "Function T()\nWorksheets(\"Sheet1\").Name = \"Data\"\nT = Worksheets(2).Range(\"A1\").Formula & \"|\" & Worksheets(2).Range(\"A1\").Value\nWorksheets(\"Data\").Range(\"A1\").Value = 5\nT = T & \"|\" & Worksheets(\"Report\").Range(\"A1\").Value\nWorksheets(\"Report\").Copy After:=Worksheets(2)\nT = T & \"|\" & Worksheets(3).Name\nApplication.DisplayAlerts = False\nWorksheets(\"Data\").Delete\nT = T & \"|\" & Worksheets.Count & Worksheets(1).Name & \"|\" & CStr(Worksheets(1).Range(\"A1\").Value)\nEnd Function"
+    assert vba_xl_eval(spec,code)=="String:='Data'!A1*3|6|15|Report (2)|2Report|Error 2023"
+    assert vba_xl_eval("Sheet1",vba_xl_fn("On Error Resume Next\nActiveSheet.Name = \"a/b\"\nT = Err.Number & ActiveSheet.Name"))=="String:1004Sheet1"
+    assert vba_xl_eval("Sheet1",vba_xl_fn("ActiveSheet.Delete"))=="Error 1004: Delete method of Worksheet class failed"
+}
+
+test "VBA Excel WorksheetFunction and Application functions use the calc engine" {
+    let spec = "Sheet1\nA1=1\nA2=5\nA3=3\nB1=a\nB2=b\nB3=c\nC1=10\nC2=20\nC3=30"
+    assert vba_xl_eval(spec,vba_xl_fn("T = WorksheetFunction.Sum(Range(\"A1:A3\"), 10)"))=="Double:19"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Application.WorksheetFunction.Max(Range(\"A1:A3\")) & WorksheetFunction.Average(Range(\"A1:A3\")) & WorksheetFunction.CountA(Range(\"A1:C3\"))"))=="String:539"
+    assert vba_xl_eval(spec,vba_xl_fn("T = WorksheetFunction.VLookup(\"b\", Range(\"B1:C3\"), 2, False) + WorksheetFunction.Match(3, Range(\"A1:A3\"), 0)"))=="Double:23"
+    assert vba_xl_eval(spec,vba_xl_fn("T = WorksheetFunction.Match(99, Range(\"A1:A3\"), 0)"))=="Error 1004: Unable to get the Match property of the WorksheetFunction class"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Application.Match(99, Range(\"A1:A3\"), 0)"))=="Error:Error 2042"
+    assert vba_xl_eval(spec,vba_xl_fn("T = IsError(Application.VLookup(\"z\", Range(\"B1:C3\"), 2, False))"))=="Boolean:True"
+    assert vba_xl_eval(spec,vba_xl_fn("T = WorksheetFunction.Sum(Array(1, 2, 3)) & WorksheetFunction.Norm_S_Dist(0, True) & WorksheetFunction.Text(0.5, \"0%\")"))=="String:60.550%"
+    assert vba_xl_eval(spec,vba_xl_fn("T = D(WorksheetFunction.Transpose(Range(\"A1:A3\")))"))=="String:A(1 To 3)[Double:1|Double:5|Double:3]"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Evaluate(\"SUM(A1:A3)*2\") & Application.Evaluate(\"=C3/C1\") & [A2]"))=="String:1835"
+    assert vba_xl_eval(spec,vba_xl_fn("T = TypeName(Evaluate(\"A1:A2\")) & Evaluate(\"A1:A2\").Count & CStr(Evaluate(\"1/0\"))"))=="String:Range2Error 2007"
+}
+
+test "VBA Excel manual calculation defers until Calculate" {
+    let code = "Function T()\nRange(\"A1\") = 1\nRange(\"B1\").Formula = \"=A1*2\"\nApplication.Calculation = xlCalculationManual\nRange(\"A1\") = 5\nT = Range(\"B1\").Value\nApplication.Calculate\nT = T & \"|\" & Range(\"B1\").Value & \"|\" & (Application.Calculation = xlCalculationManual)\nApplication.Calculation = xlCalculationAutomatic\nEnd Function"
+    assert vba_xl_eval("Sheet1",code)=="String:2|10|True"
+}
+
+test "VBA Excel formulas in R1C1 and relative fills" {
+    let code = "Function T()\nRange(\"A1:A3\").Value = Array(1, 2, 3)\nRange(\"A1:A3\").Value = Application.Transpose(Array(1, 2, 3))\nRange(\"B1:B3\").Formula = \"=A1*2\"\nRange(\"C1:C3\").FormulaR1C1 = \"=RC[-1]+R1C1\"\nT = Range(\"B3\").Formula & \"|\" & Range(\"C3\").Formula & \"|\" & Range(\"C3\").Value & \"|\" & Range(\"B2\").FormulaR1C1 & \"|\" & Range(\"B2\").HasFormula & IsNull(Range(\"A1:B1\").HasFormula)\nEnd Function"
+    assert vba_xl_eval("Sheet1",code)=="String:=A3*2|=B3+$$A$$1|7|=RC[-1]*2|TrueTrue"
+}
+
+test "VBA Excel number formats, dates, Text and Value2" {
+    let code = "Function T()\nRange(\"A1\").Value = DateSerial(2024, 3, 15)\nRange(\"A2\").Value = 0.25\nRange(\"A2\").NumberFormat = \"0.0%\"\nRange(\"A3\").Value = \"1/2/2020\"\nRange(\"A4\").Value = \"$$1,234.50\"\nT = TypeName(Range(\"A1\").Value) & \"|\" & Range(\"A1\").Value2 & \"|\" & Range(\"A1\").NumberFormat & \"|\" & Range(\"A2\").Text & \"|\" & Range(\"A3\").Value2 & \"|\" & TypeName(Range(\"A4\").Value) & Range(\"A4\").Value2\nEnd Function"
+    assert vba_xl_eval("Sheet1",code)=="String:Date|45366|m/d/yyyy|25.0%|43832|Currency1234.5"
+}
+
+test "VBA Excel Copy, ClearContents, Insert and Delete rows" {
+    let code = "Function T()\nRange(\"A1:A3\").Value = Application.Transpose(Array(1, 2, 3))\nRange(\"B1\").Formula = \"=SUM(A1:A3)\"\nRange(\"B1\").Copy Destination:=Range(\"C1\")\nT = Range(\"C1\").Formula\nRows(2).Insert\nT = T & \"|\" & Range(\"B1\").Formula & Range(\"A4\").Value\nRange(\"A1\").EntireRow.Delete\nT = T & \"|\" & Range(\"A1\").Value & Range(\"A1:A4\").Cells.Count\nRange(\"A1:A3\").ClearContents\nT = T & \"|\" & Application.CountA(Range(\"A1:A3\")) & Application.Sum(Columns(1))\nEnd Function"
+    assert vba_xl_eval("Sheet1",code)=="String:=SUM(B1:B3)|=SUM(A1:A4)3|4|00"
+}
+
+test "VBA Excel Application flags, Run, Intersect and Union" {
+    let code = "Function Twice(x)\nTwice = x * 2\nEnd Function\nFunction T()\nApplication.ScreenUpdating = False\nApplication.StatusBar = \"busy\"\nT = Application.ScreenUpdating & Application.StatusBar & Application.Run(\"Twice\", 21) & Application.Run(\"Module1.Twice\", 1)\nT = T & Intersect(Range(\"A1:C3\"), Range(\"B2:D5\")).Address & (Intersect(Range(\"A1\"), Range(\"C3\")) Is Nothing) & Union(Range(\"A1\"), Range(\"A2\")).Address & Union(Range(\"A1\"), Range(\"C3\")).Address & Union(Range(\"A1\"), Range(\"C3\")).Areas.Count\nEnd Function"
+    assert vba_xl_eval("Sheet1",code)=="String:Falsebusy422$$B$$2:$$C$$3True$$A$$1:$$A$$2$$A$$1,$$C$$32"
+}
+
+test "VBA Excel With blocks, Font and Interior" {
+    let code = "Function T()\nWith Range(\"A1:B1\")\n.Value = \"x\"\n.Font.Bold = True\n.Interior.Color = RGB(255, 0, 0)\nEnd With\nT = Range(\"B1\").Font.Bold & Range(\"A2\").Font.Bold & Range(\"A1\").Interior.Color & \"|\" & Range(\"A2\").Interior.Color\nEnd Function"
+    assert vba_xl_eval("Sheet1",code)=="String:TrueFalse255|16777215"
+    let s = vba_xl_session("Sheet1","Sub M()\nRange(\"A1\").Font.Bold = True\nRange(\"A1\").Interior.Color = vbYellow\nEnd Sub","M")
+    assert s.out.ok && s.rt.excel.pages[0].bold.contains(0) && s.rt.excel.pages[0].fill.contains(0)
+    assert (s.rt.excel.pages[0].fonts.get(0) ?? CellFont {}).paper==.Some(0xffff00)
+}
+
+test "VBA Excel Find, SpecialCells and Sort" {
+    let spec = "Sheet1\nA1=Name\nB1=Score\nA2=cara\nB2=7\nA3=abe\nB3=9\nA4=bo\nB4=1\nD1==B2*2"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Range(\"A:A\").Find(\"abe\").Address & (Range(\"A:A\").Find(\"zed\") Is Nothing) & Range(\"A:B\").Find(\"b\", LookAt:=xlPart).Address"))=="String:$$A$$3True$$A$$3"
+    assert vba_xl_eval(spec,vba_xl_fn("T = Cells.SpecialCells(xlCellTypeLastCell).Address & Cells.SpecialCells(xlCellTypeFormulas).Address"))=="String:$$D$$4$$D$$1"
+    assert vba_xl_eval(spec,vba_xl_fn("Range(\"A1:B4\").Sort Key1:=Range(\"B1\"), Order1:=xlDescending, Header:=xlYes\nT = Range(\"A2\") & Range(\"A3\") & Range(\"A4\") & Range(\"A1\")"))=="String:abecaraboName"
+}
+
+test "VBA Excel errors match Excel's run-time errors" {
+    assert vba_xl_eval("Sheet1",vba_xl_fn("T = Worksheets(\"Missing\").Name"))=="Error 9: Subscript out of range"
+    assert vba_xl_eval("Sheet1",vba_xl_fn("T = Range(\"NotARange\").Value"))=="Error 1004: Application-defined or object-defined error"
+    assert vba_xl_eval("Sheet1",vba_xl_fn("T = Range(\"A1\").Nope"))=="Error 438: Object doesn't support this property or method"
+    assert vba_xl_eval("Sheet1",vba_xl_fn("T = Cells(0, 1).Value"))=="Error 1004: Application-defined or object-defined error"
+    assert vba_xl_eval("Sheet1",vba_xl_fn("T = Application.Run(\"Missing\")")).starts_with("Error 1004: Cannot run the macro")
+    assert vba_xl_eval("Sheet1",vba_xl_fn("ThisWorkbook.Save")).starts_with("Error 70: Permission denied")
+}
+
+test "VBA Excel named ranges and sheet-qualified references" {
+    let pages = vba_xl_test_pages("Sheet1\nA1=4\nA2=6\nOther\nB2=8")
+    pages[0].data.names.insert(":TOTALS","Sheet1!$$A$$1:$$A$$2")
+    let prog = vba_program([VbaSource { name: "Module1.bas", text: vba_xl_fn("T = Application.Sum(Range(\"Totals\")) & Range(\"Totals\").Address & Range(\"Other!B2\").Value & Evaluate(\"SUM(Totals)+Other!B2\")") }])
+    let rt = vba_start(prog)?
+    rt.excel = vba_excel_from_pages(pages)
+    let out = vba_call_macro(prog,mut rt,"T",[])
+    assert out.ok
+    assert vba_describe(prog,rt,out.value)=="String:10$$A$$1:$$A$$2818"
+}
+
+test "VBA Excel pages round trip after a macro" {
+    let s = vba_xl_session("Sheet1\nA1=1\nB1==A1+1","Sub M()\nRange(\"A1\") = 41\nEnd Sub","M")
+    assert s.out.ok
+    let pages = vba_excel_take_pages(mut s.rt.excel)
+    assert shown(pages[0],1)=="42"
+}
+
+// The desktop Excel fixtures: every Function CheckNNN in Cases.bas runs on a
+// fresh one-sheet workbook and its text is compared with the answer Excel
+// gave (scripts/verify-vba-excel.py records expected.tsv). Cases listed in
+// native-gaps.txt are known differences; one that starts matching fails the
+// test so the list stays honest.
+priv fn vba_xl_fixture_text(s: str) -> str {
+    let parts = s.split("\\\\")
+    let out: Vec<str> = []
+    for p in parts { out.push(p.replace("\\t","\t").replace("\\n","\n")) }
+    std.text.join(out,"\\")
+}
+
+priv fn vba_xl_fixture_run(cases: str,name: str) -> str {
+    let prog = vba_program([VbaSource { name: "Cases.bas", text: cases.clone() },VbaSource { name: "Describe.bas", text: vba_xl_describe_module() }])
+    let started = try vba_start(prog)
+    let .Ok(rt) = started else { return "start failed" }
+    rt.excel = vba_excel_from_pages([page("Sheet1")])
+    let out = vba_call_macro(prog,mut rt,name,[])
+    if !out.ok { return "Native error ${out.error_number}: ${out.error_description}" }
+    (try vba_text(out.value)).ok() ?? "?"
+}
+
+test "VBA Excel fixtures match desktop Excel" {
+    provide { std.sys.Host } {
+        let cases = std.sys.Fs.read_text("tests/vba_excel/Cases.bas")?
+        let expected = std.sys.Fs.read_text("tests/vba_excel/expected.tsv")?
+        let gaps: Vec<str> = []
+        for line in std.sys.Fs.read_text("tests/vba_excel/native-gaps.txt")?.split("\n") {
+            let t = line.trim()
+            if !t.is_empty() && !t.starts_with("#") { gaps.push(t.split(" ")[0].clone()) }
+        }
+        let matched: u64 = 0
+        let total: u64 = 0
+        let wrong: Vec<str> = []
+        for line in expected.split("\n") {
+            let .Ok(tab) = try line.find("\t") else { continue }
+            let name = line[0..tab].clone()
+            let want = vba_xl_fixture_text(line[tab+1..line.len()].clone())
+            let got = vba_xl_fixture_run(cases,name)
+            total = total+1
+            let gap = gaps.contains(name)
+            if got==want {
+                matched = matched+1
+                if gap { wrong.push("$name now matches; remove it from native-gaps.txt") }
+            } else if !gap {
+                wrong.push("$name: Excel [$want] native [$got]")
+            }
+        }
+        std.sys.Stdio.eprintln("VBA Excel fixtures: $matched/$total match desktop Excel, ${gaps.len()} known gaps")
+        for w in wrong { std.sys.Stdio.eprintln(w) }
+        assert wrong.is_empty()
+        assert total>0
+    }
+}
