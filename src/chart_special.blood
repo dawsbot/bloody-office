@@ -1,16 +1,532 @@
 namespace sheets
 
-priv fn special_drawable(c: ChartDetails) -> bool { false }
+// Stock (high-low-close, open-high-low-close and the volume variants) and
+// surface charts (3-D surface, wireframe, contour and wireframe contour).
+// Imported charts keep their XML; only title and legend edits are offered.
+// New charts are written as stockChart, barChart + stockChart on a second
+// axis pair, surface3DChart or surfaceChart parts.
 
-priv fn special_panel(b: Book,c: ChartDetails,w: f32,h: f32,title: ui.StyleId,light: ui.StyleId,mut v: ui.View<Msg>) {}
+priv fn special_name(kind: str) -> str {
+    match kind {
+        "stock-hlc" => "High-Low-Close",
+        "stock-ohlc" => "Open-High-Low-Close",
+        "stock-vhlc" => "Volume-High-Low-Close",
+        "stock-vohlc" => "Volume-Open-High-Low-Close",
+        "surface" => "3-D Surface",
+        "wireframe" => "Wireframe 3-D Surface",
+        "contour" => "Contour",
+        "wirecontour" => "Wireframe Contour",
+        _ => "",
+    }
+}
 
-priv fn append_special(mut z: zip.Archive,sheet: str,c: ChartDetails,pages: Vec<Page>) fails { Invalid } { fail .File }
+priv fn special_mode_kind(mode: u64) -> str {
+    match mode {
+        20 => "stock-hlc",
+        21 => "stock-ohlc",
+        22 => "stock-vhlc",
+        23 => "stock-vohlc",
+        24 => "surface",
+        25 => "wireframe",
+        26 => "contour",
+        27 => "wirecontour",
+        _ => "",
+    }
+}
 
-priv fn add_special(mut b: Book,mode: u64) {}
+// Plot families of the direct plotArea children, in document order.
+priv fn plot_families(text: str) -> Vec<str> fails { Invalid } {
+    let plot = element(text,"plotArea")?
+    let sc = xml.Scanner.new()
+    sc.push(text[plot.tag.end..plot.close])
+    sc.finish()
+    let depth: u64 = 0
+    let out: Vec<str> = []
+    loop {
+        let .Ok(step) = try sc.next() else { fail .File }
+        let .Token { token: t } = step else { break }
+        if t.kind is .StartTag | .EmptyTag {
+            if depth==0 {
+                let name = std.text.from_utf8_slice(t.local(sc.buffer())) ?? ""
+                if name.ends_with("Chart") { out.push(name) }
+            }
+            if t.kind is .StartTag { depth += 1 }
+        } else if t.kind is .EndTag {
+            if depth==0 { fail .File }
+            depth -= 1
+        }
+    }
+    out
+}
+
+// The volume series must come first (Excel writes barChart before
+// stockChart); other layouts are left as unsupported previews.
+priv fn special_family(text: str) -> str fails { Invalid } {
+    let families = plot_families(text)?
+    if families==["surface3DChart"] || families==["surfaceChart"] {
+        let group = element(text,families[0])?
+        let part = text[group.tag.start..group.end]
+        let wire = false
+        for w in elements(part,"wireframe")? { wire = attr(w.tag,part,"val")!="0" && attr(w.tag,part,"val")!="false" }
+        if families[0]=="surfaceChart" { return if wire { "wirecontour" } else { "contour" } }
+        return if wire { "wireframe" } else { "surface" }
+    }
+    let stock = families==["stockChart"]
+    let volume = families==["barChart","stockChart"]
+    if !stock && !volume { return "" }
+    let group = element(text,"stockChart")?
+    let count = elements(text[group.tag.start..group.end],"ser")?.len()
+    if volume {
+        let bars = element(text,"barChart")?
+        if elements(text[bars.tag.start..bars.end],"ser")?.len()!=1 { return "" }
+    }
+    match (volume,count) {
+        (false,3) => "stock-hlc",
+        (false,4) => "stock-ohlc",
+        (true,3) => "stock-vhlc",
+        (true,4) => "stock-vohlc",
+        _ => "",
+    }
+}
+
+// Called from chart_details: these families only keep title and legend.
+priv fn mark_special(text: str,mut info: ChartDetails) {
+    let kind = special_family(text) ?? ""
+    if kind.is_empty() { return }
+    info.special = kind
+    info.preview_mode = std.u64.MAX
+    info.can_source = false
+    info.can_change_type = false
+    info.reorder = false
+    info.bars = ChartBars {}
+    info.extras = ChartExtras {}
+}
+
+priv fn special_drawable(c: ChartDetails) -> bool {
+    if c.special.is_empty() || c.series.is_empty() { return false }
+    let need: u64 = match c.special { "stock-hlc" => 3,"stock-ohlc" => 4,"stock-vhlc" => 4,"stock-vohlc" => 5,_ => 1 }
+    c.series.len()>=need
+}
+
+priv struct SpecialData { labels: Vec<str> = [],values: Vec<Vec<Option<f64>>> = [],names: Vec<str> = [] }
+
+priv fn special_data(pages: Vec<Page>,tab: u64,c: ChartDetails) -> SpecialData {
+    let d = SpecialData {}
+    if c.series.is_empty() { return d }
+    if (try chart_vector(pages,tab,c.series[0].categories)) is .Ok(x) {
+        for i in 0..std.num.min(x.count,400) { d.labels.push(shown(pages[x.tab],chart_vector_id(x,i))) }
+    }
+    for s in c.series {
+        d.values.push(ex_live_values(pages,tab,s.values) ?? [])
+        d.names.push(s.name.clone())
+    }
+    d
+}
+
+priv fn ex_axis_free(low: f64,high: f64) -> (f64,f64,f64) {
+    let a = low
+    let b = high
+    if b<=a {
+        a -= 1.0
+        b += 1.0
+    }
+    let step = ex_nice_step(b-a,5)
+    let lo = std.f64.floor(a/step+1e-9)*step
+    let hi = std.f64.ceil(b/step-1e-9)*step
+    if hi<=lo { hi = lo+step }
+    (lo,hi,step)
+}
+
+priv fn ex_value_axis_at(mut s: ExScene,lo: f64,hi: f64,step: f64,w: f32,h: f32,right: f32) -> ExPlot {
+    let p = ExPlot { x0: 44.0,x1: w-6.0-right,y0: 8.0,y1: h-20.0,lo,hi }
+    let v = lo
+    let guard: u64 = 0
+    while v<=hi+step*0.001 && guard<12 {
+        let y = ex_y(p,v)
+        ex_line(mut s,p.x0,y,p.x1,y,1.0,0xe3e3e3)
+        s.texts.push(ExText { x: 0.0,y: y-8.0,w: 40.0,text: ex_short(v),align: 2,light: true })
+        v += step
+        guard += 1
+    }
+    p
+}
+
+priv fn special_at(d: SpecialData,s: u64,i: u64) -> Option<f64> {
+    if s>=d.values.len() || i>=d.values[s].len() { return .None }
+    d.values[s][i]
+}
+
+priv fn stock_scene(kind: str,d: SpecialData,w: f32,h: f32) -> ExScene {
+    let s = ExScene {}
+    let volume = kind.starts_with("stock-v")
+    let first = if volume { 1u64 } else { 0 }
+    let open = kind.ends_with("ohlc")
+    let (o,hi_s,lo_s,cl) = if open { (first,first+1,first+2,first+3) } else { (std.u64.MAX,first,first+1,first+2) }
+    let n = d.labels.len()
+    for k in 0..d.values.len() { n = std.num.max(n,d.values[k].len()) }
+    n = std.num.min(n,400)
+    let low: f64 = 0.0
+    let high: f64 = 0.0
+    let any = false
+    for i in 0..n {
+        for k in [o,hi_s,lo_s,cl] {
+            if special_at(d,k,i) is .Some(x) {
+                if !any || x<low { low = x }
+                if !any || x>high { high = x }
+                any = true
+            }
+        }
+    }
+    let p = ExPlot {}
+    if volume {
+        let peak: f64 = 0.0
+        for i in 0..n { peak = std.f64.max(peak,special_at(d,0,i) ?? 0.0) }
+        let (vlo,vhi,vstep) = ex_axis(0.0,peak)
+        let vp = ex_value_axis_at(mut s,vlo,vhi,vstep,w,h,40.0)
+        let slot = (vp.x1-vp.x0)/std.num.max(n,1).to_f32()
+        for i in 0..n {
+            let x = vp.x0+slot*(i.to_f32()+0.5)
+            if special_at(d,0,i) is .Some(v) { ex_rect(mut s,x-slot*0.3,ex_y(vp,0.0),x+slot*0.3,ex_y(vp,v),ex_palette(0)) }
+        }
+        let (lo,hi,step) = ex_axis_free(low,high)
+        p = ExPlot { x0: vp.x0,x1: vp.x1,y0: vp.y0,y1: vp.y1,lo,hi }
+        let v = lo
+        let guard: u64 = 0
+        while v<=hi+step*0.001 && guard<12 {
+            s.texts.push(ExText { x: p.x1+3.0,y: ex_y(p,v)-8.0,w: 38.0,text: ex_short(v),align: 0,light: true })
+            v += step
+            guard += 1
+        }
+        s.keys.push(ExKey { name: if d.names.is_empty() { "Volume" } else { d.names[0].clone() },rgb: ex_palette(0) })
+    } else {
+        let (lo,hi,step) = ex_axis_free(low,high)
+        p = ex_value_axis_at(mut s,lo,hi,step,w,h,0.0)
+    }
+    let slot = (p.x1-p.x0)/std.num.max(n,1).to_f32()
+    let tick = std.num.clamp(slot*0.25,2.0,8.0)
+    for i in 0..n {
+        let x = p.x0+slot*(i.to_f32()+0.5)
+        if special_at(d,hi_s,i) is .Some(a) && special_at(d,lo_s,i) is .Some(b) { ex_line(mut s,x,ex_y(p,a),x,ex_y(p,b),1.0,0x404040) }
+        if open && special_at(d,o,i) is .Some(a) && special_at(d,cl,i) is .Some(b) {
+            // Up-down bars: hollow when the close is higher, black when lower.
+            let half = std.num.max(2.0,slot*0.3)
+            let top = ex_y(p,std.f64.max(a,b))
+            let bottom = ex_y(p,std.f64.min(a,b))
+            if bottom-top<1.0 { bottom = top+1.0 }
+            ex_rect(mut s,x-half,top,x+half,bottom,0x404040)
+            if b>a { ex_rect(mut s,x-half+1.0,top+1.0,x+half-1.0,bottom-1.0,0xffffff) }
+        } else if special_at(d,cl,i) is .Some(b) {
+            ex_line(mut s,x,ex_y(p,b),x+tick,ex_y(p,b),1.5,0x404040)
+        }
+    }
+    ex_category_labels(mut s,p,d.labels)
+    s
+}
+
+priv struct SurfaceGrid { sub: u64,n: u64,m: u64,lo: f64,step: f64,bands: u64 }
+
+priv struct SurfaceView { ox: f32,oy: f32,span: f32,dx: f32,dy: f32,tall: f32,n: u64,m: u64,lo: f64,hi: f64 }
+
+priv fn cell_band(z: Vec<Vec<f64>>,g: SurfaceGrid,c: u64,r: u64) -> u64 {
+    let i = std.num.min(c/g.sub,g.n-2)
+    let j = std.num.min(r/g.sub,g.m-2)
+    let u = ((c-i*g.sub).to_f64()+0.5)/g.sub.to_f64()
+    let v = ((r-j*g.sub).to_f64()+0.5)/g.sub.to_f64()
+    surface_band(surface_value(z,i,j,u,v),g.lo,g.step,g.bands)
+}
+
+priv fn surface_at(s: SurfaceView,i: u64,j: u64,v: f64) -> ui.canvas.Pt {
+    let fx = i.to_f32()/(s.n-1).to_f32()
+    let fy = j.to_f32()/(s.m-1).to_f32()
+    ui.canvas.Pt { x: s.ox+s.span*fx+s.dx*fy,y: s.oy-s.dy*fy-s.tall*((v-s.lo)/(s.hi-s.lo)).to_f32() }
+}
+
+priv fn surface_band(z: f64,lo: f64,step: f64,bands: u64) -> u64 {
+    if step<=0.0 || z<=lo { return 0 }
+    std.num.min(bands-1,std.f64.floor((z-lo)/step).to_u64())
+}
+
+// Bilinear value inside cell (i,j) at fractions (u,v).
+priv fn surface_value(z: Vec<Vec<f64>>,i: u64,j: u64,u: f64,v: f64) -> f64 {
+    let a = z[j][i]
+    let b = z[j][i+1]
+    let c = z[j+1][i]
+    let e = z[j+1][i+1]
+    a*(1.0-u)*(1.0-v)+b*u*(1.0-v)+c*(1.0-u)*v+e*u*v
+}
+
+// Grid of values, one row per series, one column per category. Blank
+// cells count as zero, as in Excel's default of plotting gaps as zero for
+// surfaces (not measured).
+priv fn surface_grid(d: SpecialData) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = []
+    let n: u64 = 0
+    for v in d.values { n = std.num.max(n,v.len()) }
+    n = std.num.min(n,30)
+    for k in 0..std.num.min(d.values.len(),15) {
+        let row: Vec<f64> = []
+        for i in 0..n { row.push(special_at(d,k,i) ?? 0.0) }
+        out.push(move row)
+    }
+    out
+}
+
+priv fn surface_scene(kind: str,d: SpecialData,w: f32,h: f32) -> ExScene {
+    let s = ExScene {}
+    let z = surface_grid(d)
+    let m = z.len()
+    let n = if m==0 { 0 } else { z[0].len() }
+    if m<2 || n<2 { return ExScene { note: "Surface charts need at least two rows and two series" } }
+    let low = z[0][0]
+    let high = z[0][0]
+    for row in z { for x in row {
+        low = std.f64.min(low,x)
+        high = std.f64.max(high,x)
+    } }
+    let (lo,hi,step) = ex_axis_free(low,high)
+    let bands = std.num.max(1,std.f64.round((hi-lo)/step).to_u64())
+    for k in 0..bands { s.keys.push(ExKey { name: "${ex_short(lo+step*k.to_f64())}-${ex_short(lo+step*(k+1).to_f64())}",rgb: ex_palette(k) }) }
+    let wire = kind=="wireframe" || kind=="wirecontour"
+    if kind=="contour" || kind=="wirecontour" {
+        // Top view: subdivide each cell and color it by value band.
+        let x0: f32 = 64.0
+        let x1 = w-6.0
+        let y0: f32 = 4.0
+        let y1 = h-20.0
+        let cells = (n-1)*(m-1)
+        let sub = std.num.clamp(std.f64.floor(std.f64.sqrt(1200.0/cells.to_f64())).to_u64(),1,6)
+        let cw = (x1-x0)/((n-1)*sub).to_f32()
+        let ch = (y1-y0)/((m-1)*sub).to_f32()
+        let cols = (n-1)*sub
+        let rows = (m-1)*sub
+        let g = SurfaceGrid { sub,n,m,lo,step,bands }
+        for r in 0..rows {
+            for c in 0..cols {
+                let k = cell_band(z,g,c,r)
+                // Series run upward from the bottom edge.
+                let x = x0+cw*c.to_f32()
+                let y = y1-ch*(r+1).to_f32()
+                if !wire { ex_rect(mut s,x,y,x+cw+0.5,y+ch+0.5,ex_palette(k)) }
+                else {
+                    if c+1<cols && cell_band(z,g,c+1,r)!=k { ex_line(mut s,x+cw,y,x+cw,y+ch,1.5,ex_palette(std.num.max(k,cell_band(z,g,c+1,r)))) }
+                    if r+1<rows && cell_band(z,g,c,r+1)!=k { ex_line(mut s,x,y,x+cw,y,1.5,ex_palette(std.num.max(k,cell_band(z,g,c,r+1)))) }
+                }
+            }
+        }
+        if wire { for (a,b,c2,e) in [(x0,y0,x1,y0),(x0,y1,x1,y1),(x0,y0,x0,y1),(x1,y0,x1,y1)] { ex_line(mut s,a,b,c2,e,1.0,0xbfbfbf) } }
+        let p = ExPlot { x0,x1,y0,y1 }
+        let labels: Vec<str> = []
+        for i in 0..n { labels.push(if i<d.labels.len() { d.labels[i].clone() } else { "" }) }
+        // Category labels sit on the grid points, not in the middle of slots.
+        let every = std.num.max(1,(56.0/std.num.max((x1-x0)/(n-1).to_f32(),1.0)).to_u64()+1)
+        for i in 0..n {
+            if i%every!=0 { continue }
+            let x = x0+(x1-x0)*i.to_f32()/(n-1).to_f32()
+            ex_text(mut s,x-30.0,p.y1+2.0,60.0,labels[i],1)
+        }
+        for j in 0..m {
+            let y = y1-(y1-y0)*j.to_f32()/(m-1).to_f32()
+            s.texts.push(ExText { x: 0.0,y: y-8.0,w: x0-4.0,text: if j<d.names.len() { d.names[j].clone() } else { "" },align: 2,light: true })
+        }
+        return s
+    }
+    // 3-D: categories run right, series run back and up, values up.
+    let ox: f32 = 44.0
+    let oy = h-22.0
+    let span = (w-ox-10.0)*0.68
+    let dx = (w-ox-10.0)*0.32
+    let dy = (h-30.0)*0.32
+    let tall = (h-30.0)*0.62
+    let view = SurfaceView { ox,oy,span,dx,dy,tall,n,m,lo,hi }
+    // Floor and back walls.
+    let a = surface_at(view,0,0,lo)
+    let b = surface_at(view,n-1,0,lo)
+    let c = surface_at(view,n-1,m-1,lo)
+    let e = surface_at(view,0,m-1,lo)
+    for (p1,p2) in [(a,b),(b,c),(c,e),(e,a)] { ex_line(mut s,p1.x,p1.y,p2.x,p2.y,1.0,0xbfbfbf) }
+    let top = surface_at(view,0,m-1,hi)
+    ex_line(mut s,e.x,e.y,top.x,top.y,1.0,0xbfbfbf)
+    let j = m-1
+    while j>0 {
+        j -= 1
+        for i in 0..n-1 {
+            let p1 = surface_at(view,i,j,z[j][i])
+            let p2 = surface_at(view,i+1,j,z[j][i+1])
+            let p3 = surface_at(view,i+1,j+1,z[j+1][i+1])
+            let p4 = surface_at(view,i,j+1,z[j+1][i])
+            let mean = (z[j][i]+z[j][i+1]+z[j+1][i+1]+z[j+1][i])/4.0
+            let rgb = ex_palette(surface_band(mean,lo,step,bands))
+            if !wire {
+                s.marks.push(ExMark { kind: 3,x: p1.x,y: p1.y,x2: p2.x,y2: p2.y,a0: p3.x,a1: p3.y,rgb })
+                s.marks.push(ExMark { kind: 3,x: p1.x,y: p1.y,x2: p3.x,y2: p3.y,a0: p4.x,a1: p4.y,rgb })
+            }
+            let line = if wire { rgb } else { 0x595959 }
+            ex_line(mut s,p1.x,p1.y,p2.x,p2.y,if wire { 1.2 } else { 0.5 },line)
+            ex_line(mut s,p1.x,p1.y,p4.x,p4.y,if wire { 1.2 } else { 0.5 },line)
+            if i==n-2 { ex_line(mut s,p2.x,p2.y,p3.x,p3.y,if wire { 1.2 } else { 0.5 },line) }
+            if j==m-2 { ex_line(mut s,p4.x,p4.y,p3.x,p3.y,if wire { 1.2 } else { 0.5 },line) }
+        }
+    }
+    // Value labels up the back-left edge, categories along the front.
+    let v = lo
+    let guard: u64 = 0
+    while v<=hi+step*0.001 && guard<12 {
+        let q = surface_at(view,0,0,v)
+        s.texts.push(ExText { x: 0.0,y: q.y-8.0,w: ox-4.0,text: ex_short(v),align: 2,light: true })
+        v += step
+        guard += 1
+    }
+    let every = std.num.max(1,(56.0/std.num.max(span/(n-1).to_f32(),1.0)).to_u64()+1)
+    for i in 0..n {
+        if i%every!=0 || i>=d.labels.len() { continue }
+        let q = surface_at(view,i,0,lo)
+        ex_text(mut s,q.x-30.0,q.y+2.0,60.0,d.labels[i],1)
+    }
+    s
+}
+
+priv fn special_scene(kind: str,d: SpecialData,w: f32,h: f32) -> ExScene {
+    if kind.starts_with("stock") { stock_scene(kind,d,w,h) } else { surface_scene(kind,d,w,h) }
+}
+
+priv fn special_panel(b: Book,c: ChartDetails,w: f32,h: f32,title: ui.StyleId,light: ui.StyleId,mut v: ui.View<Msg>) {
+    let d = special_data(b.pages,b.tab,c)
+    let head = if c.title.is_empty() { 0.0 } else { 28.0 }
+    let keys = !c.legend.is_empty()
+    let foot = if keys { 20.0 } else { 0.0 }
+    let pw = std.num.max(40.0,w-12.0)
+    let ph = std.num.max(30.0,h-head-foot-8.0)
+    let s = special_scene(c.special,d,pw,ph)
+    v.col("spChart",ui.Box { w: .Fill,h: .Fill,pad: ui.Insets.xy(6.0,2.0) }) { mut v =>
+        if !c.title.is_empty() {
+            v.row("spTitle",ui.Box { h: .Fixed(head),justify: .Center,align: .Center }) { mut v => v.text("caption",c.title,title) }
+        }
+        if keys && c.legend=="t" && !s.keys.is_empty() { ex_legend_view(mut v,s.keys,w) }
+        if !s.note.is_empty() { v.text_box("note",s.note,.Fill,.Fixed(22.0),light) }
+        else { ex_plot_view(mut v,s,pw,ph) }
+        if keys && c.legend!="t" && !s.keys.is_empty() { ex_legend_view(mut v,s.keys,w) }
+    }
+}
+
+priv fn build_special(b: Book,mode: u64) -> ChartDetails fails { Invalid } {
+    let p = b.pages[b.tab]
+    let kind = special_mode_kind(mode)
+    let area = selection(p)
+    let n = p.charts.len()
+    let count = area.r-area.l
+    let rows = area.b-area.t
+    if kind.is_empty() || p.locked || p.report.is_some() || n>=128 || !p.extra_ranges.is_empty() || rows==0 || rows>10000 || count>16 { fail .File }
+    let need: u64 = match kind { "stock-hlc" => 3,"stock-ohlc" => 4,"stock-vhlc" => 4,"stock-vohlc" => 5,_ => 0 }
+    if need>0 && count!=need { fail .File }
+    if need==0 && (count<2 || rows<2) { fail .File }
+    let numeric = true
+    for row in area.t+1..=area.b {
+        if !(value_at(p,row*16384+area.l) is .Num(_)) { numeric = false }
+        for col in 1..=count { if !(value_at(p,row*16384+area.l+col) is .Num(_)) { fail .File } }
+    }
+    let left = std.num.min(if count<=5 { area.r+1 } else { area.l+2 },16375)
+    let top = std.num.min(area.t+1+(n%6)*2,1048560)
+    let frame = ChartFrame { id: "embedded$n",area: Rect { l: left,t: top,r: left+7,b: top+14 } }
+    let legend = if kind.starts_with("stock") { "b" } else { "r" }
+    let c = ChartDetails { embedded: true,frame,special: kind.clone(),legend,legend_changed: true }
+    for col in 1..=count {
+        let key = area.t*16384+area.l+col
+        if shown(p,key).trim().is_empty() { fail .File }
+        let trace = ChartSeries { origin: col-1,numeric_x: numeric,changed: true,
+            categories: definition_target(p.name,source_vector(area,false,0)),
+            values: definition_target(p.name,source_vector(area,false,col)) }
+        if !set_series_name(mut trace,b.pages,b.tab,"=${label(key)}") { fail .File }
+        c.series.push(move trace)
+    }
+    let _ = special_chart_xml(c,b.pages)?
+    if !p.worksheet_path.is_empty() {
+        let .Ok(z) = try zip.Archive.from_bytes_with(b.original_xlsx,xlsx_limits()) else { fail .File }
+        append_embedded(mut z,p.worksheet_path,c,b.pages)?
+    }
+    c
+}
+
+priv fn add_special(mut b: Book,mode: u64) {
+    if b.pages[b.tab].locked { b.info = "Protected sheet"
+        return }
+    let kind = special_mode_kind(mode)
+    let .Ok(chart) = try build_special(b,mode) else {
+        b.info = match kind {
+            "stock-hlc" => "Select dates or labels, then High, Low and Close columns, with headers",
+            "stock-ohlc" => "Select dates or labels, then Open, High, Low and Close columns, with headers",
+            "stock-vhlc" => "Select dates or labels, then Volume, High, Low and Close columns, with headers",
+            "stock-vohlc" => "Select dates or labels, then Volume, Open, High, Low and Close columns, with headers",
+            _ => "Select labels and at least two numeric columns and two rows, with headers",
+        }
+        return
+    }
+    place_chart(mut b,move chart)
+}
+
+// Series with their caches and linked names, written by the shared trace
+// writer; stock price series hide their connecting line.
+priv fn special_series(c: ChartDetails,pages: Vec<Page>,i: u64,hidden_line: bool,smooth: bool) -> str fails { Invalid } {
+    let trace = c.series[i].clone()
+    trace.changed = true
+    if trace.linked { trace.name_changed = true }
+    let item = series_template(trace)
+    for tag in ["idx","order"] { item = set_attr(item,element(item,tag)?.tag,"val",i) }
+    let text = write_series_trace(item,trace,pages)?
+    if hidden_line {
+        let .Ok(found) = try text.find("</c:tx>") else { fail .File }
+        let at = found+7
+        text = splice(text,at,at,"<c:spPr><a:ln w='19050'><a:noFill/></a:ln></c:spPr><c:marker><c:symbol val='none'/></c:marker>")
+    }
+    if smooth {
+        let end = text.len()-8
+        if text[end..text.len()]!="</c:ser>" { fail .File }
+        text = splice(text,end,end,"<c:smooth val='0'/>")
+    }
+    text
+}
+
+priv fn special_chart_xml(c: ChartDetails,pages: Vec<Page>) -> str fails { Invalid } {
+    if !special_drawable(c) || c.series.len()>64 { fail .File }
+    let kind = c.special
+    let cat = "<c:catAx><c:axId val='1'/><c:scaling><c:orientation val='minMax'/></c:scaling><c:delete val='0'/><c:axPos val='b'/><c:numFmt formatCode='General' sourceLinked='1'/><c:majorTickMark val='out'/><c:minorTickMark val='none'/><c:tickLblPos val='nextTo'/><c:crossAx val='2'/><c:crosses val='autoZero'/><c:auto val='1'/><c:lblAlgn val='ctr'/><c:lblOffset val='100'/><c:noMultiLvlLbl val='0'/></c:catAx>"
+    let value = "<c:valAx><c:axId val='2'/><c:scaling><c:orientation val='minMax'/></c:scaling><c:delete val='0'/><c:axPos val='l'/><c:majorGridlines/><c:numFmt formatCode='General' sourceLinked='1'/><c:majorTickMark val='out'/><c:minorTickMark val='none'/><c:tickLblPos val='nextTo'/><c:crossAx val='1'/><c:crosses val='autoZero'/><c:crossBetween val='between'/></c:valAx>"
+    let plot = ""
+    let view = ""
+    if kind.starts_with("stock") {
+        let volume = kind.starts_with("stock-v")
+        let prices = ""
+        for i in (if volume { 1u64 } else { 0 })..c.series.len() { prices.push(special_series(c,pages,i,true,true)?) }
+        let bars = if kind.ends_with("ohlc") { "<c:upDownBars><c:gapWidth val='150'/><c:upBars/><c:downBars/></c:upDownBars>" } else { "" }
+        if volume {
+            let vol = special_series(c,pages,0,false,false)?
+            let second = "<c:catAx><c:axId val='3'/><c:scaling><c:orientation val='minMax'/></c:scaling><c:delete val='1'/><c:axPos val='b'/><c:majorTickMark val='out'/><c:minorTickMark val='none'/><c:tickLblPos val='nextTo'/><c:crossAx val='4'/><c:crosses val='autoZero'/><c:auto val='1'/><c:lblAlgn val='ctr'/><c:lblOffset val='100'/><c:noMultiLvlLbl val='0'/></c:catAx><c:valAx><c:axId val='4'/><c:scaling><c:orientation val='minMax'/></c:scaling><c:delete val='0'/><c:axPos val='r'/><c:numFmt formatCode='General' sourceLinked='1'/><c:majorTickMark val='out'/><c:minorTickMark val='none'/><c:tickLblPos val='nextTo'/><c:crossAx val='3'/><c:crosses val='max'/><c:crossBetween val='between'/></c:valAx>"
+            plot = "<c:barChart><c:barDir val='col'/><c:grouping val='clustered'/><c:varyColors val='0'/>$vol<c:gapWidth val='150'/><c:axId val='1'/><c:axId val='2'/></c:barChart><c:stockChart>$prices<c:hiLowLines/>$bars<c:axId val='3'/><c:axId val='4'/></c:stockChart>$cat$value$second"
+        } else {
+            plot = "<c:stockChart>$prices<c:hiLowLines/>$bars<c:axId val='1'/><c:axId val='2'/></c:stockChart>$cat$value"
+        }
+    } else {
+        let series = ""
+        for i in 0..c.series.len() { series.push(special_series(c,pages,i,false,false)?) }
+        let wire = if kind=="wireframe" || kind=="wirecontour" { "1" } else { "0" }
+        let family = if kind=="contour" || kind=="wirecontour" { "surfaceChart" } else { "surface3DChart" }
+        let depth = "<c:serAx><c:axId val='3'/><c:scaling><c:orientation val='minMax'/></c:scaling><c:delete val='0'/><c:axPos val='b'/><c:majorTickMark val='out'/><c:minorTickMark val='none'/><c:tickLblPos val='nextTo'/><c:crossAx val='2'/><c:crosses val='autoZero'/></c:serAx>"
+        plot = "<c:$family><c:wireframe val='$wire'/>$series<c:axId val='1'/><c:axId val='2'/><c:axId val='3'/></c:$family>$cat${value.replace("<c:crossBetween val='between'/>","<c:crossBetween val='midCat'/>")}$depth"
+        view = if family=="surfaceChart" { "<c:view3D><c:rotX val='90'/><c:rotY val='0'/><c:rAngAx val='0'/><c:perspective val='0'/></c:view3D>" }
+            else { "<c:view3D><c:rotX val='15'/><c:rotY val='20'/><c:rAngAx val='0'/><c:perspective val='30'/></c:view3D>" }
+        view.push("<c:floor><c:thickness val='0'/></c:floor><c:sideWall><c:thickness val='0'/></c:sideWall><c:backWall><c:thickness val='0'/></c:backWall>")
+    }
+    let ns = "http://schemas.openxmlformats.org/drawingml/2006"
+    let chart = "<c:chartSpace xmlns:a='$ns/main' xmlns:c='$ns/chart' xmlns:r='$DOC_REL'><c:chart><c:autoTitleDeleted val='1'/>$view<c:plotArea><c:layout/>$plot</c:plotArea><c:plotVisOnly val='1'/><c:dispBlanksAs val='gap'/></c:chart></c:chartSpace>"
+    apply_chart_details(chart,ChartDetails { type_changed: false,bars: ChartBars {},extras: ChartExtras {},..c.clone() })?
+}
 
 priv fn extra_chart_commands(mut strip: RibbonStrip,normal: ui.StyleId) {
     let labels = ["Waterfall","Histogram","Pareto","Box & Whisker","Treemap","Sunburst","Funnel"]
     for i in 0..labels.len() {
         ribbon_button(mut strip,"embed${i+10}",labels[i],normal,.ViewOption { name: "embedChart${i+10}" })
+    }
+    let stock = ["High-Low-Close","Open-High-Low-Close","Volume-HLC","Volume-OHLC","3-D Surface","Wireframe Surface","Contour","Wireframe Contour"]
+    for i in 0..stock.len() {
+        ribbon_button(mut strip,"embed${i+20}",stock[i],normal,.ViewOption { name: "embedChart${i+20}" })
     }
 }

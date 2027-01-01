@@ -72,7 +72,18 @@ Excel reapplies its PivotTable style after refresh on load.
 | [x] | Insert → Charts → Place on This Sheet creates those seven types; saving writes a chartex part, a chartEx drawing relationship and an `mc:AlternateContent` anchor with a fallback shape | Unverified (`--chartex`) |
 | [x] | Chartex title, legend position, data labels and waterfall "Last Point Total" edits splice the original part; size and position edits rewrite only the anchor; unknown XML survives | Tested in Sheets |
 | [ ] | Chartex: delete and duplicate of imported charts, axis titles, number formats, series colors and styles, map charts, editing bins or quartile method | Not started |
-| [ ] | Preview of stock and surface charts | Not started |
+| [x] | Stock charts (High-Low-Close, Open-High-Low-Close with up-down bars, and both volume variants with prices on a second axis) and surface charts (3-D surface, wireframe, contour, wireframe contour) are drawn from the live cells; imported ones keep their XML and offer title and legend edits | Unverified (`--stock-surface`) |
+| [x] | Insert → Charts → Place on This Sheet creates the eight stock and surface types as stockChart, barChart + stockChart, surface3DChart and surfaceChart parts | Unverified (`--stock-surface`) |
+| [ ] | Stock and surface: changing the data range, series formatting, band colors and major unit, rotation, data labels; volume charts whose stock group comes before the bar group are not drawn | Not started |
+| [ ] | Combo charts with a secondary axis (Sheets' own Combo uses one value axis) | Not started |
+
+The stock and surface previews are approximations: surface bands use
+rounded axis steps and the Office palette rather than the chart style's
+band colors, contours are drawn from a bilinear grid in up to six
+subdivisions per cell rather than Excel's contour lines, blank surface
+cells count as zero, the 3-D view uses a fixed oblique projection rather
+than the chart's rotation and perspective, and surfaces show at most 30
+categories and 15 series.
 
 Chartex previews use documented rules that have not been compared with
 Excel yet: automatic bins use Scott's rule (3.5 × sample standard
