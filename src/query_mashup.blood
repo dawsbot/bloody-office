@@ -1,0 +1,268 @@
+namespace sheets
+
+// Get & Transform queries stored in a workbook. Excel keeps the M code in a
+// DataMashup custom XML part (MS-QDEFF): base64 of a binary stream with an
+// OPC package holding Formulas/Section1.m, followed by permissions and a
+// metadata block that records where each query loads.
+priv struct WorkbookQuery {
+    name: str,
+    formula: str,
+    load: str = "Connection only",
+    target: str = "",
+    destination: str = "",
+    connection: str = "",
+    connection_id: u64 = 0,
+    status: str = "",
+    created: bool = false,
+}
+
+@derive(std.Default)
+priv struct QueryAccess {
+    files: std.Set<str> = std.Set.new(),
+    web: std.Set<str> = std.Set.new(),
+    pending: str = "",
+}
+
+priv struct WorkbookQueries {
+    items: Vec<WorkbookQuery> = [],
+    section: str = "",
+    mashup_path: str = "",
+    problem: str = "",
+    selected: u64 = 0,
+    first_line: u64 = 0,
+    access: QueryAccess = QueryAccess {},
+    retry: Vec<u64> = [],
+}
+
+priv fn mashup_u32(data: [u8], at: u64) -> u64 fails { Invalid } {
+    if at+4>data.len() { fail .File }
+    data[at].to_u64()+data[at+1].to_u64()*256+data[at+2].to_u64()*65536+data[at+3].to_u64()*16777216
+}
+
+// Custom XML parts may be UTF-16 (usually little endian with a BOM) or UTF-8.
+priv fn custom_xml_text(data: [u8]) -> str fails { Invalid } {
+    if data.len()>=2 && ((data[0]==255 && data[1]==254) || (data[0]==254 && data[1]==255)) {
+        let little = data[0]==255
+        let out = ""
+        let i: u64 = 2
+        while i+1<data.len() {
+            let unit = if little { data[i].to_u32()+data[i+1].to_u32()*256 } else { data[i].to_u32()*256+data[i+1].to_u32() }
+            i += 2
+            if unit>=55296 && unit<=56319 {
+                if i+1>=data.len() { fail .File }
+                let low = if little { data[i].to_u32()+data[i+1].to_u32()*256 } else { data[i].to_u32()*256+data[i+1].to_u32() }
+                if low<56320 || low>57343 { fail .File }
+                i += 2
+                out.push_scalar(65536+(unit-55296)*1024+(low-56320))
+                continue
+            }
+            if unit>=56320 && unit<=57343 { fail .File }
+            out.push_scalar(unit)
+        }
+        return out
+    }
+    let start: u64 = if data.len()>=3 && data[0]==239 && data[1]==187 && data[2]==191 { 3 } else { 0 }
+    let .Ok(text) = try std.text.from_utf8_slice(data[start..data.len()]) else { fail .File }
+    text
+}
+
+priv fn bom_text(data: [u8]) -> str fails { Invalid } {
+    let start: u64 = if data.len()>=3 && data[0]==239 && data[1]==187 && data[2]==191 { 3 } else { 0 }
+    let .Ok(text) = try std.text.from_utf8_slice(data[start..data.len()]) else { fail .File }
+    text
+}
+
+// The decoded stream: the section document and the metadata XML.
+priv struct MashupParts { section: str, metadata: str }
+
+priv fn decode_mashup(blob: [u8]) -> MashupParts fails { Invalid } {
+    if mashup_u32(blob,0)?!=0 { fail .File }
+    let size = mashup_u32(blob,4)?
+    if 8+size>blob.len() { fail .File }
+    let .Ok(package) = try zip.Archive.from_bytes_with(blob[8..8+size],xlsx_limits()) else { fail .File }
+    let section = bom_text(part(package,"Formulas/Section1.m")?)?
+    let at = 8+size
+    let permissions = mashup_u32(blob,at)?
+    at += 4+permissions
+    let metadata = ""
+    if at+4<=blob.len() {
+        let length = mashup_u32(blob,at)?
+        let start = at+4
+        if start+length<=blob.len() && length>=8 {
+            let xml_size = mashup_u32(blob,start+4)?
+            if start+8+xml_size<=blob.len() { metadata = bom_text(blob[start+8..start+8+xml_size])? }
+        }
+    }
+    MashupParts { section, metadata }
+}
+
+priv fn percent_decode(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i<text.len() {
+        let c = text.byte(i)
+        if c==37 && i+2<text.len() {
+            let hi = hex_digit(text.byte(i+1))
+            let lo = hex_digit(text.byte(i+2))
+            if hi<16 && lo<16 {
+                out.push_byte((hi*16+lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn hex_digit(c: u8) -> u64 {
+    if c>=48 && c<=57 { return (c-48).to_u64() }
+    if c>=65 && c<=70 { return (c-55).to_u64() }
+    if c>=97 && c<=102 { return (c-87).to_u64() }
+    99
+}
+
+priv fn element_text(source: str, name: str) -> str {
+    let .Ok(found) = try elements(source,name) else { return "" }
+    if found.is_empty() || found[0].tag.kind is .EmptyTag { return "" }
+    xml.decode(source[found[0].tag.end..found[0].close])
+}
+
+// Metadata entries keyed by query name: FillEnabled, FillTarget and so on.
+priv fn mashup_entries(metadata: str) -> Map<str,Map<str,str>> {
+    let out: Map<str,Map<str,str>> = Map.new()
+    let .Ok(items) = try elements(metadata,"Item") else { return out }
+    for item in items {
+        if item.tag.kind is .EmptyTag { continue }
+        let node = metadata[item.tag.start..item.end].clone()
+        if element_text(node,"ItemType")!="Formula" { continue }
+        let path = percent_decode(element_text(node,"ItemPath"))
+        let slash = path.find("/") ?? path.len()
+        if slash>=path.len() { continue }
+        let name = path[slash+1..path.len()].clone()
+        let values: Map<str,str> = Map.new()
+        for e in elements(node,"Entry") ?? [] {
+            values.insert(attr(e.tag,node,"Type"),attr(e.tag,node,"Value"))
+        }
+        out.insert(name,move values)
+    }
+    out
+}
+
+// `Location=Name;` or `Location="Name with ; semicolons";` in dbPr.
+priv fn mashup_location(connection: str) -> str {
+    let at = connection.find("Location=") ?? connection.len()
+    if at>=connection.len() { return "" }
+    let rest = connection[at+9..connection.len()].clone()
+    if rest.starts_with("\"") {
+        let end = rest.find_from("\"",1) ?? rest.len()
+        return rest[1..end].clone()
+    }
+    let end = rest.find(";") ?? rest.len()
+    rest[0..end].clone()
+}
+
+priv fn find_mashup(z: zip.Archive) -> (str,str) {
+    for e in z.entries() {
+        if !e.path.starts_with("customXml/") || e.path.contains("itemProps") || e.path.contains("_rels") || !e.path.ends_with(".xml") { continue }
+        let .Ok(data) = try part(z,e.path) else { continue }
+        let .Ok(text) = try custom_xml_text(data) else { continue }
+        if text.contains("schemas.microsoft.com/DataMashup") { return (e.path.clone(),text) }
+    }
+    ("","")
+}
+
+priv fn read_queries(data: [u8], pages: Vec<Page>) -> WorkbookQueries {
+    let out = WorkbookQueries {}
+    let .Ok(z) = try zip.Archive.from_bytes_with(data,xlsx_limits()) else { return out }
+    let (path,text) = find_mashup(z)
+    if path.is_empty() { return out }
+    out.mashup_path = path.clone()
+    let .Ok(root) = try element(text,"DataMashup") else {
+        out.problem = "The query definitions could not be read"
+        return out
+    }
+    let encoded = std.bytes.Bytes.new()
+    for c in text[root.tag.end..root.close].chars() {
+        if c>32 && c<128 { encoded.push_byte(c.to_u8()) }
+    }
+    let .Ok(blob) = try std.enc.base64_decode_vec(encoded.view_of(),.Standard) else {
+        out.problem = "The query definitions could not be decoded"
+        return out
+    }
+    let .Ok(parts) = try decode_mashup(blob) else {
+        out.problem = "The query package could not be opened"
+        return out
+    }
+    out.section = parts.section.clone()
+    let entries = mashup_entries(parts.metadata)
+    let .Ok(program) = try m_parse_section(parts.section) else {
+        out.problem = "The query formulas could not be parsed"
+        return out
+    }
+    let connections: Map<str,(u64,str)> = Map.new()
+    if z.find("xl/connections.xml").is_some() {
+        let conns = xml_part(z,"xl/connections.xml") ?? ""
+        for e in elements(conns,"connection") ?? [] {
+            let node = conns[e.tag.start..e.end].clone()
+            let db = elements(node,"dbPr") ?? []
+            if db.is_empty() { continue }
+            let location = mashup_location(attr(db[0].tag,node,"connection"))
+            if location.is_empty() { continue }
+            connections.insert(location,(std.num.parse_u64(attr(e.tag,conns,"id")) ?? 0,attr(e.tag,conns,"name")))
+        }
+    }
+    for member in program.members {
+        let q = WorkbookQuery { name: member.name.clone(), formula: member.formula.clone() }
+        if connections.lookup(member.name) is .Some((id,name)) {
+            q.connection_id = id
+            q.connection = name
+        }
+        let values = entries.lookup(member.name) ?? Map.new()
+        let table = (values.get("FillEnabled") ?? "")=="l1" && (values.get("FillObjectType") ?? "sTable")=="sTable"
+        let model = (values.get("FillToDataModelEnabled") ?? "")=="l1"
+        let target = values.get("FillTarget") ?? ""
+        if target.starts_with("s") { q.target = target[1..target.len()].clone() }
+        q.load = if table && model { "Table and Data Model" } else if table { "Table" } else if model { "Data Model" } else { "Connection only" }
+        if !q.target.is_empty() && !pages.is_empty() {
+            for def in pages[0].data.tables {
+                if std.text.upper(def.title)!=std.text.upper(q.target) { continue }
+                let tab = def.area.t/1048576
+                if tab<pages.len() { q.destination = "${pages[tab].name}!${area_text(local_area(def.area))}" }
+            }
+        }
+        out.items.push(move q)
+    }
+    out
+}
+
+test "DataMashup decoding reads each query formula and load destination" {
+    provide { std.sys.Host } {
+        let data = query_fixture_bytes()
+        let pages = unpack(data)?
+        let q = read_queries(data,pages)
+        assert q.problem=="" && q.mashup_path=="customXml/item1.xml"
+        assert q.items.len()==3
+        assert q.items[0].name=="RegionTotals" && q.items[0].load=="Table" && q.items[0].target=="RegionTotals"
+        assert q.items[0].destination=="Summary!A1:C4" && q.items[0].connection=="Query - RegionTotals" && q.items[0].connection_id==1
+        assert q.items[0].formula.starts_with("let\r\n    Source = Excel.CurrentWorkbook(){[Name=\"Orders\"]}[Content],")
+        assert q.items[0].formula.ends_with("#\"Sorted Rows\"")
+        assert q.items[1].name=="Managers" && q.items[1].load=="Connection only" && q.items[1].destination==""
+        assert q.items[2].destination=="Report!A1:D4" && q.items[2].connection_id==3
+        assert q.section.starts_with("section Section1;")
+    }
+}
+
+test "custom XML text handles UTF-16 surrogates and UTF-8 byte order marks" {
+    let le: Vec<u8> = [255,254,65,0,61,216,0,222]
+    assert custom_xml_text(le)?=="A😀"
+    let be: Vec<u8> = [254,255,0,66]
+    assert custom_xml_text(be)?=="B"
+    let utf8: Vec<u8> = [239,187,191,67]
+    assert custom_xml_text(utf8)?=="C"
+    let broken: Vec<u8> = [255,254,0,220]
+    assert (try custom_xml_text(broken)).is_err()
+    assert mashup_location("Provider=Microsoft.Mashup.OleDb.1;Data Source=$$Workbook$$;Location=\"A;B\";Extended")=="A;B"
+    assert percent_decode("Section1/My%20Query")=="Section1/My Query"
+}

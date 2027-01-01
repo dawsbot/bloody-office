@@ -37,3 +37,38 @@ Program, server and topics are case-sensitive. Values can be numbers, TRUE, FALS
 `=CALL(REGISTER.ID("libm","sqrt","BB"),81)` returns 9. Direct calls such as `=CALL("libm","pow","BBB",2,3)` are also supported. Microsoft documents [CALL](https://support.microsoft.com/en-us/excel/functions/call-function) for macro sheets. Sheets provides a restricted worksheet implementation with a built-in registry. Only double arguments and results are supported.
 
 Accepted library names are libm, libm.so.6, libSystem.B.dylib, msvcrt, msvcrt.dll and ucrtbase.dll. They all select the same cross-platform math implementation. Allowed operations are fabs, sqrt, ceil, floor, exp, log, log10, sin, cos, tan, asin, acos, atan, sinh, cosh, tanh, atan2, pow and hypot. Registration IDs are local indices. No native library is loaded from a workbook.
+
+## Get & Transform (Power Query)
+
+Sheets opens workbooks that contain Power Query queries. It shows their cached tables and keeps the query parts byte for byte when it saves. Those parts are the DataMashup custom XML part, `xl/connections.xml`, the query tables and the tables bound to them. Open **Data → Queries & Connections** to see each query's name, where it loads and its M formula.
+
+**Refresh** and **Refresh All** run the queries in Sheets' own M evaluator. Each loaded query replaces the contents of its destination table. The table grows or shrinks in place and keeps its `ExternalData` name in step. If the result would overwrite a cell next to the table, Sheets stops and names that cell. If a refresh adds columns, Sheets adds the matching query table fields when it saves. Sheets does not rewrite the DataMashup part. Connection-only queries are evaluated to check them but load nothing. Sheets never loads queries into the Data Model.
+
+### Sandbox
+
+The evaluator cannot reach files or the network on its own. Sheets reads only the files you allowed, and it reads them before the evaluator runs.
+
+- `File.Contents(path)` stops the refresh and asks **Allow file …** or **Deny** in the Queries & Connections ribbon. Choosing a file in **From Text/CSV** allows that one path. Permissions last for the current session only and are never saved in the workbook.
+- `Web.Contents` needs your approval for its HTTPS origin. After you approve it, the response still comes only from the offline [web cache](#https-responses-and-images). Sheets never makes the request.
+- `OData.Feed`, `Sql.Database`, `Odbc.*`, `SharePoint.*`, `Json.Document` and other network sources are denied by default. After you approve one, it fails with "Sheets cannot connect to … sources yet". `Folder.Files` and `Excel.Workbook` are not supported.
+
+### Supported M
+
+The evaluator handles `let … in`, records, lists and `{a..b}` ranges, functions with optional parameters, `each` and `_`, `[Field]` and `{index}` access with `?`, row lookup `{[Key=…]}`, `try … otherwise`, `error`, `if`, `??`, `meta`, `is` and `as`. It also covers the arithmetic, comparison, `&`, `and`, `or` and `not` operators. Errors in individual cells stay in their cells, as in Power Query. Sheets loads those cells as blanks and reports how many it found.
+
+Library: `#table`, `Excel.CurrentWorkbook`, `File.Contents`, `Csv.Document` (delimiter, columns, UTF-8 or Windows-1252), `Text.FromBinary`, `Web.Contents`. The Table functions are PromoteHeaders, TransformColumnTypes, SelectRows, SelectColumns, RemoveColumns, RenameColumns, ReorderColumns, AddColumn, AddIndexColumn, TransformColumns, ReplaceValue, FillDown, Sort, Group, NestedJoin (all six join kinds), ExpandTableColumn, RowCount, ColumnNames, FirstN, Skip, RemoveFirstN, Distinct, FromRecords, FromRows, FromList, ToRecords, Column and Combine. The List functions are Sum, Count, Average, Min, Max, Distinct, Select, Transform, First, Last, Contains, Sort, Combine and RemoveNulls. `Record.Field` and `Record.FieldNames` are supported. Text basics include Upper, Lower, Proper, Trim, Length, Start, End, Middle, Range, Contains, StartsWith, EndsWith, Replace, From, Combine, Split, PadStart, PadEnd, BeforeDelimiter and AfterDelimiter. Number basics include From, Round (banker's rounding by default), RoundUp, RoundDown, Abs, Mod, IntegerDivide, Power, Sqrt and ToText. `Int64.From` and `Logical.From` are supported too.
+
+### Creating queries
+
+- **From Text/CSV** builds the query Excel would generate: `Csv.Document(File.Contents(…))`, promoted headers and a Changed Type step that detects whole numbers, numbers and text. The result loads to a table on a new sheet.
+- **From Table/Range** queries the selected table through `Excel.CurrentWorkbook()`. If the selection is not in a table, Sheets first turns the current region into one.
+
+Queries created in Sheets last only for the session. Saving keeps their loaded values as an ordinary table. They are not yet written to the DataMashup part, so Excel does not see them as queries.
+
+### Known gaps
+
+Dates, times, durations and date types are not supported. `type date` conversions produce cell errors, and `#date` is unknown. Number and text formatting follows en-US only. Custom comparers and key-equality functions are ignored except `Comparer.OrdinalIgnoreCase` in Text.Contains, StartsWith and EndsWith. Query folding, privacy levels, parameters and functions defined as queries have not been tested. Neither have the Query Editor, load-destination changes or undo for a refresh. Refreshing clears that sheet's undo history, as Excel does.
+
+### Verification status
+
+The fixture [tests/power_query/sales.xlsx](../tests/power_query/sales.xlsx) is generated by `scripts/power-query-fixtures.py` in the layout Excel writes. Its cached results were computed in Python and match Sheets' own refresh. Desktop Excel has not yet opened, refreshed or re-saved the fixture or a workbook saved by Sheets, because the lab machine was unavailable. So byte preservation is tested, but Excel's acceptance of refreshed query tables and the numeric results are unverified. Text.From number formatting and the default join kinds are also unverified.

@@ -1,0 +1,224 @@
+# Ribbon, menus and shortcuts
+
+This page compares Sheets with the Excel 365 ribbon. Each command is marked
+**yes** (works like Excel), **partial** (works with limits) or **missing**.
+
+The keyboard shortcuts for Windows and Mac are in
+[`tests/shortcuts.tsv`](../tests/shortcuts.tsv). A test sends every listed
+key to the grid and checks which command it runs. `--verify-ribbon` runs the
+same check from each release binary, so the Windows rows are checked on
+Windows.
+
+Sheets shows one row of ribbon commands at a time. A group button such as
+**Cells** or **Find** opens that group's commands, and **‹ Home** goes back.
+On Windows, Alt (or F10) shows key tips. Home accepts Excel's two-letter tips:
+Alt+H, F, D opens Find; Alt+H, A, C centers; Alt+H, V, S opens Paste Special;
+Alt+H, I inserts cells; Alt+H, D deletes cells. On the Mac, the workbook
+commands are also in the native Edit, View, Insert, Format, Formulas, Data and
+Review menus.
+
+## Summary
+
+| Area | Yes | Partial | Missing |
+|---|---:|---:|---:|
+| Ribbon commands (below) | 71 | 18 | 48 |
+| Windows shortcuts | 123 | 4 | 21 |
+| Mac shortcuts | 86 | 9 | 9 |
+
+This change added 27 Windows shortcuts and 27 Mac shortcuts. F4 used to only
+toggle references and now also repeats the last action. It also added the
+Insert Cells and Delete Cells choices, row and column selection, and Home's
+two-letter key tips. Before the change the counts were:
+
+| Area | Yes | Partial | Missing |
+|---|---:|---:|---:|
+| Ribbon commands | 70 | 17 | 50 |
+| Windows shortcuts | 96 | 4 | 48 |
+| Mac shortcuts | 59 | 9 | 36 |
+
+## File (Backstage)
+
+| Command | Status | Notes |
+|---|---|---|
+| Home, New, Open, Info | yes | Windows and Linux Backstage; native File menu on the Mac |
+| Save, Save As, Save a Copy | yes | |
+| Print (with preview and page settings) | yes | |
+| Export (CSV, TSV) | yes | PDF export is missing |
+| Share, Publish | missing | |
+| Close | yes | |
+| Options | partial | Sheets preferences and Trust Center settings |
+| Account, Feedback | missing | |
+
+## Home
+
+| Group | Command | Status | Notes |
+|---|---|---|---|
+| Clipboard | Paste | yes | |
+| Clipboard | Paste Special (values, formulas, formats, transpose, operations, skip blanks, links, column widths) | yes | |
+| Clipboard | Cut, Copy | yes | |
+| Clipboard | Format Painter | yes | |
+| Font | Font family and size | yes | |
+| Font | Increase and decrease font size | missing | |
+| Font | Bold, Italic, Underline, Strikethrough | yes | |
+| Font | Borders | yes | |
+| Font | Fill Color, Font Color | yes | |
+| Alignment | Top, Middle, Bottom | yes | |
+| Alignment | Left, Center, Right | yes | |
+| Alignment | Orientation | missing | |
+| Alignment | Increase and decrease indent | missing | |
+| Alignment | Wrap Text | yes | |
+| Alignment | Merge & Center, Merge Across, Merge Cells, Unmerge | yes | |
+| Number | Number format list | yes | |
+| Number | Accounting, Percent, Comma | yes | |
+| Number | Increase and decrease decimal | yes | |
+| Number | More Number Formats (Format Cells) | yes | |
+| Styles | Conditional Formatting | yes | Color scales, data bars, icons, top/bottom, duplicates, formulas, Manage Rules |
+| Styles | Format as Table | partial | Table styles from **Insert → Table** |
+| Styles | Cell Styles | missing | |
+| Cells | Insert Cells (shift right or down, entire row or column) | yes | New. Moves the block with Cut and Paste, so formulas follow the cells |
+| Cells | Delete Cells (shift left or up, entire row or column) | partial | New. References to deleted cells are not changed to #REF! |
+| Cells | Insert or delete sheet rows and columns | yes | |
+| Cells | Row Height, Column Width | partial | Taller, Shorter, Wider, Narrower steps and header drag |
+| Cells | AutoFit Row Height and Column Width | missing | |
+| Cells | Hide & Unhide rows, columns, sheets | yes | |
+| Cells | Rename Sheet, Move Sheet | yes | |
+| Cells | Copy Sheet, Tab Color | missing | |
+| Cells | Protect Sheet, Lock Cell | yes | |
+| Cells | Format Cells | yes | |
+| Editing | AutoSum (Sum, Average, Count, Max, Min) | yes | |
+| Editing | Fill (Down, Right, Up, Left, Series, Flash Fill) | yes | |
+| Editing | Clear Contents, Clear Formats | yes | |
+| Editing | Clear All, Clear Comments, Clear Hyperlinks | partial | Clear Formats and Remove Link are separate |
+| Editing | Sort & Filter | yes | On the Data tab and the Home key tips |
+| Editing | Find, Replace, Go To, Go To Special | yes | |
+| Editing | Select Objects, Selection Pane | missing | |
+| Analysis | Analyze Data | missing | |
+
+## Insert
+
+| Group | Command | Status | Notes |
+|---|---|---|---|
+| Tables | PivotTable | yes | Rows, columns, values, date groups, slicer |
+| Tables | Recommended PivotTables | missing | |
+| Tables | Table | yes | Calculated columns, totals, styles |
+| Illustrations | Pictures, Shapes, Icons, SmartArt, Screenshot | missing | Cell pictures from IMAGE work |
+| Charts | Column, Bar, Line, Pie, Area, Scatter, Bubble, Radar, Doughnut, Combo | yes | |
+| Charts | Recommended Charts | missing | |
+| Charts | Maps, Waterfall, Histogram, Treemap, Sunburst, Funnel | missing | |
+| Charts | PivotChart | partial | Chart view of a PivotTable |
+| Sparklines | Line, Column, Win/Loss | missing | |
+| Filters | Slicer | partial | One linked PivotTable slicer |
+| Filters | Timeline | missing | |
+| Links | Link | yes | |
+| Comments | Comment (threaded) | missing | Notes work |
+| Text | Text Box, Header & Footer, WordArt, Signature Line, Object | missing | |
+| Symbols | Equation, Symbol | missing | |
+| Cells | Row Above, Column Left, Worksheet | partial | Excel puts these on Home → Cells |
+
+## Page Layout
+
+| Group | Command | Status | Notes |
+|---|---|---|---|
+| Themes | Themes, Colors, Fonts, Effects | missing | |
+| Page Setup | Margins, Orientation, Size | yes | In the Print pane |
+| Page Setup | Print Area | yes | |
+| Page Setup | Breaks | missing | |
+| Page Setup | Background | missing | |
+| Page Setup | Print Titles | yes | |
+| Scale to Fit | Width, Height, Scale | missing | |
+| Sheet Options | Gridlines and Headings (view and print) | partial | Print gridlines and view gridlines; no headings toggle |
+| Arrange | Bring Forward, Send Backward, Align, Group, Rotate | missing | |
+
+## Formulas
+
+| Group | Command | Status | Notes |
+|---|---|---|---|
+| Function Library | Insert Function | missing | Completion suggestions and argument hints work |
+| Function Library | AutoSum | yes | |
+| Function Library | Recently Used, Financial, Logical, Text, Date & Time, Lookup, Math, More | missing | Function picker menus |
+| Defined Names | Name Manager, Define Name | yes | Workbook and sheet scope |
+| Defined Names | Use in Formula | partial | Names appear in completion |
+| Defined Names | Create from Selection | missing | |
+| Formula Auditing | Trace Precedents, Trace Dependents, Remove Arrows | yes | |
+| Formula Auditing | Show Formulas | yes | |
+| Formula Auditing | Error Checking | yes | |
+| Formula Auditing | Evaluate Formula | yes | |
+| Formula Auditing | Watch Window | yes | |
+| Calculation | Calculate Now | yes | |
+| Calculation | Calculate Sheet | partial | Recalculates all sheets |
+| Calculation | Calculation Options (Automatic, Manual) | missing | |
+
+## Data
+
+| Group | Command | Status | Notes |
+|---|---|---|---|
+| Get & Transform | From Text/CSV, From Table/Range | partial | See [Get & Transform](EXTERNAL_DATA.md#get--transform-power-query) |
+| Get & Transform | From Web, From Picture, Recent Sources, Existing Connections | missing | |
+| Queries & Connections | Refresh All, Queries & Connections | partial | |
+| Queries & Connections | Properties, Edit Links | missing | |
+| Data Types | Stocks, Geography | partial | Saved entity values and fields |
+| Sort & Filter | Sort A to Z, Sort Z to A, Sort | yes | |
+| Sort & Filter | Filter, Clear, Reapply | yes | |
+| Sort & Filter | Advanced Filter | missing | |
+| Data Tools | Text to Columns | yes | |
+| Data Tools | Flash Fill | yes | |
+| Data Tools | Remove Duplicates | yes | |
+| Data Tools | Data Validation | yes | |
+| Data Tools | Circle Invalid Data | yes | |
+| Data Tools | Consolidate, Relationships, Manage Data Model | missing | |
+| Forecast | What-If Analysis (Scenario Manager, Goal Seek, Data Table) | yes | |
+| Forecast | Forecast Sheet | missing | FORECAST.ETS functions work |
+| Outline | Group, Ungroup | yes | |
+| Outline | Subtotal | missing | SUBTOTAL function works |
+| Analyze | Solver | partial | Linear, integer and bounded nonlinear models |
+
+## Review
+
+| Group | Command | Status | Notes |
+|---|---|---|---|
+| Proofing | Spelling, Thesaurus, Workbook Statistics | missing | |
+| Accessibility | Check Accessibility | missing | |
+| Language | Translate | missing | |
+| Comments | New Comment, Delete, Previous, Next, Show Comments | missing | Threaded comments |
+| Notes | New, Edit, Delete, Previous, Next, Show or Hide | yes | |
+| Protect | Protect Sheet, Unprotect Sheet | yes | |
+| Protect | Protect Workbook | partial | Workbook structure locks are respected, not set |
+| Protect | Allow Edit Ranges | missing | |
+| Protect | Lock Cell, Hide Formula | yes | Excel puts these on Format Cells → Protection |
+
+## View
+
+| Group | Command | Status | Notes |
+|---|---|---|---|
+| Sheet View | Keep, Exit, New, Options | missing | |
+| Workbook Views | Normal | yes | |
+| Workbook Views | Page Break Preview, Page Layout, Custom Views | missing | |
+| Show | Gridlines | yes | |
+| Show | Formula Bar, Headings, Ruler | partial | Formula bar expands and collapses; it cannot be hidden |
+| Zoom | Zoom In, Zoom Out, 100% | yes | |
+| Zoom | Zoom to Selection | missing | |
+| Window | Freeze Panes, Freeze Top Row, Freeze First Column | yes | |
+| Window | New Window, Arrange All, Split, Hide, View Side by Side | missing | |
+| Macros | View Macros | yes | |
+| Macros | Record Macro | missing | |
+
+## Developer
+
+| Group | Command | Status | Notes |
+|---|---|---|---|
+| Code | Visual Basic | yes | Edit, run and debug VBA in a sandbox |
+| Code | Macros | yes | |
+| Code | Record Macro, Use Relative References | missing | |
+| Code | Macro Security | yes | Trust Center settings |
+| Add-ins | Add-ins, Excel Add-ins, COM Add-ins | missing | |
+| Controls | Insert, Design Mode, Properties, View Code, Run Dialog | missing | UserForms are in progress separately |
+| XML | Source, Map Properties, Import, Export | missing | |
+
+## Context menu and Quick Access
+
+| Command | Status | Notes |
+|---|---|---|
+| Cell context menu (Shift+F10) | yes | Cut, Copy, Paste, Paste Special, Insert, Delete, Hide, Clear, Format Cells, Sort, Filter |
+| Row and column header menus | yes | |
+| Sheet tab menu (Insert, Delete, Rename, Move, Hide, Tab Color) | partial | Rename, move and hide are on **Home → Cells** |
+| Quick Access Toolbar | yes | Customizable pins with key tips 1–9 |

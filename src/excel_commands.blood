@@ -1,0 +1,288 @@
+namespace sheets
+
+// Excel commands that compose existing grid operations: Insert and Delete
+// cells with shifting, row and column selection, Repeat (F4) and outline
+// shortcuts. docs/RIBBON.md and tests/shortcuts.tsv list what they cover.
+
+priv fn full_columns(r: Rect) -> bool { r.t==0 && r.b==1048575 }
+priv fn full_rows(r: Rect) -> bool { r.l==0 && r.r==16383 }
+
+// Messages that F4 (and Ctrl+Y with nothing to redo on Windows) repeat.
+priv fn repeatable(msg: Msg) -> bool {
+    if msg is .Decorate { op } { return op!="freeze" && op!="unfreeze" }
+    if msg is .Action { tool } { return tool is .InsertRow | .RemoveRow | .InsertCol | .RemoveCol | .FillDown | .FillRight | .FillUp | .FillLeft }
+    if msg is .Run { op } { return op.starts_with("cells:") && !op.ends_with("Dialog") }
+    msg is .Format { .. } | .Bold | .Clear
+}
+
+// Return true after handling the message. Called by `on` before the grid
+// dispatch, so the commands here see the same modal state as the grid.
+priv fn excel_command(mut b: Book,msg: Msg,mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let p = b.pages[b.tab]
+    let idle = !p.editing && p.entry.is_none() && b.pick_origin.is_none()
+    let redo_repeat = msg is .Redo && !std.os.macos() && p.redo.is_empty()
+    if idle && (msg is .Cycle || redo_repeat) {
+        if b.last_action is .Some(action) {
+            let again = action.clone()
+            b.repeating = true
+            on(mut b,again,mut cmds)
+            b.repeating = false
+        } else if msg is .Cycle { b.info = "Nothing to repeat" }
+        return true
+    }
+    if repeatable(msg) && !b.repeating { b.last_action = .Some(msg.clone()) }
+    let .Run { op } = msg else { return false }
+    if op=="format:font" {
+        format_open(mut b)
+        if std.mem.take(mut b.format_dialog) is .Some(d) { b.format_dialog = .Some(FormatDraft { panel: "Font",..d }) }
+        return true
+    }
+    if op=="select:row" || op=="select:column" {
+        if !idle { return false }
+        let r = selection(p)
+        let i = b.tab
+        b.pages[i].walk = .None
+        b.pages[i].extra_ranges.clear()
+        if op=="select:row" {
+            b.pages[i].selected = r.t*16384
+            b.pages[i].anchor = .Some(r.b*16384+16383)
+        } else {
+            b.pages[i].selected = r.l
+            b.pages[i].anchor = .Some(1048575*16384+r.r)
+        }
+        cmds.focus(ui.key("root").child("grid"))
+        return true
+    }
+    if op=="nav:home" || op=="nav:active" {
+        let i = b.tab
+        if op=="nav:home" {
+            b.pages[i].selected = target(p,.Home,false)
+            b.pages[i].anchor = .None
+            b.pages[i].walk = .None
+            b.pages[i].extra_ranges.clear()
+        }
+        b.pages[i].scroll_row = .None
+        b.pages[i].wheel = 0.0
+        cmds.focus(ui.key("root").child("grid"))
+        return true
+    }
+    if op=="outline:add" || op=="outline:remove" {
+        outline_action(mut b,op[8..op.len()],!full_columns(selection(p)),0)
+        return true
+    }
+    if !op.starts_with("cells:") { return false }
+    let kind = op[6..op.len()]
+    if kind=="insertDialog" || kind=="deleteDialog" {
+        let r = selection(p)
+        let insert = kind=="insertDialog"
+        // Excel skips the dialog for whole rows or columns.
+        if full_rows(r) { on(mut b,.Action { tool: if insert { .InsertRow } else { .RemoveRow } },mut cmds)
+            return true }
+        if full_columns(r) { on(mut b,.Action { tool: if insert { .InsertCol } else { .RemoveCol } },mut cmds)
+            return true }
+        b.context_menu = false
+        b.ribbon_page = 0
+        b.ribbon = if insert { "Insert Cells" } else { "Delete Cells" }
+        return true
+    }
+    match kind {
+        "entireRow" => on(mut b,.Action { tool: if b.ribbon=="Delete Cells" { .RemoveRow } else { .InsertRow } },mut cmds),
+        "entireColumn" => on(mut b,.Action { tool: if b.ribbon=="Delete Cells" { .RemoveCol } else { .InsertCol } },mut cmds),
+        "deleteRow" => on(mut b,.Action { tool: .RemoveRow },mut cmds),
+        "deleteColumn" => on(mut b,.Action { tool: .RemoveCol },mut cmds),
+        "insertRow" => on(mut b,.Action { tool: .InsertRow },mut cmds),
+        "insertColumn" => on(mut b,.Action { tool: .InsertCol },mut cmds),
+        _ => shift_cells(mut b,kind),
+    }
+    if b.ribbon=="Insert Cells" || b.ribbon=="Delete Cells" { b.ribbon = "Home" }
+    cmds.focus(ui.key("root").child("grid"))
+    true
+}
+
+// Shift a block with the cut-and-paste move, so notes, links, styles and
+// conditions travel with the cells and Undo restores everything in one step.
+// References follow Excel's Insert/Delete Cells rule instead of the cut rule
+// (see LineShift): the move carries a banded LineShift, so each reference in
+// the workbook is rewritten once, and one that pointed at a deleted cell
+// becomes #REF! rather than reading whatever moved into it.
+priv fn shift_cells(mut b: Book,kind: str) {
+    let i = b.tab
+    let p = b.pages[i]
+    if p.locked { b.info = "Protected sheet"
+        return }
+    if !p.extra_ranges.is_empty() { b.info = "Select one continuous range"
+        return }
+    let r = selection(p)
+    let h = r.b-r.t+1
+    let w = r.r-r.l+1
+    let end = last(p)
+    let bottom = end/16384
+    let right = end%16384
+    let source = r
+    let target = r
+    let row = kind=="shiftDown" || kind=="shiftUp"
+    let shift = LineShift { name: std.text.upper(p.name),row,at: if row { r.t } else { r.l },count: if row { h } else { w },
+        remove: kind=="shiftUp" || kind=="shiftLeft",band_lo: if row { r.l } else { r.t },band_hi: if row { r.r } else { r.b } }
+    if kind=="shiftDown" {
+        if bottom>=r.t && bottom+h>1048575 { b.info = "Cannot shift nonblank cells off the worksheet"
+            return }
+        // Move at least the selected block, even when it and everything below
+        // it is blank, so references to those cells still move down.
+        let stop = std.num.min(1048575-h,std.num.max(bottom,r.b))
+        if stop<r.t { b.info = "Inserted cells"
+            return }
+        source = Rect { l: r.l,r: r.r,t: r.t,b: stop }
+        target = Rect { l: r.l,r: r.r,t: r.t+h,b: stop+h }
+    } else if kind=="shiftRight" {
+        if right>=r.l && right+w>16383 { b.info = "Cannot shift nonblank cells off the worksheet"
+            return }
+        let stop = std.num.min(16383-w,std.num.max(right,r.r))
+        if stop<r.l { b.info = "Inserted cells"
+            return }
+        source = Rect { l: r.l,r: stop,t: r.t,b: r.b }
+        target = Rect { l: r.l+w,r: stop+w,t: r.t,b: r.b }
+    } else if kind=="shiftUp" {
+        // Include blank rows so the block always covers the deleted cells.
+        let stop = std.num.min(1048575,std.num.max(bottom,r.b+h))
+        if r.b==1048575 { clear_area(mut b,r)
+            return }
+        source = Rect { l: r.l,r: r.r,t: r.b+1,b: stop }
+        target = Rect { l: r.l,r: r.r,t: r.t,b: stop-h }
+    } else if kind=="shiftLeft" {
+        let stop = std.num.min(16383,std.num.max(right,r.r+w))
+        if r.r==16383 { clear_area(mut b,r)
+            return }
+        source = Rect { l: r.r+1,r: stop,t: r.t,b: r.b }
+        target = Rect { l: r.l,r: stop-w,t: r.t,b: r.b }
+    } else { return }
+    b.pages[i].anchor = .Some(source.t*16384+source.l)
+    b.pages[i].selected = source.b*16384+source.r
+    b.pages[i].walk = .None
+    let .Ok(plan) = try copy_plan(b.pages[i]) else {
+        restore_selection(mut b,r)
+        b.info = "Shift fewer than 200,000 cells"
+        return
+    }
+    if !cut_allowed(b.pages[i],plan) {
+        restore_selection(mut b,r)
+        b.info = "Cannot shift merged or spilled cells"
+        return
+    }
+    let text = copy_text(b.pages[i],plan)
+    snapshot_copy(mut b,plan,text,true)
+    if b.area_move is .Some(found) {
+        let source_move = found.clone()
+        source_move.shift = .Some(move shift)
+        b.area_move = .Some(move source_move)
+    }
+    b.pages[i].anchor = .None
+    b.pages[i].selected = target.t*16384+target.l
+    let prior = b.pages[i].undo.len()
+    paste_text(mut b,text,.Paste)
+    recalc_paste(mut b.pages,i,prior)
+    clear_copy(mut b)
+    restore_selection(mut b,r)
+    if b.pages[i].undo.len()!=prior { b.dirty = true
+        b.info = if kind=="shiftUp" || kind=="shiftLeft" { "Deleted cells" } else { "Inserted cells" } }
+}
+
+priv fn restore_selection(mut b: Book,r: Rect) {
+    let i = b.tab
+    b.pages[i].walk = .None
+    b.pages[i].anchor = if r.l==r.r && r.t==r.b { .None } else { .Some(r.b*16384+r.r) }
+    b.pages[i].selected = r.t*16384+r.l
+}
+
+priv fn clear_area(mut b: Book,r: Rect) {
+    restore_selection(mut b,r)
+    let _ = format_range(mut b.pages[b.tab],.Clear)
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+}
+
+priv fn cell_shift_buttons(b: Book,mut strip: RibbonStrip,normal: ui.StyleId,accent: ui.StyleId) {
+    let insert = b.ribbon=="Insert Cells"
+    if insert {
+        ribbon_button(mut strip,"shiftRight","Shift cells right",normal,.Run { op: "cells:shiftRight" })
+        ribbon_button(mut strip,"shiftDown","Shift cells down",accent,.Run { op: "cells:shiftDown" })
+    } else {
+        ribbon_button(mut strip,"shiftLeft","Shift cells left",normal,.Run { op: "cells:shiftLeft" })
+        ribbon_button(mut strip,"shiftUp","Shift cells up",accent,.Run { op: "cells:shiftUp" })
+    }
+    ribbon_button(mut strip,"entireRow","Entire row",normal,.Run { op: "cells:entireRow" })
+    ribbon_button(mut strip,"entireColumn","Entire column",normal,.Run { op: "cells:entireColumn" })
+    ribbon_button(mut strip,"cancelCells","Cancel",normal,.Ribbon { name: "Home" })
+}
+
+// Shortcuts from Excel that map onto existing messages. Control combinations
+// on the Mac use the Control key, as Excel for Mac does.
+priv fn excel_keys(b: Book,mut v: ui.View<Msg>) {
+    let p = b.pages[b.tab]
+    let mac = std.os.macos()
+    let mod = ui.Mods { cmd: true }
+    let control = ui.Mods { cmd: !mac,ctrl: mac }
+    let idle = b.picker.is_empty() && p.entry.is_none() && !p.editing
+    // Insert and Delete cells: Ctrl+Shift+= (Ctrl++) and Ctrl+-.
+    v.key(.Char('='),ui.Mods { shift: true,..control },.Run { op: "cells:insertDialog" })
+    v.key(.Char('+'),ui.Mods { shift: true,..control },.Run { op: "cells:insertDialog" })
+    v.key(.Char('+'),control,.Run { op: "cells:insertDialog" })
+    if idle {
+        v.key(.Char('-'),mod,.Run { op: "cells:deleteDialog" })
+        if mac { v.key(.Char('-'),ui.Mods { ctrl: true },.Run { op: "cells:deleteDialog" }) }
+        v.key(.Space,control,.Run { op: "select:column" })
+        v.key(.Space,ui.Mods { shift: true },.Run { op: "select:row" })
+        v.key(.Space,ui.Mods { shift: true,..control },.All)
+        v.key(.Home,ui.Mods {},.Run { op: "nav:home" })
+    }
+    v.key(.F(9),ui.Mods { shift: true },.ViewOption { name: "calculate" })
+    v.key(.F(9),ui.Mods { ctrl: mac,cmd: !mac,opt: true },.ViewOption { name: "calculate" })
+    v.key(.F(5),ui.Mods { shift: true },.Ribbon { name: "Find" })
+    if mac {
+        // Excel for Mac: Control+G Go To, Command+Shift+F filter, Control+U edit,
+        // Command+Option+0 and Command+Option+- outline borders, Command+=
+        // calculate, Command+Shift+K and J group and ungroup.
+        v.key(.Char('g'),ui.Mods { ctrl: true },.Ribbon { name: "Go To" })
+        v.key(.Char('f'),ui.Mods { cmd: true,shift: true },.ViewOption { name: "autoFilter" })
+        v.key(.Char('l'),ui.Mods { ctrl: true,shift: true },.ViewOption { name: "autoFilter" })
+        if idle { v.key(.Char('u'),ui.Mods { ctrl: true },.InCell) }
+        v.key(.Char('0'),ui.Mods { cmd: true,opt: true },.Decorate { op: "borderOutside" })
+        v.key(.Char('-'),ui.Mods { cmd: true,opt: true },.Decorate { op: "borderNone" })
+        v.key(.Char('='),mod,.ViewOption { name: "calculate" })
+        v.key(.Char('k'),ui.Mods { cmd: true,shift: true },.Run { op: "outline:add" })
+        v.key(.Char('j'),ui.Mods { cmd: true,shift: true },.Run { op: "outline:remove" })
+        v.key(.Char('`'),ui.Mods { ctrl: true },.ViewOption { name: "formulas" })
+        v.key(.Char('1'),ui.Mods { ctrl: true },.ShowFormat)
+        v.key(.Char('t'),ui.Mods { ctrl: true },.Ribbon { name: "Ranges" })
+        v.key(.Char('h'),ui.Mods { ctrl: true },.Ribbon { name: "Replace" })
+        v.key(.Char('h'),ui.Mods { cmd: true,shift: true },.Ribbon { name: "Replace" })
+        v.key(.Char('e'),ui.Mods { ctrl: true },.ViewOption { name: "flashFill" })
+        v.key(.Char('v'),ui.Mods { cmd: true,ctrl: true },.Ribbon { name: "Paste Special" })
+        v.key(.Char('v'),ui.Mods { ctrl: true,opt: true },.Ribbon { name: "Paste Special" })
+        v.key(.Char('l'),mod,.Decorate { op: "left" })
+    } else {
+        // Excel for Windows: Ctrl+L table, Alt+Shift+Right and Left group and
+        // ungroup, Ctrl+Alt+= and Ctrl+Alt+- zoom, Alt+Shift+F1 new sheet.
+        v.key(.Char('l'),mod,.Ribbon { name: "Ranges" })
+        v.key(.Right,ui.Mods { opt: true,shift: true },.Run { op: "outline:add" })
+        v.key(.Left,ui.Mods { opt: true,shift: true },.Run { op: "outline:remove" })
+        v.key(.Char('='),ui.Mods { cmd: true,opt: true },.ViewOption { name: "zoom-in" })
+        v.key(.Char('-'),ui.Mods { cmd: true,opt: true },.ViewOption { name: "zoom-out" })
+        v.key(.F(1),ui.Mods { opt: true,shift: true },.Add)
+        v.key(.F(2),mod,.Pane { pane: .Print })
+        v.key(.F(12),mod,.Pane { pane: .Open })
+        v.key(.F(4),ui.Mods { shift: true },.Find { op: "next" })
+        if idle {
+            // Go To Special shortcuts: Ctrl+\ and Ctrl+Shift+| differences,
+            // Alt+; visible cells, Ctrl+/ current array, Ctrl+Shift+O notes.
+            v.key(.Char(92),mod,.Run { op: "special:Rows" })
+            v.key(.Char(92),ui.Mods { cmd: true,shift: true },.Run { op: "special:Cols" })
+            v.key(.Char('|'),ui.Mods { cmd: true,shift: true },.Run { op: "special:Cols" })
+            v.key(.Char(';'),ui.Mods { opt: true },.Run { op: "special:Visible" })
+            v.key(.Char('/'),mod,.Run { op: "special:Array" })
+            v.key(.Char('o'),ui.Mods { cmd: true,shift: true },.Run { op: "special:Notes" })
+            v.key(.Backspace,mod,.Run { op: "nav:active" })
+        }
+        v.key(.Char('f'),ui.Mods { cmd: true,shift: true },.Run { op: "format:font" })
+        v.key(.Char('p'),ui.Mods { cmd: true,shift: true },.Run { op: "format:font" })
+    }
+}
