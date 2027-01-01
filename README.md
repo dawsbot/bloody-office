@@ -290,7 +290,7 @@ In implementation order. Each box covers the full item.
 - [x] [Edit VBA code](docs/VBA.md#edit-code), insert, rename and remove modules, and save the project into .xlsm workbooks.
 - [x] [Run VBA macros](docs/VBA.md#run-macros) from the Macros dialog and the Immediate Window in a sandbox with Trust Center settings.
 - [ ] Support the Excel object model in macros.
-- [ ] Support Power Query.
+- [ ] Support Power Query. Sheets keeps query parts intact, shows queries in **Data → Queries & Connections**, and refreshes a subset of M in a sandbox. See [Get & Transform](docs/EXTERNAL_DATA.md#get--transform-power-query) for what works. Not yet verified against desktop Excel.
 
 ### Working so far
 

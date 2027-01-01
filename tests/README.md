@@ -171,7 +171,7 @@ To check a local directory offline, run `python3 scripts/check-corpus.py /path/t
 
 ### Power Query workbooks
 
-[sales.xlsx](power_query/sales.xlsx) holds three Get & Transform queries: a grouped summary of the Orders table, a connection-only lookup and a merged report. `python3 scripts/power-query-fixtures.py tests/power_query` regenerates it. The generator writes the parts in the layout Excel uses (a DataMashup custom XML part, connections, query tables and the tables bound to them). It also computes the cached results in Python. Desktop Excel has not opened, refreshed or saved this fixture yet, so it is still unverified. `blood test -k "Power Query"` checks that Sheets shows the cached tables and keeps the query parts byte for byte when it saves edits.
+[sales.xlsx](power_query/sales.xlsx) holds three Get & Transform queries: a grouped summary of the Orders table, a connection-only lookup and a merged report. `python3 scripts/power-query-fixtures.py tests/power_query` regenerates it. The generator writes the parts in the layout Excel uses (a DataMashup custom XML part, connections, query tables and the tables bound to them). It also computes the cached results in Python. Desktop Excel has not opened, refreshed or saved this fixture yet, so it is still unverified. `blood test -k "Power Query"` checks that Sheets shows the cached tables and keeps the query parts byte for byte when it saves edits. `blood test -k refresh` re-runs the queries in the Sheets M evaluator and checks that the results match the cached tables. It also checks that growing a query table moves its name and that new columns get query table fields. Both sides of that comparison come from Sheets and the Python generator, not from Excel.
 
 ## Additional numerical checks
 
