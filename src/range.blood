@@ -100,22 +100,58 @@ priv fn table(p: Page, s: Rect, tsv: bool) -> std.bytes.Bytes {
     out
 }
 
+priv fn clear_copy(mut b: Book) {
+    b.copied_values.clear()
+    b.copied_styles.clear()
+    b.copied_formulas.clear()
+    b.clipboard_text = ""
+    b.cutting = false
+}
+
+priv fn snapshot_copy(mut b: Book, s: Rect, text: str, cutting: bool) {
+    clear_copy(mut b)
+    b.cutting = cutting
+    b.clipboard_text = text.replace("\r\n","\n")
+    b.copy_origin = s.t*16384+s.l
+    for y in s.t..=s.b {
+        let row: Vec<str> = []
+        for x in s.l..=s.r {
+            let id = y*16384+x
+            row.push(shown(b.pages[b.tab],id))
+            b.copied_styles.push(look_at(b.pages[b.tab],id))
+            if b.pages[b.tab].data.raw.lookup(id) is .Some(f) && f.starts_with("=") {
+                b.copied_formulas.insert(id,f.clone())
+            }
+        }
+        b.copied_values.push(move row)
+    }
+}
+
 priv fn paste_text(mut b: Book, text: str, msg: Msg) {
     let i = b.tab
     let normalized = text.replace("\r\n","\n")
-    let internal = normalized==b.clipboard_text && !b.clipboard_text.is_empty()
-    let rows = normalized.split("\n")
-    let height = rows.len()
-    if !internal && height>1 && rows[height-1].is_empty() { height -= 1 }
-    if height==0 || height>200000 { b.info = "Paste too large"
+    let internal = normalized==b.clipboard_text && !b.copied_values.is_empty()
+    let formats = msg is .PasteFormats
+    if !internal && formats { b.info = "Copy cells in this workbook to paste formats"
         return }
     let cells: Vec<Vec<str>> = []
     let width: u64 = 0
-    for y in 0..height {
-        let fields = rows[y].split("\t")
-        width = std.num.max(width,fields.len())
-        cells.push(move fields)
+    if internal {
+        cells = b.copied_values.clone()
+        width = cells[0].len()
+    } else {
+        let rows = normalized.split("\n")
+        let lines = rows.len()
+        if lines>1 && rows[lines-1].is_empty() { lines -= 1 }
+        if lines==0 || lines>200000 { b.info = "Paste too large"
+            return }
+        for y in 0..lines {
+            let fields = rows[y].split("\t")
+            width = std.num.max(width,fields.len())
+            cells.push(move fields)
+        }
     }
+    let height = cells.len()
     let transposed = msg is .TransposeValues
     let values = transposed || msg is .PasteValues
     let w = if transposed { height } else { width }
@@ -125,6 +161,7 @@ priv fn paste_text(mut b: Book, text: str, msg: Msg) {
     let areas = b.pages[i].extra_ranges.clone()
     areas.push(selection(b.pages[i]))
     let edits: Vec<Edit> = []
+    let batch = b.pages[i].batch+1
     let seen: std.Set<u64> = std.Set.new()
     let count: u64 = 0
     // Validate every destination before changing the first cell.
@@ -155,7 +192,7 @@ priv fn paste_text(mut b: Book, text: str, msg: Msg) {
                 if !seen.insert(k) { b.info = "Paste destinations overlap"
                     return }
                 let value = cells[y][x].clone()
-                if internal && !values {
+                if internal && !values && !formats {
                     let src = b.copy_origin+y*16384+x
                     if b.copied_formulas.lookup(src) is .Some(f) {
                         value = if b.cutting { f.clone() } else { translate_formula(f,src,k) }
@@ -166,7 +203,7 @@ priv fn paste_text(mut b: Book, text: str, msg: Msg) {
                     b.info = "Copy calculated values before pasting formula text as values"
                     return
                 }
-                if !b.pages[i].lists.is_empty() {
+                if !formats && !b.pages[i].lists.is_empty() {
                     let list = choices_at(b.pages[i],k)
                     if !list.is_empty() && !value.is_empty() && !list.split(",").contains(value) {
                         b.info = "Paste contains an invalid list choice"
@@ -178,15 +215,28 @@ priv fn paste_text(mut b: Book, text: str, msg: Msg) {
                     return
                 }
                 let old = b.pages[i].data.raw.get(k) ?? ""
-                if old!=value { edits.push(Edit { id: k, before: old, after: value }) }
+                if formats { value = old.clone() }
+                let looks: Option<LookChange> = .None
+                if internal && (formats || msg is .Paste) {
+                    let before = look_at(b.pages[i],k)
+                    let after = b.copied_styles[y*width+x].clone()
+                    if before!=after { looks = .Some(LookChange { before, after }) }
+                }
+                if old!=value || looks.is_some() {
+                    edits.push(Edit { id: k, before: old, after: value, batch, looks })
+                }
             }
         }
     }
     if edits.is_empty() { return }
+    b.pages[i].batch = batch
     for change in edits {
-        put(mut b.pages[i],change.id,change.after)
+        if change.looks is .Some(style) { assign_look(mut b.pages[i],change.id,style.after) }
+        if change.before!=change.after {
+            put(mut b.pages[i],change.id,change.after)
+            grow_ranges(mut b.pages,i,change.id)
+        }
         b.pages[i].undo.push(change.clone())
-        grow_ranges(mut b.pages,i,change.id)
     }
     b.pages[i].redo.clear()
     recalc(mut b.pages[i])
@@ -197,7 +247,7 @@ priv fn paste_text(mut b: Book, text: str, msg: Msg) {
 priv fn clipboard(mut b: Book, msg: Msg) needs { ui.WindowHost } {
     let i = b.tab
     let s = selection(b.pages[i])
-    if msg is .Paste | .PasteValues | .TransposeValues | .SkipBlanks {
+    if msg is .Paste | .PasteValues | .PasteFormats | .PasteFormulas | .TransposeValues | .SkipBlanks {
         let .Some(text) = ui.engine.host_clipboard_read(b.host) else { return }
         paste_text(mut b,text,msg)
         b.ribbon = "Home"
@@ -208,18 +258,7 @@ priv fn clipboard(mut b: Book, msg: Msg) needs { ui.WindowHost } {
             return }
         let text = table(b.pages[i], s, true).to_str() ?? ""
         if !ui.engine.host_clipboard_write(b.host, text) { return }
-        b.cutting = msg is .Cut
-        b.copied_formulas.clear()
-        b.clipboard_text = text.replace("\r\n","\n")
-        b.copy_origin = s.t*16384+s.l
-        for y in s.t..=s.b {
-            for x in s.l..=s.r {
-                let id = y*16384+x
-                if b.pages[i].data.raw.lookup(id) is .Some(f) && f.starts_with("=") {
-                    b.copied_formulas.insert(id,f.clone())
-                }
-            }
-        }
+        snapshot_copy(mut b,s,text,msg is .Cut)
         if msg is .Cut {
             b.dirty = format_range(mut b.pages[i], Msg.Clear)
         }
@@ -238,8 +277,11 @@ test "shift down extends and reverses" {
 
 priv fn check_paste() -> bool {
     let b = Book { pages: [page("Paste")] }
-    b.clipboard_text = "3\t5"
-    b.copied_formulas.insert(0,"=A2+1")
+    put(mut b.pages[0],0,"=A2+1")
+    put(mut b.pages[0],16384,"2")
+    put(mut b.pages[0],1,"5")
+    recalc(mut b.pages[0])
+    snapshot_copy(mut b,rect(0,1),"3\t5",false)
     b.pages[0].selected = 2
     b.pages[0].anchor = .Some(5)
     b.pages[0].extra_ranges.push(rect(16386,16387))
@@ -271,4 +313,39 @@ priv fn check_paste() -> bool {
 
 test "paste special tiles formulas, transposes values and checks all destinations first" {
     assert check_paste()
+}
+
+priv fn check_paste_styles() -> bool {
+    let b = Book { pages: [page("From"),page("To")] }
+    put(mut b.pages[0],0,"=1+1")
+    put(mut b.pages[0],1,"two\tcolumns\none cell")
+    let _ = b.pages[0].bold.insert(0)
+    let _ = b.pages[0].fill.insert(1)
+    recalc(mut b.pages[0])
+    let text = table(b.pages[0],rect(0,1),true).to_str() ?? ""
+    snapshot_copy(mut b,rect(0,1),text,false)
+    let _ = b.pages[0].bold.remove(0)
+    b.tab = 1
+    put(mut b.pages[1],0,"=6+1")
+    put(mut b.pages[1],1,"old")
+    recalc(mut b.pages[1])
+    paste_text(mut b,text,.PasteFormats)
+    if !b.pages[1].bold.contains(0) || !b.pages[1].fill.contains(1) || shown(b.pages[1],0)!="7" { return false }
+    if !replay(mut b.pages[1],true) || b.pages[1].bold.contains(0) || b.pages[1].fill.contains(1) { return false }
+    b.pages[1].selected = 0
+    paste_text(mut b,text,.PasteFormulas)
+    if shown(b.pages[1],0)!="2" || b.pages[1].bold.contains(0) { return false }
+    if !replay(mut b.pages[1],true) || shown(b.pages[1],1)!="old" || shown(b.pages[1],0)!="7" { return false }
+    b.pages[1].selected = 0
+    paste_text(mut b,text,.Paste)
+    if !replay(mut b.pages[1],true) || !replay(mut b.pages[1],false) { return false }
+    if b.pages[1].data.raw.len()!=2 || shown(b.pages[1],1)!="two\tcolumns\none cell" { return false }
+    if !b.pages[1].bold.contains(0) || !b.pages[1].fill.contains(1) { return false }
+    let .Ok(data) = try pack(b.pages) else { return false }
+    let .Ok(saved) = try unpack(data) else { return false }
+    saved[1].bold.contains(0) && saved[1].fill.contains(1) && (saved[1].data.raw.get(0) ?? "")=="=1+1"
+}
+
+test "paste styles and formulas independently with single step undo and XLSX reopening" {
+    assert check_paste_styles()
 }
