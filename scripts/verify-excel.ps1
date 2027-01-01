@@ -49,7 +49,11 @@ try {
         $matches = 0
         foreach ($line in $fixtures[$name]) {
             if (!$line) { continue }
-            $formula, $expected = $line.Split("`t")
+            $formula, $expected, $excelOnly = $line.Split("`t")
+            if ($null -ne $excelOnly) {
+                Write-Output "Known difference $formula Sheets $expected Excel $excelOnly"
+                $expected = $excelOnly
+            }
             try {
                 $cell.Formula2 = $formula
                 [void]$cell.Calculate()

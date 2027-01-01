@@ -1,0 +1,230 @@
+namespace sheets
+
+// Integer orders. Series and recurrences follow NIST DLMF §§10.2, 10.6,
+// 10.8, 10.17, 10.25, 10.29, 10.31 and 10.32. Use positive arguments and
+// apply integer parity outside the kernels.
+priv fn bessel_series(x: f64,n: u64,modified: bool) -> f64 {
+    let term: f64 = 1.0
+    for j in 1..=n { term *= (0.5*x)/j.to_f64() }
+    let sum = term
+    let q = if modified { x*x*0.25 } else { -x*x*0.25 }
+    for k in 1..=1024 {
+        term *= q/(k*(n+k)).to_f64()
+        sum += term
+        if term.abs()<=sum.abs()*std.f64.EPSILON { break }
+    }
+    sum
+}
+
+// The logarithmic terms of Y0 and K0 use harmonic numbers. Differentiate
+// the same power series for order one instead of taking a finite difference.
+priv fn bessel_log_pair(x: f64,modified: bool) -> (f64,f64) {
+    let euler: f64 = 0.5772156649015329
+    let l = std.f64.ln(0.5*x)+euler
+    let q = if modified { x*x*0.25 } else { -x*x*0.25 }
+    let term: f64 = 1.0
+    let harmonic: f64 = 0.0
+    let value: f64 = 0.0
+    let derivative: f64 = 0.0
+    for k in 1..=128 {
+        term *= q/(k*k).to_f64()
+        harmonic += 1.0/k.to_f64()
+        value += term*harmonic
+        derivative += 2.0*k.to_f64()*term*harmonic/x
+        if term.abs()<1.0e-20 { break }
+    }
+    let zero = bessel_series(x,0,modified)
+    let one = bessel_series(x,1,modified)
+    if modified { return (value-l*zero,zero/x+l*one-derivative) }
+    let scale = 2.0/std.f64.PI
+    (scale*(l*zero-value),scale*(l*one+derivative-zero/x))
+}
+
+// Large-argument expansions for J and Y, orders 0 and 1 only. Truncate
+// when terms stop decreasing, before the divergent tail.
+priv fn bessel_asymptotic(x: f64,n: u64,second: bool) -> f64 {
+    let mu = (4*n*n).to_f64()
+    let a: f64 = 1.0
+    let odd: f64 = 0.0
+    let even: f64 = 1.0
+    for k in 1..=64 {
+        let d = (2*k-1).to_f64()
+        let next = a*(mu-d*d)/(8.0*k.to_f64()*x)
+        if next.abs()>a.abs() { break }
+        a = next
+        let signed = if k%4>=2 { -a } else { a }
+        if k%2==0 { even += signed } else { odd += signed }
+        if a.abs()<1.0e-18 { break }
+    }
+    let phase = x-(0.25+0.5*n.to_f64())*std.f64.PI
+    let (s,c) = std.f64.sin_cos(phase)
+    let factor = std.f64.sqrt(2.0/std.f64.PI/x)
+    if second { factor*(s*even+c*odd) } else { factor*(c*even-s*odd) }
+}
+
+// When order exceeds argument, upward recurrence loses the smaller
+// solution. Normalize Miller's backward recurrence with J0 + 2 sum J2k = 1.
+priv fn bessel_down(x: f64,n: u64) -> f64 {
+    let k = 2*(n+32)
+    let next: f64 = 0.0
+    let current: f64 = 1.0
+    let target: f64 = 0.0
+    let sum: f64 = 0.0
+    while k>0 {
+        if current.abs()>1.0e100 {
+            current *= 1.0e-100
+            next *= 1.0e-100
+            sum *= 1.0e-100
+            target *= 1.0e-100
+        }
+        if k==n { target = current }
+        if k%2==0 { sum += current }
+        let prev = 2.0*k.to_f64()*current/x-next
+        next = current
+        current = prev
+        k -= 1
+    }
+    target/(current+2.0*sum)
+}
+
+// DLMF 10.32.9. Extend the integral over both signs of t and center
+// the quadrature at the exponent's maximum. This avoids underflow of K0
+// during an upward recurrence when the final order is large.
+priv fn bessel_k_integral(x: f64,n: u64) -> f64 {
+    let v = n.to_f64()
+    let max = std.f64.hypot(x,v)
+    let center = std.f64.ln((v+max)/x)
+    let step = 0.2/std.f64.sqrt(max)
+    let sum: f64 = 0.0
+    for i in 0..=128 {
+        let t = center+(i.to_f64()-64.0)*step
+        sum += std.f64.exp(v*t-x*std.f64.cosh(t))
+    }
+    sum*step*0.5
+}
+
+// For high orders, start at the peak term to avoid underflow. The two
+// tails decrease monotonically on either side of that term.
+priv fn bessel_i_scaled(x: f64,n: u64) -> f64 fails { Fault } {
+    if x>6000.0 { fail .Num }
+    let q = x*x*0.25
+    let peak = ((std.f64.hypot(x,n.to_f64())-n.to_f64())*0.5).to_u64()
+    let log_term = (n+2*peak).to_f64()*std.f64.ln(x*0.5)
+    for k in 1..=n+peak { log_term -= std.f64.ln(k.to_f64()) }
+    for k in 1..=peak { log_term -= std.f64.ln(k.to_f64()) }
+    let term: f64 = 1.0
+    let sum: f64 = 1.0
+    for k in peak+1..=peak+1024 {
+        term *= q/(k*(n+k)).to_f64()
+        sum += term
+        if term<=sum*std.f64.EPSILON { break }
+    }
+    term = 1.0
+    for j in 0..peak {
+        let k = peak-j
+        term *= (k*(n+k)).to_f64()/q
+        sum += term
+        if term<=sum*std.f64.EPSILON { break }
+    }
+    std.f64.exp(log_term+std.f64.ln(sum))
+}
+
+priv fn bessel_positive(name: str,x: f64,n: u64) -> f64 fails { Fault } {
+    if name=="BESSELI" {
+        if x>710.0 || n>512 { return bessel_i_scaled(x,n)? }
+        return bessel_series(x,n,true)
+    }
+    let modified = name=="BESSELK"
+    let second = name=="BESSELY"
+    if !modified && !second {
+        if x<14.0 { return bessel_series(x,n,false) }
+        if n.to_f64()>x { return bessel_down(x,n) }
+    }
+    if modified && x>=1.0 { return bessel_k_integral(x,n) }
+    let (a,b) = if x<14.0 { bessel_log_pair(x,modified) }
+        else { (bessel_asymptotic(x,0,second),bessel_asymptotic(x,1,second)) }
+    if n==0 { return a }
+    for j in 1..n {
+        let v = 2.0*j.to_f64()*b/x+(if modified { a } else { -a })
+        a = b
+        b = v
+    }
+    b
+}
+
+priv fn bessel_value(name: str,x: f64,order: f64) -> f64 fails { Fault } {
+    if !x.is_finite() || !order.is_finite() || order<0.0 || order>=4097.0 { fail .Num }
+    let n = order.to_u64()
+    if x<=0.0 && (name=="BESSELK" || name=="BESSELY") { fail .Num }
+    if x==0.0 { return if n==0 { 1.0 } else { 0.0 } }
+    let value = bessel_positive(name,x.abs(),n)?
+    if !value.is_finite() { fail .Num }
+    if x<0.0 && n%2==1 { -value } else { value }
+}
+
+priv fn special_math(name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+    let bessel = name.starts_with("BESSEL")
+    if bessel && args.len()!=2 || !bessel && args.len()!=1 && !(name=="ERF" && args.len()==2) { fail .Syntax }
+    let n = args[0].items.len()
+    let m = if args.len()==2 { args[1].items.len() } else { 1 }
+    if n!=1 && m!=1 && !aligned(args[0],args[1]) { fail .Value }
+    let width = if n==1 && m>1 { args[1].width } else { args[0].width }
+    let items: Vec<Atom> = []
+    for i in 0..std.num.max(n,m) {
+        let x = number(args[0].items[if n==1 { 0 } else { i }])?
+        let y = if args.len()==1 { 0.0 } else { number(args[1].items[if m==1 { 0 } else { i }])? }
+        let value = if bessel { bessel_value(name,x,y)? }
+            else if name.starts_with("ERFC") { std.f64.erfc(x) }
+            else if args.len()==1 { std.f64.erf(x) }
+            else if x>0.0 && y>0.0 { std.f64.erfc(x)-std.f64.erfc(y) }
+            else { std.f64.erf(y)-std.f64.erf(x) }
+        items.push(.Num(value))
+    }
+    Grid { width, items }
+}
+
+priv fn check_special_math() -> bool {
+    let p = page("Special")
+    put(mut p,0,"=ROUND(BESSELJ(2,1),5)")
+    put(mut p,1,"=ROUND(BESSELK(1,0),5)")
+    put(mut p,2,"=ROUND(BESSELI(1.5,1),5)")
+    put(mut p,3,"=ROUND(BESSELY(2,0),5)")
+    put(mut p,4,"=ERF(0.5)+ERFC.PRECISE(0.5)")
+    recalc(mut p)
+    shown(p,0)=="0.57672" && shown(p,1)=="0.42102" && shown(p,2)=="0.98167" &&
+        shown(p,3)=="0.51038" && shown(p,4)=="1"
+}
+
+test "Bessel and error function smoke" { assert check_special_math() }
+
+test "Special math formula compatibility" { provide { std.sys.Host } { check_cases("tests/special_math.tsv",142)? } }
+
+// Independent 50-digit mpmath references for high-order recurrence and transition points.
+test "High precision Bessel recurrence" {
+    assert (bessel_value("BESSELJ",1.5,1.0)?-(0.5579365079100996)).abs()<5.579365079100996e-10
+    assert (bessel_value("BESSELJ",13.99,0.0)?-(0.1723991263470252)).abs()<1.7239912634702521e-10
+    assert (bessel_value("BESSELJ",14.0,1.0)?-(0.13337515469879324)).abs()<1.3337515469879325e-10
+    assert (bessel_value("BESSELJ",20.0,18.0)?-(0.25108984291586733)).abs()<2.5108984291586736e-10
+    assert (bessel_value("BESSELJ",20.0,26.0)?-(0.004523808284870704)).abs()<4.523808284870705e-12
+    assert (bessel_value("BESSELJ",80.0,90.0)?-(0.0022205218211552324)).abs()<2.2205218211552324e-12
+    assert (bessel_value("BESSELY",0.5,2.0)?-(-5.441370837174266)).abs()<5.4413708371742665e-09
+    assert (bessel_value("BESSELY",1.0,0.0)?-(0.08825696421567696)).abs()<8.825696421567696e-11
+    assert (bessel_value("BESSELY",13.99,1.0)?-(-0.16802798189034515)).abs()<1.6802798189034516e-10
+    assert (bessel_value("BESSELY",14.0,0.0)?-(0.1271925685821837)).abs()<1.271925685821837e-10
+    assert (bessel_value("BESSELY",20.0,18.0)?-(-0.06801078207236415)).abs()<6.801078207236416e-11
+    assert (bessel_value("BESSELY",40.0,20.0)?-(0.045161820565805894)).abs()<4.51618205658059e-11
+    assert (bessel_value("BESSELI",0.5,2.0)?-(0.031906149177738256)).abs()<3.190614917773826e-11
+    assert (bessel_value("BESSELI",1.5,1.0)?-(0.9816664285779075)).abs()<9.816664285779076e-10
+    assert (bessel_value("BESSELI",8.0,2.0)?-(327.5958315261648)).abs()<3.275958315261648e-07
+    assert (bessel_value("BESSELI",30.0,60.0)?-(1.5955773253636702e-10)).abs()<1e-14
+    assert (bessel_value("BESSELK",0.5,2.0)?-(7.5501835512408695)).abs()<7.55018355124087e-09
+    assert (bessel_value("BESSELK",1.0,0.0)?-(0.42102443824070834)).abs()<4.2102443824070837e-10
+    assert (bessel_value("BESSELK",1.1,2.0)?-(1.292438804574144)).abs()<1.292438804574144e-09
+    assert (bessel_value("BESSELK",10.0,2.0)?-(2.150981700693277e-05)).abs()<2.150981700693277e-14
+    assert (bessel_value("BESSELK",20.0,18.0)?-(1.047308467378324e-06)).abs()<1e-14
+    assert (bessel_value("BESSELK",40.0,20.0)?-(1.0703023799997378e-16)).abs()<1e-14
+    assert (bessel_value("BESSELI",100.0,100.0)?/4.641534941616199e+21-1.0).abs()<1.0e-8
+    assert (bessel_value("BESSELI",800.0,1000.0)?/1.7850006513554681e+99-1.0).abs()<1.0e-8
+    assert (bessel_value("BESSELK",100.0,100.0)?/7.617129630494086e-25-1.0).abs()<1.0e-8
+    assert (bessel_value("BESSELK",800.0,1000.0)?/2.1873066580240859e-103-1.0).abs()<1.0e-8
+}

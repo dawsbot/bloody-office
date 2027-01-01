@@ -1,0 +1,172 @@
+namespace sheets
+
+// Count the full and partial coupon intervals in [start,end]. The anchor
+// is the first or last actual coupon, not the date of an irregular payment.
+priv fn fin_intervals(start: i64,end: i64,anchor: i64,frequency: i64,basis: u64) -> f64 {
+    if start>=end { return 0.0 }
+    let date = fin_civil(anchor)
+    let a = fin_civil(start)
+    let stride = 12/frequency
+    let diff = 12*(a.year-date.year).to_i64()+a.month.to_i64()-date.month.to_i64()
+    let i = diff/stride
+    if fin_coupon_shift(date,stride*i)>start { i -= 1 }
+    let left = fin_coupon_shift(date,stride*i)
+    let total = 0.0
+    while left<end {
+        i += 1
+        let right = fin_coupon_shift(date,stride*i)
+        let from = if left<start { start } else { left }
+        let to = if right>end { end } else { right }
+        if from==left && to==right { total += 1.0 }
+        else { total += fin_days(from,to,basis)/fin_coupon_length(left,right,frequency,basis) }
+        left = right
+    }
+    total
+}
+
+priv fn fin_accrued(args: Vec<Grid>) -> f64 fails { Fault } {
+    if args.len()<6 || args.len()>8 { fail .Syntax }
+    let issue = fin_date(numeric(args[0])?)?
+    let first = fin_date(numeric(args[1])?)?
+    let settlement = fin_date(numeric(args[2])?)?
+    let rate = numeric(args[3])?
+    let par = numeric(args[4])?
+    let frequency = fin_frequency(numeric(args[5])?)?
+    let basis = fin_basis(args,6)?
+    let from_issue = fin_arg(args,7,1.0)?!=0.0
+    if issue>=settlement || rate<=0.0 || par<=0.0 { fail .Num }
+    let periods = fin_intervals(issue,settlement,first,frequency,basis)
+    if !from_issue && settlement>first {
+        // Excel retains the first coupon and any initial fractional interval.
+        let full = std.f64.floor(fin_intervals(issue,first,first,frequency,basis))
+        if full>1.0 { periods -= full-1.0 }
+    }
+    par*rate/frequency.to_f64()*periods
+}
+
+priv fn fin_odd_last(name: str,args: Vec<Grid>) -> f64 fails { Fault } {
+    if args.len()<7 || args.len()>8 { fail .Syntax }
+    let settlement = fin_date(numeric(args[0])?)?
+    let maturity = fin_date(numeric(args[1])?)?
+    let last = fin_date(numeric(args[2])?)?
+    let rate = numeric(args[3])?
+    let value = numeric(args[4])?
+    let redemption = numeric(args[5])?
+    let frequency = fin_frequency(numeric(args[6])?)?
+    let basis = fin_basis(args,7)?
+    if last>=settlement || settlement>=maturity || rate<0.0 || value<0.0 || redemption<=0.0 { fail .Num }
+    let coupon = 100.0*rate/frequency.to_f64()
+    let accrued = coupon*fin_intervals(last,settlement,last,frequency,basis)
+    let payment = redemption+coupon*fin_intervals(last,maturity,last,frequency,basis)
+    let time = fin_intervals(settlement,maturity,last,frequency,basis)/frequency.to_f64()
+    if name=="ODDLPRICE" { return payment/(1.0+value*time)-accrued }
+    if value==0.0 || time==0.0 { fail .Num }
+    (payment/(value+accrued)-1.0)/time
+}
+
+@derive(Copy)
+priv struct FinFirstCoupon {
+    count: f64,
+    delay: f64,
+    coupon: f64,
+    extra: f64,
+    accrued: f64,
+    redemption: f64,
+}
+
+priv fn fin_odd_price(c: FinFirstCoupon,period_yield: f64) -> f64 {
+    let regular = fin_coupon_sum(c.count,c.delay,period_yield,c.coupon,c.redemption)
+    regular+c.extra/std.f64.pow(1.0+period_yield,c.delay)-c.accrued
+}
+
+priv fn fin_odd_first(name: str,args: Vec<Grid>) -> f64 fails { Fault } {
+    if args.len()<8 || args.len()>9 { fail .Syntax }
+    let settlement = fin_date(numeric(args[0])?)?
+    let maturity = fin_date(numeric(args[1])?)?
+    let issue = fin_date(numeric(args[2])?)?
+    let first = fin_date(numeric(args[3])?)?
+    let rate = numeric(args[4])?
+    let value = numeric(args[5])?
+    let redemption = numeric(args[6])?
+    let frequency = fin_frequency(numeric(args[7])?)?
+    let basis = fin_basis(args,8)?
+    if issue>=settlement || settlement>=first || first>=maturity || rate<0.0 || value<0.0 || redemption<=0.0 { fail .Num }
+    let regular = fin_coupons(first,maturity,frequency,basis)?
+    if regular.previous!=first { fail .Num }
+    let coupon = 100.0*rate/frequency.to_f64()
+    let count = regular.count.to_f64()+1.0
+    let delay = fin_intervals(settlement,first,first,frequency,basis)
+    let extra = coupon*(fin_intervals(issue,first,first,frequency,basis)-1.0)
+    let accrued = coupon*fin_intervals(issue,settlement,first,frequency,basis)
+    let c = FinFirstCoupon { count, delay, coupon, extra, accrued, redemption }
+    if name=="ODDFPRICE" { return fin_odd_price(c,value/frequency.to_f64()) }
+    if value==0.0 || delay<=0.0 { fail .Num }
+    let low = -1.0
+    let high = 1.0
+    while fin_odd_price(c,high)>value {
+        high *= 2.0
+        if high>1e15 { fail .Num }
+    }
+    for _ in 0..100 {
+        let mid = (low+high)*0.5
+        if fin_odd_price(c,mid)>value { low = mid } else { high = mid }
+        if high-low<1e-14 { break }
+    }
+    (low+high)*0.5*frequency.to_f64()
+}
+
+priv fn fin_amort(name: str,args: Vec<Grid>) -> f64 fails { Fault } {
+    if args.len()<6 || args.len()>7 { fail .Syntax }
+    let cost = numeric(args[0])?
+    let purchase = fin_date(numeric(args[1])?)?
+    let first = fin_date(numeric(args[2])?)?
+    let salvage = numeric(args[3])?
+    let period = std.f64.trunc(numeric(args[4])?)
+    let rate = numeric(args[5])?
+    let basis = fin_basis(args,6)?
+    if cost<0.0 || salvage<0.0 || salvage>cost || purchase>first || period<0.0 || rate<=0.0 || basis==2 { fail .Num }
+    let length = fin_fraction(purchase,first,basis)
+    let available = cost-salvage
+    if name=="AMORLINC" {
+        let annual = cost*rate
+        let prorated = std.f64.min(available,annual*length)
+        if period==0.0 { return prorated }
+        return std.f64.max(0.0,std.f64.min(annual,available-prorated-annual*(period-1.0)))
+    }
+    let life = 1.0/rate
+    if life<3.0 || (life>4.0 && life<5.0) { fail .Num }
+    let factor = if life<=4.0 { 1.5 } else if life<=6.0 { 2.0 } else { 2.5 }
+    let adjusted = factor*rate
+    let expense = std.f64.round(cost*adjusted*length)
+    let balance = cost-expense
+    if period>1000000.0 { fail .Limit }
+    for i in 1..=period.to_u64() {
+        if balance<=salvage { return 0.0 }
+        let remaining = std.f64.ceil(life)-i.to_f64()
+        expense = if remaining<=0.0 { balance }
+            else if remaining==1.0 { std.f64.round(balance*0.5) }
+            else { std.f64.round(balance*adjusted) }
+        balance -= expense
+    }
+    expense
+}
+
+priv fn check_finance_odd() -> bool {
+    let p = page("Accrued")
+    let cases: Vec<Vec<str>> = [
+        ["=ROUND(ACCRINT(39508,39691,39569,0.1,1000,2,0),2)","16.67"],
+        ["=AMORDEGRC(2400,39679,39813,300,1,0.15,1)","776"],
+        ["=AMORLINC(2400,39679,39813,300,1,0.15,1)","360"],
+        ["=ODDLPRICE(45000,45100,44950,0,0,100,2)","100"],
+    ]
+    for i in 0..cases.len() { put(mut p,i*16384,cases[i][0]) }
+    recalc(mut p)
+    for i in 0..cases.len() { if shown(p,i*16384)!=cases[i][1] { return false } }
+    true
+}
+
+test "irregular bonds and asset smoke" { assert check_finance_odd() }
+
+test "Irregular bond and depreciation compatibility" {
+    provide { std.sys.Host } { check_cases("tests/finance_odd.tsv",46)? }
+}

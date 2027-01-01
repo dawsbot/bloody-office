@@ -1,0 +1,165 @@
+namespace sheets
+
+@derive(Copy)
+priv struct FinCoupons {
+    previous: i64,
+    next_date: i64,
+    count: i64,
+    length: f64,
+    before: f64,
+    after: f64,
+    frequency: f64,
+}
+
+priv fn fin_frequency(value: f64) -> i64 fails { Fault } {
+    let n = std.f64.trunc(value)
+    if n!=1.0 && n!=2.0 && n!=4.0 { fail .Num }
+    n.to_i64()
+}
+
+// Construct each coupon directly from the anchor. Repeated month shifts
+// would turn an August 31 coupon into August 28 after crossing February.
+priv fn fin_coupon_shift(anchor: std.time.Date, months: i64) -> i64 {
+    let d = std.time.add_months(anchor,months)
+    if anchor.day==std.time.days_in_month(anchor.year,anchor.month) {
+        return fin_serial(d)+std.time.days_in_month(d.year,d.month).to_i64()-d.day.to_i64()
+    }
+    fin_serial(d)
+}
+
+priv fn fin_coupon_length(first: i64,next_date: i64,frequency: i64,basis: u64) -> f64 {
+    if basis==1 { return (next_date-first).to_f64() }
+    (if basis==3 { 365.0 } else { 360.0 })/frequency.to_f64()
+}
+
+priv fn fin_coupons(settlement: i64,maturity: i64,frequency: i64,basis: u64) -> FinCoupons fails { Fault } {
+    if settlement>=maturity { fail .Num }
+    let a = fin_civil(settlement)
+    let b = fin_civil(maturity)
+    let stride = 12/frequency
+    let months = 12*(b.year-a.year).to_i64()+b.month.to_i64()-a.month.to_i64()
+    let count = months/stride
+    if fin_coupon_shift(b,-count*stride)>settlement { count += 1 }
+    if count<1 { fail .Num }
+    let previous = fin_coupon_shift(b,-count*stride)
+    let next_date = fin_coupon_shift(b,(1-count)*stride)
+    // For Actual/Actual Excel measures the regular period by advancing
+    // the previous coupon by one term. This can differ from the next
+    // payment, which remains anchored to maturity after a short month.
+    let regular_end = fin_serial(std.time.add_months(fin_civil(previous),stride))
+    let length = fin_coupon_length(previous,regular_end,frequency,basis)
+    let before = fin_days(previous,settlement,basis)
+    let after = if basis==0 { length-before } else { fin_days(settlement,next_date,basis) }
+    FinCoupons { previous, next_date, count, length, before, after, frequency: frequency.to_f64() }
+}
+
+priv fn fin_coupon_value(name: str,args: Vec<Grid>) -> f64 fails { Fault } {
+    if args.len()<3 || args.len()>4 { fail .Syntax }
+    let start = fin_date(numeric(args[0])?)?
+    let end = fin_date(numeric(args[1])?)?
+    let c = fin_coupons(start,end,fin_frequency(numeric(args[2])?)?,fin_basis(args,3)?)?
+    match name {
+        "COUPPCD" => c.previous.to_f64(),
+        "COUPNCD" => c.next_date.to_f64(),
+        "COUPNUM" => c.count.to_f64(),
+        "COUPDAYS" => c.length,
+        "COUPDAYBS" => c.before,
+        _ => c.after,
+    }
+}
+
+// Sum the geometric sequence of coupons in constant time. Delay is the
+// fractional number of periods remaining until the next payment.
+priv fn fin_coupon_sum(n: f64,delay: f64,period_yield: f64,coupon: f64,redemption: f64) -> f64 {
+    if period_yield==0.0 { return n*coupon+redemption }
+    let log = std.f64.log1p(period_yield)
+    let annuity = -std.f64.expm1(-n*log)/period_yield
+    (coupon*annuity+redemption*std.f64.exp(-n*log))*std.f64.exp((1.0-delay)*log)
+}
+
+priv fn fin_bond_price(c: FinCoupons,coupon: f64,yld: f64,redemption: f64) -> f64 {
+    let due = c.after/c.length
+    let gross = if c.count==1 { (redemption+coupon)/(1.0+due*yld/c.frequency) }
+        else { fin_coupon_sum(c.count.to_f64(),due,yld/c.frequency,coupon,redemption) }
+    gross-coupon*c.before/c.length
+}
+
+priv fn fin_bond_value(name: str,args: Vec<Grid>) -> f64 fails { Fault } {
+    if args.len()<6 || args.len()>7 { fail .Syntax }
+    let start = fin_date(numeric(args[0])?)?
+    let end = fin_date(numeric(args[1])?)?
+    let rate = numeric(args[2])?
+    let value = numeric(args[3])?
+    let redemption = numeric(args[4])?
+    let c = fin_coupons(start,end,fin_frequency(numeric(args[5])?)?,fin_basis(args,6)?)?
+    if rate<0.0 || redemption<=0.0 { fail .Num }
+    let coupon = 100.0*rate/c.frequency
+    if name=="PRICE" {
+        if value<0.0 { fail .Num }
+        return fin_bond_price(c,coupon,value,redemption)
+    }
+    if value<=0.0 || c.after<=0.0 { fail .Num }
+    if c.count==1 {
+        return ((redemption+coupon)/(value+coupon*c.before/c.length)-1.0)*c.frequency*c.length/c.after
+    }
+    // A bond with non-negative future cash flows is monotone in yield.
+    // Bracket the requested clean price before refining the solution.
+    let low = -c.frequency
+    let high = 1.0
+    while fin_bond_price(c,coupon,high,redemption)>value {
+        high *= 2.0
+        if high>1e15 { fail .Num }
+    }
+    for _ in 0..100 {
+        let mid = (low+high)*0.5
+        let estimate = fin_bond_price(c,coupon,mid,redemption)
+        if estimate>value { low = mid } else { high = mid }
+        if high-low<1e-14 { break }
+    }
+    (low+high)*0.5
+}
+
+priv fn fin_duration(name: str,args: Vec<Grid>) -> f64 fails { Fault } {
+    if args.len()<5 || args.len()>6 { fail .Syntax }
+    let start = fin_date(numeric(args[0])?)?
+    let end = fin_date(numeric(args[1])?)?
+    let rate = numeric(args[2])?
+    let yld = numeric(args[3])?
+    let c = fin_coupons(start,end,fin_frequency(numeric(args[4])?)?,fin_basis(args,5)?)?
+    if rate<0.0 || yld<0.0 { fail .Num }
+    let coupon = 100.0*rate/c.frequency
+    let factor = 1.0+yld/c.frequency
+    let weighted = 0.0
+    let price = 0.0
+    let discount = 1.0
+    // The common discount for the first fractional period cancels.
+    let delay = c.after/c.length
+    for k in 0..c.count.to_u64() {
+        let value = discount*(coupon+(if k+1==c.count.to_u64() { 100.0 } else { 0.0 }))
+        price += value
+        weighted += value*(delay+k.to_f64())
+        discount /= factor
+    }
+    weighted/price/c.frequency/(if name=="MDURATION" { factor } else { 1.0 })
+}
+
+priv fn check_finance_bonds() -> bool {
+    let p = page("Coupons")
+    let cases: Vec<Vec<str>> = [
+        ["=COUPDAYS(DATE(2024,1,1),DATE(2026,1,1),2,1)","182"],
+        ["=COUPNUM(DATE(2024,1,1),DATE(2026,1,1),4)","8"],
+        ["=ROUND(PRICE(DATE(2024,1,1),DATE(2026,1,1),0.05,0.05,100,2),2)","100"],
+        ["=ROUND(YIELD(DATE(2024,1,1),DATE(2026,1,1),0.05,100,100,2),5)","0.05"],
+        ["=DURATION(DATE(2024,1,1),DATE(2026,1,1),0,0,2)","2"],
+    ]
+    for i in 0..cases.len() { put(mut p,i*16384,cases[i][0]) }
+    recalc(mut p)
+    for i in 0..cases.len() { if shown(p,i*16384)!=cases[i][1] { return false } }
+    true
+}
+
+test "bond and coupon smoke" { assert check_finance_bonds() }
+
+test "Bond and coupon compatibility" {
+    provide { std.sys.Host } { check_cases("tests/finance_bonds.tsv",178)? }
+}

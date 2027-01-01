@@ -1,6 +1,6 @@
 # Formula compatibility
 
-Run `blood test -k compatibility --show-output` from the repository root. The fixtures contain 9,337 distinct formulas. They compare scalar results with an absolute numeric tolerance of 1e-9 and exact text or error codes. These counts measure targeted examples, not the percentage of Excel functionality implemented.
+Run `blood test -k compatibility --show-output` from the repository root. The fixtures contain 10,103 distinct formulas. They compare scalar results with an absolute numeric tolerance of 1e-9 and exact text or error codes. These counts measure targeted examples, not the percentage of Excel functionality implemented.
 
 | Fixture | Cases | Source of expected results |
 |---|---:|---|
@@ -8,15 +8,20 @@ Run `blood test -k compatibility --show-output` from the repository root. The fi
 | [independent.tsv](independent.tsv) | 718 | HyperFormula 3.1.0 for 708 cases and JavaScript Math.floor for 10 INT cases. All 718 also matched Excel for Windows. |
 | [coverage.tsv](coverage.tsv) | 7,113 | Seeded Python calculations and fixed expectations covering arithmetic, dates, text, arrays, lookups, aggregation and logical branches. |
 | [statistics.tsv](statistics.tsv) | 116 | Python statistics, quantiles and rank calculations |
-| [text.tsv](text.tsv) | 113 | Text, character encoding and number parsing |
+| [text.tsv](text.tsv) | 146 | Text, character encoding and number parsing |
 | [math.tsv](math.tsv) | 370 | Arithmetic, rounding, combinatorics and trigonometry |
 | [finance.tsv](finance.tsv) | 132 | Payments, cash flows, interest and depreciation |
 | [radix.tsv](radix.tsv) | 237 | Radix examples |
 | [complex.tsv](complex.tsv) | 228 | Complex examples |
 | [finance_dates.tsv](finance_dates.tsv) | 140 | Finance dates examples |
 | [complex_trig.tsv](complex_trig.tsv) | 120 | Complex trig examples |
+| [date.tsv](date.tsv) | 276 | Date examples |
+| [finance_bonds.tsv](finance_bonds.tsv) | 178 | Finance bonds examples |
+| [special_math.tsv](special_math.tsv) | 142 | Special math examples |
+| [descriptive.tsv](descriptive.tsv) | 91 | Descriptive examples |
+| [finance_odd.tsv](finance_odd.tsv) | 46 | Finance odd examples |
 
-All fixtures use A1:D5 from [compatibility_tests.blood](../src/compatibility_tests.blood). The independent fixture adds ascending keys 1, 4, 7, 10 and their tenfold values in I1:J4 and K1:N2. Cases vary range boundaries, criteria, wildcard patterns, text positions, conditional branches, rounding, dates and lookups. Separate Blood tests exercise spills, grid operations and XLSX round trips.
+All fixtures use A1:D5 from [formula_fixtures.blood](../src/formula_fixtures.blood). The independent fixture adds ascending keys 1, 4, 7, 10 and their tenfold values in I1:J4 and K1:N2. Cases vary range boundaries, criteria, wildcard patterns, text positions, conditional branches, rounding, dates and lookups. Separate Blood tests exercise spills, grid operations and XLSX round trips.
 
 ### Reproduce the independent results
 
@@ -32,7 +37,7 @@ blood test -k compatibility --show-output
 
 [The generator](../scripts/reference.cjs) sets 15-digit precision and Excel’s 1900 date system. It calculates every `INT(n/3)` case with `Math.floor` because HyperFormula 3.1 truncated negative fractions toward zero in the comparison. It excludes formulas already in the Windows fixture.
 
-Regenerate the statistics examples with `python3 scripts/statistics-cases.py`. The MULTINOMIAL comparison for 4, 6 and 8 divides by its exact integer result because Excel returned 9189180.00000002.
+Regenerate the statistics examples with `python3 scripts/statistics-cases.py`. Regenerate other descriptive statistics with `python3 scripts/descriptive-cases.py`. An optional third TSV field records a different Excel result. Sheets evaluates `MULTINOMIAL(4,6,8)` to 9189180 and `BESSELJ(0,0)` to 1. Excel returned 9189180.0000000186 and 1.00000000283141. The two tests assert each application's own result and are excluded from the agreement count. Some Bessel comparisons explicitly round to five places. The undocumented `WEEKNUM` mode 22 returned different answers across Excel sessions and is excluded. Sheets treats it as unsupported.
 
 Regenerate the third fixture with `python3 scripts/coverage.py`. The generator excludes duplicates in the other fixtures. See [function coverage](functions.md) for the dispatcher and the number of distinct fixture formulas that call each function.
 
@@ -42,7 +47,7 @@ Run `dist/Sheets.app/Contents/MacOS/BloodySheets --verify-formulas` from the rep
 
 ### Verify all fixtures in Microsoft Excel
 
-Sheets and Excel for Windows 16.0.20729.20116 both matched all 9,337 expected results. The check covers formula outputs. All 290 recognized functions appear at least once. The TODAY case checks for a whole date serial after 2020. These comparisons do not test every argument combination or Excel’s rendering of exported workbooks.
+Sheets and Excel for Windows 16.0.20729.20116 matched on 10,101 of 10,103 formulas with 2 known differences. The check covers formula outputs. All 354 recognized functions appear at least once. The TODAY case checks for a whole date serial after 2020. These comparisons do not test every argument combination or Excel’s rendering of exported workbooks.
 
 Run `./scripts/verify-excel.sh` from the repository root to run the local Blood checks and all fixtures in desktop Excel over SSH. The runner needs Python 3, an online Windows host with activated Excel, and a trusted SSH connection with key authentication. Configure each clone once with `git config --local sheets.excelHost user@host` or set `EXCEL_SSH_HOST` for one run. Do not commit the host or credentials.
 

@@ -1,0 +1,155 @@
+namespace sheets
+
+// Preserve Excel's fictitious leap day when converting in both directions.
+// The offset for day 60 is chosen from the month, before normalizing to days.
+priv fn date_number(d: std.time.Date) -> i64 {
+    let unix = std.time.days_from_civil(d)
+    unix + (if d.year<1900 || d.year==1900 && d.month<3 { 25568 } else { 25569 })
+}
+
+priv fn serial_date(n: i64) -> std.time.Date {
+    if n==60 { return std.time.Date { year: 1900, month: 2, day: 29 } }
+    std.time.civil_from_days(n-(if n<60 { 25568 } else { 25569 }))
+}
+
+priv fn named_month(token: str) -> u64 {
+    let names: Vec<str> = ["January","February","March","April","May","June","July","August","September","October","November","December"]
+    let name = std.text.upper(token)
+    for j in 0..names.len() {
+        let full = std.text.upper(names[j])
+        if name==full || name==full[0..3] { return j+1 }
+    }
+    0
+}
+
+priv fn parse_date_text(text: str,today: f64) -> i64 fails { Fault } {
+    let t = text.trim()
+    if t.contains(":") {
+        let colon = t.find(":") ?? 0
+        let .Ok(at) = try std.text.rfind(t[0..colon]," ") else { fail .Value }
+        let _ = parse_clock(t[at+1..t.len()])?
+        t = t[0..at].trim()
+    }
+    if t.starts_with("-") || t.starts_with("/") || t.contains("//") || t.contains("--") { fail .Value }
+    let tokens = std.text.split_whitespace(t.replace(","," ").replace("/"," ").replace("-"," "))
+    if tokens.len()<2 || tokens.len()>3 { fail .Value }
+    let year = ""
+    let month = named_month(tokens[0])
+    let day = tokens[1].clone()
+    if tokens.len()==3 && tokens[0].len()==4 && std.text.is_ascii_digit(tokens[0].byte(0)) {
+        year = tokens[0].clone()
+        month = named_month(tokens[1])
+        if month==0 { month = std.num.parse_u64(tokens[1]) ?? 0 }
+        day = tokens[2].clone()
+    } else {
+        if tokens.len()==3 { year = tokens[2].clone() }
+        if month==0 {
+            month = named_month(tokens[1])
+            if month>0 { day = tokens[0].clone() }
+            else { month = std.num.parse_u64(tokens[0]) ?? 0 }
+        }
+        if tokens.len()==2 && day.len()==4 { year = day.clone()
+            day = "1" }
+    }
+    let y = if year.is_empty() { serial_date(today.to_i64()).year.to_u64() } else { std.num.parse_u64(year) ?? 10000 }
+    if !year.is_empty() && year.len()<=2 { y += if y<30 { 2000 } else { 1900 } }
+    let d = std.num.parse_u64(day) ?? 0
+    if y<1900 || y>9999 || month<1 || month>12 || d<1 || d>31 { fail .Value }
+    let m = month.to_u8()
+    let dom = d.to_u8()
+    if m<1 || m>12 || dom<1 || dom>31 { fail .Value }
+    if y==1900 && m==2 && dom==29 { return 60 }
+    let .Ok(date) = try std.time.date(y.to_i32(),m,dom) else { fail .Value }
+    date_number(date)
+}
+
+priv fn day_argument(value: Atom,today: f64) -> i64 fails { Fault } {
+    if value is .Text(t) { return parse_date_text(t,today)? }
+    let x = number(value)?
+    if !x.is_finite() || x<0.0 || x>=2958466.0 { fail .Num }
+    x.to_i64()
+}
+
+priv fn day_difference(start: i64,end: i64,unit: str) -> i64 fails { Fault } {
+    if start>end { fail .Num }
+    if unit=="D" { return end-start }
+    let a = serial_date(start)
+    let b = serial_date(end)
+    let years = b.year.to_i64()-a.year.to_i64()
+    let months = years*12+b.month.to_i64()-a.month.to_i64()-(if a.day>b.day { 1 } else { 0 })
+    if unit=="Y" { return months/12 }
+    if unit=="M" { return months }
+    if unit=="YM" { return months%12 }
+    if unit=="MD" {
+        let days = b.day.to_i64()-a.day.to_i64()
+        if days>=0 { return days }
+        let previous = std.time.add_months(b,-1)
+        return days+std.time.days_in_month(previous.year,previous.month).to_i64()
+    }
+    if unit=="YD" {
+        let year = a.year
+        if b.month<a.month || b.month==a.month && b.day<a.day { year += 1 }
+        return date_number(std.time.Date { year, month: b.month, day: b.day })-start
+    }
+    fail .Num
+}
+
+// System 1 starts week one on Jan 1. ISO weeks belong to the year of
+// their Thursday, with week one containing January 4.
+priv fn week_of_year(day: i64,kind: f64) -> i64 fails { Fault } {
+    if kind==21.0 {
+        let thursday = day+3-(day+5)%7
+        let yr = serial_date(thursday).year
+        let first = date_number(std.time.Date { year: yr, month: 1, day: 1 })
+        return 1+(thursday-first)/7
+    }
+    let start: i64 = 0
+    if kind==1.0 { start = 6 }
+    else if kind>=11.0 && kind<=17.0 { start = kind.to_i64()-11 }
+    else if kind!=2.0 { fail .Num }
+    let year = serial_date(day).year
+    let jan = date_number(std.time.Date { year, month: 1, day: 1 })
+    let leading = (jan+12-start)%7
+    1+(day-jan+leading)/7
+}
+
+priv fn extra_date(name: str,args: Vec<Grid>,today: f64) -> Grid fails { Fault } {
+    if name=="DATEVALUE" {
+        if args.len()!=1 { fail .Syntax }
+        return scalar(.Num(parse_date_text(as_text(one(args[0])?),today)?.to_f64()))
+    }
+    let first = day_argument(one(args[0])?,today)?
+    if name=="WEEKNUM" || name=="ISOWEEKNUM" {
+        if args.len()>2 || name=="ISOWEEKNUM" && args.len()!=1 { fail .Syntax }
+        let kind = if name=="ISOWEEKNUM" { 21.0 } else if args.len()==2 { std.f64.trunc(numeric(args[1])?) } else { 1.0 }
+        return scalar(.Num(week_of_year(first,kind)?.to_f64()))
+    }
+    if args.len()!=(if name=="DAYS" { 2 } else { 3 }) { fail .Syntax }
+    let second = day_argument(one(args[1])?,today)?
+    if name=="DAYS" { return scalar(.Num((first-second).to_f64())) }
+    scalar(.Num(day_difference(first,second,std.text.upper(as_text(one(args[2])?)))?.to_f64()))
+}
+
+priv fn check_date_extra() -> bool {
+    let p = page("Dates")
+    let cases: Vec<Vec<str>> = [
+        ["=DATEVALUE(\"2024-01-01\")","45292"],
+        ["=DAYS(\"2024-03-01\",\"2024-02-28\")","2"],
+        ["=DATEDIF(45292,45324,\"M\")","1"],
+        ["=ISOWEEKNUM(DATE(2021,1,1))","53"],
+        ["=WEEKNUM(DATE(2024,1,7),2)","1"],
+        ["=WORKDAY(45292,-1)","45289"],
+        ["=WORKDAY.INTL(45292,1,,45293)","45294"],
+        ["=NETWORKDAYS(45298,45292)","-5"],
+        ["=NETWORKDAYS.INTL(45292,45298,\"1000011\")","4"],
+    ]
+    for i in 0..cases.len() { put(mut p,i*16384,cases[i][0]) }
+    recalc(mut p)
+    for i in 0..cases.len() { if shown(p,i*16384)!=cases[i][1] { return false } }
+    true
+}
+
+test "Date and workday formula compatibility" {
+    provide { std.sys.Host } { check_cases("tests/date.tsv",276)? }
+    assert check_date_extra()
+}

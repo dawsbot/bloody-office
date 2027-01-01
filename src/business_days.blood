@@ -1,0 +1,93 @@
+namespace sheets
+
+priv struct WorkCalendar {
+    closed: Vec<bool>,
+    per_week: i64,
+    holidays: Vec<i64>,
+}
+
+// Masks run Monday through Sunday. A numeric weekend identifies either
+// two consecutive days beginning Saturday (1..7), or one day (11..17).
+priv fn weekend_mask(code: Atom) -> Vec<bool> fails { Fault } {
+    let mask: Vec<bool> = Vec.filled(7,false)
+    if code is .Text(text) {
+        if text.len()!=7 { fail .Value }
+        for j in 0..7 {
+            if text.byte(j)!=48 && text.byte(j)!=49 { fail .Value }
+            mask[j] = text.byte(j)==49
+        }
+    } else {
+        let n = std.f64.trunc(number(code)?)
+        if n>=1.0 && n<=7.0 {
+            mask[(n.to_u64()+4)%7] = true
+            mask[(n.to_u64()+5)%7] = true
+        } else if n>=11.0 && n<=17.0 { mask[(n.to_u64()+2)%7] = true }
+        else { fail .Num }
+    }
+    mask
+}
+
+priv fn work_calendar(mut sh: Sheet,args: Vec<Grid>,custom: bool) -> WorkCalendar fails { Fault } {
+    let code = if custom && args.len()>2 && !args[2].items.is_empty() { one(args[2])? } else { Atom.Num(1.0) }
+    let closed = weekend_mask(code)?
+    let per_week: i64 = 0
+    for day in closed { if !day { per_week += 1 } }
+    let index: u64 = if custom { 3 } else { 2 }
+    let holidays: Vec<i64> = []
+    let used = std.Set.new()
+    if args.len()>index {
+        for item in args[index].items {
+            charge(mut sh,1)?
+            if item is .Blank { continue }
+            let holiday = day_argument(item,sh.today)?
+            if !closed[((holiday+5)%7).to_u64()] && used.insert(holiday) { holidays.push(holiday) }
+        }
+        holidays.sort()
+    }
+    WorkCalendar { closed, per_week, holidays }
+}
+
+priv fn business_count(calendar: WorkCalendar,first: i64,last: i64) -> i64 {
+    let lo = std.num.min(first,last)
+    let hi = std.num.max(first,last)
+    let span = hi-lo+1
+    let count = span/7*calendar.per_week
+    for i in 0..(span%7).to_u64() {
+        if !calendar.closed[((lo+5+i.to_i64())%7).to_u64()] { count += 1 }
+    }
+    let before = std.slice.partition_point(calendar.holidays.view_of(),{ day => day<lo })
+    let after = std.slice.partition_point(calendar.holidays.view_of(),{ day => day<=hi })
+    count -= (after-before).to_i64()
+    if first<=last { count } else { -count }
+}
+
+// Binary search the shortest inclusive interval containing the requested
+// number of workdays. Runtime stays bounded even for million-day offsets.
+priv fn business_offset(calendar: WorkCalendar,start: i64,amount: f64) -> i64 fails { Fault } {
+    if calendar.per_week==0 { fail .Value }
+    if !amount.is_finite() || amount.abs()>2958465.0 { fail .Num }
+    let target = amount.abs().to_i64()
+    if target==0 { return start }
+    let dir: i64 = if amount>0.0 { 1 } else { -1 }
+    let low: i64 = 1
+    let high: i64 = if dir>0 { 2958465-start } else { start }
+    if high==0 || business_count(calendar,start+dir,start+dir*high).abs()<target { fail .Num }
+    while low<high {
+        let mid = (low+high)/2
+        if business_count(calendar,start+dir,start+dir*mid).abs()<target { low = mid+1 }
+        else { high = mid }
+    }
+    start+dir*low
+}
+
+priv fn business_date(mut sh: Sheet,name: str,args: Vec<Grid>) -> Grid fails { Fault } {
+    let custom = name.ends_with(".INTL")
+    if args.len()<2 || args.len()>(if custom { 4 } else { 3 }) { fail .Syntax }
+    let first = day_argument(one(args[0])?,sh.today)?
+    let calendar = work_calendar(mut sh,args,custom)?
+    if name.starts_with("NETWORKDAYS") {
+        let last = day_argument(one(args[1])?,sh.today)?
+        return scalar(.Num(business_count(calendar,first,last).to_f64()))
+    }
+    scalar(.Num(business_offset(calendar,first,std.f64.trunc(numeric(args[1])?))?.to_f64()))
+}
