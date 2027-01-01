@@ -1,0 +1,83 @@
+namespace sheets
+
+priv fn named_example() -> Book {
+    let b = Book { pages: [page("Orders"),page("Summary")] }
+    put(mut b.pages[0],0,"3")
+    put(mut b.pages[0],16384,"7")
+    put(mut b.pages[0],32768,"9")
+    let names = ["TaxRate","Invoice","Prices","PriceList","DoubleCost","LabelText","Quoted"]
+    let values = ["0.25","SUM(Prices)*(1+TaxRate)","OFFSET(Orders!$$A$$1,0,0,COUNT(Orders!$$A$$1:$$A$$9),1)","Orders!$$A$$1:INDEX(Orders!$$A$$1:$$A$$9,COUNT(Orders!$$A$$1:$$A$$9))","LAMBDA(amount,amount*2)","\"April\"","LabelText&\" sales\""]
+    for i in 0..names.len() {
+        let key = ":${std.text.upper(names[i])}"
+        b.pages[0].data.names.insert(key.clone(),values[i].clone())
+        b.pages[0].edited_names.insert(key.clone(),names[i].clone())
+    }
+    let formulas = ["=SUM(Prices)","=Invoice","=SUM(PriceList)","=DoubleCost(5)","=ROWS(Prices)","=INDEX(Prices,2)","=Quoted","=SUMIF(Prices,\">5\")","=LET(TaxRate,5,Invoice)","=SUM(MAP(Prices,DoubleCost))"]
+    for i in 0..formulas.len() { put(mut b.pages[1],i*16384,formulas[i]) }
+    for i in 0..2 { recalc(mut b.pages[i]) }
+    recalc_links(mut b.pages,false)
+    b
+}
+
+priv fn check_named_results(p: Page,expanded: bool) -> bool {
+    let want = if expanded { ["24","30","24","10","4","7","April sales","16","30","48"] }
+        else { ["19","23.75","19","10","3","7","April sales","16","23.75","38"] }
+    for i in 0..want.len() {
+        if shown(p,i*16384)!=want[i] { return false }
+    }
+    true
+}
+
+test "Excel named formulas round trip" {
+    let b = named_example()
+    assert check_named_results(b.pages[1],false)
+    let data = workbook_bytes(b)?
+    let pages = unpack(data)?
+    assert check_named_results(pages[1],false)
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,data)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) {
+            let imported = unpack(std.sys.Fs.read(path)?)?
+            assert check_named_results(imported[1],true)
+        }
+    }
+}
+
+test "Named formulas reject cycles and preserve scope" {
+    let b = named_example()
+    b.pages[0].data.names.insert(":FIRSTNAME","OtherName")
+    b.pages[0].data.names.insert(":OTHERNAME","FirstName")
+    b.pages[0].data.names.insert("0:TAXRATE","0.5")
+    put(mut b.pages[0],1,"=TaxRate")
+    put(mut b.pages[1],1,"=Orders!TaxRate")
+    put(mut b.pages[1],2,"=FirstName")
+    for i in 0..2 { recalc(mut b.pages[i]) }
+    recalc_links(mut b.pages,false)
+    assert shown(b.pages[0],1)=="0.5"
+    assert shown(b.pages[1],1)=="0.5"
+    assert shown(b.pages[1],2)==fault_text(.Cycle)
+}
+
+priv fn check_named_formulas() -> bool {
+    let b = named_example()
+    if !check_named_results(b.pages[1],false) { return false }
+    b.range_name = "TaxRate"
+    edit_definition(mut b)
+    if b.refers_to!="=0.25" { return false }
+    b.refers_to = "=TaxRate"
+    apply_definition(mut b)
+    if b.dirty || b.ribbon!="Refers To" { return false }
+    b.refers_to = "=Orders!A1"
+    apply_definition(mut b)
+    if b.dirty { return false }
+    b.refers_to = "=0.5"
+    apply_definition(mut b)
+    if !b.dirty || b.ribbon!="Names" || shown(b.pages[1],16384)!="28.5" { return false }
+    let .Ok(data) = try workbook_bytes(b) else { return false }
+    let .Ok(pages) = try unpack(data) else { return false }
+    shown(pages[1],16384)=="28.5" && shown(pages[1],49152)=="10"
+}
+
+test "Edit named formulas with a private evaluation before replacing the definition" {
+    assert check_named_formulas()
+}

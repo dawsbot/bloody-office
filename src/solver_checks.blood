@@ -1,0 +1,111 @@
+namespace sheets
+
+priv fn solver_fixture() -> Book {
+    let p = page("Production")
+    for item in ["1","3","=3*A1+2*B1","=A1+B1","=2*A1+B1","10","14","=(A1-3)^2+(B1-2)^2","=A1*B1"] {
+        put(mut p,p.selected,item)
+        p.selected += 1
+    }
+    p.selected = 2
+    recalc(mut p)
+    Book { pages: [p],variables: "A1:B1",lower: "0",upper: "20",constraints: "D1:E1 <= F1:G1, A1:B1 >= 0" }
+}
+
+priv fn check_solver_constraints() -> bool {
+    let b = solver_fixture()
+    if (try optimize(mut b,"max")).is_err() { return false }
+    if !b.dirty || b.pages[0].undo.len()!=2 { return false }
+    let .Ok(v) = try solver_number(b.pages[0],2) else { return false }
+    if (v-24.0).abs()>1e-6 { return false }
+    b.constraints = "D1=12, A1>=3, B1>=4"
+    if (try optimize(mut b,"min")).is_err() { return false }
+    let .Ok(low) = try solver_number(b.pages[0],2) else { return false }
+    if (low-27.0).abs()>1e-6 { return false }
+    b.constraints = "A1>=2, A1<=1"
+    (try optimize(mut b,"max")).is_err() && b.pages[0].undo.len()==4
+}
+
+test "Solver constraints handle a corner optimum, equality and infeasibility" {
+    assert check_solver_constraints()
+}
+
+test "Solver leaves the workbook untouched for invalid and nonlinear constraints" {
+    let b = solver_fixture()
+    for rule in ["A1<=0, B1>=21","D1=3,D1=5","A1>3","A1:B1=C1:E1","A1<=#REF!","H1<=5","I1=9","A1:A33>=0","Z3=0","A1<=1,,B1<=2","A1$=5"] {
+        b.constraints = rule.clone()
+        assert (try optimize(mut b,"max")).is_err()
+        assert !b.dirty && b.pages[0].undo.is_empty() && !b.info.is_empty()
+        assert shown(b.pages[0],0)=="1" && shown(b.pages[0],1)=="3"
+    }
+}
+
+test "Solver searches along an equality for a nonlinear objective" {
+    let b = solver_fixture()
+    b.pages[0].selected = 7
+    b.constraints = "D1=8"
+    optimize(mut b,"min")?
+    assert (solver_number(b.pages[0],0)?-4.5).abs()<1e-4
+    assert (solver_number(b.pages[0],1)?-3.5).abs()<1e-4
+}
+
+test "Solver allows negative bounds and range-to-scalar rules" {
+    let b = solver_fixture()
+    b.lower = "-10"
+    b.constraints = "$$A$$1:B$$1>=-2; $$B1<=F1; D1>=-1"
+    optimize(mut b,"min")?
+    assert (solver_number(b.pages[0],2)?+4.0).abs()<1e-6
+}
+
+test "Solver constraints ribbon fits small windows" {
+    let b = solver_fixture()
+    b.ribbon = "Constraints"
+    let scene = ui.Scene.new<Msg>(480.0,740.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+    assert ribbon_fits(scene,480.0)
+    let tools = ui.key("root").child("tools")
+    assert scene.rect_of(tools.child("limitsBox")).is_some()
+    assert scene.rect_of(tools.child("doneLimits")).is_some()
+}
+
+test "Solver constraint editor applies a single undoable batch and respects protected inputs" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = solver_fixture()
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Ribbon { name: "Constraints" },mut cmds)
+            on(mut b,.Setting { key: "constraints",text: "D1<=10,E1<=14" },mut cmds)
+            on(mut b,.Ribbon { name: "Solver" },mut cmds)
+            on(mut b,.Run { op: "max" },mut cmds)
+            assert (solver_number(b.pages[0],2)?-24.0).abs()<1e-7
+            on(mut b,.Undo,mut cmds)
+            assert shown(b.pages[0],0)=="1" && shown(b.pages[0],1)=="3"
+            b.pages[0].locked = true
+            on(mut b,.Run { op: "max" },mut cmds)
+            assert b.info=="Protected sheet" && shown(b.pages[0],1)=="3"
+            b.pages[0].locked = false
+            b.pages[0].lists.push(Validation { area: rect(0,0),kind: "whole",first: "0",second: "2" })
+            on(mut b,.Run { op: "max" },mut cmds)
+            assert shown(b.pages[0],0)=="1" && shown(b.pages[0],1)=="3"
+            assert b.pages[0].redo.len()==2
+        }
+    }
+}
+
+test "Solver detects a degenerate equality and redundant lower bounds" {
+    let b = solver_fixture()
+    b.constraints = "D1=10,D1=10,A1:B1>=0,A1>=4,E1<=14"
+    optimize(mut b,"max")?
+    assert (solver_number(b.pages[0],2)?-24.0).abs()<1e-6
+    b.constraints = "D1=10,D1=10,A1:B1>=0,A1>=4.01,E1<=14"
+    assert (try optimize(mut b,"max")).is_err()
+}
+
+test "Solver rejects a volatile constraint with no side effects" {
+    let b = solver_fixture()
+    put(mut b.pages[0],3,"=RAND()+A1")
+    recalc(mut b.pages[0])
+    assert (try optimize(mut b,"max")).is_err()
+    assert !b.dirty && b.info.contains("volatile")
+}

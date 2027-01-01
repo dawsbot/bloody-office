@@ -1,0 +1,149 @@
+namespace sheets
+
+priv struct RecentBook { path: str,pinned: bool = false }
+
+priv struct RecentBooks {
+    store: str = "",
+    items: Vec<RecentBook> = [],
+    offset: u64 = 0,
+    notice: str = "",
+}
+
+priv fn recent_store() -> str needs { std.sys.Env } {
+    let root = if std.os.windows() { std.sys.Env.var("LOCALAPPDATA") ?? "" } else {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() { return "" }
+        if std.os.macos() { std.path.join(home,"Library/Application Support") }
+        else { std.sys.Env.var("XDG_STATE_HOME") ?? std.path.join(home,".local/state") }
+    }
+    if !std.path.OsPath.from_str(root).is_absolute() { return "" }
+    std.path.join(std.path.join(root,"Blood Sheets"),"recent-v1.txt")
+}
+
+priv fn valid_recent(path: str) -> bool {
+    if path.is_empty() || path.len()>16384 || path.contains("\n") || path.contains("\r") || path.contains("\0") { return false }
+    let lower = std.text.ascii_lower_str(path)
+    (lower.ends_with(".xlsx") || lower.ends_with(".csv") || lower.ends_with(".tsv")) && std.path.OsPath.from_str(path).is_absolute()
+}
+
+priv fn same_recent(a: str,b: str) -> bool {
+    if std.os.windows() { return std.text.upper(a.replace("/","\\"))==std.text.upper(b.replace("/","\\")) }
+    a==b
+}
+
+// Most recently used first within each group. At least ten of the twenty
+// slots stay available for unpinned files.
+priv fn change_recent(mut history: RecentBooks,path: str,op: str) {
+    let pinned = false
+    let count: u64 = 0
+    for item in history.items {
+        if item.pinned { count += 1 }
+        if same_recent(item.path,path) { pinned = item.pinned }
+    }
+    if op=="pin" && !pinned && count>=10 { history.notice = "Unpin a workbook first"
+        return }
+    if op=="pin" { pinned = !pinned }
+    let next: Vec<RecentBook> = []
+    for group in [true,false] {
+        if group==pinned && (op=="remember" || op=="pin") && valid_recent(path) {
+            next.push(RecentBook { path: path.clone(),pinned })
+        }
+        for item in history.items {
+            if item.pinned!=group || op=="clear" && !item.pinned || same_recent(path,item.path) { continue }
+            if next.len()<20 { next.push(item.clone()) }
+        }
+    }
+    history.items = move next
+    history.offset = 0
+}
+
+priv fn reload_recent(mut history: RecentBooks) needs { std.sys.Fs } {
+    history.offset = 0
+    history.notice = ""
+    if history.store.is_empty() { return }
+    let .Ok(meta) = try std.sys.Fs.lstat(history.store) else { return }
+    if !(meta.kind is .File) || meta.len>330000 { return }
+    let text: Option<str> = try std.sys.Fs.read_text(history.store)
+    let .Some(data) = text else { return }
+    let next = RecentBooks { store: history.store.clone() }
+    let pinned: u64 = 0
+    for row in data.split("\n") {
+        if row.len()<2 || !(row.starts_with("+") || row.starts_with("-")) { continue }
+        let path = row[1..row.len()]
+        let pin = row.starts_with("+")
+        if !valid_recent(path) || pin && pinned>=10 { continue }
+        let duplicate = for item in next.items { if same_recent(path,item.path) { break true } } else { false }
+        if duplicate { continue }
+        if pin { pinned += 1 }
+        next.items.push(RecentBook { path: path.clone(),pinned: pin })
+        if next.items.len()>=20 { break }
+    }
+    history = move next
+}
+
+priv fn update_recent(mut history: RecentBooks,path: str,op: str) needs { std.sys.Fs } {
+    reload_recent(mut history)
+    change_recent(mut history,path,op)
+    if history.store.is_empty() || !history.notice.is_empty() { return }
+    let data = ""
+    for item in history.items {
+        data.push(if item.pinned { "+" } else { "-" })
+        data.push(item.path)
+        data.push("\n")
+    }
+    let .Ok(dir) = try std.path.parent(history.store) else { return }
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() || (try std.sys.Fs.write_atomic(history.store,data)).is_err() {
+        history.notice = "Could not save Recent list"
+    }
+}
+
+priv fn remember_book(mut history: RecentBooks,path: str) needs { std.sys.Fs } {
+    let full = if std.path.OsPath.from_str(path).is_absolute() { path.clone() } else { std.sys.Fs.resolve(path) ?? "" }
+    if valid_recent(full) { update_recent(mut history,full,"remember") }
+}
+
+priv fn recent_command(mut b: Book,op: str,index: u64,mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    b.recent.notice = ""
+    if op=="page" { b.recent.offset = index
+        return }
+    if op=="clear" { update_recent(mut b.recent,"","clear")
+        return }
+    if index>=b.recent.items.len() { return }
+    let path = b.recent.items[index].path.clone()
+    if op=="open" {
+        request_book(mut b,.Open { path })
+        if !b.file_menu && b.question.is_none() { cmds.focus(ui.key("root").child("grid")) }
+    } else if op=="pin" || op=="remove" { update_recent(mut b.recent,path,op) }
+}
+
+priv fn recent_panel(mut v: ui.View<Msg>,history: RecentBooks,home: bool) {
+    let room = v.height()-(if home { 338.0 } else { 350.0 })-(if history.notice.is_empty() { 0.0 } else { 24.0 })
+    let count = std.num.clamp(room/36.0,1.0,20.0).to_u64()
+    let end = history.items.len()
+    let first = if history.offset<end { history.offset } else { 0 }
+    let base = ui.Style { bg: color(0xffffff),color: color(0x17482f),hover_bg: color(0xe1f1e7),radius: 3.0,clip_children: true,pad: ui.Insets.xy(4.0,3.0),font: ui.Font { size_pt: 13.0,align: .Left } }
+    let link = v.style(base)
+    let ctrl = v.style(ui.Style { font: ui.Font { size_pt: 13.0,align: .Center },..base })
+    let title = v.style(ui.Style { font: ui.Font { size_pt: 17.0,face: ui.FACE_MEDIUM },..base })
+    let note = v.style(ui.Style { color: color(0x995400),..base })
+    v.col("recent",ui.Box { h: .Fill }) { mut v =>
+        v.row("heading",ui.Box { h: .Fixed(32.0),align: .Center }) { mut v =>
+            v.text_box("title","Recent",.Fill,.Fill,title)
+            if first>0 { v.button_box("prev","‹",.Fixed(30.0),.Fill,ctrl,.Recent { op: "page",index: std.num.max(first,count)-count }) }
+            if first+count<end { v.button_box("next","›",.Fixed(30.0),.Fill,ctrl,.Recent { op: "page",index: first+count }) }
+            if end>0 { v.button_box("clear","Clear unpinned",.Fixed(120.0),.Fill,ctrl,.Recent { op: "clear",index: 0 }) }
+        }
+        if !history.notice.is_empty() { v.text_box("notice",history.notice,.Fill,.Fixed(24.0),note) }
+        if end==0 { v.text_box("empty","No recent workbooks",.Fill,.Fixed(30.0),link) }
+        for i in first..std.num.min(first+count,end) {
+            let item = history.items[i]
+            let name = std.path.file_name(item.path) ?? item.path.clone()
+            let dir = std.path.parent(item.path) ?? ""
+            v.row("book$i",ui.Box { h: .Fixed(36.0),align: .Center }) { mut v =>
+                v.button_box("open",if v.width()>680.0 { "$name     $dir" } else { name.clone() },.Fill,.Fill,link,.Recent { op: "open",index: i })
+                v.button_box("pin",if item.pinned { "Unpin" } else { "Pin" },.Fixed(56.0),.Fill,ctrl,.Recent { op: "pin",index: i })
+                v.button_box("remove","Remove",.Fixed(68.0),.Fill,ctrl,.Recent { op: "remove",index: i })
+            }
+        }
+    }
+}

@@ -1,0 +1,103 @@
+namespace sheets
+
+test "Recent workbooks retain pins across windows, deduplicate, and never delete files" {
+    provide { std.sys.Host } {
+        let (pid,nonce) = std.sys.Fs.temp_seed("recents")
+        let root = std.sys.temp_dir()
+        let store = std.path.join(root,"history-$pid-$nonce.txt")
+        let path = std.path.join(root,"café-$pid-$nonce.xlsx")
+        let copy = std.path.join(root,"copy-$pid-$nonce.xlsx")
+        defer { let _ = try std.sys.Fs.remove(store)
+            let _ = try std.sys.Fs.remove(path)
+            let _ = try std.sys.Fs.remove(copy) }
+        let b = Book { pages: [page("Recent")],recent: RecentBooks { store: store.clone() },dirty: true }
+        put(mut b.pages[0],0,"First")
+        save_to(mut b,.SaveAs,path)
+        assert !b.dirty && b.recent.items.len()==1
+        let other = RecentBooks { store: store.clone() }
+        update_recent(mut other,path,"pin")
+        put(mut b.pages[0],0,"Second")
+        b.dirty = true
+        save_to(mut b,.SaveCopy,copy)
+        assert b.dirty && b.path==path && b.recent.items.len()==2 && b.recent.items[0].pinned
+        let cmds = ui.Cmds.new<Msg>()
+        recent_command(mut b,"open",0,mut cmds)
+        assert b.question.is_some() && shown(b.pages[0],0)=="Second"
+        b.question = .None
+        b.dirty = false
+        recent_command(mut b,"open",0,mut cmds)
+        assert shown(b.pages[0],0)=="First" && b.recent.items.len()==2
+        recent_command(mut b,"clear",0,mut cmds)
+        reload_recent(mut other)
+        assert other.items.len()==1 && other.items[0].path==path && other.items[0].pinned
+        recent_command(mut b,"remove",0,mut cmds)
+        assert b.recent.items.is_empty() && std.sys.Fs.exists(path)? && std.sys.Fs.exists(copy)?
+        assert !load_workbook(mut b,"$path.missing.xlsx") && b.recent.items.is_empty() && shown(b.pages[0],0)=="First"
+    }
+}
+
+test "Recent history rejects malformed entries and preserves pinned workbooks through eviction" {
+    provide { std.sys.Host } {
+        let recent = RecentBooks {}
+        let first = std.path.join(std.sys.temp_dir(),"pinned.xlsx")
+        change_recent(mut recent,first,"remember")
+        change_recent(mut recent,first,"pin")
+        for i in 0..32 { change_recent(mut recent,std.path.join(std.sys.temp_dir(),"data$i.tsv"),"remember") }
+        assert recent.items.len()==20 && recent.items[0].pinned && recent.items[0].path==first
+        assert recent.items[1].path.ends_with("data31.tsv")
+        assert !valid_recent("file.xlsx") && !valid_recent("$first\n+bad.csv") && !valid_recent("$first.exe")
+    }
+}
+
+test "Native File Open and Home buttons pin, unpin and clear recent workbooks" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [page("Recent")],file_menu: true,pane: .Open }
+            let path = std.path.join(std.sys.temp_dir(),"budget.tsv")
+            change_recent(mut b.recent,path,"remember")
+            let scene = ui.Scene.new<Msg>(760.0,550.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let file = ui.key("backstage")
+            let list = file.child("content").child("recent")
+            let pin = list.child("book0").child("pin")
+            let clear = list.child("heading").child("clear")
+            let ids = [pin,clear,file.child("nav").child("nav0"),pin,clear]
+            for i in 0..ids.len() {
+                let assert .Some(box) = scene.rect_of(ids[i])
+                assert box.y>=0.0 && box.y+box.h<=550.0 && box.w>0.0
+                for ev in menu_click(scene,ids[i],760.0) {
+                    scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                            move cmds })
+                    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                }
+                if i==1 { assert b.recent.items.len()==1 && b.recent.items[0].pinned }
+                if i==2 { assert b.pane==.Home && b.file_menu }
+                if i==3 { assert !b.recent.items[0].pinned }
+            }
+            assert b.recent.items.is_empty() && !b.dirty
+        }
+    }
+}
+
+priv fn preview_recent() -> Book {
+    let b = Book { pages: [page("Sheet 1")],file_menu: true }
+    let root = if std.os.windows() { "C:/Example" } else { "/Example" }
+    change_recent(mut b.recent,"$root/Quarterly sales.xlsx","remember")
+    change_recent(mut b.recent,"$root/Expenses.csv","remember")
+    change_recent(mut b.recent,"$root/Quarterly sales.xlsx","pin")
+    b
+}
+
+priv fn check_recent_files() -> bool {
+    let b = preview_recent()
+    if b.recent.items.len()!=2 || !b.recent.items[0].pinned || b.recent.items[1].pinned { return false }
+    change_recent(mut b.recent,"","clear")
+    b.recent.items.len()==1 && b.recent.items[0].path.ends_with("Quarterly sales.xlsx")
+}
+
+test "Desktop recent file check" {
+    assert check_recent_files()
+}

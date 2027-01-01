@@ -1,0 +1,209 @@
+namespace sheets
+
+priv struct SolverLimit {
+    left: u64, right: Option<u64> = .None, value: f64 = 0.0, relation: str,
+}
+priv struct SolverFit { rows: Vec<SolverRow>,cost: Vec<f64> }
+priv struct SolverModel {
+    tab: u64, objective: u64, ids: Vec<u64>, lower: f64, upper: f64,
+    limits: Vec<SolverLimit>, maximize: bool,
+}
+
+priv fn solver_cell(text: str) -> u64 fails { Invalid } {
+    let token = text.trim()
+    let .Ok(id) = try address(token.replace("$","")) else { fail .File }
+    let absolute = absolute_cell(id%16384,id/16384)
+    if token!=label(id) && token!=absolute && token!=absolute[1..absolute.len()] && token!="$$${label(id)}" { fail .File }
+    id
+}
+
+priv fn solver_area(text: str) -> Rect fails { Invalid } {
+    let pair = std.text.upper(text.trim()).split(":")
+    if pair.len()>2 || pair.is_empty() { fail .File }
+    let a = solver_cell(pair[0])?
+    let b = solver_cell(pair[pair.len()-1])?
+    let area = rect(a,b)
+    if (area.r-area.l+1)*(area.b-area.t+1)>32 { fail .File }
+    area
+}
+
+priv fn solver_limits(text: str) -> Vec<SolverLimit> fails { Invalid } {
+    let limits: Vec<SolverLimit> = []
+    if text.trim().is_empty() { return limits }
+    if text.len()>2048 { fail .File }
+    for item in text.replace(";",",").split(",") {
+        let relation = if item.contains("<=") { "<=" } else if item.contains(">=") { ">=" } else { "=" }
+        let pair = item.split(relation)
+        if pair.len()!=2 { fail .File }
+        let a = solver_area(pair[0])?
+        let right = pair[1].trim()
+        let value = std.num.parse_f64(right) ?? 0.0
+        if !value.is_finite() { fail .File }
+        let other: Option<Rect> = .None
+        if (try std.num.parse_f64(right)).is_err() { other = .Some(solver_area(right)?) }
+        for y in a.t..=a.b {
+            for x in a.l..=a.r {
+                let rhs: Option<u64> = .None
+                if other is .Some(b) {
+                    if b.r==b.l && b.t==b.b { rhs = .Some(b.t*16384+b.l) }
+                    else if b.r-b.l==a.r-a.l && b.b-b.t==a.b-a.t {
+                        rhs = .Some((b.t+(y-a.t))*16384+b.l+(x-a.l))
+                    } else { fail .File }
+                }
+                if limits.len()>=32 { fail .File }
+                limits.push(SolverLimit { left: y*16384+x,right: rhs,value,relation: relation.clone() })
+            }
+        }
+    }
+    limits
+}
+
+priv fn solver_number(p: Page,id: u64) -> f64 fails { Invalid } {
+    let .Num(x) = value_at(p,id) else { fail .File }
+    if !x.is_finite() { fail .File }
+    x
+}
+
+// Express each inequality as a residual <= 0. Equality uses both signs.
+priv fn solver_residuals(p: Page,limits: Vec<SolverLimit>) -> Vec<f64> fails { Invalid } {
+    let values: Vec<f64> = []
+    for c in limits {
+        let lhs = solver_number(p,c.left)?
+        let rhs = if c.right is .Some(id) { solver_number(p,id)? } else { c.value }
+        let delta = lhs-rhs
+        if !delta.is_finite() { fail .File }
+        if c.relation!=">=" { values.push(delta) }
+        if c.relation!="<=" { values.push(-delta) }
+    }
+    values
+}
+
+priv fn solver_values(model: SolverModel,x: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for v in x {
+        let raw = model.lower+v*(model.upper-model.lower)
+        out.push(std.num.clamp(raw,model.lower,model.upper))
+    }
+    out
+}
+
+priv fn solver_probe(mut pages: Vec<Page>,m: SolverModel,x: Vec<f64>) -> Vec<f64> fails { Invalid } {
+    let values = solver_values(m,x)
+    for i in 0..values.len() { put(mut pages[m.tab],m.ids[i],display(.Num(values[i]))) }
+    recalc(mut pages[m.tab])
+    recalc_links(mut pages,false)
+    solver_residuals(pages[m.tab],m.limits)?
+}
+
+// The spreadsheet is the evaluator. Check secants at the midpoint of each
+// axis, pairwise corners and an interior point before accepting a linear
+// model. Sampling alone is not a proof, so check the final workbook too.
+priv fn solver_rows(mut pages: Vec<Page>,m: SolverModel) -> SolverFit fails { Invalid } {
+    let n = m.ids.len()
+    let zeros = solver_fill(n,0.0)
+    let base = solver_probe(mut pages,m,zeros)?
+    let origin = try solver_number(pages[m.tab],m.objective)
+    let cost: Vec<f64> = []
+    let linear = origin.is_ok()
+    let rows: Vec<SolverRow> = []
+    for b in base { rows.push(SolverRow { coefficients: [],rhs: -b }) }
+    let checks: Vec<Vec<f64>> = []
+    let mixed = zeros.clone()
+    for j in 0..n {
+        let axis = zeros.clone()
+        axis[j] = 1.0
+        let values = solver_probe(mut pages,m,axis)?
+        if linear && origin is .Ok(y) && (try solver_number(pages[m.tab],m.objective)) is .Ok(v) && (v-y).is_finite() {
+            cost.push(v-y)
+        } else { linear = false }
+        for i in 0..rows.len() {
+            let delta = values[i]-base[i]
+            if !delta.is_finite() { fail .File }
+            rows[i].coefficients.push(delta)
+        }
+        for k in 0..j {
+            let corner = axis.clone()
+            corner[k] = 1.0
+            checks.push(move corner)
+        }
+        axis[j] = 0.5
+        checks.push(move axis)
+        mixed[j] = (j+1).to_f64()/(n+2).to_f64()
+    }
+    checks.push(move mixed)
+    for point in checks {
+        let actual = solver_probe(mut pages,m,point)?
+        if linear && origin is .Ok(y) && (try solver_number(pages[m.tab],m.objective)) is .Ok(v) {
+            let estimated = y
+            for j in 0..n { estimated += cost[j]*point[j] }
+            linear = estimated.is_finite() && (estimated-v).abs()<=1e-10*(1.0+v.abs())
+        } else { linear = false }
+        for i in 0..rows.len() {
+            let estimate = base[i]
+            for j in 0..n { estimate += rows[i].coefficients[j]*point[j] }
+            if !estimate.is_finite() || (estimate-actual[i]).abs()>1e-9*(1.0+actual[i].abs()) { fail .File }
+        }
+    }
+    if !linear { cost.clear() }
+    else if !m.maximize { for j in 0..n { cost[j] = -cost[j] } }
+    SolverFit { rows,cost }
+}
+
+priv fn solver_objective(mut pages: Vec<Page>,m: SolverModel,x: Vec<f64>,feasible: bool) -> f64 fails { Invalid } {
+    let residuals = solver_probe(mut pages,m,x)?
+    if feasible { for error in residuals { if error>1e-7 { fail .File } } }
+    let raw = solver_number(pages[m.tab],m.objective)?
+    if m.maximize { raw } else { -raw }
+}
+
+// A linear objective reaches its optimum at the simplex endpoint. For a
+// curved objective, search feasible line segments toward successive linear
+// maxima. This is a bounded local search, with no global guarantee.
+priv fn solver_search(mut pages: Vec<Page>,m: SolverModel,fit: SolverFit,start: Vec<f64>) -> Vec<f64> fails { Invalid } {
+    let n = m.ids.len()
+    if !fit.cost.is_empty() {
+        let optimum = solver_linear(fit.rows,fit.cost)?
+        let _ = solver_objective(mut pages,m,optimum,true)?
+        return solver_values(m,optimum)
+    }
+    let x = solver_linear(fit.rows,solver_fill(n,0.0))?
+    let best = solver_objective(mut pages,m,x,true)?
+    let initial = solver_fill(n,0.0)
+    for j in 0..n { initial[j] = (start[j]-m.lower)/(m.upper-m.lower) }
+    if (try solver_objective(mut pages,m,initial,true)) is .Ok(v) && v>best { best = v
+        x = initial }
+    for iteration in 0..10 {
+        let gradient: Vec<f64> = []
+        for j in 0..n {
+            let probe = x.clone()
+            let step = if x[j]>0.5 { -1e-5 } else { 1e-5 }
+            probe[j] += step
+            let value = solver_objective(mut pages,m,probe,false)?
+            let derivative = (value-best)/step
+            if !derivative.is_finite() { fail .File }
+            gradient.push(derivative)
+        }
+        let end = solver_linear(fit.rows,gradient)?
+        if end==x { break }
+        let before = best
+        let base = x.clone()
+        let left = 0.0
+        let right = 1.0
+        for round in 0..24 {
+            let t = if round==0 { 1.0 } else { (left+right)*0.5 }
+            let point = solver_fill(n,0.0)
+            for j in 0..n { point[j] = base[j]+t*(end[j]-base[j]) }
+            let v = solver_objective(mut pages,m,point,true)?
+            if v>best { x = point
+                best = v }
+            if round==0 { continue }
+            let forward = solver_fill(n,0.0)
+            let next = std.num.min(1.0,t+1e-7)
+            for j in 0..n { forward[j] = base[j]+next*(end[j]-base[j]) }
+            if solver_objective(mut pages,m,forward,true)?>v { left = t }
+            else { right = t }
+        }
+        if best<=before { break }
+    }
+    solver_values(m,x)
+}

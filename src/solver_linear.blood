@@ -1,0 +1,134 @@
+namespace sheets
+
+// Each row is a dot product with the scaled decision variables, bounded
+// above by rhs. Variables are nonnegative. Unit upper bounds are explicit.
+priv struct SolverRow { coefficients: Vec<f64>,rhs: f64 }
+priv struct SolverTable {
+    rows: Vec<Vec<f64>> = [],
+    basis: Vec<u64> = [],
+    columns: Vec<u64> = [],
+}
+
+priv fn solver_fill(n: u64,x: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..n { out.push(x) }
+    out
+}
+
+priv fn solver_swap(mut t: SolverTable,r: u64,c: u64) fails { Invalid } {
+    let pivot = t.rows[r][c]
+    if !pivot.is_finite() || pivot.abs()<1e-12 { fail .File }
+    let scale = 1.0/pivot
+    let width = t.columns.len()+1
+    for j in 0..width { t.rows[r][j] *= scale }
+    t.rows[r][c] = scale
+    for i in 0..t.rows.len() {
+        if i==r { continue }
+        let factor = t.rows[i][c]
+        if factor==0.0 { continue }
+        for j in 0..width {
+            let delta = t.rows[r][j]*factor
+            if j==c { t.rows[i][j] = -delta }
+            else { t.rows[i][j] -= delta }
+            if !t.rows[i][j].is_finite() { fail .File }
+        }
+    }
+    let old = t.basis[r]
+    t.basis[r] = t.columns[c]
+    t.columns[c] = old
+}
+
+// Bland's pivot rule breaks ties in degenerate models. Keep a hard limit
+// for ill-conditioned cases and never publish a partially solved tableau.
+priv fn solver_phase(mut t: SolverTable,objective: u64,artificial: u64) fails { Invalid } {
+    let width = t.columns.len()
+    for round in 0..512 {
+        let c = width
+        for j in 0..width {
+            if t.columns[j]==artificial || t.rows[objective][j]>=-1e-10 { continue }
+            if c==width || t.columns[j]<t.columns[c] { c = j }
+        }
+        if c==width { return }
+        let r = t.basis.len()
+        let ratio = 0.0
+        for i in 0..t.basis.len() {
+            if t.rows[i][c]<=1e-10 { continue }
+            let next = t.rows[i][width]/t.rows[i][c]
+            if r==t.basis.len() || next<ratio-1e-11 || ((next-ratio).abs()<=1e-11 && t.basis[i]<t.basis[r]) {
+                ratio = next
+                r = i
+            }
+        }
+        if r==t.basis.len() { fail .File }
+        solver_swap(mut t,r,c)?
+    }
+    fail .File
+}
+
+priv fn solver_linear(limits: Vec<SolverRow>,cost: Vec<f64>) -> Vec<f64> fails { Invalid } {
+    let t = SolverTable {}
+    let n = cost.len()
+    if n==0 || n>8 || limits.len()>64 { fail .File }
+    let m = limits.len()+n
+    let artificial = m+n
+    let low: u64 = 0
+    for i in 0..m {
+        let row = solver_fill(n+2,0.0)
+        if i<limits.len() {
+            if limits[i].coefficients.len()!=n { fail .File }
+            let norm = limits[i].rhs.abs()
+            for v in limits[i].coefficients { norm = std.num.max(norm,v.abs()) }
+            if !norm.is_finite() { fail .File }
+            if norm>0.0 {
+                for j in 0..n { row[j] = limits[i].coefficients[j]/norm }
+                row[n+1] = limits[i].rhs/norm
+            }
+        } else {
+            row[i-limits.len()] = 1.0
+            row[n+1] = 1.0
+        }
+        row[n] = -1.0
+        if i>0 && row[n+1]<t.rows[low][n+1] { low = i }
+        t.rows.push(move row)
+        t.basis.push(n+i)
+    }
+    let objective = solver_fill(n+2,0.0)
+    let norm = 0.0
+    for x in cost { norm = std.num.max(norm,x.abs()) }
+    if !norm.is_finite() { fail .File }
+    for j in 0..n {
+        t.columns.push(j)
+        if norm>0.0 { objective[j] = -cost[j]/norm }
+    }
+    t.columns.push(artificial)
+    t.rows.push(move objective)
+    let phase = solver_fill(n+2,0.0)
+    phase[n] = 1.0
+    t.rows.push(move phase)
+    if t.rows[low][n+1]<-1e-10 {
+        // Relax every row by one shared artificial variable. A zero minimum
+        // proves feasibility. Pivot the variable out before optimizing.
+        solver_swap(mut t,low,n)?
+        solver_phase(mut t,m+1,artificial)?
+        if t.rows[m+1][n+1].abs()>1e-9 { fail .File }
+        for i in 0..m {
+            if t.basis[i]!=artificial { continue }
+            for j in 0..=n {
+                if t.rows[i][j].abs()>1e-10 {
+                    solver_swap(mut t,i,j)?
+                    break
+                }
+            }
+        }
+    }
+    solver_phase(mut t,m,artificial)?
+    let values = solver_fill(n,0.0)
+    for i in 0..m {
+        if t.basis[i]<n {
+            let x = t.rows[i][n+1]
+            if !x.is_finite() || x< -1e-8 || x>1.0+1e-8 { fail .File }
+            values[t.basis[i]] = std.num.clamp(x,0.0,1.0)
+        }
+    }
+    values
+}

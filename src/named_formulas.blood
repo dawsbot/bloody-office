@@ -1,0 +1,87 @@
+namespace sheets
+
+// Names have workbook or worksheet scope. LET variables are resolved before
+// this lookup, but must not leak into the definition of another name.
+priv fn formula_target(sh: Sheet,token: str) -> Option<str> {
+    if sh.names.is_empty() || token.is_empty() || token.len()>1024 { return .None }
+    let key = std.text.upper(token)
+    let current = (sh.evaluating ?? 0)/TAB_SIZE
+    if key.contains("!") {
+        let .Ok((offset,local)) = try resolve_reference(sh,key) else { return .None }
+        return sh.names.lookup("${offset/TAB_SIZE}:$local")
+    }
+    if sh.names.lookup("$current:$key") is .Some(local) { return .Some(local.clone()) }
+    sh.names.lookup(":$key")
+}
+
+priv fn named_result(mut sh: Sheet,token: str,target: str,depth: u64) -> Grid fails { Fault } {
+    if is_lambda(target) { fail .Empty }
+    let key = "${sh.evaluating ?? 0}:${std.text.upper(token)}"
+    if !sh.active_names.insert(key.clone()) { fail .Cycle }
+    defer { let _ = sh.active_names.remove(key) }
+    charge(mut sh,target.len()/16+1)?
+    let scope: Vec<Binding> = []
+    expr(mut sh,target,depth+1,mut scope)?
+}
+
+priv fn named_reference(mut sh: Sheet,token: str,target: str,depth: u64) -> Rect fails { Fault } {
+    let key = "${sh.evaluating ?? 0}:${std.text.upper(token)}"
+    if !sh.active_names.insert(key.clone()) { fail .Cycle }
+    defer { let _ = sh.active_names.remove(key) }
+    charge(mut sh,target.len()/16+1)?
+    let scope: Vec<Binding> = []
+    endpoint_area(mut sh,target,depth+1,mut scope)?
+}
+
+priv fn edit_definition(mut b: Book) {
+    let name = std.text.upper(b.range_name.trim())
+    if !allowed_identifier(name) { b.info = "Enter a workbook name first"
+        return }
+    let value = b.pages[0].data.names.get(":$name") ?? definition_target(b.pages[b.tab].name,selection(b.pages[b.tab]))
+    b.refers_to = "=$value"
+    b.ribbon = "Refers To"
+    b.ribbon_page = 0
+    b.info = "Editing $name • Use absolute cell references"
+}
+
+priv fn apply_definition(mut b: Book) {
+    let name = std.text.upper(b.range_name.trim())
+    if b.pages[0].structure_locked || b.pages[b.tab].locked { b.info = "Workbook or sheet protected"
+        return }
+    if !allowed_identifier(name) { b.info = "Enter a valid workbook name"
+        return }
+    for def in b.pages[0].data.tables {
+        if def.name==name { b.info = "Table name already in use"
+            return }
+    }
+    let text = b.refers_to.trim()
+    if !text.starts_with("=") || text.len()<2 || text.len()>8193 || text.contains("\n") || text.contains("\r") {
+        b.info = "Enter a formula beginning with ="
+        return
+    }
+    if translate_formula(text,0,16385)!=text {
+        b.info = "Use absolute references such as Orders!$$A$$1"
+        return
+    }
+    let body = text[1..text.len()].trim()
+    let key = ":$name"
+    let sh = validation_sheet(b)
+    sh.evaluating = .Some(b.tab*TAB_SIZE+b.pages[b.tab].selected)
+    sh.names.insert(key.clone(),body.clone())
+    if is_lambda(body) {
+        if (try lambda_definition(body,0)).is_err() { b.info = "Check the LAMBDA parameters"
+            return }
+    } else if (try named_result(mut sh,name,body,0)) is .Err(e) {
+        b.info = "Check the formula • ${fault_text(e)}"
+        return
+    }
+    if b.pages[0].data.names.lookup(key)!=.Some(body.clone()) {
+        b.pages[0].data.names.insert(key.clone(),body.clone())
+        b.pages[0].edited_names.insert(key,b.range_name.trim())
+        recalc_links(mut b.pages,false)
+        b.dirty = true
+    }
+    b.ribbon = "Names"
+    b.ribbon_page = 0
+    b.info = "$name refers to $text"
+}

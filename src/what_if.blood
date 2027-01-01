@@ -42,23 +42,85 @@ priv fn score(mut pages: Vec<Page>, tab: u64, ids: Vec<u64>, values: Vec<f64>, o
 priv fn optimize(mut b: Book, mode: str) fails { Invalid } {
     let tab = b.tab
     let goal = b.pages[tab].selected
-    if !b.pages[tab].formulas.contains(goal) { fail .File }
+    b.info = "Select a formula cell on an unprotected sheet"
+    if b.pages[tab].locked || !b.pages[tab].formulas.contains(goal) { fail .File }
     let ids: Vec<u64> = []
     let values: Vec<f64> = []
+    b.info = "Enter finite bounds with Min below Max"
     let .Ok(lo) = try std.num.parse_f64(b.lower) else { fail .File }
     let .Ok(hi) = try std.num.parse_f64(b.upper) else { fail .File }
     if !lo.is_finite() || !hi.is_finite() || lo>=hi || hi-lo>1.0e12 { fail .File }
+    b.info = "Choose up to eight distinct numeric inputs, such as A1:B1,D1"
+    if b.variables.len()>512 { fail .File }
     for part in b.variables.split(",") {
-        let .Ok(id) = try address(std.text.upper(part.trim())) else { fail .File }
-        if ids.contains(id) || ids.len()>=8 || b.pages[tab].formulas.contains(id) ||
-            b.pages[tab].data.spills.contains(id) || !choices_at(b.pages[tab],id).is_empty() { fail .File }
-        let .Num(v) = value_at(b.pages[tab],id) else { fail .File }
-        ids.push(id)
-        values.push(std.num.clamp(v,lo,hi))
+        let area = solver_area(part)?
+        for y in area.t..=area.b {
+            for x in area.l..=area.r {
+                let id = y*16384+x
+                if ids.contains(id) || ids.len()>=8 || b.pages[tab].formulas.contains(id) ||
+                    b.pages[tab].data.spills.contains(id) || merge_at(b.pages[tab],id).is_some() ||
+                    !choices_at(b.pages[tab],id).is_empty() { fail .File }
+                let v = solver_number(b.pages[tab],id)?
+                ids.push(id)
+                values.push(std.num.clamp(v,lo,hi))
+            }
+        }
     }
-    let .Ok(target) = try std.num.parse_f64(b.goal) else { fail .File }
-    if !target.is_finite() || ids.is_empty() || mode=="goal" && ids.len()!=1 { fail .File }
+    if ids.is_empty() { fail .File }
+    let target = 0.0
+    if mode=="goal" {
+        b.info = "Goal Seek needs one input, a numeric target and no Solver constraints"
+        let .Ok(v) = try std.num.parse_f64(b.goal) else { fail .File }
+        if !v.is_finite() || ids.len()!=1 || !b.constraints.trim().is_empty() { fail .File }
+        target = v
+    }
+    b.info = "Use up to 32 linear rules such as C1<=10, A1:B1>=0, D1=E1"
+    let limits = solver_limits(b.constraints)?
     let pages = b.pages.clone()
+    if !limits.is_empty() {
+        for p in pages {
+            for k in p.formulas.items_view() {
+                let f = std.text.upper(p.data.raw.get(k) ?? "").replace(" ","")
+                if f.contains("RAND(") || f.contains("RANDARRAY(") || f.contains("RANDBETWEEN(") || f.contains("NOW(") {
+                    b.info = "Use fixed values for volatile formulas before solving"
+                    fail .File
+                }
+            }
+        }
+        let model = SolverModel { tab,objective: goal,ids: ids.clone(),lower: lo,upper: hi,limits: limits.clone(),maximize: mode=="max" }
+        b.info = "Constraints must be linear and numeric across the bounds"
+        let fit = solver_rows(mut pages,model)?
+        b.info = "No feasible result found. Check bounds, constraints and objective formulas"
+        values = solver_search(mut pages,model,fit,values)?
+    } else {
+        b.info = if mode=="goal" { "Could not reach the target within the bounds" } else { "The objective must evaluate to a number" }
+        values = solver_unconstrained(mut pages,tab,ids,values,goal,target,mode,lo,hi)?
+    }
+    let changes: Vec<Edit> = []
+    for j in 0..ids.len() {
+        changes.push(Edit { id: ids[j],before: b.pages[tab].data.raw.get(ids[j]) ?? "",after: display(.Num(values[j])) })
+    }
+    let validation = validate_changes(b,tab,changes)
+    if !validation.error.is_empty() { b.info = validation.error
+        fail .File }
+    // Replay from the original state rather than reusing any trial cache.
+    b.info = "The final result did not satisfy the model. Inputs unchanged"
+    let result = b.pages.clone()
+    result[tab].batch += 1
+    for change in changes { record_edit(mut result[tab],change.id,change.after) }
+    result[tab].redo.clear()
+    recalc(mut result[tab])
+    recalc_links(mut result,false)
+    let final_value = solver_number(result[tab],goal)?
+    if mode=="goal" && (final_value-target).abs()>=1e-8 { fail .File }
+    for residual in solver_residuals(result[tab],limits)? { if residual>1e-7 { fail .File } }
+    b.pages = result
+    b.dirty = true
+    b.info = if validation.notice.is_empty() { "Result  ${shown(b.pages[tab],goal)}" } else { validation.notice }
+}
+
+priv fn solver_unconstrained(mut pages: Vec<Page>,tab: u64,ids: Vec<u64>,initial: Vec<f64>,goal: u64,target: f64,mode: str,lo: f64,hi: f64) -> Vec<f64> fails { Invalid } {
+    let values = initial.clone()
     let best = score(mut pages,tab,ids,values,goal,target,mode)?
     let step = (hi-lo)/2.0
     for round in 0..90 {
@@ -80,13 +142,7 @@ priv fn optimize(mut b: Book, mode: str) fails { Invalid } {
         if step<0.0000000001 { break }
     }
     if mode=="goal" && best>=0.00000001 { fail .File }
-    b.pages[tab].batch += 1
-    for j in 0..ids.len() { record_edit(mut b.pages[tab],ids[j],display(.Num(values[j]))) }
-    b.pages[tab].redo.clear()
-    recalc(mut b.pages[tab])
-    recalc_links(mut b.pages,false)
-    b.dirty = true
-    b.info = "Result  ${shown(b.pages[tab],goal)}"
+    values
 }
 
 test "goal seek and bounded solver only commit successful changes" {

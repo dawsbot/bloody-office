@@ -1,0 +1,119 @@
+namespace sheets
+
+test "New and Close prompt on a pending cell draft and block unrelated edits until canceled" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [page("Keep me")] }
+            let cmds = ui.Cmds.new<Msg>()
+            begin_entry(mut b)
+            draft(mut b,"typed")
+            on(mut b,.NewBook,mut cmds)
+            assert b.dirty && b.question.is_some() && shown(b.pages[0],0)=="typed"
+            on(mut b,.Clear,mut cmds)
+            assert shown(b.pages[0],0)=="typed"
+            let scene = ui.Scene.new<Msg>(480.0,500.0)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+            let buttons = ui.key("confirm").child("question").child("buttons")
+            for i in 0..3 {
+                let events: Vec<ui.Input> = match i {
+                    0 => [.Key { key: .Escape }],
+                    1 => menu_click(scene,buttons.child("cancel"),480.0),
+                    _ => menu_click(scene,buttons.child("discard"),480.0),
+                }
+                assert !events.is_empty()
+                for ev in events {
+                    scene.input_with(mut b,ev,{ book,mut view => draw(book,mut view) },
+                        { mut book,move msg,move cmds => on(mut book,move msg,mut cmds)
+                            move cmds })
+                    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                }
+                assert b.question.is_none()
+                if i<2 {
+                    assert b.dirty && shown(b.pages[0],0)=="typed" && b.pages[0].name=="Keep me"
+                    on(mut b,if i==0 { .CloseBook } else { .NewExample },mut cmds)
+                    assert b.question.is_some()
+                    scene.invalidate()
+                    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+                }
+            }
+            assert b.dirty && b.pages[0].name!="Keep me"
+        }
+    }
+}
+
+test "Open Recent saves original before switching and failed saves or broken targets preserve edits" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let (pid,nonce) = std.sys.Fs.temp_seed("prompt")
+            let path = std.path.join(std.sys.temp_dir(),"original-$pid-$nonce.xlsx")
+            let other = std.path.join(std.sys.temp_dir(),"new-$pid-$nonce.csv")
+            let bad = std.path.join(std.sys.temp_dir(),"missing-$pid-$nonce")
+            defer { let _ = try std.sys.Fs.remove(path)
+                let _ = try std.sys.Fs.remove(other) }
+            std.sys.Fs.write_atomic(other,"other")?
+            let b = Book { pages: [page("Original")],path: std.path.join(bad,"bad.xlsx"),saved_here: true,dirty: true }
+            put(mut b.pages[0],0,"unsaved")
+            let cmds = ui.Cmds.new<Msg>()
+            request_book(mut b,.Open { path: "$bad.xlsx" })
+            answer_save(mut b,.Discard,mut cmds)
+            assert b.dirty && shown(b.pages[0],0)=="unsaved" && b.question.is_none()
+            change_recent(mut b.recent,other,"remember")
+            recent_command(mut b,"open",0,mut cmds)
+            answer_save(mut b,.Save,mut cmds)
+            assert b.question.is_some() && b.dirty && shown(b.pages[0],0)=="unsaved"
+            b.path = path.clone()
+            answer_save(mut b,.Save,mut cmds)
+            assert b.question.is_none() && !b.dirty && b.path==other && shown(b.pages[0],0)=="other"
+            let original = unpack(std.sys.Fs.read(path)?)?
+            assert shown(original[0],0)=="unsaved"
+        }
+    }
+}
+
+// Empty path exercises Cancel and Discard without touching the filesystem or opening dialogs.
+priv fn check_native_close(path: str) -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let b = Book { pages: [page("Quit")],path: path.clone(),saved_here: !path.is_empty() }
+    begin_entry(mut b)
+    draft(mut b,"pending")
+    let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+    defer runner.close()
+    runner.set_quit_policy(.Ask)
+    runner.set_idle_wait_ms(1)
+    for i in 0..7 {
+        let running = runner.next(mut b,
+            { _,mut shell => workbook_window(mut shell,"Quit test") },
+            { _,book,mut view => draw(book,mut view) },
+            { mut book,move msg,mut cmds => on(mut book,move msg,mut cmds) })
+        if !running { break }
+        if i==0 || i==3 {
+            let .Some(ix) = runner.find_slot(ui.app.MAIN) else { return false }
+            let .Some(slot) = runner.take_slot(ix) else { return false }
+            let posted = slot.sh.post_event(ui.engine.EV_QUIT,if i==0 { 0u32 } else { ui.QUIT_APP },0,0)
+            runner.restore_slot(ix,move slot)
+            if !posted { return false }
+        }
+        if i==2 || i==5 {
+            if b.question.is_none() || !b.dirty || shown(b.pages[0],0)!="pending" { return false }
+            let answer = if i==2 { Answer.Cancel } else if path.is_empty() { Answer.Discard } else { Answer.Save }
+            if !runner.send(mut b,ui.app.MAIN,.AnswerSave { answer },{ mut book,move msg,mut cmds => on(mut book,move msg,mut cmds) }) { return false }
+            if i==2 && (b.question.is_some() || !b.dirty || (!path.is_empty() && (std.sys.Fs.exists(path) ?? true))) { return false }
+        }
+    }
+    runner.should_exit() && b.question.is_none() && b.dirty==path.is_empty()
+}
+
+test "Native close and application quit protect a disposable workbook and its pending draft" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let (pid,nonce) = std.sys.Fs.temp_seed("quit")
+            let path = std.path.join(std.sys.temp_dir(),"quit-$pid-$nonce.xlsx")
+            defer { let _ = try std.sys.Fs.remove(path) }
+            assert check_native_close("")
+            assert check_native_close(path)
+            let saved = unpack(std.sys.Fs.read(path)?)?
+            assert shown(saved[0],0)=="pending"
+        }
+    }
+}
