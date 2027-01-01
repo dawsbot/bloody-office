@@ -1,0 +1,105 @@
+# Workbook fidelity: PivotTables, charts, conditional formats and references
+
+This page lists what Sheets does with these parts of a workbook it did not
+create, what is missing, and what has been checked against desktop Excel.
+"Unverified" means the behavior has tests in Sheets but has not been run
+against Excel. Run the listed probe with `./scripts/verify-workbook.sh` when
+the Windows lab is available (see [tests/README.md](../tests/README.md)).
+
+## Survey (January 2027)
+
+Before this work, Sheets could already:
+
+- Create its own PivotTables (`SheetsPivot*`) with nested row and column
+  fields, Sum, Count, Average, Min and Max, date grouping, one linked slicer,
+  Refresh and GETPIVOTDATA. These are verified in Excel
+  (`--pivots`, `--date-groups`, `--slicers`).
+- Keep every other PivotTable's parts byte for byte. Their saved cells showed,
+  but GETPIVOTDATA returned `#REF!` and Refresh did nothing.
+- Keep imported charts and edit titles, legends, series, sources, types,
+  trendlines, labels, data tables and bounds, working from the original XML
+  so unknown elements survive (many probes, see tests/README.md).
+- Read conditional formats of type `cellIs` (greater than, less than, equal),
+  `expression`, duplicates, unique, top/bottom, above/below average,
+  two-color scales and data bars with min/max thresholds, and `3Arrows` icon
+  sets. Other rules were kept in the file but not drawn.
+- Evaluate 3-D references such as `Jan:Mar!A1:B3` in aggregate functions
+  (verified, `--spans`), structured references with `#All`, `#Data`,
+  `#Headers`, `#Totals` and `#This Row`, spilled ranges (`A1#`) and cached
+  external workbook values (verified, `--external-cache`).
+
+## Gap list and status
+
+Highest value first. A checked box means implemented and tested in Sheets;
+the Excel column says whether desktop Excel has confirmed it.
+
+### PivotTables from other producers
+
+| | Feature | Excel |
+|---|---|---|
+| [x] | Read pivotCacheDefinition, pivotCacheRecords and pivotTableDefinition (shared and inline items, worksheet and table sources) | Unverified |
+| [x] | Render the report from the cache: row, column and filter fields, several value fields | Unverified |
+| [x] | Sum, Count, Average, Max, Min, Product, Count Numbers, StdDev, StdDevp, Var, Varp | Unverified |
+| [x] | Show values as % of grand total, % of row, % of column, running total, difference from, % of, % difference from, index | Unverified |
+| [x] | Date groups (years, quarters, months, days, hours, minutes, seconds), number ranges, manual groups | Unverified |
+| [x] | Subtotals at top or bottom, grand totals on or off, compact, outline and tabular layouts | Unverified |
+| [x] | Hidden items, report filter selection, ascending and descending item order | Unverified |
+| [x] | GETPIVOTDATA against imported reports, including subtotals and grand totals | Unverified |
+| [x] | Refresh from the source range, with undo; Save writes new records and items and sets refresh on load | Unverified (`--native-pivots`) |
+| [x] | Field list operations: move fields between rows, columns and filters, add, remove and change value fields, Show Values As and layout, with undo; Save rewrites the axes | Unverified |
+| [ ] | A field list pane in the ribbon; the operations are reachable only through `edit_native_pivot` commands so far | Not started |
+| [ ] | Calculated fields and items, OLAP and Data Model caches, external sources | Left opaque |
+| [ ] | Several subtotal functions per field, custom subtotal captions, "show items with no data" for grouped fields | Not started |
+| [ ] | Report filter rows above the table are not redrawn on Refresh | Not started |
+| [ ] | x14 show-values-as (% of parent row/column/total, rank) | Not started |
+
+Known approximations (not yet compared with Excel): the header of a report
+with no row fields, the caption cells in outline and tabular layouts with
+several column fields, running totals in grand total cells (left blank) and
+difference from a missing base item. Pivot cell styles, number formats other
+than percentages, indentation and `sd` (show details) flags are not redrawn;
+Excel reapplies its PivotTable style after refresh on load.
+
+### Charts
+
+| | Feature | Excel |
+|---|---|---|
+| [x] | Unedited charts, chartex parts and drawings pass through unchanged | Existing (byte-for-byte save test) |
+| [x] | Edits splice the original chart XML so unknown elements and extensions survive | Verified (`--charts`, `--elements`, ...) |
+| [x] | Whole-workbook test: a title and legend edit keeps `mc:AlternateContent`, c16r3 extensions, user shapes, chart styles and chartex parts | Tested in Sheets |
+| [ ] | Preview of stock, surface, histogram, waterfall, treemap, sunburst, funnel and box charts | Not started |
+
+### Conditional formatting
+
+Imported rules the editable rule list cannot hold are now drawn read-only
+from their original XML, which Sheets never rewrites. They take part in
+priority order and Stop If True together with editable rules. Moving cells
+across them stays blocked, as before.
+
+| | Feature | Excel |
+|---|---|---|
+| [x] | Cell value greater/less/equal, formula, duplicates, unique, top/bottom, above/below average, stop if true, priority | Existing, see README |
+| [x] | Between, not between, not equal, greater or equal, less or equal, text comparisons | Unverified (`--rule-imports` covers between) |
+| [x] | Text contains, does not contain, begins with, ends with (Excel's saved formula is evaluated) | Unverified (`--rule-imports` covers contains) |
+| [x] | Dates occurring, blanks, no blanks, errors, no errors (saved formula) | Unverified |
+| [x] | Above/below average by standard deviations, rules over several ranges | Unverified |
+| [x] | Two- and three-color scales with min, max, number, percent, percentile and formula thresholds | Unverified (`--rule-imports` covers percentile) |
+| [x] | Data bars with thresholds, lengths, negative fill color and automatic or middle axis from the x14 extension | Unverified |
+| [x] | Icon sets (all 3, 4 and 5 icon sets), `gte`, reverse, show icon only, custom x14 icons | Unverified |
+| [x] | x14 conditional formats and unsupported rules round trip unchanged | Unverified in Excel, tested in Sheets |
+| [ ] | Differential font colors, borders and number formats (only the fill is drawn) | Not started |
+| [ ] | Editing imported read-only rules in Manage Rules | Not started |
+
+Icons are drawn as text glyphs in Excel's colors, not Excel's bitmaps. The
+standard deviation rule uses the population standard deviation; Excel's
+choice has not been measured.
+
+### Advanced references
+
+| | Feature | Excel |
+|---|---|---|
+| [x] | 3-D references in aggregate functions | Verified (`--spans`) |
+| [x] | Quoted, one-cell and named sheet spans in SUMIF, COUNTIF, AVERAGEIF and the *IFS functions return `#VALUE!` like the unquoted form (they returned `#REF!`) | Unverified for these forms |
+| [x] | Structured references with special items and `#This Row` | Existing (`structured.tsv`, `--table-lines`) |
+| [x] | Spilled range references (`A1#`, ANCHORARRAY) | Existing (`--trim` covers saved spills) |
+| [x] | External workbook references read from the saved cache | Verified (`--external-cache`) |

@@ -14,7 +14,7 @@ namespace sheets
 // Into passes over them and their dialogs use the headless default answer.
 
 @derive(Copy, Eq)
-priv enum VbaPause { Breakpoint, Step, MsgBox, InputBox }
+priv enum VbaPause { Breakpoint, Step, MsgBox, InputBox, Form }
 
 // Done: the macro returned, ended or stopped with an error; the outcome
 // says which. Failed: the macro could not start (no such procedure).
@@ -50,6 +50,9 @@ priv struct VbaSession {
     dialog: Option<VbaDialog> = .None,
     // Where the last breakpoint stopped, so one line stops once.
     broke: str = "",
+    // Temporaries that belong to a session this one runs on top of (an
+    // event procedure started while a form waits) are left alone.
+    temps_base: u64 = 0,
 }
 
 // vba_session_statement's result when it entered a procedure.
@@ -92,9 +95,14 @@ priv fn vba_session_start(prog: VbaProgram,mut rt: VbaRuntime,name: str,values: 
 // Start a session for one procedure. Arguments with a place are ByRef, so
 // an event's Cancel can be read back from the runtime afterwards.
 priv fn vba_session_start_proc(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,args: Vec<VbaArg>) -> VbaSession {
-    let s = VbaSession {}
+    vba_session_start_me(prog,mut rt,p,0,args)
+}
+
+// Start a session for a procedure of an object (a form's event procedure).
+priv fn vba_session_start_me(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: Vec<VbaArg>) -> VbaSession {
+    let s = VbaSession { temps_base: rt.temps.len() }
     rt.halted = false
-    match try vba_enter(prog,mut rt,p,0,args) {
+    match try vba_enter(prog,mut rt,p,me,args) {
         .Ok(call) => {
             let pc = call.start
             s.frames.push(VbaActivation { call, pc, mark: rt.temps.len() })
@@ -163,7 +171,8 @@ priv fn vba_session_resume(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession
             rt.shown.truncate(shown)
             rt.answered = 0
             s.dialog = std.mem.take(mut rt.asking)
-            let kind = if s.dialog is .Some(d) && d.kind=="InputBox" { VbaPause.InputBox } else { VbaPause.MsgBox }
+            let kind = if s.dialog is .Some(d) && d.kind=="InputBox" { VbaPause.InputBox }
+                else if s.dialog is .Some(d) && d.kind=="UserForm" { VbaPause.Form } else { VbaPause.MsgBox }
             s.status = .Paused(kind)
             s.resumed = true
             return s.status
@@ -296,7 +305,8 @@ priv fn vba_session_finish(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession
     // An array result stays alive for the caller to inspect.
     if r is .Ok(v) { if v.tag==.Array { let kept = v.clone()
         r = try vba_adopt(mut rt,kept) } }
-    vba_release_temps(mut rt)
+    vba_release_temps_from(mut rt,s.temps_base)
+    if s.temps_base==0 && rt.halted { vba_forms_close_all(mut rt) }
     s.outcome = vba_outcome(mut rt,r)
     s.status = .Done
     s.dialog = .None
@@ -364,6 +374,7 @@ priv fn vba_session_stop(prog: VbaProgram,mut rt: VbaRuntime,mut s: VbaSession) 
     rt.answers.clear()
     rt.answered = 0
     s.dialog = .None
+    vba_forms_close_all(mut rt)
     while s.frames.len()>1 {
         let .Ok(a) = try s.frames.pop() else { break }
         let _ = try vba_leave(prog,mut rt,move a.call,.Err(VbaError { number: 0, description: "End", fatal: true }))

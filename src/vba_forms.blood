@@ -1,0 +1,988 @@
+namespace sheets
+
+// UserForm designers (MS-OFORMS). A form module's designer is a storage
+// beside the VBA storage, named after the module. It holds:
+//
+//   \x03VBFrame  the form's header text (Caption, ClientWidth ...), the same
+//                block an exported .frm starts with
+//   f            the FormControl: form properties and one site per control
+//                (name, ID, position, control type)
+//   o            each streamed control's own data, in site order
+//   iNN          a storage per Frame, with its own f and o
+//
+// An exported .frx is a compound file with the same streams at its root.
+// The designer bytes are kept as read (VbaSource.designer), so a project
+// saved after code edits keeps its forms byte for byte; the parsed VbaForm
+// is only used to run and draw the form. Untrusted lengths are checked
+// against the stream before every read.
+
+priv const FM_FORM_CLSID: str = "{C62A69F0-16DC-11CE-9E98-00AA00574A4F}"
+priv const FM_FRAME_CLSID: str = "{6E182020-F460-11CE-9BCD-00AA00608E01}"
+
+// One control as the designer stores it. Positions and sizes are HIMETRIC
+// (1/100 mm) as on disk; vba_fm_points converts them.
+priv struct VbaFormControl {
+    kind: str = "",
+    name: str = "",
+    id: u64 = 0,
+    // The Frame (index into VbaForm.controls) that contains the control.
+    parent: Option<u64> = .None,
+    left: i64 = 0, top: i64 = 0, width: i64 = 0, height: i64 = 0,
+    caption: str = "", value: str = "", group_name: str = "", tag: str = "", tip: str = "",
+    control_source: str = "", row_source: str = "",
+    enabled: bool = true, visible: bool = true, locked: bool = false,
+    tab_stop: bool = true, default: bool = false, cancel: bool = false,
+    tab_index: i64 = -1,
+    fore_color: u64 = 2147483666, back_color: u64 = 2147483663,
+    font_name: str = "Tahoma", font_size: f64 = 8.0, bold: bool = false, italic: bool = false, underline: bool = false,
+    multi_line: bool = false, max_length: u64 = 0, password_char: str = "",
+    column_count: i64 = 1, list_rows: i64 = 8, multi_select: u64 = 0,
+    // ComboBox: 0 fmStyleDropDownCombo, 2 fmStyleDropDownList.
+    style: u64 = 0,
+    // MS-OFORMS ClsidCacheIndex of the site (17 CommandButton, 23 TextBox ...).
+    clsid: u64 = 32767,
+}
+
+// A form: header text values, the client area in points and its controls
+// in site order, frames before the controls they contain.
+priv struct VbaForm {
+    name: str = "",
+    caption: str = "",
+    width: f64 = 0.0, height: f64 = 0.0,
+    start_up_position: i64 = 1,
+    back_color: u64 = 2147483663, fore_color: u64 = 2147483666,
+    font_name: str = "Tahoma", font_size: f64 = 8.0,
+    controls: Vec<VbaFormControl> = [],
+    // Parts of the designer that could not be read, for the inspector.
+    diagnostics: Vec<str> = [],
+}
+
+priv fn vba_fm_points(himetric: i64) -> f64 { himetric.to_f64()*72.0/2540.0 }
+priv fn vba_fm_himetric(points: f64) -> i64 { std.f64.floor(points*2540.0/72.0+0.5).to_i64() }
+
+priv fn vba_fm_kind(clsid: u64) -> str {
+    match clsid {
+        7 => "Form", 12 => "Image", 14 => "Frame", 15 => "MorphData", 16 => "SpinButton", 17 => "CommandButton",
+        18 => "TabStrip", 21 => "Label", 23 => "TextBox", 24 => "ListBox", 25 => "ComboBox", 26 => "CheckBox",
+        27 => "OptionButton", 28 => "ToggleButton", 47 => "ScrollBar", 57 => "MultiPage",
+        _ => "Unknown",
+    }
+}
+
+priv fn vba_fm_clsid(kind: str) -> u64 {
+    match kind {
+        "Image" => 12, "Frame" => 14, "SpinButton" => 16, "CommandButton" => 17, "TabStrip" => 18, "Label" => 21,
+        "TextBox" => 23, "ListBox" => 24, "ComboBox" => 25, "CheckBox" => 26, "OptionButton" => 27,
+        "ToggleButton" => 28, "ScrollBar" => 47, "MultiPage" => 57,
+        _ => 32767,
+    }
+}
+
+// MorphData DisplayStyle for each kind that uses the MorphData layout.
+priv fn vba_fm_display(kind: str,style: u64) -> u64 {
+    match kind {
+        "ListBox" => 2, "ComboBox" => if style==2 { 7 } else { 3 }, "CheckBox" => 4, "OptionButton" => 5, "ToggleButton" => 6,
+        _ => 1,
+    }
+}
+
+priv fn vba_fm_bit(mask: u64,bit: u64) -> bool { (mask >> bit) & 1==1 }
+
+// ---------------------------------------------------------------------------
+// Reading
+
+// Little-endian fields. Data blocks align each field to its own size,
+// counted from the block start (`base`); stream data is read unaligned.
+priv struct FmReader { data: Vec<u8> = [], pos: u64 = 0, base: u64 = 0, end: u64 = 0 }
+
+priv fn fm_raw(mut r: FmReader,n: u64) -> u64 fails { VbaImportError } {
+    if r.pos>r.end || r.end-r.pos<n { fail .Malformed }
+    let v: u64 = 0
+    for i in 0..n { v = v | (r.data[r.pos+i].to_u64() << (8*i)) }
+    r.pos += n
+    v
+}
+
+priv fn fm_align(mut r: FmReader,n: u64) {
+    let off = (r.pos-r.base)%n
+    if off!=0 { r.pos += n-off }
+}
+
+priv fn fm_get(mut r: FmReader,n: u64) -> u64 fails { VbaImportError } {
+    fm_align(mut r,n)
+    fm_raw(mut r,n)?
+}
+
+priv fn fm_signed(v: u64) -> i64 {
+    if v>=2147483648 { return v.to_i64()-4294967296 }
+    v.to_i64()
+}
+
+priv fn fm_skip(mut r: FmReader,n: u64) fails { VbaImportError } {
+    if r.pos>r.end || r.end-r.pos<n { fail .Malformed }
+    r.pos += n
+}
+
+// A string whose CountOfBytesWithCompressionFlag was read in the data
+// block. Compressed text stores one byte per character (the low byte of
+// UTF-16); otherwise the bytes are UTF-16LE. The field pads to 4 bytes.
+priv fn fm_text(mut r: FmReader,count: u64) -> str fails { VbaImportError } {
+    let n = count%2147483648
+    let compressed = count>=2147483648
+    if n==0 { return "" }
+    if n>65536 { fail .Limit }
+    fm_align(mut r,4)
+    if r.pos>r.end || r.end-r.pos<n { fail .Malformed }
+    let out = ""
+    if compressed {
+        let bytes: Vec<u8> = []
+        for i in 0..n { let _ = bytes.push_scalar(r.data[r.pos+i].to_u32()) }
+        out = std.text.from_utf8(bytes) catch { _ => fail .Malformed }
+    } else {
+        if n%2!=0 { fail .Malformed }
+        let units: Vec<u16> = []
+        for i in 0..n/2 { units.push(std.bytes.load_u16_le(r.data.view_of(),r.pos+i*2)) }
+        out = std.utf16.utf16_to_utf8_strict(units.view_of()) catch { _ => fail .Malformed }
+    }
+    r.pos += n
+    fm_align(mut r,4)
+    if r.pos>r.end { r.pos = r.end }
+    out
+}
+
+priv fn fm_guid(mut r: FmReader) -> str fails { VbaImportError } {
+    let a = fm_raw(mut r,4)?
+    let b = fm_raw(mut r,2)?
+    let c = fm_raw(mut r,2)?
+    let rest: Vec<u8> = []
+    for _ in 0..8 { rest.push(fm_raw(mut r,1)?.to_u8()) }
+    let hex = std.enc.hex_str(rest.view_of())
+    std.text.upper("{${fm_hex(a,8)}-${fm_hex(b,4)}-${fm_hex(c,4)}-${hex[0..4]}-${hex[4..16]}}")
+}
+
+priv fn fm_hex(v: u64,digits: u64) -> str {
+    let s = ""
+    let x = v
+    for _ in 0..digits {
+        let d = x%16
+        s = "${"0123456789abcdef"[d..d+1]}$s"
+        x = x/16
+    }
+    s
+}
+
+// GuidAndPicture: the StdPicture GUID, a preamble and the picture bytes.
+priv fn fm_picture(mut r: FmReader) fails { VbaImportError } {
+    let _ = fm_guid(mut r)?
+    if fm_raw(mut r,4)?!=29804 { fail .Malformed }
+    let size = fm_raw(mut r,4)?
+    fm_skip(mut r,size)?
+}
+
+// Font name, size in points and effects from a TextProps structure.
+priv struct FmFont { name: str = "", size: f64 = 0.0, bold: bool = false, italic: bool = false, underline: bool = false }
+
+priv fn fm_text_props(mut r: FmReader) -> FmFont fails { VbaImportError } {
+    if fm_raw(mut r,1)?!=0 || fm_raw(mut r,1)?!=2 { fail .Malformed }
+    let cb = fm_raw(mut r,2)?
+    let end = r.pos+cb
+    if end>r.end { fail .Malformed }
+    let outer = r.end
+    r.end = end
+    let mask = fm_raw(mut r,4)?
+    r.base = r.pos
+    let font = FmFont {}
+    let name_count: u64 = 0
+    let effects: u64 = 0
+    if vba_fm_bit(mask,0) { name_count = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,1) { effects = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,2) { font.size = fm_get(mut r,4)?.to_f64()/20.0 }
+    if vba_fm_bit(mask,4) { let _ = fm_get(mut r,1)? }
+    if vba_fm_bit(mask,5) { let _ = fm_get(mut r,1)? }
+    if vba_fm_bit(mask,6) { let _ = fm_get(mut r,1)? }
+    let weight: u64 = 0
+    if vba_fm_bit(mask,7) { weight = fm_get(mut r,2)? }
+    fm_align(mut r,4)
+    if vba_fm_bit(mask,0) { font.name = fm_text(mut r,name_count)? }
+    font.bold = effects%2==1 || weight>=700
+    font.italic = vba_fm_bit(effects,1)
+    font.underline = vba_fm_bit(effects,2)
+    r.pos = end
+    r.end = outer
+    font
+}
+
+// GuidAndFont: an StdFont or a TextProps.
+priv fn fm_guid_font(mut r: FmReader) -> FmFont fails { VbaImportError } {
+    let guid = fm_guid(mut r)?
+    if guid=="{AFC20920-DA4E-11CE-B943-00AA006887B4}" { return fm_text_props(mut r)? }
+    if guid!="{0BE35203-8F91-11CE-9DE3-00AA004BB851}" { fail .Malformed }
+    if fm_raw(mut r,1)?!=1 { fail .Malformed }
+    let _ = fm_raw(mut r,2)?
+    let flags = fm_raw(mut r,1)?
+    let weight = fm_raw(mut r,2)?
+    let height = fm_raw(mut r,4)?
+    let n = fm_raw(mut r,1)?
+    if r.end-r.pos<n { fail .Malformed }
+    let bytes: Vec<u8> = []
+    for i in 0..n { let _ = bytes.push_scalar(r.data[r.pos+i].to_u32()) }
+    r.pos += n
+    FmFont { name: std.text.from_utf8(bytes) catch { _ => fail .Malformed }, size: height.to_f64()/10000.0,
+        bold: flags%2==1 || weight>=700, italic: vba_fm_bit(flags,1), underline: vba_fm_bit(flags,2) }
+}
+
+// One control site in a FormControl (MS-OFORMS 2.2.10.12).
+priv struct FmSite {
+    name: str = "", tag: str = "", tip: str = "", control_source: str = "", row_source: str = "",
+    id: u64 = 0, flags: u64 = 51, size: u64 = 0, tab_index: i64 = -1, clsid: u64 = 32767,
+    left: i64 = 0, top: i64 = 0,
+}
+
+priv struct FmFormData {
+    caption: str = "", width: i64 = 0, height: i64 = 0,
+    back_color: u64 = 2147483663, fore_color: u64 = 2147483666,
+    font: FmFont = FmFont {},
+    sites: Vec<FmSite> = [],
+}
+
+// MS-OFORMS 2.2.10 FormControl, the `f` stream.
+priv fn fm_form(data: Vec<u8>) -> FmFormData fails { VbaImportError } {
+    if data.len()<8 || data[0]!=0 || data[1]!=4 { fail .Malformed }
+    let cb = std.bytes.load_u16_le(data.view_of(),2).to_u64()
+    if 4+cb>data.len() || cb<4 { fail .Malformed }
+    let r = FmReader { data: data.clone(), pos: 4, end: 4+cb }
+    let mask = fm_raw(mut r,4)?
+    r.base = r.pos
+    let out = FmFormData {}
+    let boolean: u64 = 4
+    if vba_fm_bit(mask,1) { out.back_color = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,2) { out.fore_color = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,3) { let _ = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,6) { boolean = fm_get(mut r,4)? }
+    for (bit,size) in [(7u64,1u64),(8,1),(9,1),(13,4),(16,1),(17,1),(18,4)] {
+        if vba_fm_bit(mask,bit) { let _ = fm_get(mut r,size)? }
+    }
+    let caption: u64 = 0
+    if vba_fm_bit(mask,19) { caption = fm_get(mut r,4)? }
+    for (bit,size) in [(22u64,4u64),(23,1),(25,1),(26,4),(27,4)] {
+        if vba_fm_bit(mask,bit) { let _ = fm_get(mut r,size)? }
+    }
+    fm_align(mut r,4)
+    if vba_fm_bit(mask,10) {
+        out.width = fm_signed(fm_get(mut r,4)?)
+        out.height = fm_signed(fm_get(mut r,4)?)
+    }
+    if vba_fm_bit(mask,11) { fm_skip(mut r,8)? }
+    if vba_fm_bit(mask,12) { fm_skip(mut r,8)? }
+    if vba_fm_bit(mask,19) { out.caption = fm_text(mut r,caption)? }
+    r.pos = 4+cb
+    r.end = data.len()
+    if vba_fm_bit(mask,15) { fm_picture(mut r)? }
+    if vba_fm_bit(mask,20) { out.font = fm_guid_font(mut r)? }
+    if vba_fm_bit(mask,21) { fm_picture(mut r)? }
+    // FormSiteData: an optional class table, then the sites.
+    if !vba_fm_bit(boolean,15) {
+        let classes = fm_raw(mut r,2)?
+        for _ in 0..classes {
+            let _ = fm_raw(mut r,2)?
+            let n = fm_raw(mut r,2)?
+            fm_skip(mut r,n)?
+        }
+    }
+    let count = fm_raw(mut r,4)?
+    let bytes = fm_raw(mut r,4)?
+    if count>4096 { fail .Limit }
+    if r.end-r.pos<bytes { fail .Malformed }
+    let start = r.pos
+    r.end = start+bytes
+    let seen: u64 = 0
+    while seen<count {
+        let _ = fm_raw(mut r,1)?
+        let mixed = fm_raw(mut r,1)?
+        if mixed>=128 {
+            if fm_raw(mut r,1)?!=1 { fail .Malformed }
+            seen += mixed-128
+        } else {
+            if mixed!=1 { fail .Malformed }
+            seen += 1
+        }
+    }
+    r.base = start
+    fm_align(mut r,4)
+    for _ in 0..count { out.sites.push(fm_site(mut r)?) }
+    out
+}
+
+priv fn fm_site(mut r: FmReader) -> FmSite fails { VbaImportError } {
+    if fm_raw(mut r,2)?!=0 { fail .Malformed }
+    let cb = fm_raw(mut r,2)?
+    let end = r.pos+cb
+    if end>r.end { fail .Malformed }
+    let outer = r.end
+    r.end = end
+    let mask = fm_raw(mut r,4)?
+    r.base = r.pos
+    let s = FmSite {}
+    let name: u64 = 0
+    let tag: u64 = 0
+    let tip: u64 = 0
+    let source: u64 = 0
+    let rows: u64 = 0
+    let license: u64 = 0
+    if vba_fm_bit(mask,0) { name = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,1) { tag = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,2) { s.id = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,3) { let _ = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,4) { s.flags = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,5) { s.size = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,6) { s.tab_index = fm_get(mut r,2)?.to_i64() }
+    if vba_fm_bit(mask,7) { s.clsid = fm_get(mut r,2)? }
+    if vba_fm_bit(mask,9) { let _ = fm_get(mut r,2)? }
+    if vba_fm_bit(mask,11) { tip = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,12) { license = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,13) { source = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,14) { rows = fm_get(mut r,4)? }
+    fm_align(mut r,4)
+    s.name = fm_text(mut r,name)?
+    s.tag = fm_text(mut r,tag)?
+    if vba_fm_bit(mask,8) {
+        s.left = fm_signed(fm_get(mut r,4)?)
+        s.top = fm_signed(fm_get(mut r,4)?)
+    }
+    s.tip = fm_text(mut r,tip)?
+    let _ = fm_text(mut r,license)?
+    s.control_source = fm_text(mut r,source)?
+    s.row_source = fm_text(mut r,rows)?
+    r.pos = end
+    r.end = outer
+    s
+}
+
+// Common control properties shared by the readers below.
+priv fn fm_apply_font(mut c: VbaFormControl,font: FmFont) {
+    if !font.name.is_empty() { c.font_name = font.name.clone() }
+    if font.size>0.0 { c.font_size = font.size }
+    c.bold = font.bold
+    c.italic = font.italic
+    c.underline = font.underline
+}
+
+priv fn fm_header(mut r: FmReader,minor: u64,major: u64) -> u64 fails { VbaImportError } {
+    if fm_raw(mut r,1)?!=minor || fm_raw(mut r,1)?!=major { fail .Malformed }
+    let cb = fm_raw(mut r,2)?
+    if r.end-r.pos<cb { fail .Malformed }
+    r.pos+cb
+}
+
+// CommandButtonControl (2.2.1) and LabelControl (2.2.4).
+priv fn fm_button_or_label(mut r: FmReader,mut c: VbaFormControl,label: bool) fails { VbaImportError } {
+    let end = fm_header(mut r,0,2)?
+    let mask = fm_raw(mut r,4)?
+    r.base = r.pos
+    let various: u64 = if label { 8388635 } else { 27 }
+    let caption: u64 = 0
+    if vba_fm_bit(mask,0) { c.fore_color = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,1) { c.back_color = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,2) { various = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,3) { caption = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,4) { let _ = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,6) { let _ = fm_get(mut r,1)? }
+    let picture = false
+    let icon = false
+    if label {
+        if vba_fm_bit(mask,7) { let _ = fm_get(mut r,4)? }
+        if vba_fm_bit(mask,8) { let _ = fm_get(mut r,2)? }
+        if vba_fm_bit(mask,9) { let _ = fm_get(mut r,2)? }
+        if vba_fm_bit(mask,10) { let _ = fm_get(mut r,2)?
+            picture = true }
+        if vba_fm_bit(mask,11) { let _ = fm_get(mut r,2)? }
+        if vba_fm_bit(mask,12) { let _ = fm_get(mut r,2)?
+            icon = true }
+    } else {
+        if vba_fm_bit(mask,7) { let _ = fm_get(mut r,2)?
+            picture = true }
+        if vba_fm_bit(mask,8) { let _ = fm_get(mut r,2)? }
+        if vba_fm_bit(mask,10) { let _ = fm_get(mut r,2)?
+            icon = true }
+    }
+    fm_align(mut r,4)
+    if vba_fm_bit(mask,3) { c.caption = fm_text(mut r,caption)? }
+    if vba_fm_bit(mask,5) {
+        c.width = fm_signed(fm_get(mut r,4)?)
+        c.height = fm_signed(fm_get(mut r,4)?)
+    }
+    c.enabled = vba_fm_bit(various,1)
+    r.pos = end
+    if picture { fm_picture(mut r)? }
+    if icon { fm_picture(mut r)? }
+    fm_apply_font(mut c,fm_text_props(mut r)?)
+}
+
+// MorphDataControl (2.2.5): TextBox, ListBox, ComboBox, CheckBox,
+// OptionButton and ToggleButton.
+priv fn fm_morph(mut r: FmReader,mut c: VbaFormControl) fails { VbaImportError } {
+    let end = fm_header(mut r,0,2)?
+    let mask = fm_raw(mut r,8)?
+    r.base = r.pos
+    c.back_color = 2147483653
+    c.fore_color = 2147483656
+    let various: u64 = 746588187
+    let display: u64 = 0
+    let value: u64 = 0
+    let caption: u64 = 0
+    let group: u64 = 0
+    if vba_fm_bit(mask,0) { various = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,1) { c.back_color = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,2) { c.fore_color = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,3) { c.max_length = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,4) { let _ = fm_get(mut r,1)? }
+    if vba_fm_bit(mask,5) { let _ = fm_get(mut r,1)? }
+    if vba_fm_bit(mask,6) { display = fm_get(mut r,1)? }
+    if vba_fm_bit(mask,7) { let _ = fm_get(mut r,1)? }
+    if vba_fm_bit(mask,9) {
+        let p = fm_get(mut r,2)?
+        if p>0 {
+            let b: Vec<u8> = []
+            let _ = b.push_scalar(p.to_u32())
+            c.password_char = std.text.from_utf8(b) catch { _ => fail .Malformed }
+        }
+    }
+    if vba_fm_bit(mask,10) { let _ = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,11) { let _ = fm_get(mut r,2)? }
+    if vba_fm_bit(mask,12) { let _ = fm_get(mut r,2)? }
+    if vba_fm_bit(mask,13) { c.column_count = fm_signed(fm_get(mut r,2)?*65536)/65536 }
+    if vba_fm_bit(mask,14) { c.list_rows = fm_get(mut r,2)?.to_i64() }
+    let columns: u64 = 0
+    if vba_fm_bit(mask,15) { columns = fm_get(mut r,2)? }
+    if vba_fm_bit(mask,16) { let _ = fm_get(mut r,1)? }
+    if vba_fm_bit(mask,17) { let _ = fm_get(mut r,1)? }
+    if vba_fm_bit(mask,18) { let _ = fm_get(mut r,1)? }
+    if vba_fm_bit(mask,20) { let _ = fm_get(mut r,1)? }
+    if vba_fm_bit(mask,21) { c.multi_select = fm_get(mut r,1)? }
+    if vba_fm_bit(mask,22) { value = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,23) { caption = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,24) { let _ = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,25) { let _ = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,26) { let _ = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,27) { let _ = fm_get(mut r,2)? }
+    if vba_fm_bit(mask,28) { let _ = fm_get(mut r,2)? }
+    if vba_fm_bit(mask,29) { let _ = fm_get(mut r,2)? }
+    if vba_fm_bit(mask,32) { group = fm_get(mut r,4)? }
+    fm_align(mut r,4)
+    if vba_fm_bit(mask,8) {
+        c.width = fm_signed(fm_get(mut r,4)?)
+        c.height = fm_signed(fm_get(mut r,4)?)
+    }
+    c.value = fm_text(mut r,value)?
+    c.caption = fm_text(mut r,caption)?
+    c.group_name = fm_text(mut r,group)?
+    c.enabled = vba_fm_bit(various,1)
+    c.locked = vba_fm_bit(various,2)
+    c.multi_line = vba_fm_bit(various,31)
+    if c.kind=="MorphData" {
+        c.kind = match display { 2 => "ListBox", 3 | 7 => "ComboBox", 4 => "CheckBox", 5 => "OptionButton", 6 => "ToggleButton", _ => "TextBox" }
+    }
+    if c.kind=="ComboBox" && display==7 { c.style = 2 }
+    r.pos = end
+    if vba_fm_bit(mask,27) { fm_picture(mut r)? }
+    if vba_fm_bit(mask,28) { fm_picture(mut r)? }
+    fm_apply_font(mut c,fm_text_props(mut r)?)
+    // Column widths follow; nothing here needs them.
+    let _ = columns
+}
+
+// Header text: the \x03VBFrame stream or the start of an exported .frm.
+// Caption, ClientWidth and ClientHeight (twips) and StartUpPosition.
+priv fn vba_form_header(mut form: VbaForm,text: str) {
+    let depth: u64 = 0
+    for raw in text.replace("\r\n","\n").split("\n") {
+        let line = raw.trim()
+        let upper = std.text.ascii_upper_str(line)
+        if upper.starts_with("BEGIN ") || upper=="BEGIN" || upper.starts_with("BEGINPROPERTY") { depth += 1
+            continue }
+        if upper=="END" || upper.starts_with("ENDPROPERTY") { if depth>0 { depth -= 1 }
+            continue }
+        if upper.starts_with("ATTRIBUTE ") { break }
+        if depth!=1 { continue }
+        let .Ok(eq) = try line.find("=") else { continue }
+        let key = std.text.ascii_upper_str(line[0..eq].trim())
+        let value = line[eq+1..line.len()].trim()
+        if value.starts_with("\"") {
+            // Doubled quotes stand for one; slicing at ASCII quotes keeps UTF-8 intact.
+            let s = ""
+            let from: u64 = 1
+            let i: u64 = 1
+            while i<value.len() {
+                if value.byte(i)==34 {
+                    s.push(value[from..i])
+                    if i+1<value.len() && value.byte(i+1)==34 {
+                        s.push("\"")
+                        i += 2
+                        from = i
+                        continue
+                    }
+                    from = value.len()
+                    break
+                }
+                i += 1
+            }
+            if from<value.len() { s.push(value[from..value.len()]) }
+            value = s
+        } else if (try value.find("'")) is .Ok(q) { value = value[0..q].trim() }
+        let number = (try std.num.parse_i64(value)).ok() ?? 0
+        match key {
+            "CAPTION" => { form.caption = value.clone() },
+            "CLIENTWIDTH" => { form.width = number.to_f64()/20.0 },
+            "CLIENTHEIGHT" => { form.height = number.to_f64()/20.0 },
+            "STARTUPPOSITION" => { form.start_up_position = number },
+            _ => {},
+        }
+    }
+}
+
+// The designer entry at a path relative to the form storage.
+priv fn vba_designer_data(designer: Vec<CfbEntry>,path: str) -> Option<Vec<u8>> {
+    let key = std.text.upper(path)
+    for e in designer { if !e.storage && std.text.upper(e.path)==key { return .Some(e.data.clone()) } }
+    .None
+}
+
+// Controls of one container (`prefix` "" for the form, "i05/" for a
+// frame), appended to the form with `parent` set.
+priv fn vba_form_controls(mut form: VbaForm,designer: Vec<CfbEntry>,prefix: str,parent: Option<u64>,depth: u64) {
+    let .Some(f) = vba_designer_data(designer,"${prefix}f") else {
+        if !prefix.is_empty() { form.diagnostics.push("Missing ${prefix}f stream") }
+        return
+    }
+    let parsed = match try fm_form(f) {
+        .Ok(x) => x,
+        .Err(_) => {
+            form.diagnostics.push("Unreadable ${prefix}f stream")
+            return
+        },
+    }
+    if prefix.is_empty() {
+        if parsed.width>0 && form.width==0.0 { form.width = vba_fm_points(parsed.width) }
+        if parsed.height>0 && form.height==0.0 { form.height = vba_fm_points(parsed.height) }
+        if form.caption.is_empty() { form.caption = parsed.caption.clone() }
+        form.back_color = parsed.back_color
+        form.fore_color = parsed.fore_color
+        if !parsed.font.name.is_empty() { form.font_name = parsed.font.name.clone() }
+        if parsed.font.size>0.0 { form.font_size = parsed.font.size }
+    } else if parent is .Some(p) {
+        if form.controls[p].caption.is_empty() { form.controls[p].caption = parsed.caption.clone() }
+        // A frame's size is its FormControl's DisplayedSize.
+        if form.controls[p].width==0 && form.controls[p].height==0 {
+            form.controls[p].width = parsed.width
+            form.controls[p].height = parsed.height
+        }
+    }
+    let o = vba_designer_data(designer,"${prefix}o") ?? []
+    let at: u64 = 0
+    for site in parsed.sites {
+        let c = VbaFormControl { kind: vba_fm_kind(site.clsid), name: site.name.clone(), id: site.id, parent,
+            left: site.left, top: site.top, tag: site.tag.clone(), tip: site.tip.clone(),
+            control_source: site.control_source.clone(), row_source: site.row_source.clone(),
+            tab_index: site.tab_index, clsid: site.clsid,
+            tab_stop: vba_fm_bit(site.flags,0), visible: vba_fm_bit(site.flags,1),
+            default: vba_fm_bit(site.flags,2), cancel: vba_fm_bit(site.flags,3) }
+        if vba_fm_bit(site.flags,4) && site.size>0 {
+            if at+site.size>o.len() {
+                form.diagnostics.push("Control ${site.name} data is outside the ${prefix}o stream")
+                at = o.len()
+            } else {
+                let r = FmReader { data: o.clone(), pos: at, base: at, end: at+site.size }
+                let read: Result<(),VbaImportError> = match c.kind {
+                    "CommandButton" => try fm_button_or_label(mut r,mut c,false),
+                    "Label" => try fm_button_or_label(mut r,mut c,true),
+                    "TextBox" | "ListBox" | "ComboBox" | "CheckBox" | "OptionButton" | "ToggleButton" | "MorphData" => try fm_morph(mut r,mut c),
+                    _ => Result.Ok(()),
+                }
+                if read.is_err() { form.diagnostics.push("Unreadable data for control ${site.name}") }
+                at += site.size
+            }
+        }
+        form.controls.push(move c)
+        let index = form.controls.len()-1
+        let kind = form.controls[index].kind.clone()
+        if (kind=="Frame" || kind=="MultiPage") && depth<8 {
+            let id = site.id
+            let inner = if id<10 { "${prefix}i0$id/" } else { "${prefix}i$id/" }
+            if vba_designer_data(designer,"${inner}f").is_none() { inner = "${prefix}i$id/" }
+            if kind=="Frame" { vba_form_controls(mut form,designer,inner,.Some(index),depth+1) }
+            else { form.diagnostics.push("MultiPage ${site.name} pages are not read") }
+        }
+    }
+}
+
+// A form from its designer entries. `header` is the .frm text to use when
+// the designer has no \x03VBFrame stream.
+priv fn vba_form_from(name: str,designer: Vec<CfbEntry>,header: str) -> VbaForm {
+    let form = VbaForm { name: name.clone() }
+    let frame = vba_designer_data(designer,"\u{3}VBFrame")
+    if frame is .Some(bytes) { vba_form_header(mut form,std.text.from_utf8_lossy(bytes.view_of())) }
+    else { vba_form_header(mut form,header) }
+    vba_form_controls(mut form,designer,"",.None,0)
+    if form.caption.is_empty() { form.caption = name.clone() }
+    if form.width<=0.0 { form.width = 228.0 }
+    if form.height<=0.0 { form.height = 156.0 }
+    form
+}
+
+// A module is a UserForm when its VB_Base names a designer class (neither a
+// document nor a plain class) or it carries designer storage.
+priv fn vba_source_is_form(source: VbaSource) -> bool {
+    if !source.designer.is_empty() { return true }
+    if !source.class_module { return false }
+    let upper = std.text.ascii_upper_str(source.text)
+    if upper.contains("BEGIN {C62A69F0-16DC-11CE-9E98-00AA00574A4F}") { return true }
+    vba_source_kind(source)==.Form
+}
+
+priv fn vba_source_form(source: VbaSource) -> Option<VbaForm> {
+    if !vba_source_is_form(source) { return .None }
+    let name = source.name.clone()
+    if (try name.find(".")) is .Ok(dot) { name = name[0..dot].clone() }
+    let m = vba_parse(source.text)
+    if !m.name.is_empty() { name = m.name.clone() }
+    .Some(vba_form_from(name,source.designer,source.text))
+}
+
+// Designer storages of a project: every entry under a root storage named
+// after a class module, with paths relative to that storage. The storage
+// itself is kept as path "" so its CLSID survives a rebuild.
+priv fn vba_project_designers(bin: Vec<u8>,mut sources: Vec<VbaSource>) fails { VbaImportError } {
+    let names: Map<str,u64> = Map.new()
+    for i in 0..sources.len() { if sources[i].class_module { names.insert(std.text.upper(sources[i].name),i) } }
+    if names.len()==0 { return }
+    let entries = cfb_entries(bin)?
+    for e in entries {
+        if e.path.is_empty() { continue }
+        let first = if (try e.path.find("/")) is .Ok(slash) { e.path[0..slash].clone() } else { e.path.clone() }
+        let upper = std.text.upper(first)
+        if upper=="VBA" { continue }
+        let .Some(i) = names.lookup(upper) else { continue }
+        let rest = if e.path.len()>first.len() { e.path[first.len()+1..e.path.len()].clone() } else { "" }
+        if rest.is_empty() && !e.storage { continue }
+        sources[i].designer.push(CfbEntry { path: rest, storage: e.storage, data: e.data.clone(), meta: e.meta.clone() })
+    }
+    // A class module with a same-named storage but no FormControl is not a form.
+    for i in 0..sources.len() {
+        if !sources[i].designer.is_empty() && vba_designer_data(sources[i].designer,"f").is_none() { sources[i].designer.clear() }
+    }
+}
+
+// An exported .frx: a compound file whose root holds the form's streams.
+priv fn vba_frx_designer(frx: Vec<u8>) -> Vec<CfbEntry> fails { VbaImportError } {
+    let out: Vec<CfbEntry> = []
+    for e in cfb_entries(frx)? { out.push(e.clone()) }
+    if vba_designer_data(out,"f").is_none() { fail .Malformed }
+    out
+}
+
+// Keep the designers of modules that survive an edit of the module list.
+priv fn vba_keep_designers(old: Vec<VbaSource>,mut fresh: Vec<VbaSource>) {
+    for i in 0..fresh.len() {
+        if !fresh[i].designer.is_empty() { continue }
+        for o in old {
+            if o.designer.len()>0 && std.text.upper(o.name)==std.text.upper(fresh[i].name) { fresh[i].designer = o.designer.clone() }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Writing. Sheets never edits a form designer; these build designer
+// storages and .frx files from a VbaForm for fixtures and tests, laid out as
+// the reader above expects (MS-OFORMS field order, alignment and strings).
+
+priv struct FmWriter { out: Vec<u8> = [], base: u64 = 0 }
+
+priv fn fw_align(mut w: FmWriter,n: u64) { while (w.out.len()-w.base)%n!=0 { w.out.push(0) } }
+
+priv fn fw_raw(mut w: FmWriter,v: u64,n: u64) {
+    let x = v
+    for _ in 0..n {
+        w.out.push((x%256).to_u8())
+        x = x/256
+    }
+}
+
+priv fn fw_put(mut w: FmWriter,v: u64,n: u64) {
+    fw_align(mut w,n)
+    fw_raw(mut w,v,n)
+}
+
+priv fn fw_signed(v: i64) -> u64 { if v<0 { (v+4294967296).to_u64() } else { v.to_u64() } }
+
+// CountOfBytesWithCompressionFlag: compressed when every character fits a byte.
+priv fn fw_count(s: str) -> u64 {
+    if s.is_empty() { return 0 }
+    let narrow = true
+    for c in s.chars() { if c>255 { narrow = false } }
+    if narrow { return std.text.char_count(s)+2147483648 }
+    vba_utf16le_bytes(s).len()
+}
+
+priv fn fw_text(mut w: FmWriter,s: str) {
+    if s.is_empty() { return }
+    fw_align(mut w,4)
+    if fw_count(s)>=2147483648 { for c in s.chars() { w.out.push(c.to_u8()) } }
+    else { w.out.push_bytes(vba_utf16le_bytes(s).view_of()) }
+    fw_align(mut w,4)
+}
+
+// The GUID in its binary (mixed-endian) form.
+priv fn fw_guid(mut w: FmWriter,guid: str) {
+    let hex = guid.replace("{","").replace("}","").replace("-","")
+    let bytes: Vec<u8> = Vec.filled(16,0u8)
+    for i in 0..std.num.min(hex.len()/2,16) {
+        let hi = std.enc.hex_nibble(hex.byte(i*2)) ?? 0
+        let lo = std.enc.hex_nibble(hex.byte(i*2+1)) ?? 0
+        bytes[i] = hi*16+lo
+    }
+    for i in [3u64,2,1,0,5,4,7,6,8,9,10,11,12,13,14,15] { w.out.push(bytes[i]) }
+}
+
+priv fn fw_text_props(mut w: FmWriter,c: VbaFormControl) {
+    let body = FmWriter {}
+    let effects: u64 = 1073741824
+    if c.bold { effects += 1 }
+    if c.italic { effects += 2 }
+    if c.underline { effects += 4 }
+    fw_put(mut body,fw_count(c.font_name),4)
+    fw_put(mut body,effects,4)
+    fw_put(mut body,std.f64.floor(c.font_size*20.0+0.5).to_u64(),4)
+    fw_align(mut body,4)
+    fw_text(mut body,c.font_name)
+    w.out.push(0)
+    w.out.push(2)
+    fw_raw(mut w,body.out.len()+4,2)
+    fw_raw(mut w,7,4)
+    w.out.push_bytes(body.out.view_of())
+}
+
+priv fn fw_control_header(mut w: FmWriter,body: FmWriter,mask: u64,mask_bytes: u64) {
+    w.out.push(0)
+    w.out.push(2)
+    fw_raw(mut w,body.out.len()+mask_bytes,2)
+    fw_raw(mut w,mask,mask_bytes)
+    w.out.push_bytes(body.out.view_of())
+}
+
+priv fn fw_various(c: VbaFormControl,base: u64) -> u64 {
+    let v = base
+    if vba_fm_bit(v,1)!=c.enabled { v = if c.enabled { v+2 } else { v-2 } }
+    if vba_fm_bit(v,2)!=c.locked { v = if c.locked { v+4 } else { v-4 } }
+    if vba_fm_bit(v,31)!=c.multi_line { v = if c.multi_line { v+2147483648 } else { v-2147483648 } }
+    v
+}
+
+// The `o` data of one control.
+priv fn fw_control(c: VbaFormControl) -> Vec<u8> {
+    let w = FmWriter {}
+    let body = FmWriter {}
+    if c.kind=="CommandButton" || c.kind=="Label" {
+        let label = c.kind=="Label"
+        // VariousPropertyBits, Caption and Size.
+        let mask: u64 = 4+8+32
+        fw_put(mut body,fw_various(c,if label { 8388635 } else { 27 }),4)
+        fw_put(mut body,fw_count(c.caption),4)
+        fw_align(mut body,4)
+        fw_text(mut body,c.caption)
+        fw_put(mut body,fw_signed(c.width),4)
+        fw_put(mut body,fw_signed(c.height),4)
+        fw_control_header(mut w,body,mask,4)
+        fw_text_props(mut w,c)
+        return w.out
+    }
+    // MorphData: VariousPropertyBits, MaxLength, DisplayStyle, Size,
+    // ColumnCount, MultiSelect, Value, Caption and GroupName.
+    let mask: u64 = 1+8+64+256+8192+2097152+4194304+8388608+4294967296
+    fw_put(mut body,fw_various(c,746588187),4)
+    fw_put(mut body,c.max_length,4)
+    fw_put(mut body,vba_fm_display(c.kind,c.style),1)
+    fw_put(mut body,fw_signed(c.column_count),2)
+    fw_put(mut body,c.multi_select,1)
+    fw_put(mut body,fw_count(c.value),4)
+    fw_put(mut body,fw_count(c.caption),4)
+    fw_put(mut body,fw_count(c.group_name),4)
+    fw_align(mut body,4)
+    fw_put(mut body,fw_signed(c.width),4)
+    fw_put(mut body,fw_signed(c.height),4)
+    fw_text(mut body,c.value)
+    fw_text(mut body,c.caption)
+    fw_text(mut body,c.group_name)
+    fw_control_header(mut w,body,mask,8)
+    fw_text_props(mut w,c)
+    w.out
+}
+
+priv fn fw_site(c: VbaFormControl,size: u64,tab: u64) -> Vec<u8> {
+    let body = FmWriter {}
+    let streamed = c.kind!="Frame" && c.kind!="MultiPage"
+    let flags: u64 = 0
+    if c.tab_stop { flags += 1 }
+    if c.visible { flags += 2 }
+    if c.default { flags += 4 }
+    if c.cancel { flags += 8 }
+    if streamed { flags += 16 }
+    // Name, ID, BitFlags, ObjectStreamSize, TabIndex, ClsidCacheIndex and
+    // Position, plus Tag and ControlTipText when set.
+    let mask: u64 = 1+4+16+32+64+128+256
+    if !c.tag.is_empty() { mask += 2 }
+    if !c.tip.is_empty() { mask += 2048 }
+    fw_put(mut body,fw_count(c.name),4)
+    if !c.tag.is_empty() { fw_put(mut body,fw_count(c.tag),4) }
+    fw_put(mut body,c.id,4)
+    fw_put(mut body,flags,4)
+    fw_put(mut body,size,4)
+    fw_put(mut body,if c.tab_index>=0 { c.tab_index.to_u64() } else { tab },2)
+    fw_put(mut body,vba_fm_clsid(c.kind),2)
+    if !c.tip.is_empty() { fw_put(mut body,fw_count(c.tip),4) }
+    fw_align(mut body,4)
+    fw_text(mut body,c.name)
+    fw_text(mut body,c.tag)
+    fw_put(mut body,fw_signed(c.left),4)
+    fw_put(mut body,fw_signed(c.top),4)
+    fw_text(mut body,c.tip)
+    let w = FmWriter {}
+    fw_raw(mut w,0,2)
+    fw_raw(mut w,body.out.len()+4,2)
+    fw_raw(mut w,mask,4)
+    w.out.push_bytes(body.out.view_of())
+    w.out
+}
+
+// FormControl `f` and the `o` data for the controls whose parent is
+// `parent` (None for the form itself).
+priv fn fw_container(form: VbaForm,parent: Option<u64>,caption: str,width: i64,height: i64,next_id: u64) -> (Vec<u8>,Vec<u8>) {
+    let o: Vec<u8> = []
+    let sites: Vec<Vec<u8>> = []
+    let tab: u64 = 0
+    for c in form.controls {
+        if c.parent!=parent { continue }
+        let data = if c.kind=="Frame" || c.kind=="MultiPage" { [] } else { fw_control(c) }
+        sites.push(fw_site(c,data.len(),tab))
+        o.push_bytes(data.view_of())
+        tab += 1
+    }
+    let body = FmWriter {}
+    // NextAvailableID, BooleanProperties, DisplayedSize, LogicalSize and
+    // Caption. The class table is not saved (FORM_FLAG_DONTSAVECLASSTABLE).
+    let mask: u64 = 8+64+1024+2048
+    if !caption.is_empty() { mask += 524288 }
+    fw_put(mut body,next_id,4)
+    fw_put(mut body,4+32768,4)
+    if !caption.is_empty() { fw_put(mut body,fw_count(caption),4) }
+    fw_align(mut body,4)
+    for v in [width,height,width,height] { fw_put(mut body,fw_signed(v),4) }
+    fw_text(mut body,caption)
+    let f = FmWriter {}
+    f.out.push(0)
+    f.out.push(4)
+    fw_raw(mut f,body.out.len()+4,2)
+    fw_raw(mut f,mask,4)
+    f.out.push_bytes(body.out.view_of())
+    let list = FmWriter {}
+    for _ in 0..sites.len() {
+        list.out.push(0)
+        list.out.push(1)
+    }
+    fw_align(mut list,4)
+    for s in sites { list.out.push_bytes(s.view_of()) }
+    fw_raw(mut f,sites.len(),4)
+    fw_raw(mut f,list.out.len(),4)
+    f.out.push_bytes(list.out.view_of())
+    (f.out,o)
+}
+
+// MS-OLEDS CompObj stream naming the Forms 2.0 class.
+priv fn fw_comp_obj(user: str,prog: str,clsid: str) -> Vec<u8> {
+    let w = FmWriter {}
+    fw_raw(mut w,4294836225,4)
+    fw_raw(mut w,2563,4)
+    fw_raw(mut w,4294967295,4)
+    fw_guid(mut w,clsid)
+    for s in [user.clone(),"Embedded Object",prog.clone()] {
+        fw_raw(mut w,s.len()+1,4)
+        w.out.push_bytes(std.bytes.of_str(s).view_of())
+        w.out.push(0)
+    }
+    fw_raw(mut w,1907505652,4)
+    for _ in 0..3 { fw_raw(mut w,0,4) }
+    w.out
+}
+
+priv fn fw_meta(clsid: str) -> Vec<u8> {
+    let w = FmWriter {}
+    fw_guid(mut w,clsid)
+    while w.out.len()<36 { w.out.push(0) }
+    w.out
+}
+
+// The \x03VBFrame header text for a form.
+priv fn vba_form_frame_text(form: VbaForm) -> str {
+    let lines: Vec<str> = ["VERSION 5.00","Begin $FM_FORM_CLSID ${form.name} ",
+        "   Caption         =   \"${form.caption.replace("\"","\"\"")}\"",
+        "   ClientHeight    =   ${std.f64.floor(form.height*20.0+0.5).to_i64()}",
+        "   ClientLeft      =   45",
+        "   ClientTop       =   390",
+        "   ClientWidth     =   ${std.f64.floor(form.width*20.0+0.5).to_i64()}",
+        "   StartUpPosition =   ${form.start_up_position}  'CenterOwner",
+        "   TypeInfoVer     =   1",
+        "End",""]
+    std.text.join(lines,"\r\n")
+}
+
+// Designer entries for a form, relative to its storage.
+priv fn vba_form_designer(form: VbaForm) -> Vec<CfbEntry> {
+    let out: Vec<CfbEntry> = [CfbEntry { path: "",storage: true,meta: fw_meta(FM_FORM_CLSID) }]
+    let next_id: u64 = 1
+    for c in form.controls { if c.id>=next_id { next_id = c.id+1 } }
+    out.push(CfbEntry { path: "\u{1}CompObj",data: fw_comp_obj("Microsoft Forms 2.0 Form","Forms.Form.1",FM_FORM_CLSID) })
+    out.push(CfbEntry { path: "\u{3}VBFrame",data: std.bytes.of_str(vba_form_frame_text(form)) })
+    let (f,o) = fw_container(form,.None,"",vba_fm_himetric(form.width),vba_fm_himetric(form.height),next_id)
+    out.push(CfbEntry { path: "f",data: f })
+    out.push(CfbEntry { path: "o",data: o })
+    for i in 0..form.controls.len() {
+        let c = form.controls[i]
+        if c.kind!="Frame" { continue }
+        let name = vba_form_storage_path(form,i)
+        let (ff,fo) = fw_container(form,.Some(i),c.caption,c.width,c.height,next_id)
+        out.push(CfbEntry { path: name.clone(),storage: true,meta: fw_meta(FM_FRAME_CLSID) })
+        out.push(CfbEntry { path: "$name/\u{1}CompObj",data: fw_comp_obj("Microsoft Forms 2.0 Frame","Forms.Frame.1",FM_FRAME_CLSID) })
+        out.push(CfbEntry { path: "$name/f",data: ff })
+        out.push(CfbEntry { path: "$name/o",data: fo })
+    }
+    out
+}
+
+// A frame's storage, "i05" or "i05/i07" for a frame inside another.
+priv fn vba_form_storage_path(form: VbaForm,i: u64) -> str {
+    let id = form.controls[i].id
+    let own = if id<10 { "i0$id" } else { "i$id" }
+    if form.controls[i].parent is .Some(p) { if p<i { return "${vba_form_storage_path(form,p)}/$own" } }
+    own
+}
+
+// An exported .frx for a form: the designer streams at the root.
+priv fn vba_form_frx(form: VbaForm) -> Vec<u8> fails { VbaImportError } {
+    let filtered: Vec<CfbEntry> = []
+    for e in vba_form_designer(form) { if e.path!="\u{3}VBFrame" { filtered.push(e.clone()) } }
+    cfb_write(filtered)?
+}
+
+// The exported .frm text for a form and its code.
+priv fn vba_form_frm(form: VbaForm,code: str) -> str {
+    // Exports list OleObjectBlob in alphabetical order and no VB_Base.
+    let header = vba_form_frame_text(form).replace("   TypeInfoVer     =   1\r\n","").replace("   StartUpPosition","   OleObjectBlob   =   \"${form.name}.frx\":0000\r\n   StartUpPosition")
+    let attributes = ""
+    for line in vba_form_attributes(form.name).split("\r\n") {
+        if !line.is_empty() && !line.starts_with("Attribute VB_Base") && !line.starts_with("Attribute VB_TemplateDerived") && !line.starts_with("Attribute VB_Customizable") { attributes.push("$line\r\n") }
+    }
+    "$header$attributes$code"
+}
+
+priv fn vba_form_attributes(name: str) -> str {
+    "Attribute VB_Name = \"$name\"\r\nAttribute VB_Base = \"0{${vba_guid(vba_fnv(name,7),1).replace("{","").replace("}","")}}{${vba_guid(vba_fnv(name,11),2).replace("{","").replace("}","")}}\"\r\nAttribute VB_GlobalNameSpace = False\r\nAttribute VB_Creatable = False\r\nAttribute VB_PredeclaredId = True\r\nAttribute VB_Exposed = False\r\nAttribute VB_TemplateDerived = False\r\nAttribute VB_Customizable = False\r\n"
+}

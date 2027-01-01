@@ -155,6 +155,8 @@ For a **workbook name**, select the data cells, for example B2:B4, and name them
 
 For a **PivotTable**, select up to 13 columns with unique headers. Arrange row fields first, then column fields, then numeric values. In **Insert → PivotTable** choose the number of **Rows** fields, then **Columns**, then Sum, Count, Average, Min or Max. For example, with Region, Rep, Product and Sales, choose two row fields and one column field to compare sales by product for each rep. Nested reports repeat labels, omit subtotals and support up to 200,000 output cells. **Refresh** updates the report after source edits and checks for occupied cells before expanding. Use **Add slicer** on a new single-category pivot to create a native Excel slicer. **Slice by value** changes the report totals and GETPIVOTDATA results. Single and multiple selections persist in Excel for supported single-category reports with one linked slicer. Refresh the cache in Excel first if the set of imported categories changes.
 
+PivotTables made in Excel keep their saved cells. `GETPIVOTDATA` reads them from their cache, and **Refresh** recomputes them from the source range with the report's fields, filters, groups, summaries, **Show Values As** settings and layout. Saving writes the new cache and asks Excel to refresh on open. Calculated fields, OLAP and Data Model reports stay read-only. This has not yet been checked against desktop Excel; see [workbook fidelity](docs/FIDELITY.md).
+
 For date grouping, put a date-formatted column first, followed by numeric measures. In Insert → PivotTable → Dates choose years, quarters, months or a combination before creating the report.
 
 Choose **Insert → Charts → Radar** to compare series across categories. **Chart Design → Format Series** edits supported solid series colors. Chart Elements can show a data table below the chart, with optional legend keys.
@@ -253,6 +255,8 @@ In implementation order. Each box covers the full item.
 - [x] Synchronize category selections and PivotTable totals with one linked slicer.
 - [x] Add font sizes, emphasis, font and fill colors and native desktop font selection.
 - [x] Group PivotTables by year, quarter and month, including nested combinations.
+- [x] Query and refresh PivotTables created in Excel from their cache and source, including value summaries, Show Values As, groups, filters and layouts. Not yet verified in desktop Excel.
+- [ ] Rearrange PivotTable fields from a field list.
 - [x] Edit chart titles and legends and preserve existing series through an Excel round trip.
 - [x] Copy formatting with Format Painter and edit multiline cell values in place.
 - [x] Switch imported two-dimensional bar and column charts between clustered and stacked layouts.
@@ -279,6 +283,7 @@ In implementation order. Each box covers the full item.
 - [x] Protect individual cells, hide protected formulas and respect workbook structure locks.
 - [x] Skip hidden and filtered cells during keyboard navigation and selection.
 - [x] Add duplicate, unique, top, bottom and average conditional formats.
+- [x] Draw imported between, text, date, blank and error rules, three-color scales, data bars with negative values and all icon sets, keeping their XML. Not yet verified in desktop Excel.
 - [x] Add bounded linear Solver constraints with independent HiGHS reference models.
 - [x] Solve bounded integer and binary linear models.
 - [x] Manage scenarios and recalculate one- and two-variable data tables in Excel workbooks.
@@ -286,6 +291,8 @@ In implementation order. Each box covers the full item.
 - [x] Add a bounded local search for continuous nonlinear constraints.
 - [x] Evaluate named formulas and named LAMBDA functions, including dynamic OFFSET and INDEX ranges.
 - [x] Add ribbon key tips, customizable Quick Access pins and native Mac workbook menus.
+- [x] [Compare the ribbon and keyboard shortcuts with Excel](docs/RIBBON.md) on Windows and Mac. Add Insert and Delete Cells, Repeat (F4), row and column selection and two-letter key tips.
+- [ ] Match every Excel ribbon command and keyboard shortcut. [docs/RIBBON.md](docs/RIBBON.md) lists what is missing.
 - [x] Copy validation settings and move notes and What-If inputs on row and column edits.
 - [x] Add pinned recent workbooks, Quick Access commands and a prompt before replacing unsaved work.
 - [x] [Inspect and parse VBA source](docs/VBA.md) from the Developer tab or the command line.
@@ -293,6 +300,7 @@ In implementation order. Each box covers the full item.
 - [x] [Run VBA macros](docs/VBA.md#run-macros) from the Macros dialog and the Immediate Window in a sandbox with Trust Center settings.
 - [x] [Debug VBA macros](docs/VBA.md#debug-macros) with breakpoints, stepping, locals, watches and the call stack, and answer MsgBox and InputBox while a macro runs.
 - [x] Run [workbook and worksheet events](docs/VBA.md#events) (Workbook_Open, Worksheet_Change, Worksheet_SelectionChange, Workbook_BeforeSave) after content is enabled.
+- [x] Show [UserForms](docs/VBA.md#userforms) from macros with their designer controls and events, and keep form designers byte for byte on save.
 - [ ] Support the Excel object model in macros.
 - [ ] Support Power Query. Sheets keeps query parts intact, shows queries in **Data → Queries & Connections**, and refreshes a subset of M in a sandbox. See [Get & Transform](docs/EXTERNAL_DATA.md#get--transform-power-query) for what works. Not yet verified against desktop Excel.
 

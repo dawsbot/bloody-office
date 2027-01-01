@@ -1,0 +1,153 @@
+namespace sheets
+
+// Business macros in tests/vba_real: each folder holds the modules (.bas,
+// .cls, .frm with its .frx), the workbook before the run (input.txt, in
+// the vba_xl_test_pages format), optional replies to dialogs and forms
+// (script.txt, see vba_drive) and the cells expected afterwards
+// (expected.txt). The expected values were worked out by hand and are not
+// yet verified against desktop Excel; scripts/verify-vba-real.py checks
+// them once the lab is back. Folders listed in tests/vba_real/known-gaps.txt
+// may differ; any other difference fails, as does a listed gap that passes.
+
+priv fn vba_real_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.replace("\r\n","\n").split("\n") {
+        if line.trim().is_empty() || line.starts_with("#") { continue }
+        out.push(line.clone())
+    }
+    out
+}
+
+priv fn vba_real_unescape(s: str) -> str { s.replace("\\n","\n").replace("\\t","\t") }
+
+priv fn vba_real_read(path: str) -> str needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text(path)).ok() ?? ""
+}
+
+// The workbook before a run: a line without "=" starts a sheet, and
+// "A1=text" lines put cell input on the latest sheet. Unlike
+// vba_xl_test_pages the text is kept as written, spaces included.
+priv fn vba_real_pages(spec: str) -> Vec<Page> {
+    let pages: Vec<Page> = []
+    for line in spec.replace("\r\n","\n").split("\n") {
+        if line.trim().is_empty() || line.starts_with("#") { continue }
+        let .Ok(eq) = try line.find("=") else {
+            pages.push(page(line.trim()))
+            continue
+        }
+        if pages.is_empty() { pages.push(page("Sheet1")) }
+        let n = pages.len()-1
+        let .Ok(k) = try address(line[0..eq].trim().clone()) else { continue }
+        put(mut pages[n],k,line[eq+1..line.len()].clone())
+    }
+    if pages.is_empty() { pages.push(page("Sheet1")) }
+    pages
+}
+
+// Run one case and list how its result differs from expected.txt.
+priv fn vba_real_case(name: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = "tests/vba_real/$name"
+    let problems: Vec<str> = []
+    let files: Vec<str> = []
+    let listed = try std.sys.Fs.list(dir)
+    let .Ok(entries) = listed else { return ["$name: cannot list $dir"] }
+    for e in entries {
+        if e.name.ends_with(".bas") || e.name.ends_with(".cls") || e.name.ends_with(".frm") { files.push(e.name.clone()) }
+    }
+    files.sort()
+    let sources: Vec<VbaSource> = []
+    for file in files {
+        match try vba_read_file("$dir/$file") {
+            .Ok(found) => { for s in found { sources.push(s.clone()) } },
+            .Err(e) => problems.push("$name: $file: ${vba_import_message(e)}"),
+        }
+    }
+    let prog = vba_program(sources)
+    let started = try vba_start(prog)
+    let .Ok(rt) = started else {
+        problems.push("$name: module initialization failed")
+        return problems
+    }
+    rt.excel = vba_excel_from_pages(vba_real_pages(vba_real_read("$dir/input.txt")))
+    let script = vba_real_lines(vba_real_read("$dir/script.txt"))
+    let out = vba_drive(prog,mut rt,"Main",script)
+    let immediate = vba_immediate(rt)
+    // The cells as the grid shows them, after recalculation.
+    let pages = vba_excel_take_pages(mut rt.excel)
+    let got_error = if out.ok { "0" } else if out.error_number==0 { out.error_description.clone() } else { "${out.error_number}" }
+    let want_error = "0"
+    for line in vba_real_lines(vba_real_read("$dir/expected.txt")) {
+        let .Ok(tab) = try line.find("\t") else {
+            problems.push("$name: expected.txt line without a tab: $line")
+            continue
+        }
+        let key = line[0..tab].clone()
+        let want = vba_real_unescape(line[tab+1..line.len()].clone())
+        let got = ""
+        if key=="error" {
+            want_error = want.clone()
+            got = got_error.clone()
+        } else if key=="immediate" {
+            got = immediate.clone()
+        } else if key=="dialogs" {
+            got = std.text.join(out.dialogs," | ")
+        } else if key=="sheets" {
+            let names: Vec<str> = []
+            for p in pages { names.push(p.name.clone()) }
+            got = std.text.join(names,",")
+        } else {
+            let .Ok(bang) = try key.find("!") else {
+                problems.push("$name: unknown expected key $key")
+                continue
+            }
+            let sheet = key[0..bang].clone()
+            let cell = key[bang+1..key.len()].clone()
+            let found: Option<u64> = .None
+            for i in 0..pages.len() {
+                if std.text.ascii_lower_str(pages[i].name)==std.text.ascii_lower_str(sheet) { found = .Some(i) }
+            }
+            let .Some(tab_index) = found else {
+                problems.push("$name: $key: no sheet named $sheet")
+                continue
+            }
+            let .Ok(k) = try address(cell) else {
+                problems.push("$name: $key: bad address")
+                continue
+            }
+            got = formatted(pages[tab_index],k)
+        }
+        if key!="error" && got!=want { problems.push("$name: $key: expected [$want] got [$got]") }
+    }
+    if got_error!=want_error {
+        problems.push("$name: expected error $want_error, got $got_error ${out.error_description} (line ${out.error_line})")
+    }
+    problems
+}
+
+test "Business macros in tests/vba_real leave the expected cells" {
+    provide { std.sys.Host } {
+        let gaps: Vec<str> = []
+        for line in vba_real_lines(vba_real_read("tests/vba_real/known-gaps.txt")) { gaps.push(line.split("\t")[0].trim().clone()) }
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list("tests/vba_real")? {
+            if (try std.sys.Fs.exists("tests/vba_real/${e.name}/expected.txt")).ok() ?? false { names.push(e.name.clone()) }
+        }
+        names.sort()
+        let bad: Vec<str> = []
+        let passed: u64 = 0
+        for name in names {
+            let problems = vba_real_case(name)
+            let gap = gaps.contains(name)
+            if problems.is_empty() {
+                passed += 1
+                if gap { bad.push("$name passes; remove it from known-gaps.txt") }
+            } else if !gap {
+                for p in problems { bad.push(p.clone()) }
+            }
+        }
+        std.sys.Stdio.eprintln("Business macros: $passed/${names.len()} pass, ${gaps.len()} known gaps (unverified against Excel)")
+        for b in bad { std.sys.Stdio.eprintln(b) }
+        assert names.len()>=15
+        assert bad.is_empty()
+    }
+}

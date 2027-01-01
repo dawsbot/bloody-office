@@ -50,6 +50,10 @@ priv struct MacroRun {
     locals: Vec<VbaLocal> = [],
     stack: Vec<VbaStackEntry> = [],
     watched: Vec<str> = [],
+    // Sessions waiting under a UserForm event procedure (vba_form_resume)
+    // and the combo box whose list is dropped down, or -1.
+    outer: Vec<VbaOuter> = [],
+    drop: i64 = -1,
 }
 
 priv fn macro_running(s: MacroSession) -> bool {
@@ -132,7 +136,7 @@ priv fn macro_begin(mut b: Book,move job: MacroJob) {
 // Run the current macro for one slice and react to where it stopped.
 priv fn macro_slice(mut b: Book) {
     let .Some(run) = std.mem.take(mut b.macros.run) else { return }
-    run.status = vba_session_resume(run.prog,mut run.rt,mut run.session,MACRO_SLICE)
+    run.status = vba_form_resume(run.prog,mut run.rt,mut run.session,mut run.outer,MACRO_SLICE)
     match run.status {
         .Running => { b.macros.run = .Some(move run) },
         .Paused(reason) => {
@@ -234,9 +238,63 @@ priv fn macro_stop(mut b: Book) {
         macro_slice(mut b)
         return
     }
-    vba_session_stop(run.prog,mut run.rt,mut run.session)
+    vba_form_stop_all(run.prog,mut run.rt,mut run.session,mut run.outer)
     run.status = run.session.status
     macro_complete(mut b,move run)
+}
+
+// The form a paused macro shows, as its slot in rt.forms.
+priv fn macro_form_slot(s: MacroSession) -> Option<u64> {
+    let .Some(r) = s.run else { return .None }
+    let .Some(d) = r.session.dialog else { return .None }
+    if d.kind!="UserForm" || !vba_form_open(r.rt,d.buttons.to_u64()) { return .None }
+    .Some(d.buttons.to_u64())
+}
+
+// Pass the user's input on the shown form to the macro and run the event
+// procedures it raises.
+priv fn macro_form_input(mut b: Book,input: VbaFormInput) {
+    let slot = macro_form_slot(b.macros) ?? std.u64.MAX
+    if slot==std.u64.MAX { return }
+    let .Some(run) = std.mem.take(mut b.macros.run) else { return }
+    run.drop = -1
+    match try vba_form_input(run.prog,mut run.rt,slot,input) {
+        .Ok(tasks) => vba_form_deliver(run.prog,mut run.rt,mut run.session,mut run.outer,tasks),
+        .Err(e) => vba_form_fail(run.prog,mut run.rt,mut run.session,mut run.outer,e),
+    }
+    run.status = .Running
+    b.macros.run = .Some(move run)
+    macro_slice(mut b)
+}
+
+// Enter presses the form's Default button and Escape its Cancel button;
+// Escape closes a form without one.
+priv fn macro_form_key(mut b: Book,enter: bool) {
+    let slot = macro_form_slot(b.macros) ?? std.u64.MAX
+    if slot==std.u64.MAX { return }
+    let .Some(run) = b.macros.run else { return }
+    if run.drop>=0 && !enter {
+        if move std.mem.take(mut b.macros.run) is .Some(r) {
+            r.drop = -1
+            b.macros.run = .Some(move r)
+        }
+        return
+    }
+    let controls = run.rt.forms[slot].controls
+    for i in 0..controls.len() {
+        let d = controls[i].def
+        if d.kind=="CommandButton" && (if enter { d.default } else { d.cancel }) && d.enabled && vba_control_shown(run.rt,slot,i) {
+            macro_form_input(mut b,.Click { control: i })
+            return
+        }
+    }
+    if !enter { macro_form_input(mut b,.Close) }
+}
+
+priv fn macro_form_drop(mut b: Book,i: u64) {
+    let .Some(run) = std.mem.take(mut b.macros.run) else { return }
+    run.drop = if run.drop==i.to_i64() { -1 } else { i.to_i64() }
+    b.macros.run = .Some(move run)
 }
 
 // Continue a paused run with a debugger command.

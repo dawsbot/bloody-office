@@ -1,0 +1,507 @@
+namespace sheets
+
+// Imported conditional formats that the editable rule list cannot
+// represent. Sheets draws them but never rewrites their XML, so they round
+// trip unchanged, including x14 extensions. Moves across them stay blocked
+// through opaque_rules.
+priv struct RuleThreshold { kind: str, value: str = "", gte: bool = true }
+
+priv struct BarStyle { min_length: f64 = 10.0, max_length: f64 = 90.0, negative: Option<u32> = .None, axis: str = "automatic", same_negative: bool = false, right_to_left: bool = false, lows: Vec<RuleThreshold> = [] }
+
+priv struct ShownRule {
+    areas: Vec<Rect>,
+    kind: str,
+    op: str = "",
+    formulas: Vec<str> = [],
+    text: str = "",
+    priority: u64 = 0,
+    stop: bool = false,
+    dxf: Option<u64> = .None,
+    paint: Option<u32> = .None,
+    limits: Vec<RuleThreshold> = [],
+    colors: Vec<u32> = [],
+    icons: str = "3TrafficLights1",
+    reverse: bool = false,
+    show_value: bool = true,
+    custom: Vec<str> = [],
+    bar: BarStyle = BarStyle {},
+    rank: u64 = 10,
+    percent: bool = false,
+    bottom: bool = false,
+    equal: bool = false,
+    deviations: u64 = 0,
+    ext_id: str = "",
+}
+
+priv struct ShownRules { rules: Vec<ShownRule> = [], bars: Map<u64,BarStyle> = Map.new() }
+
+priv fn rule_areas(refs: str) -> Vec<Rect> {
+    let result: Vec<Rect> = []
+    for part in std.text.split_whitespace(refs) {
+        let .Ok(a) = try simple_area(part.replace("$","")) else { return [] }
+        result.push(a)
+    }
+    result
+}
+
+priv fn local_name(t: xml.Token, buf: [u8]) -> str { std.text.from_utf8_slice(t.local(buf)) ?? "" }
+
+// Reads cfvo, color, cfIcon and formula children in document order. Both
+// main-namespace and x14 rules share this shape; x14 keeps values in xm:f.
+priv fn read_rule_body(node: str, mut rule: ShownRule) fails { Invalid } {
+    let sc = xml.Scanner.new()
+    sc.push(node)
+    sc.finish()
+    let inside = ""
+    let text = ""
+    let pending: Option<RuleThreshold> = .None
+    let section = ""
+    loop {
+        let .Ok(step) = try sc.next() else { fail .File }
+        let .Token { token: t } = step else { break }
+        let buf = sc.buffer()
+        let name = local_name(t,buf)
+        if t.kind is .Text && !inside.is_empty() {
+            text.push(xml.decode(buf[t.body_start..t.body_end]))
+            continue
+        }
+        if t.kind is .EndTag {
+            if name=="formula" && inside=="formula" { rule.formulas.push(workbook_formula(text,false)) }
+            if name=="f" && inside=="f" {
+                if pending is .Some(th) {
+                    let next = th.clone()
+                    next.value = workbook_formula(text,false)
+                    pending = .Some(next)
+                }
+                else { rule.formulas.push(workbook_formula(text,false)) }
+            }
+            if name=="cfvo" {
+                if pending is .Some(th) {
+                    if section=="negative" { rule.bar.lows.push(th) } else { rule.limits.push(th) }
+                }
+                pending = .None
+            }
+            if name=="id" && inside=="id" { rule.ext_id = text.clone() }
+            if name==inside { inside = ""
+                text = "" }
+            continue
+        }
+        if !(t.kind is .StartTag | .EmptyTag) { continue }
+        match name {
+            "formula" | "f" => { inside = name.clone()
+                text = "" },
+            "cfvo" => {
+                let th = RuleThreshold { kind: attr(t,buf,"type"), value: attr(t,buf,"val"), gte: attr(t,buf,"gte")!="0" }
+                if t.kind is .EmptyTag {
+                    if section=="negative" { rule.bar.lows.push(th) } else { rule.limits.push(th) }
+                } else { pending = .Some(th) }
+            },
+            "color" | "fillColor" => if xml_rule_rgb(attr(t,buf,"rgb")) is .Some(c) { rule.colors.push(c) },
+            "negativeFillColor" => rule.bar.negative = xml_rule_rgb(attr(t,buf,"rgb")),
+            "cfIcon" => rule.custom.push("${attr(t,buf,"iconSet")}:${attr(t,buf,"iconId")}"),
+            "iconSet" => {
+                let set = attr(t,buf,"iconSet")
+                if !set.is_empty() { rule.icons = set }
+                rule.reverse = validation_flag(attr(t,buf,"reverse"))
+                rule.show_value = attr(t,buf,"showValue")!="0"
+            },
+            "dataBar" => {
+                rule.show_value = attr(t,buf,"showValue")!="0"
+                let shortest: f64 = std.num.parse_f64(attr(t,buf,"minLength")) ?? -1.0
+                let longest: f64 = std.num.parse_f64(attr(t,buf,"maxLength")) ?? -1.0
+                if shortest>=0.0 { rule.bar.min_length = shortest }
+                if longest>=0.0 { rule.bar.max_length = longest }
+                let axis = attr(t,buf,"axisPosition")
+                if !axis.is_empty() { rule.bar.axis = axis }
+                rule.bar.right_to_left = attr(t,buf,"direction")=="rightToLeft"
+                rule.bar.same_negative = validation_flag(attr(t,buf,"negativeBarColorSameAsPositive"))
+            },
+            "id" => { inside = "id"
+                text = "" },
+            _ => {},
+        }
+    }
+}
+
+priv fn shown_rule(node: str, areas: Vec<Rect>) -> ShownRule fails { Invalid } {
+    let sc = xml.Scanner.new()
+    sc.push(node)
+    sc.finish()
+    let .Ok(step) = try sc.next() else { fail .File }
+    let .Token { token: t } = step else { fail .File }
+    let buf = sc.buffer()
+    let rule = ShownRule {
+        areas: areas.clone(),
+        kind: attr(t,buf,"type"),
+        op: attr(t,buf,"operator"),
+        text: attr(t,buf,"text"),
+        priority: std.num.parse_u64(attr(t,buf,"priority")) ?? 0,
+        stop: validation_flag(attr(t,buf,"stopIfTrue")),
+        dxf: try std.num.parse_u64(attr(t,buf,"dxfId")),
+        rank: std.num.parse_u64(attr(t,buf,"rank")) ?? 10,
+        percent: validation_flag(attr(t,buf,"percent")),
+        bottom: validation_flag(attr(t,buf,"bottom")),
+        equal: validation_flag(attr(t,buf,"equalAverage")),
+        deviations: std.num.parse_u64(attr(t,buf,"stdDev")) ?? 0,
+    }
+    if rule.kind=="aboveAverage" && attr(t,buf,"aboveAverage")=="0" { rule.bottom = true }
+    if rule.op.is_empty() && rule.kind=="timePeriod" { rule.op = attr(t,buf,"timePeriod") }
+    if rule.kind=="iconSet" { rule.icons = "3TrafficLights1" }
+    read_rule_body(node,mut rule)?
+    // The cfRule id of an x14 rule is an attribute, not an element.
+    let id = attr(t,buf,"id")
+    if !id.is_empty() { rule.ext_id = id }
+    rule
+}
+
+// Collect rules the editable list skipped, then attach x14 data bar options
+// to their main-namespace rules and add x14-only rules.
+priv fn read_shown_rules(mut p: Page, text: str) fails { Invalid } {
+    let ids: Map<str,u64> = Map.new()
+    if text.contains("<conditionalFormatting") {
+        for block in elements(text,"conditionalFormatting")? {
+            if block.tag.local_start!=block.tag.name_start { continue }
+            let areas = rule_areas(attr(block.tag,text,"sqref"))
+            if areas.is_empty() { continue }
+            let node = text[block.tag.start..block.end].clone()
+            for e in elements(node,"cfRule")? {
+                let one = node[e.tag.start..e.end].clone()
+                let rule = shown_rule(one,areas) ?? { continue }
+                if rule.kind=="dataBar" && !rule.ext_id.is_empty() { ids.insert(rule.ext_id.clone(),rule.priority) }
+                if areas.len()==1 && (try supported_rule(one,areas[0])).is_ok() { continue }
+                p.shown_rules.rules.push(move rule)
+            }
+        }
+    }
+    if !text.contains(":conditionalFormatting") { return }
+    // Token names compare local names, so tell x14 blocks by their prefix.
+    for block in elements(text,"conditionalFormatting")? {
+        if block.tag.local_start==block.tag.name_start { continue }
+        let node = text[block.tag.start..block.end].clone()
+        let .Ok(s) = try element(node,"sqref") else { continue }
+        if s.tag.kind is .EmptyTag { continue }
+        let areas = rule_areas(node[s.tag.end..s.close])
+        if areas.is_empty() { continue }
+        for e in elements(node,"cfRule")? {
+            let rule = shown_rule(node[e.tag.start..e.end].clone(),areas) ?? { continue }
+            if rule.kind=="dataBar" {
+                if ids.lookup(rule.ext_id) is .Some(priority) { p.shown_rules.bars.insert(priority,rule.bar.clone()) }
+                for i in 0..p.shown_rules.rules.len() {
+                    if p.shown_rules.rules[i].ext_id==rule.ext_id && p.shown_rules.rules[i].kind=="dataBar" {
+                        let bar = rule.bar.clone()
+                        let original = p.shown_rules.rules[i].bar
+                        if bar.lows.is_empty() { bar.lows = original.lows.clone() }
+                        p.shown_rules.rules[i].bar = bar
+                        if !rule.limits.is_empty() { p.shown_rules.rules[i].limits = rule.limits.clone() }
+                    }
+                }
+                continue
+            }
+            if rule.priority==0 { continue }
+            p.shown_rules.rules.push(move rule)
+        }
+    }
+}
+
+priv fn shown_contains(rule: ShownRule, k: u64) -> bool {
+    for a in rule.areas { if contains_cell(a,k) { return true } }
+    false
+}
+
+priv fn shown_numbers(p: Page, rule: ShownRule) -> Vec<f64> {
+    let values: Vec<f64> = []
+    for area in rule.areas {
+        let cells = (area.r-area.l+1)*(area.b-area.t+1)
+        if cells<=p.data.raw.len()+p.data.spills.len() {
+            for y in area.t..=area.b { for x in area.l..=area.r {
+                if value_at(p,y*16384+x) is .Num(n) && n.is_finite() { values.push(n) }
+            } }
+        } else {
+            for k in p.data.raw.keys_view() { if contains_cell(area,k) && value_at(p,k) is .Num(n) && n.is_finite() { values.push(n) } }
+            for k in p.data.spills.keys_view() {
+                if !p.data.raw.contains(k) && contains_cell(area,k) && value_at(p,k) is .Num(n) && n.is_finite() { values.push(n) }
+            }
+        }
+    }
+    values.sort_by { a,b => if a<b { .Less } else if a>b { .Greater } else { .Equal } }
+    values
+}
+
+priv fn rule_percentile(sorted: Vec<f64>, p: f64) -> f64 {
+    if sorted.is_empty() { return 0.0 }
+    let rank = std.num.clamp(p,0.0,1.0)*(sorted.len()-1).to_f64()
+    let lo = std.f64.floor(rank).to_u64()
+    let hi = std.num.min(lo+1,sorted.len()-1)
+    sorted[lo]+(sorted[hi]-sorted[lo])*(rank-lo.to_f64())
+}
+
+priv fn rule_formula_number(mut sh: Sheet, text: str, origin: u64, k: u64) -> Option<f64> {
+    let source = if text.starts_with("=") { text.clone() } else { "=$text" }
+    let s = translate_formula(source,origin,k)
+    let env: Vec<Binding> = []
+    let .Ok(g) = try expr(mut sh,s[1..s.len()],0,mut env) else { return .None }
+    let .Ok(n) = try numeric(g) else { return .None }
+    .Some(n)
+}
+
+priv fn rule_formula_atom(mut sh: Sheet, text: str, origin: u64, k: u64) -> Atom {
+    let source = if text.starts_with("=") { text.clone() } else { "=$text" }
+    let s = translate_formula(source,origin,k)
+    let env: Vec<Binding> = []
+    let .Ok(g) = try expr(mut sh,s[1..s.len()],0,mut env) else { return .Error(.Value) }
+    let .Ok(a) = try one(g) else { return .Error(.Value) }
+    a
+}
+
+priv fn threshold_value(mut sh: Sheet, t: RuleThreshold, sorted: Vec<f64>, origin: u64) -> f64 {
+    let lo = if sorted.is_empty() { 0.0 } else { sorted[0] }
+    let hi = if sorted.is_empty() { 0.0 } else { sorted[sorted.len()-1] }
+    let given = std.num.parse_f64(t.value) ?? (rule_formula_number(mut sh,t.value,origin,origin) ?? 0.0)
+    match t.kind {
+        "min" => lo,
+        "max" => hi,
+        "autoMin" => std.num.min(lo,0.0),
+        "autoMax" => std.num.max(hi,0.0),
+        "percent" => lo+(hi-lo)*given/100.0,
+        "percentile" => rule_percentile(sorted,given/100.0),
+        _ => given,
+    }
+}
+
+priv fn rule_glyphs() -> Vec<str> {
+    ["↓","↘","→","↗","↑","⚑","●","◆","▲","✖","!","✔","☆","⯪","★","▼","▬","▂","▄","▆","█","▁","○","◔","◑","◕","□","▖","▚","▜","■"," "]
+}
+
+priv fn glyph_code(s: str) -> u64 {
+    let all = rule_glyphs()
+    for i in 0..all.len() { if all[i]==s { return i+1 } }
+    all.len()
+}
+
+priv fn glyph_text(code: u64) -> str {
+    let all = rule_glyphs()
+    if code==0 || code>all.len() { return "" }
+    all[code-1].clone()
+}
+
+priv fn icon_count(set: str) -> u64 {
+    if set.starts_with("5") { 5 } else if set.starts_with("4") { 4 } else { 3 }
+}
+
+// Glyph and color for one icon of a named set; index 0 is the lowest band.
+priv fn icon_glyph(set: str, index: u64) -> (str,u32) {
+    let red: u32 = 0xd9302c
+    let amber: u32 = 0xf0b400
+    let green: u32 = 0x2e9e47
+    let gray: u32 = 0x808080
+    let n = icon_count(set)
+    let traffic: Vec<u32> = if n==4 { [0x282833,red,amber,green] } else { [red,amber,green] }
+    let arrows: Vec<str> = if n==5 { ["↓","↘","→","↗","↑"] } else if n==4 { ["↓","↘","↗","↑"] } else { ["↓","→","↑"] }
+    let arrow_colors: Vec<u32> = if n==5 { [red,amber,amber,amber,green] } else if n==4 { [red,amber,amber,green] } else { [red,amber,green] }
+    let i = std.num.min(index,n-1)
+    match set {
+        "3Arrows" | "4Arrows" | "5Arrows" => (arrows[i].clone(),arrow_colors[i]),
+        "3ArrowsGray" | "4ArrowsGray" | "5ArrowsGray" => (arrows[i].clone(),gray),
+        "3Flags" => ("⚑",traffic[i]),
+        "3TrafficLights1" | "3TrafficLights2" | "4TrafficLights" => ("●",traffic[i]),
+        "4RedToBlack" => ("●",[0x282833u32,0x808080,0xe08080,red][i]),
+        "3Signs" => (["◆","▲","●"][i].clone(),traffic[i]),
+        "3Symbols" | "3Symbols2" => (["✖","!","✔"][i].clone(),traffic[i]),
+        "3Stars" => (["☆","⯪","★"][i].clone(),amber),
+        "3Triangles" => (["▼","▬","▲"][i].clone(),[red,amber,green][i]),
+        "4Rating" => (["▂","▄","▆","█"][i].clone(),0x3a6fc4),
+        "5Rating" => (["▁","▂","▄","▆","█"][i].clone(),0x3a6fc4),
+        "5Quarters" => (["○","◔","◑","◕","●"][i].clone(),0x282833),
+        "5Boxes" => (["□","▖","▚","▜","■"][i].clone(),0x3a6fc4),
+        "NoIcons" => ("",0),
+        _ => (arrows[i].clone(),arrow_colors[i]),
+    }
+}
+
+priv fn cell_compare(a: Atom, b: Atom) -> Option<i64> {
+    let left = if a is .Blank { if b is .Text(_) { Atom.Text("") } else { Atom.Num(0.0) } } else { a.clone() }
+    match (left,b) {
+        (.Num(x),.Num(y)) => .Some(if x<y { -1 } else if x>y { 1 } else { 0 }),
+        (.Text(x),.Text(y)) => { let u = std.text.upper(x)
+            let v = std.text.upper(y)
+            .Some(if u<v { -1 } else if u>v { 1 } else { 0 }) },
+        (.Bool(x),.Bool(y)) => .Some(if x==y { 0 } else if x { 1 } else { -1 }),
+        (.Num(_),.Text(_)) => .Some(-1),
+        (.Text(_),.Num(_)) => .Some(1),
+        _ => .None,
+    }
+}
+
+priv fn cell_is_matches(mut sh: Sheet, rule: ShownRule, p: Page, k: u64, origin: u64) -> bool {
+    let v = value_at(p,k)
+    if v is .Error(_) || rule.formulas.is_empty() { return false }
+    let first = rule_formula_atom(mut sh,rule.formulas[0],origin,k)
+    let .Some(c) = cell_compare(v,first) else { return false }
+    if rule.op=="between" || rule.op=="notBetween" {
+        if rule.formulas.len()<2 { return false }
+        let second = rule_formula_atom(mut sh,rule.formulas[1],origin,k)
+        let .Some(d) = cell_compare(v,second) else { return false }
+        let low_first = cell_compare(first,second) ?? 0
+        let inside = if low_first<=0 { c>=0 && d<=0 } else { d>=0 && c<=0 }
+        return if rule.op=="between" { inside } else { !inside }
+    }
+    match rule.op {
+        "equal" => c==0, "notEqual" => c!=0, "greaterThan" => c>0, "lessThan" => c<0,
+        "greaterThanOrEqual" => c>=0, "lessThanOrEqual" => c<=0, _ => false,
+    }
+}
+
+// Text, blank, error and date rules carry the formula Excel evaluates. Use it
+// when present; otherwise fall back to the rule's own attributes.
+priv fn text_rule_matches(mut sh: Sheet, rule: ShownRule, p: Page, k: u64, origin: u64) -> bool {
+    if !rule.formulas.is_empty() {
+        let a = rule_formula_atom(mut sh,rule.formulas[0],origin,k)
+        return match a { .Num(n) => n!=0.0, .Bool(b) => b, _ => false }
+    }
+    let v = value_at(p,k)
+    let shown_text = std.text.upper(display(v))
+    let needle = std.text.upper(rule.text)
+    match rule.kind {
+        "containsText" => shown_text.contains(needle),
+        "notContainsText" => !shown_text.contains(needle),
+        "beginsWith" => shown_text.starts_with(needle),
+        "endsWith" => shown_text.ends_with(needle),
+        "containsBlanks" => display(v).trim().is_empty(),
+        "notContainsBlanks" => !display(v).trim().is_empty(),
+        "containsErrors" => v is .Error(_),
+        "notContainsErrors" => !(v is .Error(_)),
+        _ => false,
+    }
+}
+
+priv fn shown_stats(p: Page, rule: ShownRule) -> RuleStats {
+    let stats = RuleStats {}
+    let op = rule.kind.clone()
+    for area in rule.areas {
+        let one = rule_stats(p,Rule { area, op: op.clone(), rank: rule.rank, percent: rule.percent, bottom: rule.bottom })
+        for key in one.counts.keys_view() {
+            let n = (stats.counts.get(key) ?? 0)+(one.counts.get(key) ?? 0)
+            stats.counts.insert(key.clone(),std.num.min(n,2))
+        }
+    }
+    stats
+}
+
+// Bar geometry within the cell as (start, length) fractions and whether
+// the bar is negative. Axis "automatic" places it by the ratio of the
+// negative and positive extents; "middle" centers it; "none" ignores sign.
+priv fn bar_geometry(n: f64, low: f64, high: f64, bar: BarStyle) -> (f32,f32,bool) {
+    let lo_len = bar.min_length/100.0
+    let hi_len = bar.max_length/100.0
+    if bar.axis=="none" || low>=0.0 || high<=0.0 && bar.axis!="middle" && low>=0.0 {
+        let ratio = if high>low { std.num.clamp((n-low)/(high-low),0.0,1.0) } else { 1.0 }
+        return (0.0,(lo_len+(hi_len-lo_len)*ratio).to_f32(),false)
+    }
+    let span_neg = std.f64.abs(std.num.min(low,0.0))
+    let span_pos = std.num.max(high,0.0)
+    let axis = if bar.axis=="middle" { 0.5 } else if span_neg+span_pos>0.0 { span_neg/(span_neg+span_pos) } else { 0.5 }
+    if n>=0.0 {
+        let len = if span_pos>0.0 { std.num.clamp(n/span_pos,0.0,1.0)*(1.0-axis) } else { 0.0 }
+        return (axis.to_f32(),len.to_f32(),false)
+    }
+    let len = if span_neg>0.0 { std.num.clamp(-n/span_neg,0.0,1.0)*axis } else { 0.0 }
+    ((axis-len).to_f32(),len.to_f32(),true)
+}
+
+priv fn apply_shown_rule(p: Page, mut sh: Sheet, rule: ShownRule, rows: Vec<u64>, cols: Vec<u64>, mut result: Map<u64,Visual>) {
+    let in_view = for a in rule.areas {
+        let r = for y in rows { if y>=a.t && y<=a.b { break true } } else { false }
+        let c = for x in cols { if x>=a.l && x<=a.r { break true } } else { false }
+        if r && c { break true }
+    } else { false }
+    if !in_view { return }
+    let origin = rule.areas[0].t*16384+rule.areas[0].l
+    let kind = rule.kind
+    let scaled = kind=="colorScale" || kind=="dataBar" || kind=="iconSet"
+    let sorted: Vec<f64> = if scaled || kind=="aboveAverage" && rule.deviations>0 { shown_numbers(p,rule) } else { [] }
+    let limits: Vec<f64> = []
+    for t in rule.limits { limits.push(threshold_value(mut sh,t,sorted,origin)) }
+    let grouped = kind=="top10" || kind=="aboveAverage" || kind=="duplicateValues" || kind=="uniqueValues"
+    let stats = if grouped && !(kind=="aboveAverage" && rule.deviations>0) { shown_stats(p,rule) } else { RuleStats {} }
+    if grouped && kind!="duplicateValues" && kind!="uniqueValues" && rule.areas.len()==1 && rule.deviations==0 {
+        stats = rule_stats(p,Rule { area: rule.areas[0], op: kind.clone(), rank: rule.rank, percent: rule.percent, bottom: rule.bottom, equal: rule.equal })
+    }
+    let mean: f64 = 0.0
+    let sigma: f64 = 0.0
+    if kind=="aboveAverage" && rule.deviations>0 && !sorted.is_empty() {
+        for n in sorted { mean += n }
+        mean = mean/sorted.len().to_f64()
+        for n in sorted { sigma += (n-mean)*(n-mean) }
+        sigma = std.f64.sqrt(sigma/sorted.len().to_f64())
+    }
+    let paint = rule.paint ?? 0xffc7ce
+    for y in rows {
+        for x in cols {
+            let k = y*16384+x
+            if !shown_contains(rule,k) { continue }
+            let v = result.get(k) ?? Visual {}
+            if v.stopped { continue }
+            let value = value_at(p,k)
+            let hit = match kind {
+                "cellIs" => cell_is_matches(mut sh,rule,p,k,origin),
+                "expression" => text_rule_matches(mut sh,rule,p,k,origin),
+                "containsText" | "notContainsText" | "beginsWith" | "endsWith" | "containsBlanks" |
+                "notContainsBlanks" | "containsErrors" | "notContainsErrors" | "timePeriod" => text_rule_matches(mut sh,rule,p,k,origin),
+                "duplicateValues" | "uniqueValues" => group_matches(stats,Rule { area: rule.areas[0], op: kind.clone() },value),
+                "top10" => group_matches(stats,Rule { area: rule.areas[0], op: kind.clone(), rank: rule.rank, percent: rule.percent, bottom: rule.bottom },value),
+                "aboveAverage" => {
+                    if rule.deviations>0 {
+                        if value is .Num(n) {
+                            let cut = if rule.bottom { mean-sigma*rule.deviations.to_f64() } else { mean+sigma*rule.deviations.to_f64() }
+                            if rule.bottom { n<cut || rule.equal && n==cut } else { n>cut || rule.equal && n==cut }
+                        } else { false }
+                    } else { group_matches(stats,Rule { area: rule.areas[0], op: kind.clone(), bottom: rule.bottom, equal: rule.equal },value) }
+                },
+                _ => false,
+            }
+            if !scaled {
+                if !hit { continue }
+                if !v.painted && rule.paint.is_some() { v.tint = paint
+                    v.painted = true }
+                v.stopped = rule.stop
+                result.insert(k,v)
+                continue
+            }
+            let .Num(n) = value else { continue }
+            if limits.is_empty() { continue }
+            if kind=="colorScale" && !v.painted && rule.colors.len()>=2 && limits.len()==rule.colors.len() {
+                let last = limits.len()-1
+                v.tint = if n<=limits[0] { rule.colors[0] } else if n>=limits[last] { rule.colors[last] } else {
+                    let seg = for i in 0..last { if n<=limits[i+1] { break i } } else { last-1 }
+                    let span = limits[seg+1]-limits[seg]
+                    rule_blend(rule.colors[seg],rule.colors[seg+1],if span>0.0 { (n-limits[seg])/span } else { 1.0 })
+                }
+                v.painted = true
+            }
+            if kind=="dataBar" && v.bar==0.0 && limits.len()>=2 {
+                let (start,length,negative) = bar_geometry(n,limits[0],limits[limits.len()-1],rule.bar)
+                v.bar_color = if negative && !rule.bar.same_negative { rule.bar.negative ?? 0xff0000 } else if rule.colors.is_empty() { 0x638ec6 } else { rule.colors[0] }
+                v.bar = std.num.max(length,0.001)
+                v.bar_start = start
+                v.hide_value = !rule.show_value
+            }
+            if kind=="iconSet" && v.icon==0 && v.glyph==0 {
+                let count = icon_count(rule.icons)
+                let band: u64 = 0
+                for i in 1..std.num.min(limits.len(),count) {
+                    let meets = if rule.limits[i].gte { n>=limits[i] } else { n>limits[i] }
+                    if meets { band = i }
+                }
+                let slot = if rule.reverse { count-1-band } else { band }
+                let (glyph,color) = if band<rule.custom.len() {
+                    let parts = rule.custom[band].split(":")
+                    if parts.len()==2 && parts[0]!="NoIcons" { icon_glyph(parts[0],std.num.parse_u64(parts[1]) ?? 0) } else { ("",0u32) }
+                } else { icon_glyph(rule.icons,slot) }
+                v.glyph = glyph_code(if glyph.is_empty() { " " } else { glyph })
+                v.glyph_color = color
+                v.hide_value = !rule.show_value
+            }
+            result.insert(k,v)
+        }
+    }
+}

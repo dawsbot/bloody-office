@@ -1,0 +1,262 @@
+namespace sheets
+
+// Field list operations on an imported PivotTable. They change the report
+// definition, lay it out again from the current cache and, on save, rewrite
+// the table's axes and value fields. Excel refreshes the report on load.
+
+priv fn pivot_field_index(m: PivotModel, name: str) -> Option<u64> {
+    let wanted = std.text.upper(name.trim())
+    for i in 0..m.fields.len() { if std.text.upper(m.fields[i].name)==wanted { return .Some(i) } }
+    .None
+}
+
+// Keep the Values pseudo-field on columns only while there are several
+// value fields, the way Excel does when a second one is added.
+priv fn pivot_normalize(mut m: PivotModel) {
+    if m.values.len()>1 {
+        if !m.rows.contains(-2) && !m.cols.contains(-2) { m.cols.push(-2) }
+    } else {
+        m.rows.retain { f => f != -2 }
+        m.cols.retain { f => f != -2 }
+    }
+    let first = for f in m.rows { if f>=0 { break f.to_u64() } } else { m.fields.len() }
+    if first<m.fields.len() {
+        let s = m.setup[first]
+        m.layout = if !s.outline { 2 } else if !s.compact { 1 } else { 0 }
+    }
+}
+
+priv fn pivot_place_field(mut m: PivotModel, f: u64, axis: str) fails { Invalid } {
+    if f>=m.fields.len() { fail .File }
+    let key = f.to_i64()
+    m.rows.retain { x => x != key }
+    m.cols.retain { x => x != key }
+    m.filters.retain { x => x.field != f }
+    m.setup[f].axis = ""
+    match axis {
+        "row" => { m.rows.push(key)
+            m.setup[f].axis = "axisRow" },
+        "column" => {
+            let at = for i in 0..m.cols.len() { if m.cols[i] == -2 { break i } } else { m.cols.len() }
+            m.cols.insert(at,key) ?? {}
+            m.setup[f].axis = "axisCol"
+        },
+        "filter" => { m.filters.push(PivotFilter { field: f })
+            m.setup[f].axis = "axisPage" },
+        "remove" => {},
+        _ => fail .File,
+    }
+    pivot_normalize(mut m)
+}
+
+priv fn pivot_add_value(mut m: PivotModel, f: u64, func: str) fails { Invalid } {
+    if f>=m.fields.len() || !pivot_function(func) { fail .File }
+    let name = "${pivot_function_label(func)} of ${m.fields[f].name}"
+    for v in m.values { if v.name==name { fail .File } }
+    m.values.push(PivotValueField { name, field: f, func: func.clone() })
+    m.setup[f].data = true
+    pivot_normalize(mut m)
+}
+
+priv fn pivot_remove_value(mut m: PivotModel, index: u64) fails { Invalid } {
+    if index>=m.values.len() || m.values.len()==1 { fail .File }
+    let _ = m.values.remove(index) ?? { fail .File }
+    pivot_normalize(mut m)
+}
+
+priv fn pivot_function(func: str) -> bool {
+    let all: Vec<str> = ["sum","count","average","max","min","product","countNums","stdDev","stdDevp","var","varp"]
+    all.contains(func)
+}
+
+priv fn pivot_show_mode(show: str) -> bool {
+    let all: Vec<str> = ["normal","difference","percent","percentDiff","runTotal","percentOfRow","percentOfCol","percentOfTotal","index"]
+    all.contains(show)
+}
+
+priv fn pivot_set_summary(mut m: PivotModel, index: u64, func: str) fails { Invalid } {
+    if index>=m.values.len() || !pivot_function(func) { fail .File }
+    let old = m.values[index].func.clone()
+    let default_name = "${pivot_function_label(old)} of ${m.fields[m.values[index].field].name}"
+    m.values[index].func = func.clone()
+    if m.values[index].name==default_name { m.values[index].name = "${pivot_function_label(func)} of ${m.fields[m.values[index].field].name}" }
+}
+
+// base is a field name; item is an item caption, previous or next.
+priv fn pivot_set_show(mut m: PivotModel, index: u64, show: str, base: str, item: str) fails { Invalid } {
+    if index>=m.values.len() || !pivot_show_mode(show) { fail .File }
+    let based = show=="difference" || show=="percent" || show=="percentDiff" || show=="runTotal"
+    if based {
+        let .Some(f) = pivot_field_index(m,base) else { fail .File }
+        m.values[index].base_field = f
+        if show!="runTotal" {
+            let upper = std.text.upper(item)
+            if upper=="PREVIOUS" { m.values[index].base_item = PIVOT_PREVIOUS }
+            else if upper=="NEXT" { m.values[index].base_item = PIVOT_NEXT }
+            else {
+                let order = m.setup[f].order.clone()
+                if order.is_empty() { for x in 0..m.fields[f].items.len() { order.push(x) } }
+                let pos = for i in 0..order.len() { if std.text.upper(m.fields[f].items[order[i]].text)==upper { break i } } else { fail .File }
+                m.values[index].base_item = pos
+            }
+        }
+    }
+    m.values[index].show = show.clone()
+}
+
+priv fn pivot_set_layout(mut m: PivotModel, layout: str) fails { Invalid } {
+    let (compact,outline) = match layout { "compact" => (true,true), "outline" => (false,true), "tabular" => (false,false), _ => fail .File }
+    for i in 0..m.setup.len() {
+        m.setup[i].compact = compact
+        m.setup[i].outline = outline
+    }
+    pivot_normalize(mut m)
+}
+
+// Commands: "row Field", "column Field", "filter Field", "remove Field",
+// "value Field sum", "drop 2", "summary 1 average", "show 1 percentOfTotal",
+// "show 1 difference Region previous", "layout tabular". Value indexes are
+// one-based, as in Excel's Values area.
+priv fn pivot_command(mut m: PivotModel, command: str) fails { Invalid } {
+    let words = std.text.split_whitespace(command)
+    if words.len()<2 { fail .File }
+    let verb = std.text.lower(words[0])
+    let rest = command.trim()[words[0].len()..command.trim().len()].trim().clone()
+    let number = std.num.parse_u64(words[1]) ?? 0
+    match verb {
+        "row" | "column" | "filter" | "remove" => {
+            let .Some(f) = pivot_field_index(m,rest) else { fail .File }
+            pivot_place_field(mut m,f,verb)?
+        },
+        "value" => {
+            if words.len()<3 { fail .File }
+            let func = words[words.len()-1]
+            let name = rest[0..rest.len()-func.len()].trim().clone()
+            let .Some(f) = pivot_field_index(m,name) else { fail .File }
+            pivot_add_value(mut m,f,func)?
+        },
+        "drop" => { if number==0 { fail .File }
+            pivot_remove_value(mut m,number-1)? },
+        "summary" => { if number==0 || words.len()!=3 { fail .File }
+            pivot_set_summary(mut m,number-1,words[2])? },
+        "show" => {
+            if number==0 || words.len()<3 { fail .File }
+            let base = if words.len()>3 { words[3].clone() } else { "" }
+            let item = if words.len()>4 { words[4].clone() } else { "" }
+            pivot_set_show(mut m,number-1,words[2],base,item)?
+        },
+        "layout" => pivot_set_layout(mut m,std.text.lower(rest))?,
+        _ => fail .File,
+    }
+}
+
+// Apply a field list command to the PivotTable under the selection, or the
+// first one on the tab, and lay it out again with one undo step.
+priv fn edit_native_pivot(mut b: Book, command: str) -> bool {
+    let i = b.tab
+    if b.pages[i].native_pivots.is_empty() { b.info = "Select a PivotTable"
+        return false }
+    if b.pages[i].locked { b.info = "Report sheet is protected"
+        return false }
+    let k = for j in 0..b.pages[i].native_pivots.len() {
+        if contains_cell(b.pages[i].native_pivots[j].model.location,b.pages[i].selected) { break j }
+    } else { 0 }
+    let m = b.pages[i].native_pivots[k].model.clone()
+    if (try pivot_command(mut m,command)).is_err() { b.info = "Check the PivotTable field and setting"
+        return false }
+    b.pages[i].batch += 1
+    let problem = place_native(mut b.pages[i],mut m)
+    if !problem.is_empty() { b.info = problem
+        return false }
+    b.pages[i].native_pivots[k] = NativePivot { model: m, refreshed: true, reshaped: true }
+    index_native(mut b.pages[i])
+    b.pages[i].redo.clear()
+    recalc(mut b.pages[i])
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    b.info = "PivotTable updated"
+    true
+}
+
+priv fn drop_attr(text: str, tag: xml.Token, name: str) -> str {
+    let .Some(a) = tag.attr_qualified(text,name) else { return text.clone() }
+    splice(text,a.name_start-1,a.value_end+1,"")
+}
+
+priv fn pivot_axes_xml(m: PivotModel) -> str {
+    let out = ""
+    if !m.rows.is_empty() {
+        out.push("<rowFields count=\"${m.rows.len()}\">")
+        for f in m.rows { out.push("<field x=\"$f\"/>") }
+        out.push("</rowFields>")
+    }
+    if !m.cols.is_empty() {
+        out.push("<colFields count=\"${m.cols.len()}\">")
+        for f in m.cols { out.push("<field x=\"$f\"/>") }
+        out.push("</colFields>")
+    }
+    if !m.filters.is_empty() {
+        out.push("<pageFields count=\"${m.filters.len()}\">")
+        for page in m.filters {
+            let item = if page.item is .Some(x) { " item=\"$x\"" } else { "" }
+            out.push("<pageField fld=\"${page.field}\"$item hier=\"-1\"/>")
+        }
+        out.push("</pageFields>")
+    }
+    out.push("<dataFields count=\"${m.values.len()}\">")
+    for v in m.values {
+        out.push("<dataField name=\"${escaped_attr(v.name)}\" fld=\"${v.field}\"")
+        if v.func!="sum" { out.push(" subtotal=\"${v.func}\"") }
+        if v.show!="normal" { out.push(" showDataAs=\"${v.show}\"") }
+        out.push(" baseField=\"${v.base_field}\" baseItem=\"${v.base_item}\"")
+        if v.format>0 { out.push(" numFmtId=\"${v.format}\"") }
+        out.push("/>")
+    }
+    out.push("</dataFields>")
+    out
+}
+
+// Rewrite pivotField axis and data flags, give axis fields an item list
+// and replace the axis and value elements after pivotFields.
+priv fn reshape_table_xml(original: str, m: PivotModel) -> str fails { Invalid } {
+    let text = original.clone()
+    for name in ["dataFields","pageFields","colFields","rowFields"] {
+        for e in elements(text,name)? { text = replace_element(text,e,"") }
+    }
+    let wrapper = element(text,"pivotFields")?
+    let body = text[wrapper.tag.start..wrapper.end].clone()
+    let list = elements(body,"pivotField")?
+    if list.len()!=m.fields.len() { fail .File }
+    let used = std.Set.new()
+    for v in m.values { let _ = used.insert(v.field) }
+    for j in 0..list.len() {
+        let i = list.len()-1-j
+        let e = list[i]
+        let field = body[e.tag.start..e.end].clone()
+        let tag = element(field,"pivotField")?.tag
+        field = drop_attr(field,tag,"axis")
+        field = drop_attr(field,element(field,"pivotField")?.tag,"dataField")
+        field = drop_attr(field,element(field,"pivotField")?.tag,"compact")
+        field = drop_attr(field,element(field,"pivotField")?.tag,"outline")
+        let t = element(field,"pivotField")?.tag
+        let extra = ""
+        if !m.setup[i].axis.is_empty() { extra.push(" axis=\"${m.setup[i].axis}\"") }
+        if used.contains(i) { extra.push(" dataField=\"1\"") }
+        if !m.setup[i].compact { extra.push(" compact=\"0\"") }
+        if !m.setup[i].outline { extra.push(" outline=\"0\"") }
+        field = splice(field,t.name_end,t.name_end,extra)
+        if !m.setup[i].axis.is_empty() && elements(field,"items")?.is_empty() {
+            let count = m.fields[i].items.len()
+            let items = "<items count=\"${count+1}\">"
+            for x in 0..count { items.push("<item x=\"$x\"/>") }
+            items.push("<item t=\"default\"/></items>")
+            let open = element(field,"pivotField")?
+            field = if open.tag.kind is .EmptyTag { "${field[0..field.len()-2]}>$items</pivotField>" }
+                else { splice(field,open.tag.end-open.tag.start,open.tag.end-open.tag.start,items) }
+        }
+        body = replace_element(body,e,field)
+    }
+    text = replace_element(text,wrapper,body)
+    let after = element(text,"pivotFields")?.end
+    splice(text,after,after,pivot_axes_xml(m))
+}
