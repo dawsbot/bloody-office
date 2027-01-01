@@ -1,0 +1,212 @@
+namespace sheets
+
+// Sample data for every chartex family: a waterfall bridge (A:B), scores
+// for histograms (D), a two-level hierarchy (F:H) and box groups (J:L).
+priv fn chartex_book() -> Book {
+    let b = Book { pages: [page("Data")] }
+    let rows = [
+        "Item,Amount,,Score,,Region,City,Sales,,Group,Early,Late",
+        "Start,100,,1,,East,Boston,3,,x,6,2",
+        "Sales,20,,2,,,NYC,1,,x,7,4",
+        "Costs,-10,,3,,West,LA,2,,x,15,8",
+        "Subtotal,110,,4,,West,,2,,x,36,9",
+        "Tax,5,,5,,,,,,y,39,12",
+        ",,,6,,,,,,y,40,20",
+        ",,,7,,,,,,y,41,22",
+        ",,,8",
+        ",,,9",
+        ",,,10",
+    ]
+    for y in 0..rows.len() {
+        let cells = rows[y].split(",")
+        for x in 0..cells.len() { if !cells[x].is_empty() { put(mut b.pages[0],y*16384+x,cells[x]) } }
+    }
+    recalc(mut b.pages[0])
+    b
+}
+
+priv fn chartex_sample() -> Book fails { Invalid } {
+    let b = chartex_book()
+    let ranges = ["A1:B6","D1:D11","A1:B6","J1:L8","F1:H5","F1:H5","A1:B3"]
+    for i in 0..ranges.len() {
+        navigate(mut b,ranges[i])
+        add_embedded(mut b,10+i)
+        if b.pages[0].charts.len()!=i+1 { fail .File }
+    }
+    b
+}
+
+priv fn ex_kinds() -> Vec<str> { ["waterfall","histogram","pareto","boxWhisker","treemap","sunburst","funnel"] }
+
+test "Insert creates every chartex family from worksheet ranges" {
+    let b = chartex_sample()?
+    let p = b.pages[0]
+    for i in 0..7 {
+        let .Some(ex) = p.charts[i].ex else { assert false
+            return }
+        assert ex.kind==ex_kinds()[i] && p.charts[i].embedded
+    }
+    // Wrong shapes are refused with a hint.
+    let bad = chartex_book()
+    navigate(mut bad,"A1:A6")
+    add_embedded(mut bad,10)
+    assert bad.pages[0].charts.is_empty() && bad.info.contains("labels")
+    navigate(mut bad,"F1:G5")
+    add_embedded(mut bad,14)
+    assert bad.pages[0].charts.is_empty()
+}
+
+test "chartex parts save with their relationship, content type and fallback" {
+    let data = workbook_bytes(chartex_sample()?)?
+    let z = zip.Archive.from_bytes(data)?
+    let types = xml_part(z,"[Content_Types].xml")?
+    for i in 1..=7 {
+        assert z.find("xl/charts/chartEx$i.xml").is_some()
+        assert types.contains("PartName='/xl/charts/chartEx$i.xml' ContentType='$CHARTEX_TYPE'")
+    }
+    let rels = xml_part(z,"xl/drawings/_rels/drawing1.xml.rels")?
+    assert rels.contains(CHARTEX_REL)
+    let drawing = xml_part(z,"xl/drawings/drawing1.xml")?
+    assert drawing.contains("Requires='cx1'") && drawing.contains("Requires='cx2'") && drawing.contains("mc:Fallback")
+    let tree = xml_part(z,"xl/charts/chartEx5.xml")?
+    // Leaf level first, then the region level filled down from the row above.
+    assert tree.contains("<cx:numDim type='size'>") && tree.contains("<cx:lvl ptCount='4'><cx:pt idx='0'>Boston</cx:pt><cx:pt idx='1'>NYC</cx:pt><cx:pt idx='2'>LA</cx:pt></cx:lvl><cx:lvl ptCount='4'><cx:pt idx='0'>East</cx:pt><cx:pt idx='1'>East</cx:pt><cx:pt idx='2'>West</cx:pt><cx:pt idx='3'>West</cx:pt></cx:lvl>")
+    let pareto = xml_part(z,"xl/charts/chartEx3.xml")?
+    assert pareto.contains("layoutId='paretoLine' ownerIdx='0'") && pareto.contains("<cx:aggregation/>") && pareto.contains("unit='percentage'")
+    let hist = xml_part(z,"xl/charts/chartEx2.xml")?
+    assert hist.contains("<cx:binning intervalClosed='r'/>") && !hist.contains("strDim")
+}
+
+test "chartex charts reopen with kind, data and frame" {
+    let source = chartex_sample()?
+    let pages = unpack(workbook_bytes(source)?)?
+    let p = pages[0]
+    assert p.charts.len()==7
+    for i in 0..7 {
+        let c = p.charts[i]
+        let .Some(ex) = c.ex else { assert false
+            return }
+        assert ex.kind==ex_kinds()[i] && !c.embedded && c.path=="xl/charts/chartEx${i+1}.xml"
+        assert c.frame.area==source.pages[0].charts[i].frame.area && !c.frame.drawing.is_empty()
+    }
+    let .Some(box) = p.charts[3].ex else { return }
+    assert box.series.len()==2 && box.data[1].values=="'Data'!$$L$$2:$$L$$8" && box.exclusive
+    let view = ex_resolve(pages,0,box)
+    assert view.labels==["x","x","x","x","y","y","y"] && view.names==["Early","Late"]
+    // The values scripts/verify-chartex.ps1 expects from Excel.
+    let early = ex_box([6.0,7.0,15.0,36.0],true)
+    assert ex_near(early.q1,6.25) && ex_near(early.median,11.0) && ex_near(early.q3,30.75)
+    let late = ex_box([2.0,4.0,8.0,9.0],true)
+    assert ex_near(late.q1,2.5) && ex_near(late.median,6.0) && ex_near(late.q3,8.75)
+}
+
+test "chartex scenes from live cells" {
+    let b = chartex_sample()?
+    let p = b.pages[0]
+    let .Some(fall) = p.charts[0].ex else { return }
+    let s = ex_scene(fall,ex_resolve(b.pages,0,fall),false,400.0,200.0)
+    let bars: Vec<ExMark> = []
+    for m in s.marks { if m.kind==0 { bars.push(m) } }
+    assert bars.len()==5 && s.keys.len()==3
+    // Sales floats from 100 to 120, costs come down to 110.
+    assert bars[1].rgb==ex_palette(0) && bars[2].rgb==ex_palette(1)
+    assert (bars[1].y2-bars[0].y).abs()<0.01 && (bars[2].y-bars[1].y).abs()<0.01
+    let .Some(hist) = p.charts[1].ex else { return }
+    let (names,counts) = ex_histogram_data(hist,ex_resolve(b.pages,0,hist))
+    assert names==["[1, 5.919]","(5.919, 10.837]"] && counts==[5.0,5.0]
+    let .Some(tree) = p.charts[4].ex else { return }
+    let t = ex_scene(tree,ex_resolve(b.pages,0,tree),true,300.0,200.0)
+    let leaves: u64 = 0
+    for m in t.marks { if m.kind==0 { leaves += 1 } }
+    // Boston, NYC, LA and the West row without a city.
+    assert leaves==4 && t.keys.len()==2 && t.keys[0].name=="East"
+    let .Some(sun) = p.charts[5].ex else { return }
+    let u = ex_scene(sun,ex_resolve(b.pages,0,sun),true,300.0,200.0)
+    let rings: u64 = 0
+    for m in u.marks { if m.kind==2 { rings += 1 } }
+    assert rings==6
+    let .Some(funnel) = p.charts[6].ex else { return }
+    let f = ex_scene(funnel,ex_resolve(b.pages,0,funnel),true,300.0,100.0)
+    assert f.marks.len()==2 && f.marks[0].x2-f.marks[0].x>f.marks[1].x2-f.marks[1].x
+}
+
+// An Excel-style waterfall part: rich title, totals, labels and unknown
+// extension content that Sheets must carry through edits.
+priv const EX_WATERFALL: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<cx:chartSpace xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:cx=\"http://schemas.microsoft.com/office/drawing/2014/chartex\"><cx:chartData><cx:data id=\"0\"><cx:strDim type=\"cat\"><cx:f>Data!$$A$$2:$$A$$6</cx:f><cx:lvl ptCount=\"5\"><cx:pt idx=\"0\">Start</cx:pt><cx:pt idx=\"1\">Sales</cx:pt><cx:pt idx=\"2\">Costs</cx:pt><cx:pt idx=\"3\">Subtotal</cx:pt><cx:pt idx=\"4\">Tax</cx:pt></cx:lvl></cx:strDim><cx:numDim type=\"val\"><cx:f>Data!$$B$$2:$$B$$6</cx:f><cx:lvl ptCount=\"5\" formatCode=\"General\"><cx:pt idx=\"0\">100</cx:pt><cx:pt idx=\"1\">20</cx:pt><cx:pt idx=\"2\">-10</cx:pt><cx:pt idx=\"3\">110</cx:pt><cx:pt idx=\"4\">5</cx:pt></cx:lvl></cx:numDim></cx:data></cx:chartData><cx:chart><cx:title pos=\"t\" align=\"ctr\" overlay=\"0\"><cx:tx><cx:rich><a:bodyPr rot=\"0\" spcFirstLastPara=\"1\" vertOverflow=\"ellipsis\" vert=\"horz\" wrap=\"square\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\" anchor=\"ctr\" anchorCtr=\"1\"/><a:lstStyle/><a:p><a:pPr algn=\"ctr\"/><a:r><a:rPr lang=\"en-US\"/><a:t>Bridge</a:t></a:r></a:p></cx:rich></cx:tx></cx:title><cx:plotArea><cx:plotAreaRegion><cx:series layoutId=\"waterfall\" uniqueId=\"{5A4A1D3C-1111-4B7A-9E0B-7B2F0C8E9A11}\"><cx:tx><cx:txData><cx:f>Data!$$B$$1</cx:f><cx:v>Amount</cx:v></cx:txData></cx:tx><cx:dataLabels pos=\"outEnd\"><cx:visibility seriesName=\"0\" categoryName=\"0\" value=\"1\"/></cx:dataLabels><cx:dataId val=\"0\"/><cx:layoutPr><cx:subtotals><cx:idx val=\"3\"/></cx:subtotals></cx:layoutPr><cx:extLst><cx:ext uri=\"{KEEP-ME}\"><keep xmlns=\"urn:sheets:test\"/></cx:ext></cx:extLst></cx:series></cx:plotAreaRegion><cx:axis id=\"0\"><cx:catScaling gapWidth=\"0.5\"/><cx:tickLabels/></cx:axis><cx:axis id=\"1\"><cx:valScaling/><cx:majorGridlines/><cx:tickLabels/></cx:axis></cx:plotArea><cx:legend pos=\"t\" align=\"ctr\" overlay=\"0\"/></cx:chart></cx:chartSpace>"
+
+priv fn excel_waterfall() -> Vec<u8> fails { Invalid } {
+    let b = chartex_book()
+    navigate(mut b,"A1:B6")
+    add_embedded(mut b,10)
+    let .Ok(z) = try zip.Archive.from_bytes(workbook_bytes(b)?) else { fail .File }
+    store_part(mut z,"xl/charts/chartEx1.xml",EX_WATERFALL)?
+    z.to_bytes()
+}
+
+test "Excel waterfall parts read totals, title, legend and labels" {
+    let c = chartex_details(EX_WATERFALL,"x")?
+    let .Some(ex) = c.ex else { assert false
+        return }
+    assert ex.kind=="waterfall" && ex.subtotals==[3u64] && c.title=="Bridge" && c.legend=="t" && c.extras.labels
+    assert ex.data[0].levels==[["Start","Sales","Costs","Subtotal","Tax"]] && ex.series[0].name=="Amount"
+    let s = ex_scene(ex,ExView { labels: ["a","b","c","d","e"],values: [ex_cached_values(ex.data[0])] },false,400.0,200.0)
+    let bars: Vec<ExMark> = []
+    for m in s.marks { if m.kind==0 { bars.push(m) } }
+    assert bars[3].rgb==ex_palette(2) && (bars[3].y2-bars[0].y2).abs()<0.01
+}
+
+test "chartex edits splice the part and keep unknown XML" {
+    let bytes = excel_waterfall()?
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+    assert b.pages[0].charts.len()==1
+    select_design(mut b,0)
+    b.chart_title = "Cash & bridge"
+    edit_chart(mut b,"chartTitle")
+    edit_chart(mut b,"chartBottom")
+    edit_chart(mut b,"chartLabels")
+    edit_chart(mut b,"chartTotal")
+    b.frame_target = "E3:K16"
+    edit_chart(mut b,"chartFrameApply")
+    assert b.pages[0].undo.len()==5
+    let saved = zip.Archive.from_bytes(workbook_bytes(b)?)?
+    let out = xml_part(saved,"xl/charts/chartEx1.xml")?
+    assert out.contains("<keep xmlns=\"urn:sheets:test\"/>") && out.contains("Cash &amp; bridge") && out.contains("vertOverflow=\"ellipsis\"")
+    assert !out.contains("dataLabels") && out.contains("<cx:idx val='3'/><cx:idx val='4'/>")
+    let drawing = xml_part(saved,"xl/drawings/drawing1.xml")?
+    assert drawing.contains("mc:Fallback") && drawing.contains("<xdr:col>4</xdr:col>")
+    let pages = unpack(workbook_bytes(b)?)?
+    let c = pages[0].charts[0]
+    let .Some(ex) = c.ex else { assert false
+        return }
+    assert c.title=="Cash & bridge" && c.legend=="b" && !c.extras.labels && ex.subtotals==[3u64,4]
+    assert area_text(c.frame.area)=="E3:K16"
+    // Undo restores the previous title.
+    let u = b.clone()
+    for _ in 0..5 { let _ = replay(mut u.pages[0],true) }
+    assert u.pages[0].charts[0].title=="Bridge"
+}
+
+test "Excel chartex round trip" {
+    let bytes = workbook_bytes(chartex_sample()?)?
+    let imported = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) {
+            bytes = std.sys.Fs.read(path)?
+            imported = true
+        }
+    }
+    let pages = unpack(bytes)?
+    let kinds: Vec<str> = []
+    for c in pages[0].charts { if c.ex is .Some(ex) { kinds.push(ex.kind.clone()) } }
+    assert kinds.len()==7
+    for k in ex_kinds() { assert kinds.contains(k) }
+    for c in pages[0].charts {
+        let .Some(ex) = c.ex else { continue }
+        if ex.kind=="histogram" {
+            let (names,counts) = ex_histogram_data(ex,ex_resolve(pages,0,ex))
+            assert counts==[5.0,5.0] && names.len()==2
+        }
+        if ex.kind=="boxWhisker" && imported { assert ex.exclusive && ex.mean_marker }
+    }
+}
