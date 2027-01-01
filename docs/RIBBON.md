@@ -21,9 +21,9 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 76 | 18 | 45 |
-| Windows shortcuts | 129 | 4 | 15 |
-| Mac shortcuts | 91 | 9 | 6 |
+| Ribbon commands (below) | 78 | 18 | 43 |
+| Windows shortcuts | 130 | 4 | 14 |
+| Mac shortcuts | 92 | 9 | 5 |
 
 This change added 27 Windows shortcuts and 27 Mac shortcuts. F4 used to only
 toggle references and now also repeats the last action. It also added the
@@ -133,9 +133,9 @@ two-letter key tips. Before the change the counts were:
 
 | Group | Command | Status | Notes |
 |---|---|---|---|
-| Function Library | Insert Function | missing | Completion suggestions and argument hints work |
+| Function Library | Insert Function | yes | New. Shift+F3, **fx** or **Formulas → fx Insert Function**: search names and descriptions, pick a category, read the argument hint, insert the call. Remembers the last ten |
 | Function Library | AutoSum | yes | |
-| Function Library | Recently Used, Financial, Logical, Text, Date & Time, Lookup, Math, More | missing | Function picker menus |
+| Function Library | Recently Used, Financial, Logical, Text, Date & Time, Lookup, Math, More | yes | New. **Formulas → Function Library** opens Insert Function at that category |
 | Defined Names | Name Manager, Define Name | yes | Workbook and sheet scope |
 | Defined Names | Use in Formula | partial | Names appear in completion |
 | Defined Names | Create from Selection | missing | |
