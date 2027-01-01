@@ -1,0 +1,106 @@
+namespace sheets
+
+@derive(Copy)
+priv enum DistributionGroup { Normal, Gamma, Student, Fisher, Discrete, Other }
+
+priv fn distribution_group(name: str) -> (DistributionGroup,u64,u64) {
+    match name {
+        "PHI" | "GAUSS" | "FISHER" | "FISHERINV" | "NORMSDIST" | "NORM.S.INV" | "NORMSINV" => (.Normal,1,1),
+        "NORM.S.DIST" => (.Normal,2,2),
+        "NORM.DIST" | "NORMDIST" | "LOGNORM.DIST" | "WEIBULL" | "WEIBULL.DIST" => (.Normal,4,4),
+        "STANDARDIZE" | "LOGNORMDIST" | "NORM.INV" | "NORMINV" | "LOGNORM.INV" | "LOGINV" | "CONFIDENCE" | "CONFIDENCE.NORM" | "EXPON.DIST" | "EXPONDIST" => (.Normal,3,3),
+        "GAMMA" | "GAMMALN" | "GAMMALN.PRECISE" => (.Gamma,1,1),
+        "GAMMA.DIST" | "GAMMADIST" => (.Gamma,4,4),
+        "GAMMA.INV" | "GAMMAINV" | "CHISQ.DIST" | "POISSON" | "POISSON.DIST" => (.Gamma,3,3),
+        "BETA.DIST" => (.Gamma,4,6),
+        "BETADIST" | "BETAINV" | "BETA.INV" => (.Gamma,3,5),
+        "CHIDIST" | "CHISQ.DIST.RT" | "CHIINV" | "CHISQ.INV" | "CHISQ.INV.RT" => (.Gamma,2,2),
+        "T.DIST" | "TDIST" | "CONFIDENCE.T" => (.Student,3,3),
+        "T.DIST.2T" | "T.DIST.RT" | "T.INV" | "T.INV.2T" | "TINV" => (.Student,2,2),
+        "F.DIST" => (.Fisher,4,4),
+        "F.DIST.RT" | "FDIST" | "F.INV" | "F.INV.RT" | "FINV" => (.Fisher,3,3),
+        "BINOM.DIST" | "BINOMDIST" | "HYPGEOMDIST" | "NEGBINOM.DIST" => (.Discrete,4,4),
+        "BINOM.DIST.RANGE" => (.Discrete,3,4),
+        "BINOM.INV" | "CRITBINOM" | "NEGBINOMDIST" => (.Discrete,3,3),
+        "HYPGEOM.DIST" => (.Discrete,5,5),
+        _ => (.Other,0,0),
+    }
+}
+
+// Reuse the scalar algorithms including all optional parameter defaults.
+priv fn distribution_cell(mut sh: Sheet,kind: DistributionGroup,name: str,args: Vec<Grid>,x: u64,y: u64,mut v: Vec<f64>) -> f64 fails { Fault } {
+    for i in 0..args.len() {
+        v[i] = number(broadcast_item(args[i],x,y))?
+        if !v[i].is_finite() { fail .Num }
+    }
+    if name=="HYPGEOM.DIST" && v[4]!=0.0 {
+        // Recurrence walks one tail of the population support.
+        let span = std.f64.clamp(std.f64.min(v[1],v[2]),0.0,100000.0)
+        charge(mut sh,span.to_u64())?
+    }
+    let value = match kind {
+        .Normal => normal_value(name,v)?,
+        .Gamma => gamma_value(name,v)?,
+        .Student => student_value(name,v)?,
+        .Fisher => f_value(name,v)?,
+        .Discrete => discrete_value(name,v)?,
+        .Other => fail .Syntax,
+    }
+    if !value.is_finite() { fail .Num }
+    value
+}
+
+priv fn distribution_array(mut sh: Sheet,kind: DistributionGroup,name: str,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let args: Vec<Grid> = []
+    let width: u64 = 1
+    let height: u64 = 1
+    for part in parts {
+        let g = branch_grid(mut sh,part,depth,mut env)?
+        if g.width==0 || g.items.is_empty() { fail .Empty }
+        width = std.num.max(width,g.width)
+        height = std.num.max(height,g.items.len()/g.width)
+        args.push(move g)
+    }
+    let v: Vec<f64> = Vec.filled(args.len(),0.0)
+    if width==1 && height==1 { return scalar(.Num(distribution_cell(mut sh,kind,name,args,0,0,mut v)?)) }
+    reshape_charge(mut sh,width,height)?
+    // Inverses search a bounded interval by repeatedly evaluating tails.
+    // Charge before expansion to reject oversized scenario matrices early.
+    let inverse = name.contains("INV") && name!="FISHERINV" || name.starts_with("CONFIDENCE") || name=="CRITBINOM"
+    let effort: u64 = if kind is .Normal { if inverse { 80 } else { 1 } }
+        else if inverse { 192 } else { 8 }
+    charge(mut sh,width*height*(args.len()+effort))?
+    let items: Vec<Atom> = []
+    for row in 0..height {
+        for col in 0..width {
+            match (try distribution_cell(mut sh,kind,name,args,col,row,mut v)) {
+                .Ok(n) => items.push(.Num(n)),
+                .Err(e) => {
+                    if e is .Limit | .Cycle { fail e }
+                    items.push(.Error(e))
+                },
+            }
+        }
+    }
+    Grid { width,items }
+}
+
+test "Distribution matrix spills and inverse work limits" {
+    let p = page("Scenarios")
+    put(mut p,0,"=NORM.INV({0.5;1},{10,20},2)")
+    put(mut p,2,"=BINOM.DIST({0;1},2,{0.25,0.5},FALSE)")
+    put(mut p,4,"=IFERROR(NORM.S.INV(1/{0;2}),-99)")
+    recalc(mut p)
+    assert shown(p,0)=="10" && shown(p,1)=="20"
+    assert shown(p,16384)=="#NUM!" && shown(p,16385)=="#NUM!"
+    assert (std.num.parse_f64(shown(p,2))?-0.5625).abs()<1e-12
+    assert (std.num.parse_f64(shown(p,16387))?-0.5).abs()<1e-12
+    assert shown(p,4)=="-99" && shown(p,16388)=="0"
+    let sh = blank()
+    sh.fuel = 500
+    let env: Vec<Binding> = []
+    let r = try distribution_array(mut sh,.Gamma,"BETA.INV",["{0.25;0.75}","{2,3}","2"],0,mut env)
+    assert r is .Err(.Limit)
+}
+
+test "Distribution arrays compatibility" { provide { std.sys.Host } { check_cases("tests/distribution_arrays.tsv",77)? } }

@@ -1,0 +1,169 @@
+namespace sheets
+
+priv fn check_validation() -> bool {
+    let p = page("Entries")
+    put(mut p,0,"5")
+    put(mut p,16384,"12")
+    p.lists.push(Validation { area: rect(1,16385),kind: "whole",first: "A1",second: "20" })
+    p.lists.push(Validation { area: rect(2,16386),kind: "custom",first: "C1>B1",blank: false })
+    p.lists.push(Validation { area: rect(3,16387),kind: "list",first: "'Sales Data'!$$A$$1:$$A$$2" })
+    let source = page("Sales Data")
+    put(mut source,0,"North")
+    put(mut source,16384,"South")
+    let b = Book { pages: [p,source] }
+    if !validate_entry(b,0,1,"=A1+1").is_empty() || validate_entry(b,0,1,"7.5").is_empty() { return false }
+    if !validate_entry(b,0,1,"7").is_empty() || validate_entry(b,0,16385,"7").is_empty() { return false }
+    if !validate_entry(b,0,3,"north").is_empty() || validate_entry(b,0,3,"West").is_empty() { return false }
+    let changes: Vec<Edit> = [Edit { id: 1,before: "",after: "8" },Edit { id: 2,before: "",after: "9" }]
+    if !validate_changes(b,0,changes).error.is_empty() { return false }
+    changes[1].after = "7"
+    !validate_changes(b,0,changes).error.is_empty() && !b.pages[0].data.raw.contains(1)
+}
+
+test "data validation evaluates formula results relative bounds and staged values" {
+    assert check_validation()
+    let b = Book { pages: [page("Rules")] }
+    let p = b.pages[0].clone()
+    p.lists.push(Validation { area: rect(0,0),kind: "date",first: "DATE(2024,1,1)",second: "DATE(2024,12,31)" })
+    p.lists.push(Validation { area: rect(1,1),kind: "time",first: "TIME(9,0,0)",second: "TIME(17,0,0)" })
+    p.lists.push(Validation { area: rect(2,2),kind: "decimal",op: "notBetween",first: "-1",second: "1" })
+    p.lists.push(Validation { area: rect(3,3),kind: "textLength",op: "equal",first: "3",blank: false })
+    p.lists.push(Validation { area: rect(4,4),kind: "whole",op: "greaterThan",first: "2",style: "warning",message: "Too small" })
+    b.pages[0] = p
+    assert validate_entry(b,0,0,"2024-02-29").is_empty()
+    assert !validate_entry(b,0,0,"2023-02-29").is_empty()
+    assert validate_entry(b,0,1,"4:59 PM").is_empty()
+    assert !validate_entry(b,0,1,"18:00").is_empty()
+    assert validate_entry(b,0,2,"1.5").is_empty() && !validate_entry(b,0,2,"0").is_empty()
+    assert validate_entry(b,0,3,"é界a").is_empty() && !validate_entry(b,0,3,"").is_empty()
+    assert validate_entry(b,0,4,"1").is_empty() && validation_notice(b,0,4,"1").contains("Too small")
+}
+
+priv fn validation_probe(mut b: Book) {
+    let kinds = ["whole","decimal","date","time","textLength","custom","list"]
+    let ops = ["between","greaterThanOrEqual","between","between","lessThanOrEqual","between","between"]
+    let first = ["1","0.5","2024-01-01","9:00","5","=L2>0","=$$A$$2:$$A$$4"]
+    let second = ["10","","2024-12-31","17:00","","",""]
+    let samples = ["4","1.25","45400","0.5","Open","10","2"]
+    for j in 0..kinds.len() {
+        let id = 16390+j
+        b.pages[3].selected = id
+        b.pages[3].anchor = .None
+        b.options = first[j].clone()
+        b.validation = ValidationDraft { kind: kinds[j].clone(),op: ops[j].clone(),second: second[j].clone() }
+        apply_validation(mut b,false)
+        put(mut b.pages[3],id,samples[j])
+    }
+}
+
+priv fn validation_probe_rules(p: Page) -> bool {
+    let kinds = ["whole","decimal","date","time","textLength","custom","list"]
+    for j in 0..kinds.len() {
+        let .Some(i) = validation_at(p,16390+j) else { return false }
+        if p.lists[i].kind!=kinds[j] || !p.lists[i].alert { return false }
+    }
+    true
+}
+
+test "invalid paste and replace batches preserve all source cells and undo history" {
+    let b = Book { pages: [page("Codes")] }
+    b.options = "1"
+    b.validation = ValidationDraft { kind: "whole",second: "9" }
+    b.pages[0].anchor = .Some(0)
+    b.pages[0].selected = 16384
+    apply_validation(mut b,false)
+    b.pages[0].anchor = .None
+    b.pages[0].selected = 0
+    b.pages[0].lists.push(Validation { area: rect(1,16385),kind: "custom",first: "B1>A1" })
+    paste_text(mut b,"2\t4\n7\t1",.Paste)
+    assert b.pages[0].data.raw.is_empty() && b.pages[0].undo.is_empty()
+    assert b.info.contains("B2")
+    paste_text(mut b,"2\t4\n7\t8",.Paste)
+    assert shown(b.pages[0],16385)=="8"
+    let count = b.pages[0].undo.len()
+    paste_text(mut b,"5\t6\n7.5\t9",.Paste)
+    assert shown(b.pages[0],0)=="2" && b.pages[0].undo.len()==count
+    b.search.query = "7"
+    b.search.replacement = "70"
+    replace_cells(mut b,true)
+    assert shown(b.pages[0],16384)=="7" && b.pages[0].undo.len()==count
+    assert replay(mut b.pages[0],true)
+    assert b.pages[0].data.raw.is_empty()
+}
+
+test "validation settings round trip, replace exact ranges, and leave unrelated controls intact" {
+    let b = Book { pages: [page("Choices")] }
+    put(mut b.pages[0],0,"North")
+    put(mut b.pages[0],16384,"South")
+    b.pages[0].selected = 1
+    b.options = "=$$A$$1:$$A$$2"
+    set_list(mut b)
+    let saved = workbook_bytes(b)?
+    b.pages = unpack(saved)?
+    b.original_xlsx = saved
+    b.pages[0].selected = 1
+    assert has_dropdown(b.pages[0],1)
+    let values = validation_choices(b)
+    assert values.len()==2 && values[1]=="South"
+    assert validate_entry(b,0,1,"South").is_empty()
+    assert !validate_entry(b,0,1,"West").is_empty()
+    validation_open(mut b)
+    assert b.options=="=$$A$$1:$$A$$2"
+    b.validation = ValidationDraft { kind: "decimal",op: "lessThan" }
+    b.options = "12.5"
+    apply_validation(mut b,false)
+    let second = workbook_bytes(b)?
+    b.pages = unpack(second)?
+    b.original_xlsx = second
+    assert !validate_entry(b,0,1,"12.5").is_empty()
+    assert validate_entry(b,0,1,"10").is_empty()
+    assert b.pages[0].lists.len()==1
+    b.pages[0].selected = 1
+    apply_validation(mut b,true)
+    let again = unpack(workbook_bytes(b)?)?
+    assert again[0].lists.is_empty()
+}
+
+test "validation preserves grouped relative ranges, unknown controls and advisory alerts" {
+    let input = "<worksheet><sheetData/><dataValidations count='3'><dataValidation type='custom' showErrorMessage='1' sqref='B2:B3 D2:D3'><formula1>B2&gt;A2</formula1></dataValidation><dataValidation type='whole' showErrorMessage='1' errorStyle='information' error='Check size' operator='greaterThan' sqref='E1'><formula1>5</formula1></dataValidation><dataValidation type='none' showInputMessage='1' prompt='Keep' sqref='F1'/></dataValidations></worksheet>"
+    let p = page("Grid")
+    read_controls(mut p,input)?
+    assert p.lists.len()==3
+    put(mut p,16384,"1")
+    put(mut p,32770,"10")
+    let b = Book { pages: [p] }
+    assert !validate_entry(b,0,32771,"7").is_empty()
+    assert validate_entry(b,0,32771,"12").is_empty()
+    assert validation_notice(b,0,4,"2").contains("Check size")
+    b.pages[0].selected = 4
+    apply_validation(mut b,true)
+    let xml = write_controls(input,b.pages[0])?
+    assert xml.contains("prompt='Keep'") && xml.contains("sqref='B2:B3 D2:D3'")
+    assert !xml.contains("Check size")
+    assert attr(element(xml,"dataValidations")?.tag,xml,"count")=="2"
+}
+
+test "Data Validation ribbon applies whole number limits and switches back to list sources" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [page("Grid")] }
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Ribbon { name: "Tools" },mut cmds)
+            on(mut b,.Picker { kind: "validationType" },mut cmds)
+            on(mut b,.Pick { value: "Whole number" },mut cmds)
+            on(mut b,.Setting { key: "list",text: "2" },mut cmds)
+            on(mut b,.Setting { key: "validationMax",text: "8" },mut cmds)
+            on(mut b,.Run { op: "list" },mut cmds)
+            assert b.pages[0].lists.len()==1
+            assert validate_entry(b,0,0,"2").is_empty()
+            assert !validate_entry(b,0,0,"1").is_empty()
+            on(mut b,.Picker { kind: "validationType" },mut cmds)
+            on(mut b,.Pick { value: "List" },mut cmds)
+            on(mut b,.Setting { key: "list",text: "Open,Closed" },mut cmds)
+            on(mut b,.Run { op: "list" },mut cmds)
+            assert choices_at(b.pages[0],0)=="Open,Closed"
+            on(mut b,.Run { op: "clearValidation" },mut cmds)
+            assert b.pages[0].lists.is_empty()
+        }
+    }
+}

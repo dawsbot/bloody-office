@@ -1,0 +1,117 @@
+namespace sheets
+
+priv struct Validation {
+    area: Rect,
+    kind: str = "list",
+    op: str = "between",
+    choices: str = "",
+    first: str = "",
+    second: str = "",
+    blank: bool = true,
+    dropdown: bool = true,
+    alert: bool = true,
+    style: str = "stop",
+    message: str = "",
+    title: str = "",
+    origin: Option<u64> = .None,
+    fresh: bool = true,
+    source: u64 = 0,
+    grouped: bool = false,
+}
+
+priv fn validation_type(kind: str) -> bool {
+    match kind {
+        "whole" | "decimal" | "date" | "time" | "textLength" | "list" | "custom" => true,
+        _ => false,
+    }
+}
+
+priv fn validation_pair(op: str) -> bool { op=="between" || op=="notBetween" }
+
+priv fn validation_formula(text: str,name: str) -> str {
+    let .Ok(f) = try element(text,name) else { return "" }
+    if f.tag.kind is .EmptyTag { return "" }
+    let s = xml.decode(text[f.tag.end..f.close])
+    workbook_formula(s,false)
+}
+
+priv fn validation_flag(s: str) -> bool { s=="1" || s=="true" }
+
+priv fn read_validations(mut p: Page,text: str) fails { Invalid } {
+    if !text.contains("<dataValidation") { return }
+    let rules = elements(text,"dataValidation")?
+    for i in 0..rules.len() {
+        let e = rules[i]
+        let kind = attr(e.tag,text,"type")
+        if !validation_type(kind) { continue }
+        let node = text[e.tag.start..e.end].clone()
+        let first = validation_formula(node,"formula1")
+        if first.is_empty() { continue }
+        let choices = ""
+        if kind=="list" && first.len()>=2 && first.starts_with("\"") && first.ends_with("\"") {
+            choices = first[1..first.len()-1].clone().replace("\"\"","\"")
+            first = ""
+        }
+        let second = validation_formula(node,"formula2")
+        let refs = std.text.split_whitespace(attr(e.tag,text,"sqref"))
+        if refs.is_empty() { continue }
+        let .Ok(base) = try simple_area(refs[0].replace("$","")) else { continue }
+        let op = attr(e.tag,text,"operator")
+        if op.is_empty() { op = "between" }
+        let style = attr(e.tag,text,"errorStyle")
+        if style.is_empty() { style = "stop" }
+        for ref in refs {
+            let .Ok(area) = try simple_area(ref.replace("$","")) else { continue }
+            p.lists.push(Validation { area,kind: kind.clone(),op: op.clone(),style: style.clone(),
+                choices: choices.clone(),first: first.clone(),second: second.clone(),
+                blank: validation_flag(attr(e.tag,text,"allowBlank")),
+                alert: validation_flag(attr(e.tag,text,"showErrorMessage")),
+                dropdown: !validation_flag(attr(e.tag,text,"showDropDown")),
+                message: attr(e.tag,text,"error"),title: attr(e.tag,text,"errorTitle"),
+                origin: .Some(base.t*16384+base.l),fresh: false,source: i,grouped: refs.len()>1 })
+        }
+    }
+}
+
+priv fn validation_xml(v: Validation) -> str {
+    let data = "<dataValidation type='${v.kind}' sqref='${area_text(v.area)}' errorStyle='${v.style}'"
+    if v.kind!="list" && v.kind!="custom" { data.push(" operator='${v.op}'") }
+    if v.blank { data.push(" allowBlank='1'") }
+    if v.alert { data.push(" showErrorMessage='1'") }
+    if !v.dropdown && v.kind=="list" { data.push(" showDropDown='1'") }
+    if !v.title.is_empty() { data.push(" errorTitle='${escaped_attr(v.title)}'") }
+    if !v.message.is_empty() { data.push(" error='${escaped_attr(v.message)}'") }
+    if v.kind=="list" && !v.choices.is_empty() {
+        data.push("><formula1>&quot;${escaped_attr(v.choices)}&quot;</formula1>")
+    } else {
+        data.push("><formula1>${escaped_attr(workbook_formula(v.first,true))}</formula1>")
+        if !v.second.is_empty() { data.push("<formula2>${escaped_attr(workbook_formula(v.second,true))}</formula2>") }
+    }
+    data.push("</dataValidation>")
+    data
+}
+
+priv fn write_validations(source: str,p: Page) -> str fails { Invalid } {
+    let text = source.clone()
+    let old = elements(source,"dataValidation")?
+    let count = old.len()
+    for i in 0..old.len() {
+        let j = old.len()-i-1
+        if !p.removed_validations.contains(j) { continue }
+        text = replace_element(text,old[j],"")
+        count -= 1
+    }
+    let extra = ""
+    for v in p.lists {
+        if !v.fresh { continue }
+        count += 1
+        extra.push(validation_xml(v))
+    }
+    if elements(text,"dataValidations")?.is_empty() {
+        if count==0 { return text }
+        return insert_xml(text,"worksheet",["hyperlinks","printOptions","pageMargins","pageSetup","headerFooter","rowBreaks","colBreaks","ignoredErrors","drawing","legacyDrawing","picture","oleObjects","controls","tableParts","extLst"],"<dataValidations count='$count'>$extra</dataValidations>")?
+    }
+    if count==0 { return replace_element(text,element(text,"dataValidations")?,"") }
+    if !extra.is_empty() { text = append_xml(text,"dataValidations",extra)? }
+    set_attr(text,element(text,"dataValidations")?.tag,"count",count)
+}

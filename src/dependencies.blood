@@ -1,0 +1,163 @@
+namespace sheets
+
+// Build once on the first single-cell edit. Keep wide rectangles compact,
+// including references to every row of a column on another worksheet.
+priv struct Readers {
+    points: Map<u64,Vec<u64>> = Map.new(),
+    ranges: Map<u64,Vec<Rect>> = Map.new(),
+    ready: bool = false,
+}
+
+priv fn dependents(mut readers: Readers, inputs: Map<u64,Vec<Rect>>, id: u64) -> Vec<u64> {
+    if !readers.ready {
+        inputs.for_each { owner, areas =>
+            for r in areas {
+                if r.l==r.r && r.t==r.b { readers.points.push_entry(r.t*16384+r.l,owner) }
+                else { readers.ranges.push_entry(owner,r) }
+            }
+        }
+        readers.ready = true
+    }
+    let dirty: Vec<u64> = [id]
+    let seen = std.Set.new()
+    let _ = seen.insert(id)
+    let i: u64 = 0
+    while i<dirty.len() {
+        if i>0 && dirty.len()*readers.ranges.len()>1000000 { return [] }
+        let key = dirty[i]
+        if readers.points.get_view(key) is .Some(owners) {
+            for owner in owners {
+                if seen.insert(owner) { dirty.push(owner) }
+            }
+        }
+        readers.ranges.for_each { owner, areas =>
+            if !seen.contains(owner) {
+                for r in areas {
+                    if contains_cell(r,key) {
+                        let _ = seen.insert(owner)
+                        dirty.push(owner)
+                        break
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    dirty.sort()
+    dirty
+}
+
+// A changed branch or dynamic reference can replace its inputs even if
+// the formula itself did not change. Rebuild lazily if any edge changed.
+priv fn clear_inputs(mut sh: Sheet, dirty: Vec<u64>) -> Map<u64,Vec<Rect>> {
+    let old = Map.new()
+    for k in dirty {
+        if sh.inputs.remove(k) is .Some(areas) { old.insert(k,areas) }
+    }
+    old
+}
+
+priv fn refresh_readers(mut readers: Readers, dirty: Vec<u64>, old: Map<u64,Vec<Rect>>, current: Map<u64,Vec<Rect>>) {
+    for k in dirty {
+        if old.get_view(k)!=current.get_view(k) {
+            readers = Readers {}
+            return
+        }
+    }
+}
+
+priv fn page_dependents(mut p: Page, id: u64) -> Vec<u64> {
+    dependents(mut p.readers,p.data.inputs,id)
+}
+
+priv fn check_recalculation() -> bool {
+    let pages: Vec<Page> = [page("Inputs"),page("Report"),page("Summary")]
+    put(mut pages[0],0,"2")
+    put(mut pages[0],1,"3")
+    put(mut pages[0],2,"=Report!B1+1")
+    put(mut pages[1],0,"=SUM(Inputs!A:A)")
+    put(mut pages[1],1,"=A1*Inputs!B1")
+    put(mut pages[1],2,"=Inputs!B1+1")
+    put(mut pages[2],0,"=Inputs!C1+Report!B1")
+    for i in 0..pages.len() { recalc(mut pages[i]) }
+    recalc_links(mut pages,false)
+    edit(mut pages[0],"4")
+    if !linked_edit(mut pages,0,0) || !pages[0].readers.ready { return false }
+    if shown(pages[2],0)!="25" || shown(pages[0],2)!="13" || shown(pages[1],2)!="4" { return false }
+    pages[0].selected = 1048575*16384
+    edit(mut pages[0],"5")
+    if !linked_edit(mut pages,0,pages[0].selected) || shown(pages[2],0)!="55" { return false }
+    pages[0].selected = 1
+    edit(mut pages[0],"=Report!B1")
+    if linked_edit(mut pages,0,1) { return false }
+    recalc_links(mut pages,false)
+    !pages[0].incremental && shown(pages[2],0)=="#CYCLE!"
+}
+
+test "incremental workbook edits update the last row and restore a full calculation on cycles" {
+    assert check_recalculation()
+}
+
+test "linked dependency changes and unrelated edits match repeated full calculation" {
+    let pages: Vec<Page> = [page("Inputs"),page("Output")]
+    for i in 0..40 {
+        let row = std.text.show(i+1)
+        put(mut pages[0],i*16384,std.text.show(i))
+        put(mut pages[1],i*16384,"=Inputs!A$row*2")
+        put(mut pages[1],i*16384+1,"=SUM(A1:A$row)")
+    }
+    put(mut pages[1],2,"=INDEX(Inputs!A1:A40,Inputs!B1)")
+    put(mut pages[0],1,"1")
+    for i in 0..pages.len() { recalc(mut pages[i]) }
+    recalc_links(mut pages,false)
+    let reference = pages.clone()
+    for i in 0..64 {
+        let k = if i%5==0 { 1 } else { (i*37%50)*16384 }
+        let s = std.text.show(1+i*79%40)
+        pages[0].selected = k
+        reference[0].selected = k
+        edit(mut pages[0],s)
+        edit(mut reference[0],s)
+        assert linked_edit(mut pages,0,k)
+        recalc_links(mut reference,false)
+        for key in reference[1].answers.keys_view() {
+            assert pages[1].answers.lookup(key)==reference[1].answers.lookup(key)
+            assert pages[1].data.cache.lookup(key)==reference[1].data.cache.lookup(key)
+        }
+    }
+}
+
+test "incremental edits fall back if a new spill or a volatile formula needs a workbook pass" {
+    let pages: Vec<Page> = [page("Count"),page("Rows")]
+    put(mut pages[0],0,"1")
+    put(mut pages[1],0,"=SEQUENCE(Count!A1)")
+    for i in 0..pages.len() { recalc(mut pages[i]) }
+    recalc_links(mut pages,false)
+    edit(mut pages[0],"3")
+    assert !linked_edit(mut pages,0,0)
+    recalc_links(mut pages,false)
+    assert shown(pages[1],32768)=="3"
+    edit(mut pages[1],"=Count!A1+RAND()")
+    recalc_links(mut pages,false)
+    assert !pages[0].incremental
+}
+
+test "editing and removing a formula replaces its indexed source edges" {
+    let p = page("Local")
+    put(mut p,0,"3")
+    put(mut p,1,"5")
+    put(mut p,2,"=B1+A1")
+    put(mut p,3,"=C1*2")
+    recalc(mut p)
+    edit(mut p,"4")
+    assert shown(p,3)=="18"
+    assert p.readers.ready
+    p.selected = 2
+    edit(mut p,"=B1+1")
+    assert !p.readers.ready
+    assert page_dependents(mut p,0).len()==1
+    assert page_dependents(mut p,1).len()==3
+    edit(mut p,"")
+    assert page_dependents(mut p,1).len()==1
+    assert shown(p,3)=="0"
+}

@@ -1,0 +1,127 @@
+namespace sheets
+
+// Tab scans rows, Enter scans columns. Skip hidden axes as units and
+// terminate after one pass even if the entire selection is filtered out.
+priv fn walk_rectangle(p: Page,r: Rect,start: Option<u64>,vertical: bool,reverse: bool) -> Option<u64> {
+    let width = r.r-r.l+1
+    let height = r.b-r.t+1
+    let size = width*height
+    let stride = if vertical { height } else { width }
+    let n: u64 = 0
+    if start is .Some(k) {
+        let x = k%16384-r.l
+        let y = k/16384-r.t
+        let index = if vertical { x*height+y } else { y*width+x }
+        n = if reverse { size-index } else { index+1 }
+    }
+    let attempts: u64 = 0
+    while n<size && attempts<1048576 {
+        attempts += 1
+        let index = if reverse { size-n-1 } else { n }
+        let x = r.l+(if vertical { index/height } else { index%width })
+        let y = r.t+(if vertical { index%height } else { index/width })
+        if (vertical && p.hidden_cols.contains(x)) || (!vertical && row_hidden(p,y)) {
+            n += stride-n%stride
+            continue
+        }
+        n += 1
+        if (vertical && row_hidden(p,y)) || (!vertical && p.hidden_cols.contains(x)) { continue }
+        let id = y*16384+x
+        if merge_at(p,id) is .Some(m) && id!=m.t*16384+m.l { continue }
+        return .Some(id)
+    }
+    .None
+}
+
+priv fn traverse(mut p: Page,vertical: bool,reverse: bool,mut cmds: ui.Cmds<Msg>) {
+    let area = selection(p)
+    p.scroll_row = .None
+    p.wheel = 0.0
+    p.editing = false
+    p.highlights.clear()
+    cmds.focus(ui.key("root").child("grid"))
+    if p.extra_ranges.is_empty() && area.l==area.r && area.t==area.b {
+        let key: Msg = if vertical { if reverse { .Up } else { .Down } } else if reverse { .Left } else { .Right }
+        let _ = act(mut p,move key,mut cmds)
+        return
+    }
+    let areas = p.extra_ranges.clone()
+    areas.push(area)
+    let current = areas.len()-1
+    for step in 0..=areas.len() {
+        let i = if reverse { (current+areas.len()-step)%areas.len() } else { (current+step)%areas.len() }
+        let r = areas[i]
+        let start = if step==0 { Option<u64>.Some(p.selected) } else { Option<u64>.None }
+        let .Some(id) = walk_rectangle(p,r,start,vertical,reverse) else { continue }
+        if i!=current {
+            p.extra_ranges.clear()
+            for j in 1..areas.len() { p.extra_ranges.push(areas[(i+j)%areas.len()]) }
+        }
+        p.selected = id
+        p.anchor = .Some(r.t*16384+r.l)
+        p.walk = .Some(r)
+        return
+    }
+}
+
+priv fn fill_entry(mut b: Book,mut cmds: ui.Cmds<Msg>) {
+    let tab = b.tab
+    let id = b.pages[tab].selected
+    let text = b.pages[tab].data.raw.get(id) ?? ""
+    let areas = b.pages[tab].extra_ranges.clone()
+    areas.push(selection(b.pages[tab]))
+    cmds.focus(ui.key("root").child("grid"))
+    if b.pages[tab].entry.is_none() { return }
+    // Discard the provisional value before preparing one history batch
+    // that includes the original active cell and every destination.
+    let _ = finish_entry(mut b,true)
+    let edits: Vec<Edit> = []
+    let seen = std.Set.new<u64>()
+    let count: u64 = 0
+    b.clip_notice = true
+    for area in areas {
+        count += (area.r-area.l+1)*(area.b-area.t+1)
+        if count>200000 { b.info = "Select up to 200,000 cells"
+            return }
+        for y in area.t..=area.b {
+            for x in area.l..=area.r {
+                let k = y*16384+x
+                if !seen.insert(k) { continue }
+                if b.pages[tab].locked || move_blocked(b.pages[tab],k) {
+                    b.info = "Cannot fill protected, merged or spilled cells"
+                    return
+                }
+                let after = translate_formula(text,id,k)
+                let before = b.pages[tab].data.raw.get(k) ?? ""
+                if before!=after { edits.push(Edit { id: k,before,after }) }
+            }
+        }
+    }
+    let status = validate_changes(b,tab,edits)
+    if !status.error.is_empty() { b.info = status.error
+        return }
+    apply_clip_edits(mut b,tab,edits,0,0,true)
+    recalc_links(mut b.pages,false)
+    b.info = if status.notice.is_empty() { "Filled ${seen.len()} cells" } else { status.notice }
+}
+
+priv fn check_entry_navigation() -> bool {
+    let b = Book { pages: [page("Entries")] }
+    let cmds = ui.Cmds.new<Msg>()
+    navigate(mut b,"B1:C2")
+    begin_entry(mut b)
+    preview_entry(mut b.pages[0],"=A1+$$A$$1")
+    fill_entry(mut b,mut cmds)
+    if b.pages[0].data.raw.lookup(16386)!=.Some("=B2+$$A$$1") { return false }
+    traverse(mut b.pages[0],false,false,mut cmds)
+    if b.pages[0].selected!=2 { return false }
+    traverse(mut b.pages[0],true,false,mut cmds)
+    if b.pages[0].selected!=16386 { return false }
+    begin_entry(mut b)
+    preview_entry(mut b.pages[0],"1234")
+    finish_entry(mut b,true) && b.pages[0].data.raw.lookup(16386)==.Some("=B2+$$A$$1")
+}
+
+test "native range navigation and cancellation" {
+    assert check_entry_navigation()
+}

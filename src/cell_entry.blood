@@ -1,0 +1,84 @@
+namespace sheets
+
+// While editing, calculation and formula picking see the live draft. The
+// workbook's history, redo branch and table boundaries change only on commit.
+priv struct CellEntry {
+    id: u64,
+    original: str,
+    changed: bool,
+    dirty: bool,
+}
+
+priv fn begin_entry(mut b: Book) {
+    let p = b.pages[b.tab]
+    if p.entry.is_some() { return }
+    let id = p.selected
+    let item = CellEntry { id,original: p.data.raw.get(id) ?? "",changed: p.changed_cells.contains(id),dirty: b.dirty }
+    b.pages[b.tab].entry = .Some(move item)
+}
+
+priv fn preview_entry(mut p: Page,text: str) {
+    if p.entry.is_none() { edit(mut p,text)
+        return }
+    let id = p.selected
+    if (p.data.raw.get(id) ?? "")==text { return }
+    put(mut p,id,text)
+    recalc_edit(mut p,id)
+}
+
+priv fn finish_entry(mut b: Book,cancel: bool) -> bool {
+    let tab = b.tab
+    let .Some(item) = std.mem.take(mut b.pages[tab].entry) else { return true }
+    let id = item.id
+    let value = b.pages[tab].data.raw.get(id) ?? ""
+    let error = if cancel || value==item.original { "" } else { validate_entry(b,tab,id,value) }
+    b.pages[tab].editing = false
+    b.pages[tab].highlights.clear()
+    if cancel || !error.is_empty() || value==item.original {
+        if value!=item.original {
+            put(mut b.pages[tab],id,item.original)
+            recalc_edit(mut b.pages[tab],id)
+            recalc_links(mut b.pages,false)
+        }
+        if !item.changed { let _ = b.pages[tab].changed_cells.remove(id) }
+        b.dirty = item.dirty
+        if !error.is_empty() {
+            b.info = error
+            b.clip_notice = true
+            return false
+        }
+        return true
+    }
+    let notice = validation_notice(b,tab,id,value)
+    if !notice.is_empty() { b.info = notice
+        b.clip_notice = true }
+    b.pages[tab].undo.push(Edit { id,before: item.original,after: value })
+    b.pages[tab].redo.clear()
+    // The preview already recalculated this value. A named range, table resize or
+    // header change can invalidate other references at commit time.
+    if !b.pages[0].data.tables.is_empty() || !b.pages[0].data.names.is_empty() {
+        grow_ranges(mut b.pages,tab,id)
+        recalc_links(mut b.pages,false)
+    }
+    b.dirty = true
+    true
+}
+
+priv fn route_entry(mut b: Book,msg: Msg,mut cmds: ui.Cmds<Msg>) -> bool {
+    if msg is .Type | .Start | .Tick | .Focus | .Cycle | .Complete | .Wheel { .. } |
+        .Drag { .. } | .HeaderDrag { .. } | .Release | .CancelDrag { return false }
+    let tab = b.tab
+    if msg is .Collapse && !b.file_menu && !b.context_menu && b.picker.is_empty() &&
+        (b.pages[tab].editing || b.pages[tab].entry.is_some()) {
+        let _ = finish_entry(mut b,true)
+        b.pages[tab].editing = false
+        b.pages[tab].highlights.clear()
+        cmds.focus(ui.key("root").child("grid"))
+        return true
+    }
+    if b.pages[tab].entry.is_none() { return false }
+    if (msg is .Press { menu,.. } | .Header { menu,.. }) && !menu && !formula_slot(b.pages[tab]).prefix.is_empty() { return false }
+    if finish_entry(mut b,false) { return false }
+    cmds.focus(ui.key("root").child("grid"))
+    true
+}

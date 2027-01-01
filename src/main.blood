@@ -6,10 +6,12 @@ priv struct Page {
     data: Sheet,
     lists: Vec<Validation> = [],
     lists_changed: bool = false,
+    removed_validations: std.Set<u64> = std.Set.new(),
     locked: bool = false,
     lock_imported: bool = false,
     lock_changed: bool = false,
     editing: bool = false,
+    entry: Option<CellEntry> = .None,
     cursor: FormulaCursor = FormulaCursor {},
     extra_ranges: Vec<Rect> = [],
     scroll_row: Option<u64> = .None,
@@ -34,6 +36,8 @@ priv struct Page {
     formulas: std.Set<u64> = std.Set.new(),
     links: std.Set<u64> = std.Set.new(),
     linked: bool = false,
+    incremental: bool = false,
+    readers: Readers = Readers {},
     refresh_cache: bool = false,
     imported_arrays: Map<u64,Rect> = Map.new(),
     imported_children: Map<u64,u64> = Map.new(),
@@ -62,6 +66,7 @@ priv struct Page {
     redo: Vec<Edit> = [],
     selected: u64 = 0,
     anchor: Option<u64> = .None,
+    walk: Option<Rect> = .None,
 }
 priv struct Book {
     inspector: Option<VbaInspector> = .None,
@@ -84,6 +89,7 @@ priv struct Book {
     host: u64 = 0,
     threshold: str = "0",
     options: str = "",
+    validation: ValidationDraft = ValidationDraft {},
     variables: str = "A1",
     lower: str = "-1000",
     upper: str = "1000",
@@ -128,6 +134,7 @@ priv enum Msg {
     Choose { id: u64 }, Type { text: str }, Path { path: str }, Tab { i: u64 },
     Left, Right, Up, Down, Next, Prev, Undo, Redo, Sum, Clear, Bold, Fill,
     Aggregate { name: str }, Add, Open, Save, SaveCopy, Csv, Tsv, Demo, Focus,
+    Traverse { vertical: bool,reverse: bool }, FillEntry,
     Extend { key: ui.KeyIn, edge: bool }, Jump { key: ui.KeyIn },
     GridReady, Tick, All, Copy, Cut, Paste, PasteValues, PasteFormats, PasteFormulas, TransposeValues, SkipBlanks, Collapse, Start { text: str },
     FileMenu, Print, PrintRange, SaveAs, NewBook, NewExample, CloseBook, Pane { pane: FilePane },
@@ -189,6 +196,7 @@ priv fn act(mut p: Page, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> bool {
     } else if (msg is .Focus) || (msg is .Choose { id: next } && next==id) {
         p.highlights = formula_ranges(p.data.raw.get(id) ?? "",p.name)
     }
+    if msg is .Extend | .All { p.walk = .None }
     if msg is .Extend { key, edge } {
         extend(mut p, key, edge)
         return false
@@ -201,7 +209,10 @@ priv fn act(mut p: Page, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> bool {
     if msg is .Clear | .Bold | .Fill {
         return format_range(mut p, msg)
     }
-    p.anchor = .None
+    if !(msg is .Type | .Start | .Focus) {
+        p.anchor = .None
+        p.walk = .None
+    }
     let down = msg is .Down | .Next
     let right = msg is .Right
     match move msg {
@@ -210,7 +221,7 @@ priv fn act(mut p: Page, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> bool {
             p.selected = next
         }
         .Start { text } => {
-            edit(mut p, text)
+            preview_entry(mut p, text)
             cmds.focus(ui.key("root").child("formula").child("input"))
             return true
         }
@@ -224,7 +235,7 @@ priv fn act(mut p: Page, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> bool {
             if !row_hidden(p,p.selected/16384) { break } }
         .Prev => p.selected -= std.num.min(row, 20)*16384
         .Next => p.selected += std.num.min(1048575-row, 20)*16384
-        .Type { text } => { edit(mut p, text)
+        .Type { text } => { preview_entry(mut p, text)
             return true }
         .Undo => return replay(mut p,true)
         .Redo => return replay(mut p,false)
@@ -275,6 +286,15 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         if b.pick_origin.is_none() { cmds.focus(ui.key("root").child("formula").child("input")) }
         return
     }
+    if !(msg is .Tick) { b.clip_notice = false }
+    if msg is .FillEntry { fill_entry(mut b,mut cmds)
+        return }
+    if route_entry(mut b,msg,mut cmds) { return }
+    if msg is .Traverse { vertical,reverse } {
+        b.context_menu = false
+        traverse(mut b.pages[tab],vertical,reverse,mut cmds)
+        return
+    }
     if msg is .SizeStart { column, index, point } { start_sizing(mut b,column,index,point)
         return }
     if msg is .SizeMove { point, commit } { resize_to(mut b,point,commit)
@@ -297,7 +317,12 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         return }
     if msg is .Pick { value } {
         let k = b.pages[tab].selected
-        if b.picker=="list" && !b.pages[tab].locked {
+        if b.picker=="validationType" || b.picker=="validationOp" {
+            validation_pick(mut b,value)
+        } else if b.picker=="list" && !b.pages[tab].locked {
+            let rejected = validate_entry(b,tab,k,value)
+            if !rejected.is_empty() { b.info = rejected
+                return }
             edit(mut b.pages[tab],value)
             grow_ranges(mut b.pages,tab,k)
             recalc_links(mut b.pages,false)
@@ -318,6 +343,7 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             "replacement" => b.search.replacement = text.clone(),
             "query" => b.search.query = text.clone(),
             "list" => b.options = text.clone(),
+            "validationMax" => b.validation.second = text.clone(),
             "variables" => b.variables = text.clone(),
             "lower" => b.lower = text.clone(),
             "upper" => b.upper = text.clone(),
@@ -325,6 +351,7 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         }
         return
     }
+    if msg is .Ribbon { name } && name=="Tools" { validation_open(mut b) }
     if msg is .Ribbon { name } && name=="Go To" {
         cmds.focus(ui.key("root").child("tools").child("address"))
     }
@@ -339,7 +366,6 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         if name=="Replace" { b.search.workbook = false }
         cmds.focus(ui.key("root").child("tools").child("query"))
     }
-    if !(msg is .Tick) { b.clip_notice = false }
     if msg is .Collapse && !b.file_menu && b.area_move.is_some() {
         b.area_move = .None
         b.info = "Cut canceled"
@@ -361,16 +387,11 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             } else { b.info = "Select a new PivotTable first" }
         }
         else if op=="list" { set_list(mut b) }
+        else if op=="ignoreBlank" { b.validation.blank = !b.validation.blank }
+        else if op=="clearValidation" { apply_validation(mut b,true) }
         else if op=="style" || op=="total" || op=="calculate" { table_tool(mut b,op) }
         else if (try optimize(mut b,op)).is_err() { b.info = "Check formula, numeric inputs, target and bounds" }
         return
-    }
-    if msg is .Type { text } | .Start { text } {
-        let list = choices_at(b.pages[tab],b.pages[tab].selected)
-        if !list.is_empty() && !text.is_empty() && !list.split(",").contains(text) {
-            b.info = "Pick an item from the list"
-            return
-        }
     }
     if msg is .Sum | .Aggregate { .. } {
         b.pages[tab].editing = false
@@ -408,7 +429,7 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         if msg is .Up | .Down | .Next | .Prev | .Jump { .. } | .Extend { .. } | .Choose { .. } | .Locate { b.pages[tab].scroll_row = .None
             b.pages[tab].wheel = 0.0 }
         let style = msg is .Decorate { op } && (op=="border" || op=="resetStyle" || op=="left" || op=="center" || op=="right")
-        if !style && !(msg is .Format { .. } | .Mask { .. } | .Bold | .Fill | .Clear | .Copy | .Cut | .Paste | .PasteValues | .PasteFormats | .PasteFormulas | .TransposeValues | .SkipBlanks) { b.pages[tab].extra_ranges.clear() }
+        if !style && !(msg is .Type | .Start | .Focus | .Format { .. } | .Mask { .. } | .Bold | .Fill | .Clear | .Copy | .Cut | .Paste | .PasteValues | .PasteFormats | .PasteFormulas | .TransposeValues | .SkipBlanks) { b.pages[tab].extra_ranges.clear() }
     }
     if msg is .Threshold { text } { b.threshold = text.clone()
         return }
@@ -489,14 +510,20 @@ priv fn on(mut b: Book, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             let i = b.tab
             if msg is .Type | .Start {
                 if merge_at(b.pages[i],b.pages[i].selected) is .Some(r) { b.pages[i].selected = r.t*16384+r.l }
+                if b.pages[i].data.spills.contains(b.pages[i].selected) {
+                    b.info = "Cannot replace part of a spilled array"
+                    return
+                }
+                begin_entry(mut b)
             }
             if (msg is .Undo | .Redo) && replay_move(mut b,msg is .Undo) { return }
-            let typing = (msg is .Start | .Type) || (msg is .Undo && !non_value_edit(b.pages[i].undo)) ||
+            let draft = msg is .Start | .Type
+            let typing = (msg is .Undo && !non_value_edit(b.pages[i].undo)) ||
                 (msg is .Redo && !non_value_edit(b.pages[i].redo))
             if act(mut b.pages[i], move msg, mut cmds) {
                 if typing { grow_ranges(mut b.pages,i,b.pages[i].selected) }
                 b.dirty = true
-                recalc_links(mut b.pages,false)
+                if !draft || !linked_edit(mut b.pages,i,b.pages[i].selected) { recalc_links(mut b.pages,false) }
             }
         }
     }

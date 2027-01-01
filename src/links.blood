@@ -53,6 +53,28 @@ priv fn recalc_links(mut pages: Vec<Page>, opening: bool) {
         }
         return
     }
+    let _ = evaluate_links(mut pages,opening,[])
+}
+
+// Only a scalar value changed. Keep caches for unrelated sheets and cells.
+// Formula edits, volatile sources, spills and bulk operations rebuild instead.
+priv fn linked_edit(mut pages: Vec<Page>, tab: u64, id: u64) -> bool {
+    for p in pages { if !p.incremental { return false } }
+    if pages[tab].formulas.contains(id) || pages[tab].data.cache.contains(id) { return false }
+    let dirty = page_dependents(mut pages[0],tab*TAB_SIZE+id)
+    if dirty.is_empty() { return false }
+    if dirty.len()==1 { return true }
+    evaluate_links(mut pages,false,dirty)
+}
+
+priv fn scalar_results(p: Page) -> bool {
+    !p.data.exhausted && !p.data.array_formula && p.data.cubes.is_empty() &&
+        p.data.metadata.is_empty() && p.data.icons.is_empty() && p.data.preferred.is_empty() &&
+        p.data.cache.len()==p.answers.len()
+}
+
+priv fn evaluate_links(mut pages: Vec<Page>, opening: bool, dirty: Vec<u64>) -> bool {
+    let partial = !dirty.is_empty()
     let all = page("")
     all.data.japanese = pages[0].data.japanese
     all.data.language = pages[0].data.language.clone()
@@ -65,9 +87,10 @@ priv fn recalc_links(mut pages: Vec<Page>, opening: bool) {
     all.data.assets = std.mem.take(mut pages[0].data.assets)
     all.data.tables = std.mem.take(mut pages[0].data.tables)
     all.data.names = std.mem.take(mut pages[0].data.names)
-    let use_formats = for p in pages {
+    let use_formats = !partial && for p in pages {
         if needs_entity_formats(p) { break true }
     } else { false }
+    let incremental = !use_formats && all.data.tables.is_empty() && all.data.names.is_empty()
     let ids: Vec<u64> = []
     for i in 0..pages.len() {
         if use_formats {
@@ -82,10 +105,29 @@ priv fn recalc_links(mut pages: Vec<Page>, opening: bool) {
         }
         if pages[i].data.pivots.lookup(0) is .Some(view) { all.data.pivots.insert(i,view) }
         all.data.tabs.insert(std.text.upper(pages[i].name),i)
-        for k in pages[i].formulas.items_view() { ids.push(i*TAB_SIZE+k) }
+        if partial {
+            all.data.saved_values.push(std.mem.take(mut pages[i].data.cache))
+        } else {
+            for k in pages[i].formulas.items_view() { ids.push(i*TAB_SIZE+k) }
+            for k in pages[i].links.items_view() {
+                if workbook_context(pages[i].data.raw.get(k) ?? "") { incremental = false }
+            }
+        }
         all.data.sources.push(std.mem.take(mut pages[i].data.raw))
     }
-    recalc_ids(mut all,move ids)
+    if partial {
+        all.data.inputs = std.mem.take(mut pages[0].data.inputs)
+        let old = clear_inputs(mut all.data,dirty)
+        for key in dirty {
+            let _ = all.data.saved_values[key/TAB_SIZE].remove(key%TAB_SIZE)
+            if pages[key/TAB_SIZE].formulas.contains(key%TAB_SIZE) { ids.push(key) }
+        }
+        calculate(mut all,ids)
+        refresh_readers(mut pages[0].readers,dirty,old,all.data.inputs)
+    } else {
+        recalc_ids(mut all,move ids)
+    }
+    incremental = incremental && scalar_results(all)
     pages[0].data.language_profiles = std.mem.take(mut all.data.language_profiles)
     pages[0].data.random_seed = all.data.random_seed
     pages[0].data.topics = std.mem.take(mut all.data.topics)
@@ -96,6 +138,12 @@ priv fn recalc_links(mut pages: Vec<Page>, opening: bool) {
     for i in 0..pages.len() {
         pages[i].linked = true
         pages[i].data.raw = std.mem.take(mut all.data.sources[i])
+        pages[i].incremental = incremental
+        if partial {
+            pages[i].data.cache = std.mem.take(mut all.data.saved_values[i])
+            continue
+        }
+        pages[i].readers = Readers {}
         pages[i].data.cache.clear()
         pages[i].data.icons.clear()
         pages[i].data.metadata.clear()
@@ -104,6 +152,8 @@ priv fn recalc_links(mut pages: Vec<Page>, opening: bool) {
         pages[i].data.shapes.clear()
         pages[i].data.inputs.clear()
     }
+    if partial && !incremental { return false }
+    if incremental { pages[0].data.inputs = std.mem.take(mut all.data.inputs) }
     for key in all.answers.keys_view() {
         let i = key/TAB_SIZE
         let id = key%TAB_SIZE
@@ -122,10 +172,11 @@ priv fn recalc_links(mut pages: Vec<Page>, opening: bool) {
             pages[i].data.shapes.insert(id,area)
         }
     }
-    for i in 0..pages.len() { pages[i].answers.clear() }
+    if !partial { for i in 0..pages.len() { pages[i].answers.clear() } }
     for key in all.answers.keys_view() {
         pages[key/TAB_SIZE].answers.insert(key%TAB_SIZE,all.answers.get(key) ?? "")
     }
+    true
 }
 
 test "qualified references handle quoted tab names, ranges, local cells and cycles" {

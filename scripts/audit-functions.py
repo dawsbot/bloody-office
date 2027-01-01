@@ -18,6 +18,7 @@ if len(catalog)<500:
 source = (root/"src/functions.blood").read_text().split("priv fn aggregate")[0]
 source += (root/"src/math_functions.blood").read_text().split("priv fn math_arity")[1].split("priv fn math_cell")[0]
 source += (root/"src/finance_arrays.blood").read_text().split("priv fn financial_group")[1].split("priv fn finance_series")[0]
+source += (root/"src/distribution_arrays.blood").read_text().split("priv fn distribution_group")[1].split("priv fn distribution_cell")[0]
 implemented = set(re.findall(r'"([A-Z][A-Z0-9.]*)"',source))
 hints = (root/"src/editing.blood").read_text().split("priv fn function_names()")[1].split('"')[1].split()
 if implemented!=set(hints):

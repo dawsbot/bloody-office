@@ -1,0 +1,169 @@
+namespace sheets
+
+priv struct ValidationDraft {
+    kind: str = "list",
+    op: str = "between",
+    second: str = "",
+    blank: bool = true,
+}
+
+priv fn validation_label(token: str) -> str {
+    match token {
+        "whole" => "Whole number", "decimal" => "Decimal", "list" => "List",
+        "date" => "Date", "time" => "Time", "textLength" => "Text length", "custom" => "Custom",
+        "between" => "Between", "notBetween" => "Not between", "equal" => "Equal to",
+        "notEqual" => "Not equal", "greaterThan" => "Greater than", "lessThan" => "Less than",
+        "greaterThanOrEqual" => "At least", "lessThanOrEqual" => "At most",
+        _ => token.clone(),
+    }
+}
+
+priv fn validation_options(types: bool) -> Vec<str> {
+    if types { ["list","whole","decimal","date","time","textLength","custom"] }
+    else { ["between","notBetween","equal","notEqual","greaterThan","lessThan","greaterThanOrEqual","lessThanOrEqual"] }
+}
+
+priv fn validation_picker(types: bool) -> Vec<str> {
+    let items: Vec<str> = []
+    for token in validation_options(types) { items.push(validation_label(token)) }
+    items
+}
+
+priv fn validation_pick(mut b: Book,value: str) {
+    let types = b.picker=="validationType"
+    for token in validation_options(types) {
+        if validation_label(token)!=value { continue }
+        if types {
+            if token!=b.validation.kind {
+                b.options = ""
+                b.validation.second = ""
+            }
+            b.validation.kind = token.clone()
+        } else { b.validation.op = token.clone() }
+        break
+    }
+}
+
+priv fn validation_at(p: Page,id: u64) -> Option<u64> {
+    for i in 0..p.lists.len() {
+        if contains_cell(p.lists[i].area,id) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn choices_at(p: Page,id: u64) -> str {
+    let .Some(i) = validation_at(p,id) else { return "" }
+    p.lists[i].choices.clone()
+}
+
+priv fn has_dropdown(p: Page,id: u64) -> bool {
+    let .Some(i) = validation_at(p,id) else { return false }
+    p.lists[i].kind=="list" && p.lists[i].dropdown
+}
+
+priv fn validation_input(value: str) -> str {
+    if value.is_empty() || (try std.num.parse_f64(value)).is_ok() { return value.clone() }
+    "=$value"
+}
+
+priv fn validation_open(mut b: Book) {
+    b.options = ""
+    b.validation = ValidationDraft {}
+    let p = b.pages[b.tab]
+    let .Some(i) = validation_at(p,p.selected) else { return }
+    let rule = p.lists[i]
+    b.options = if !rule.choices.is_empty() { rule.choices.clone() } else { validation_input(rule.first) }
+    b.validation = ValidationDraft { kind: rule.kind.clone(),op: rule.op.clone(),
+        blank: rule.blank,second: validation_input(rule.second) }
+}
+
+priv fn validation_bound(input: str,kind: str,today: f64) -> str fails { Fault } {
+    let value = input.trim()
+    if value.is_empty() || std.text.char_count(value)>255 { fail .Value }
+    if value.starts_with("=") {
+        if value.len()==1 { fail .Value }
+        let _ = infix(value[1..value.len()])?
+        return value[1..value.len()].clone()
+    }
+    if kind=="custom" { fail .Value }
+    if (try std.num.parse_f64(value)) is .Ok(n) && n.is_finite() { return value }
+    if kind=="date" { return display(.Num(parse_date_text(value,today)?.to_f64())) }
+    if kind=="time" { return display(.Num(parse_clock(value)?)) }
+    fail .Value
+}
+
+priv fn validation_create(b: Book,area: Rect) -> Validation fails { Fault } {
+    let draft = b.validation
+    let v = Validation { area,kind: draft.kind.clone(),op: draft.op.clone(),blank: draft.blank }
+    if !validation_type(v.kind) { fail .Value }
+    if v.kind=="list" && !b.options.trim().starts_with("=") {
+        if std.text.char_count(b.options)>255 || b.options.contains("\"") ||
+            b.options.contains("\n") || b.options.contains("\r") { fail .Value }
+        let clean: Vec<str> = []
+        for item in b.options.split(",") {
+            if item.trim().is_empty() { fail .Value }
+            clean.push(item.trim())
+        }
+        if clean.is_empty() { fail .Value }
+        v.choices = std.text.join(clean,",")
+        return v
+    }
+    let today = b.pages[b.tab].data.today
+    v.first = validation_bound(b.options,v.kind,today)?
+    if v.kind!="list" && v.kind!="custom" {
+        if !validation_options(false).contains(v.op) { fail .Value }
+        if validation_pair(v.op) { v.second = validation_bound(draft.second,v.kind,today)? }
+    }
+    v
+}
+
+priv fn set_list(mut b: Book) { apply_validation(mut b,false) }
+
+priv fn apply_validation(mut b: Book,clear: bool) {
+    let tab = b.tab
+    if b.pages[tab].locked { b.info = "Protected sheet"
+        return }
+    if !b.pages[tab].extra_ranges.is_empty() { b.info = "Select one validation range"
+        return }
+    let area = selection(b.pages[tab])
+    let rule: Option<Validation> = .None
+    if !clear {
+        let .Ok(v) = try validation_create(b,area) else {
+            b.info = if b.validation.kind=="list" { "Use comma-separated choices or a range beginning with =" }
+                else if b.validation.kind=="custom" { "Enter a formula beginning with =" }
+                else { "Enter valid limits or formulas beginning with =" }
+            return
+        }
+        rule = .Some(v.clone())
+    }
+    let kept: Vec<Validation> = []
+    let previous: Option<Validation> = .None
+    for old in b.pages[tab].lists {
+        if !intersects(old.area,area) { kept.push(old.clone())
+            continue }
+        if old.grouped || !previous.is_none() || old.area.l!=area.l || old.area.t!=area.t ||
+            old.area.r!=area.r || old.area.b!=area.b {
+            b.info = "Select the complete, single validation range"
+            return
+        }
+        previous = .Some(old.clone())
+    }
+    if clear && previous.is_none() { b.info = "No validation in the selection"
+        return }
+    if previous is .Some(old) && !old.fresh { let _ = b.pages[tab].removed_validations.insert(old.source) }
+    if rule is .Some(v) { kept.push(v.clone()) }
+    b.pages[tab].lists = move kept
+    b.pages[tab].lists_changed = true
+    b.dirty = true
+    b.info = if clear { "Data validation cleared" } else { "Data validation applied" }
+}
+
+priv fn validation_limits(draft: ValidationDraft) -> bool {
+    draft.kind!="list" && draft.kind!="custom" && validation_pair(draft.op)
+}
+
+priv fn validation_hint(draft: ValidationDraft) -> str {
+    if draft.kind=="list" { return "Choices or =range" }
+    if draft.kind=="custom" { return "=formula" }
+    if validation_pair(draft.op) { "Minimum" } else { "Value" }
+}

@@ -161,6 +161,14 @@ try {
         if ($metrics.Range("C4").Formula2 -notmatch 'Units') { throw 'Structured calculated column lost its unit reference' }
         Write-Output 'Verified structured references, current row, absolute range and cross-sheet lookup'
         if ($metrics.Range("E2").Validation.Type -ne 3) { throw 'Dropdown' }
+        $validationTypes = @(1,2,4,5,6,7,3)
+        for ($j = 0; $j -lt $validationTypes.Count; $j++) {
+            $probe = $metrics.Cells.Item(2,7+$j)
+            if ($probe.Validation.Type -ne $validationTypes[$j] -or !$probe.Validation.ShowError -or !$probe.Validation.Value) {
+                throw "Validation $j failed. $($probe.Validation.Formula1), value $($probe.Text)"
+            }
+        }
+        Write-Output 'Verified seven validation types, including custom rules and range-backed lists'
         $types = @(3,4,6,2)
         for ($i=0;$i -lt 4;$i++) {
             if ($metrics.Cells.Item(2,$i+1).FormatConditions.Item(1).Type -ne $types[$i]) { throw "Format $i" }

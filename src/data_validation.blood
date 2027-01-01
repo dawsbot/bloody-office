@@ -1,0 +1,182 @@
+namespace sheets
+
+priv struct ValidationResult { error: str = "",notice: str = "" }
+
+// Evaluate every constraint against one private snapshot, including edits
+// later in the same paste. No changes reach the workbook or its undo stack
+// until every blocking rule has passed.
+priv fn validation_sheet(b: Book) -> Sheet {
+    let sh = blank()
+    let root = b.pages[0].data
+    sh.names = root.names.clone()
+    sh.tables = root.tables.clone()
+    sh.today = root.today
+    sh.day_fraction = root.day_fraction
+    sh.random_seed = root.random_seed
+    for tab in 0..b.pages.len() {
+        sh.tabs.insert(std.text.upper(b.pages[tab].name),tab)
+        sh.sources.push(b.pages[tab].data.raw.clone())
+    }
+    sh
+}
+
+priv fn validation_value(mut sh: Sheet,rule: Validation,id: u64,formula: str) -> Grid fails { Fault } {
+    if formula.is_empty() { fail .Value }
+    let origin = rule.origin ?? (rule.area.t*16384+rule.area.l)
+    let adjusted = translate_formula("=$formula",origin,id)
+    let env: Vec<Binding> = []
+    expr(mut sh,adjusted[1..adjusted.len()],1,mut env)?
+}
+
+priv fn validation_list(mut sh: Sheet,rule: Validation,id: u64) -> Vec<str> fails { Fault } {
+    if !rule.choices.is_empty() { return rule.choices.split(",") }
+    let g = validation_value(mut sh,rule,id,rule.first)?
+    if g.width!=1 && g.width!=g.items.len() { fail .Value }
+    let options: Vec<str> = []
+    for item in g.items {
+        if item is .Blank | .Error(_) { continue }
+        options.push(display(item))
+    }
+    options
+}
+
+priv fn validation_choices(b: Book) -> Vec<str> {
+    let tab = b.tab
+    let p = b.pages[tab]
+    let .Some(i) = validation_at(p,p.selected) else { return [] }
+    let rule = p.lists[i]
+    if rule.kind!="list" || !rule.dropdown { return [] }
+    if !rule.choices.is_empty() { return rule.choices.split(",") }
+    let sh = validation_sheet(b)
+    sh.evaluating = .Some(tab*TAB_SIZE+p.selected)
+    validation_list(mut sh,rule,p.selected) ?? []
+}
+
+priv fn validation_number(a: Atom,kind: str,today: f64) -> f64 fails { Fault } {
+    if a is .Num(n) { return n }
+    if a is .Text(s) {
+        if kind=="date" { return parse_date_text(s,today)?.to_f64() }
+        if kind=="time" { return parse_clock(s)? }
+    }
+    fail .Value
+}
+
+priv fn validation_check(mut sh: Sheet,rule: Validation,tab: u64,id: u64) -> bool fails { Fault } {
+    let owner = tab*TAB_SIZE+id
+    sh.evaluating = .Some(owner)
+    charge(mut sh,1)?
+    let a = cell(mut sh,owner,0)?
+    if a is .Blank && rule.blank { return true }
+    if rule.kind=="custom" {
+        let predicate = one(validation_value(mut sh,rule,id,rule.first)?)?
+        return number(predicate)?!=0.0
+    }
+    if a is .Blank { return false }
+    if rule.kind=="list" {
+        let value = std.text.upper(display(a))
+        for item in validation_list(mut sh,rule,id)? {
+            if std.text.upper(item)==value { return true }
+        }
+        return false
+    }
+    let n = if rule.kind=="textLength" { std.text.char_count(display(a)).to_f64() }
+        else { validation_number(a,rule.kind,sh.today)? }
+    if rule.kind=="whole" && n!=std.f64.trunc(n) { return false }
+    let first = one(validation_value(mut sh,rule,id,rule.first)?)?
+    if rule.blank && first is .Blank { return true }
+    let x = validation_number(first,rule.kind,sh.today)?
+    if validation_pair(rule.op) {
+        let second = one(validation_value(mut sh,rule,id,rule.second)?)?
+        if rule.blank && second is .Blank { return true }
+        let y = validation_number(second,rule.kind,sh.today)?
+        let between = n>=std.num.min(x,y) && n<=std.num.max(x,y)
+        return if rule.op=="between" { between } else { !between }
+    }
+    match rule.op {
+        "equal" => n==x,
+        "notEqual" => n!=x,
+        "greaterThan" => n>x,
+        "lessThan" => n<x,
+        "greaterThanOrEqual" => n>=x,
+        "lessThanOrEqual" => n<=x,
+        _ => fail .Value,
+    }
+}
+
+priv fn validation_result(mut sh: Sheet,p: Page,tab: u64,id: u64,rule: Validation) -> ValidationResult {
+    if !rule.alert { return ValidationResult {} }
+    let checked = try validation_check(mut sh,rule,tab,id)
+    if checked is .Ok(true) { return ValidationResult {} }
+    let prefix = if rule.title.is_empty() { "Data validation" } else { rule.title.clone() }
+    let msg = if !rule.message.is_empty() { rule.message.clone() }
+        else if rule.kind=="list" { "Choose an item from the list" }
+        else if rule.kind=="custom" { "The custom formula must be true" }
+        else { "${validation_label(rule.kind)} · ${validation_label(rule.op)} ${rule.first}${if validation_pair(rule.op) { " and ${rule.second}" } else { "" }}" }
+    let detail = "$prefix · ${p.name}!${label(id)} · $msg"
+    if rule.style=="warning" || rule.style=="information" { return ValidationResult { notice: detail } }
+    ValidationResult { error: detail }
+}
+
+priv fn validation_stage(mut sh: Sheet,tab: u64,changes: Vec<Edit>) {
+    for change in changes {
+        if change.layout is .Some(.MoveName { key,after,.. }) { sh.names.insert(key.clone(),after.clone()) }
+        if change.layout.is_some() || change.before==change.after { continue }
+        if change.after.is_empty() { let _ = sh.sources[tab].remove(change.id) }
+        else { sh.sources[tab].insert(change.id,change.after.clone()) }
+    }
+}
+
+priv fn validation_batch(mut sh: Sheet,p: Page,tab: u64,changes: Vec<Edit>) -> ValidationResult {
+    let result = ValidationResult {}
+    if p.lists.is_empty() { return result }
+    for change in changes {
+        if change.layout.is_some() || change.before==change.after { continue }
+        let .Some(i) = validation_at(p,change.id) else { continue }
+        let status = validation_result(mut sh,p,tab,change.id,p.lists[i])
+        if !status.error.is_empty() { return status }
+        if !status.notice.is_empty() { result = status }
+    }
+    result
+}
+
+priv fn validate_changes(b: Book,tab: u64,changes: Vec<Edit>) -> ValidationResult {
+    if b.pages[tab].lists.is_empty() { return ValidationResult {} }
+    let sh = validation_sheet(b)
+    validation_stage(mut sh,tab,changes)
+    validation_batch(mut sh,b.pages[tab],tab,changes)
+}
+
+priv fn validate_move(b: Book,groups: Vec<Vec<Edit>>) -> ValidationResult {
+    let result = ValidationResult {}
+    let needed = for i in 0..groups.len() {
+        if !groups[i].is_empty() && !b.pages[i].lists.is_empty() { break true }
+    } else { false }
+    if !needed { return result }
+    let sh = validation_sheet(b)
+    for i in 0..groups.len() { validation_stage(mut sh,i,groups[i]) }
+    for i in 0..groups.len() {
+        let status = validation_batch(mut sh,b.pages[i],i,groups[i])
+        if !status.error.is_empty() { return status }
+        if !status.notice.is_empty() { result = status }
+    }
+    result
+}
+
+priv fn validation_entry(b: Book,tab: u64,k: u64,text: str,warning: bool) -> ValidationResult {
+    let p = b.pages[tab]
+    let .Some(i) = validation_at(p,k) else { return ValidationResult {} }
+    let rule = p.lists[i]
+    if !rule.alert || (rule.style=="warning" || rule.style=="information")!=warning { return ValidationResult {} }
+    let sh = validation_sheet(b)
+    if text.is_empty() { let _ = sh.sources[tab].remove(k) }
+    else { sh.sources[tab].insert(k,text.clone()) }
+    validation_result(mut sh,p,tab,k,rule)
+}
+
+priv fn validate_entry(b: Book,tab: u64,k: u64,text: str) -> str {
+    validation_entry(b,tab,k,text,false).error
+}
+
+priv fn validation_notice(b: Book,tab: u64,k: u64,text: str) -> str {
+    validation_entry(b,tab,k,text,true).notice
+}
