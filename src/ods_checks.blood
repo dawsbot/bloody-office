@@ -1,0 +1,287 @@
+namespace sheets
+
+// A package from hand-written parts, in the order LibreOffice writes.
+priv fn ods_archive(content: str,styles: str) -> Vec<u8> fails { Invalid } {
+    let z = zip.Archive.new()
+    if (try z.put("mimetype",ods_mime(),.Stored)).is_err() { fail .File }
+    store_part(mut z,"META-INF/manifest.xml",ods_manifest())?
+    store_part(mut z,"content.xml",content)?
+    if !styles.is_empty() { store_part(mut z,"styles.xml",styles)? }
+    z.to_bytes()
+}
+
+priv fn ods_same_value(actual: str,expected: str) -> bool {
+    if actual==expected { return true }
+    let .Ok(a) = try std.num.parse_f64(actual) else { return false }
+    let .Ok(e) = try std.num.parse_f64(expected) else { return false }
+    (a-e).abs()<1e-9
+}
+
+test "ODS fixture opens with values, formulas, styles, merges, sizes and names" {
+    provide { std.sys.Host } {
+        let data = ods_archive(std.sys.Fs.read_text("tests/ods/content.xml")?,std.sys.Fs.read_text("tests/ods/styles.xml")?)?
+        let pages = ods_unpack(data)?
+        assert pages.len()==3 && pages[0].name=="Data" && pages[1].name=="Summary" && pages[2].name=="Q1 Sales"
+        let d = pages[0]
+        assert shown(d,0)=="Item" && shown(d,1)=="Qty" && shown(d,16384*2)=="Big   pears"
+        assert d.data.raw.get(16384+3)?=="=B2*C2" && shown(d,16384+3)=="3.75"
+        assert shown(d,16384*2+1)=="2" && shown(d,16384*2+2)=="2" && shown(d,16384*2+3)=="4"
+        assert shown(d,16384*3)=="Same" && shown(d,16384*4)=="Same" && shown(d,16384*4+1)=="1"
+        assert d.data.raw.get(16384*5+1)?=="=SUM(B2:B5)" && shown(d,16384*5+1)=="7" && shown(d,16384*5+3)=="7.75"
+        assert d.data.raw.get(16384*5+4)?=="0.25" && d.formats.get(16384*5+4)?=="0.00%"
+        assert d.data.raw.get(16384*5+5)?=="45306" && d.formats.get(16384*5+5)?=="yyyy-mm-dd"
+        assert ods_same_value(d.data.raw.get(16384*5+6)?,"0.5208333333333334") && d.formats.get(16384*5+6)?=="hh:mm:ss"
+        assert shown(d,16384*5+7)=="TRUE" && d.data.raw.get(16384*5+8)?=="'0123" && shown(d,16384*5+8)=="0123"
+        assert d.formats.get(16384*5+9)?=="#,##0\" units\""
+        assert d.formats.get(16384+2)?=="$$#,##0.00;[Red]-$$#,##0.00"
+        assert d.bold.contains(0) && d.bold.contains(1) && !d.bold.contains(16384+1) && !d.bold.contains(16384)
+        assert d.fill.contains(0) && d.fonts.get(0)?.paper==.Some(0xffff00) && !d.fill.contains(1)
+        assert d.fonts.get(16384*5)?.italic
+        assert d.merges.len()==1 && d.merges[0]==(Rect { l: 0,t: 6,r: 2,b: 6 })
+        assert shown(d,16384*6+3)=="Noted" && shown(d,16384*7)=="line1\nline\t2"
+        assert d.fill.contains(16384*7+1) && d.fill.contains(16384*7+3) && !d.data.raw.contains(16384*7+1)
+        assert (d.widths.get(0)?-139.0).abs()<0.01 && !d.widths.contains(1) && d.widths.len()==1
+        assert (d.heights.get(0)?-28.8).abs()<0.01 && d.heights.len()==1
+        assert d.data.raw.len()<60
+        let s = pages[1]
+        for (k,v) in [(0u64,"7.75"),(16384,"17"),(32768,"big"),(49152,"1.625"),(65536,"pos"),(81920,"10"),(98304,"6"),(114688,"200")] {
+            assert ods_same_value(shown(s,k),v)
+        }
+        assert s.data.raw.get(32768)?=="=IF(A1>5,\"big\",\"small\")"
+        assert s.data.raw.get(65536)?=="=IFS(A1>0,\"pos\",TRUE,\"neg\")"
+        assert shown(s,131072).starts_with("#")
+        assert pages[0].data.names.get(":PRICES")?=="Data!$$C$$2:$$C$$3"
+        assert pages[0].data.names.get("0:LOCALRATE")?=="Data!$$C$$2"
+        assert pages[0].data.names.get(":TWICE")?=="Data!$$B$$2*2"
+        assert pages[0].name_titles.get(":PRICES")?=="Prices"
+        assert pages[2].state is .Hidden && pages[1].state is .Visible
+    }
+}
+
+test "ODS number formats round trip through data styles" {
+    provide { std.sys.Host } {
+        for code in ["0","0.00","#,##0","#,##0.00","0.0#","#","0%","0.00%","$$#,##0.00","#,##0.00;[Red]-#,##0.00","#,##0;(#,##0);-",
+            "yyyy-mm-dd","m/d/yyyy","d-mmm-yy","mmmm d, yyyy","dddd","h:mm:ss","hh:mm AM/PM","[h]:mm:ss","mm:ss.00","m/d/yyyy h:mm",
+            "0.00E+00","# ?/?","# ??/??","?/8","@","#,##0\" units\"","[Blue]0.0","#,##0,","[$$€]#,##0.00"] {
+            let (styles,kind) = ods_data_styles(code,"N1")
+            assert !styles.is_empty() && !kind.is_empty()
+            let content = "<office:document-content><office:automatic-styles>$styles<style:style style:name=\"ce1\" style:family=\"table-cell\" style:data-style-name=\"N1\"/></office:automatic-styles></office:document-content>"
+            let st = OdsStyles {}
+            ods_read_styles(content,mut st)?
+            let back = ods_look(st,"ce1").format
+            if back!=code { std.sys.Stdio.eprintln("$code came back as $back") }
+            assert back==code
+        }
+        assert ods_data_styles("yyyy-mm-dd","N1").1=="date" && ods_data_styles("h:mm","N1").1=="time"
+        assert ods_data_styles("0.0%","N1").1=="percentage" && ods_data_styles("$$0.00","N1").1=="currency"
+        assert ods_data_styles("[>=100]0;0","N1").0.is_empty()
+    }
+}
+
+priv fn ods_probe_pages() -> Vec<Page> {
+    let data = page("Data")
+    let rows: Vec<Vec<str>> = [
+        ["Item","Qty","Price","Total","Share","Date","Time"],
+        ["Apples","3","1.25","=B2*C2","=D2/$$D$$5","45306","0.5"],
+        ["Pears","2","2","=B3*C3","=D3/$$D$$5"],
+        ["Plums","5","0.5","=B4*C4","=D4/$$D$$5"],
+        ["Total","=SUM(B2:B4)","","=SUM(D2:D4)","=SUM(E2:E4)"],
+    ]
+    for j in 0..rows.len() {
+        for i in 0..rows[j].len() { if !rows[j][i].is_empty() { put(mut data,j*16384+i,rows[j][i]) } }
+    }
+    put(mut data,6*16384,"Merged note")
+    put(mut data,7*16384,"Two  spaces\nand a line")
+    put(mut data,8*16384,label_input("0042"))
+    put(mut data,8*16384+1,label_input("12"))
+    put(mut data,8*16384+2,"TRUE")
+    data.merges.push(Rect { l: 0,t: 6,r: 2,b: 6 })
+    for i in 0..7 {
+        let _ = data.bold.insert(i)
+        let _ = data.fill.insert(i)
+    }
+    assign_font(mut data,0,CellFont { paper: .Some(0xffff00) })
+    assign_font(mut data,4*16384,CellFont { italic: true,set_italic: true })
+    for y in 1..5 {
+        data.formats.insert(y*16384+2,"$$#,##0.00")
+        data.formats.insert(y*16384+3,"#,##0.00;[Red]-#,##0.00")
+        data.formats.insert(y*16384+4,"0.0%")
+    }
+    data.formats.insert(16384+5,"yyyy-mm-dd")
+    data.formats.insert(16384+6,"h:mm:ss")
+    data.widths.insert(0,150.0)
+    data.heights.insert(0,30.0)
+    let summary = page("Summary")
+    let formulas = ["=Data!D5","=SUM(Data!B2:B4,10)","=IF(A1>5,\"big\",\"small\")","=AVERAGE(Prices)","=ROUND(A1/3,2)",
+        "=SUM({1,2;3,4})","=COUNTIF(Data!B2:B4,\">2\")","=CONCATENATE(\"n=\",Data!B2)","=AND(A1>1,TRUE)",
+        "=VLOOKUP(\"Pears\",Data!A2:D4,4,FALSE)","=SUMPRODUCT(Data!B2:B4,Data!C2:C4)","='Q1 Sales'!A1*2",
+        "=IFERROR(1/0,\"div\")","=DATE(2024,1,15)-Data!F2","=MAX(Data!B:B)"]
+    for i in 0..formulas.len() { put(mut summary,i*16384,formulas[i]) }
+    let sales = page("Q1 Sales")
+    put(mut sales,0,"100")
+    let pages = [data,summary,sales]
+    pages[0].data.names.insert(":PRICES","Data!$$C$$2:$$C$$4")
+    pages[0].name_titles.insert(":PRICES","Prices")
+    for i in 0..pages.len() { recalc(mut pages[i]) }
+    recalc_links(mut pages,false)
+    pages
+}
+
+priv fn ods_probe_expected() -> Vec<(str,str)> {
+    [("Summary!A1","10.25"),("Summary!A2","20"),("Summary!A3","big"),("Summary!A4","1.25"),("Summary!A5","3.42"),
+        ("Summary!A6","10"),("Summary!A7","2"),("Summary!A8","n=3"),("Summary!A9","TRUE"),("Summary!A10","4"),
+        ("Summary!A11","10.25"),("Summary!A12","200"),("Summary!A13","div"),("Summary!A14","0"),("Summary!A15","10"),
+        ("Data!D5","10.25"),("Data!E5","1"),("Data!B5","10")]
+}
+
+priv fn ods_probe_check(pages: Vec<Page>) -> u64 needs { std.sys.Stdio } {
+    let failures: u64 = 0
+    for (place,expected) in ods_probe_expected() {
+        let parts = place.split("!")
+        let index = if parts[0]=="Data" { 0u64 } else { 1u64 }
+        let k = address(parts[1]) ?? 0
+        let actual = if index<pages.len() { shown(pages[index],k) } else { "" }
+        if !ods_same_value(actual,expected) {
+            std.sys.Stdio.eprintln("$place expected $expected got $actual")
+            failures += 1
+        }
+    }
+    failures
+}
+
+test "ODS round trip keeps values, formulas, formats and layout" {
+    provide { std.sys.Host } {
+        let pages = ods_probe_pages()
+        assert ods_probe_check(pages)==0
+        let data = ods_pack(pages)?
+        // The mimetype entry comes first, stored, with no extra field.
+        let mime = ods_mime()
+        assert (std.text.from_utf8_slice(data[30..38]) ?? "")=="mimetype"
+        assert data[8]==0 && data[9]==0 && data[28]==0 && data[29]==0
+        assert (std.text.from_utf8_slice(data[38..38+mime.len()]) ?? "")==mime
+        let z = zip.Archive.from_bytes(data)?
+        assert z.entries()[0].path=="mimetype" && z.entries()[0].method==.Stored
+        let manifest = xml_part(z,"META-INF/manifest.xml")?
+        assert manifest.contains("manifest:full-path=\"/\" manifest:version=\"1.3\" manifest:media-type=\"$mime\"") && manifest.contains("full-path=\"content.xml\"")
+        let content = xml_part(z,"content.xml")?
+        assert content.contains("table:formula=\"of:=SUM([.B2:.B4])\"") && content.contains("of:=[$$Data.D5]") && (content.contains("of:=[$$'Q1 Sales'.A1]*2") || content.contains("of:=[$$&apos;Q1 Sales&apos;.A1]*2"))
+        assert content.contains("office:value-type=\"date\" office:date-value=\"2024-01-15\"") && content.contains("office:time-value=\"PT12H00M00S\"")
+        assert content.contains("<table:named-range table:name=\"Prices\" table:base-cell-address=\"$$Data.$$A$$1\" table:cell-range-address=\"$$Data.$$C$$2:.$$C$$4\"/>")
+        assert content.contains("<text:p>Two <text:s/>spaces</text:p><text:p>and a line</text:p>")
+        let back = ods_unpack(data)?
+        assert back.len()==3 && ods_probe_check(back)==0
+        for i in 0..pages.len() {
+            for k in pages[i].data.raw.keys_view() {
+                let before = pages[i].data.raw.get(k)?
+                let after = back[i].data.raw.get(k) ?? ""
+                if before!=after { std.sys.Stdio.eprintln("${pages[i].name}!${label(k)} wrote $before read $after") }
+                assert before==after
+                assert ods_same_value(shown(back[i],k),shown(pages[i],k))
+            }
+            assert back[i].data.raw.len()==pages[i].data.raw.len()
+        }
+        let d = back[0]
+        assert d.formats.get(16384+2)?=="$$#,##0.00" && d.formats.get(16384+3)?=="#,##0.00;[Red]-#,##0.00" && d.formats.get(16384+4)?=="0.0%"
+        assert d.formats.get(16384+5)?=="yyyy-mm-dd" && d.formats.get(16384+6)?=="h:mm:ss"
+        assert d.bold.contains(6) && d.fill.contains(6) && (d.fonts.get(0)?.paper==.Some(0xffff00)) && (d.fonts.get(1) ?? CellFont {}).paper==.Some(0xffedcb)
+        assert d.fonts.get(4*16384)?.italic && d.merges.len()==1 && d.merges[0]==(Rect { l: 0,t: 6,r: 2,b: 6 })
+        assert (d.widths.get(0)?-150.0).abs()<0.01 && (d.heights.get(0)?-30.0).abs()<0.01
+        assert back[0].data.names.get(":PRICES")?=="Data!$$C$$2:$$C$$4" && back[0].name_titles.get(":PRICES")?=="Prices"
+        assert shown(d,7*16384)=="Two  spaces\nand a line" && shown(d,8*16384)=="0042" && shown(d,8*16384+1)=="12" && d.data.raw.get(8*16384+1)?=="'12"
+    }
+}
+
+test "ODS array formulas keep one anchor and spill again" {
+    provide { std.sys.Host } {
+        let p = page("Arrays")
+        put(mut p,0,"=SEQUENCE(2,3)")
+        put(mut p,5,"=SUM(A1:C2)")
+        recalc(mut p)
+        assert shown(p,16384+2)=="6"
+        let data = ods_pack([p])?
+        let content = xml_part(zip.Archive.from_bytes(data)?,"content.xml")?
+        assert content.contains("table:number-matrix-columns-spanned=\"3\" table:number-matrix-rows-spanned=\"2\"")
+        let back = ods_unpack(data)?
+        assert back[0].data.raw.len()==2 && shown(back[0],16384+2)=="6" && shown(back[0],5)=="21"
+    }
+}
+
+test "ODS workbooks save as XLSX with their formatting" {
+    provide { std.sys.Host } {
+        let data = ods_archive(std.sys.Fs.read_text("tests/ods/content.xml")?,std.sys.Fs.read_text("tests/ods/styles.xml")?)?
+        let b = Book { pages: ods_unpack(data)? }
+        let xlsx = workbook_bytes(b)?
+        let pages = unpack(xlsx)?
+        let d = pages[0]
+        assert pages.len()==3
+        assert shown(d,16384*5+3)=="7.75"
+        assert ods_same_value(shown(pages[1],49152),"1.625")
+        assert d.formats.get(16384+2)?=="$$#,##0.00;[Red]-$$#,##0.00" && d.formats.get(16384*5+4)?=="0.00%"
+        assert d.bold.contains(0) && d.fill.contains(0) && d.fonts.get(0)?.paper==.Some(0xffff00) && d.fonts.get(16384*5)?.italic
+        assert d.merges.len()==1 && (d.widths.get(0)?-139.0).abs()<0.5 && (d.heights.get(0)?-28.8).abs()<0.5
+        assert pages[0].data.names.get(":PRICES")?=="Data!$$C$$2:$$C$$3"
+    }
+}
+
+test "File save and open handle ODS" {
+    provide { std.sys.Host } {
+        let (pid,nonce) = std.sys.Fs.temp_seed("ods")
+        let path = std.path.join(std.sys.temp_dir(),"sheets-$pid-$nonce.ods")
+        defer { let _ = try std.sys.Fs.remove(path) }
+        defer { let _ = try std.sys.Fs.remove("$path.backup-1.ods") }
+        let b = Book { pages: ods_probe_pages(),path: "Probe.xlsx",dirty: true }
+        assert suggested_filename("Budget.ods",.SaveAs)=="Budget.ods" && suggested_filename("Budget.ods",.SaveCopy)=="Budget - Copy.xlsx"
+        assert save_extensions(.SaveAs,false).contains("ods")
+        save_to(mut b,.SaveAs,path)
+        assert b.info=="Saved ods" && !b.dirty && b.path==path
+        let opened = Book { pages: [page("Start")] }
+        load(mut opened,path)
+        assert opened.pages.len()==3 && opened.original_xlsx.is_empty() && ods_probe_check(opened.pages)==0
+        edit(mut opened.pages[1],"changed")
+        save_to(mut opened,.Save,path)
+        assert opened.info.starts_with("Saved. Original: ") && std.sys.Fs.exists("$path.backup-1.ods")?
+        assert shown(ods_unpack(std.sys.Fs.read(path)?)?[1],0)=="changed"
+    }
+}
+
+// Writes the probe workbook to SHEETS_PROBE_OUT and reads the copy that
+// LibreOffice or Excel saved from SHEETS_PROBE_IN (.ods or .xlsx).
+test "ODS LibreOffice and Excel round trip" {
+    provide { std.sys.Host } {
+        let pages = ods_probe_pages()
+        let data = ods_pack(pages)?
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,data.clone())? }
+        let back = ods_unpack(data)?
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) {
+            let saved = std.sys.Fs.read(path)?
+            back = if std.text.ascii_lower_str(path).ends_with(".xlsx") { unpack(saved)? } else { ods_unpack(saved)? }
+        }
+        // Excel's ODS writer replaces the space in a sheet name with "_".
+        let excel = (std.sys.Env.var("SHEETS_PROBE_IN") ?? "").contains("excel")
+        assert back.len()==3 && back[0].name=="Data" && back[1].name=="Summary" && (back[2].name=="Q1 Sales" || excel && back[2].name=="Q1_Sales")
+        assert ods_probe_check(back)==0
+        for k in pages[1].data.raw.keys_view() { assert (back[1].data.raw.get(k) ?? "").starts_with("=") }
+        assert back[0].merges.len()==1 && back[0].bold.contains(0) && back[0].fill.contains(0)
+        assert (back[0].formats.get(16384+4) ?? "")!="" && (back[0].formats.get(16384+5) ?? "")!=""
+    }
+}
+
+test "ODS keeps hidden rows, columns and sheets" {
+    let shown_page = page("Shown")
+    put(mut shown_page,0,"a")
+    put(mut shown_page,4*16384+3,"b")
+    let _ = shown_page.hidden_cols.insert(1)
+    let _ = shown_page.data.manual_hidden.insert(2)
+    let hidden_page = page("Hidden")
+    hidden_page.state = .Hidden
+    let back = ods_unpack(ods_pack([shown_page,hidden_page])?)?
+    assert back[0].hidden_cols.contains(1) && back[0].hidden_cols.len()==1
+    assert back[0].data.manual_hidden.contains(2) && back[0].data.manual_hidden.len()==1
+    assert back[0].state is .Visible && back[1].state is .Hidden && shown(back[0],4*16384+3)=="b"
+}
+
+test "OpenFormula named expressions marked with two dollar signs read as plain names" {
+    assert ods_formula_in(r"of:=AVERAGE($$Prices)")=="=AVERAGE(Prices)"
+    assert ods_formula_in(r"of:=$$Rate*[.A1]")=="=Rate*A1"
+    assert ods_formula_in(r#"of:="$$x""#)==r#"="$$x""#
+}

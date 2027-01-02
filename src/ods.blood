@@ -1,0 +1,1028 @@
+namespace sheets
+
+// OpenDocument spreadsheets (.ods): a zip whose first entry is an
+// uncompressed "mimetype", with META-INF/manifest.xml, content.xml (the
+// tables, automatic styles and named ranges) and styles.xml (common
+// styles). Sheets reads cell values, formulas, merges, sizes, names,
+// number formats, bold, italic and fill. It writes the same back.
+// Charts, images, comments, validation, conditional formats and other
+// parts are not read, and a save writes a new package without them.
+
+priv fn ods_mime() -> str { "application/vnd.oasis.opendocument.spreadsheet" }
+
+priv fn ods_path(lower: str) -> bool { lower.ends_with(".ods") }
+
+// Repeated cells and rows are expanded up to these limits. LibreOffice
+// pads every sheet with empty rows and columns to the grid's edge, and
+// those only advance the position.
+priv fn ods_cell_budget() -> u64 { 4000000 }
+
+priv fn ods_styled_run_limit() -> u64 { 65536 }
+
+priv struct OdsCellStyle { parent: str = "", data: str = "", bold: Option<bool> = .None, italic: Option<bool> = .None, fill: Option<u32> = .None, fill_set: bool = false }
+
+@derive(Eq)
+priv struct OdsLook { bold: bool = false, italic: bool = false, fill: Option<u32> = .None, format: str = "" }
+
+priv struct OdsStyles {
+    cells: Map<str,OdsCellStyle> = Map.new(),
+    numbers: Map<str,OdsNumberStyle> = Map.new(),
+    widths: Map<str,f64> = Map.new(),
+    heights: Map<str,f64> = Map.new(),
+    hidden_tables: std.Set<str> = std.Set.new(),
+    default_width: f64 = 64.0,
+}
+
+// An attribute by local name, skipping LibreOffice's calcext: and loext:
+// duplicates of standard attributes.
+priv fn ods_attr(t: xml.Token,buf: [u8],name: str) -> str {
+    let it = t.attrs(buf)
+    while it.next(buf) is .Some(a) {
+        if !std.bytes.eq(a.local(buf),name) { continue }
+        if a.prefix_end>a.name_start {
+            let prefix = buf[a.name_start..a.prefix_end]
+            if std.bytes.eq(prefix,"calcext") || std.bytes.eq(prefix,"loext") { continue }
+        }
+        return a.value(buf)
+    }
+    ""
+}
+
+// An ODF length (in, cm, mm, pt, pc or px) in points.
+priv fn ods_length_pt(text: str) -> f64 {
+    let s = text.trim()
+    let i: u64 = 0
+    while i<s.len() && (ods_digit(s.byte(i)) || s.byte(i)==46 || s.byte(i)==45) { i += 1 }
+    let n = std.num.parse_f64(s[0..i]) ?? 0.0
+    let unit = s[i..s.len()].clone()
+    if unit=="in" { n*72.0 } else if unit=="cm" { n*72.0/2.54 } else if unit=="mm" { n*72.0/25.4 }
+    else if unit=="pt" { n } else if unit=="pc" { n*12.0 } else if unit=="px" { n*0.75 } else { 0.0 }
+}
+
+priv fn ods_hex(text: str) -> Option<u32> {
+    if text.len()!=7 || !text.starts_with("#") { return .None }
+    let v: u32 = 0
+    for i in 1..7 {
+        let c = text.byte(i)
+        let d: u32 = if ods_digit(c) { (c-48).to_u32() } else if c>=97 && c<=102 { (c-87).to_u32() } else if c>=65 && c<=70 { (c-55).to_u32() } else { return .None }
+        v = v*16+d
+    }
+    .Some(v)
+}
+
+priv fn ods_hex_text(rgb: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = "#"
+    let shift: u32 = 20
+    for _ in 0..6 {
+        let d = ((rgb>>shift)&15).to_u64()
+        out.push(digits[d..d+1])
+        if shift>=4 { shift -= 4 }
+    }
+    out
+}
+
+priv fn ods_data_style_tag(name: str) -> bool {
+    name=="number-style" || name=="currency-style" || name=="percentage-style" || name=="date-style" ||
+        name=="time-style" || name=="boolean-style" || name=="text-style"
+}
+
+priv fn ods_update_cell_style(mut st: OdsStyles,name: str,t: xml.Token,buf: [u8],tag: str) {
+    let s = st.cells.get(name) ?? OdsCellStyle {}
+    if tag=="text-properties" {
+        let weight = ods_attr(t,buf,"font-weight")
+        if weight=="bold" || weight=="600" || weight=="700" || weight=="800" || weight=="900" { s.bold = .Some(true) }
+        else if !weight.is_empty() { s.bold = .Some(false) }
+        let style = ods_attr(t,buf,"font-style")
+        if style=="italic" || style=="oblique" { s.italic = .Some(true) }
+        else if !style.is_empty() { s.italic = .Some(false) }
+    } else {
+        let paper = ods_attr(t,buf,"background-color")
+        if paper=="transparent" {
+            s.fill = .None
+            s.fill_set = true
+        } else if ods_hex(paper) is .Some(rgb) {
+            s.fill = .Some(rgb)
+            s.fill_set = true
+        }
+    }
+    st.cells.insert(name.clone(),move s)
+}
+
+// Common styles (styles.xml) and automatic styles (content.xml): cell,
+// column, row and table styles and data styles.
+priv fn ods_read_styles(text: str,mut st: OdsStyles) fails { Invalid } {
+    let sc = xml.Scanner.new()
+    sc.push(text)
+    sc.finish()
+    let style = ""
+    let family = ""
+    let default_family = ""
+    let data = ""
+    let data_tag = ""
+    let number = OdsNumberStyle {}
+    let elapsed = false
+    let hours = false
+    let capture = ""
+    let literal = ""
+    let color = ""
+    loop {
+        let .Ok(step) = try sc.next() else { fail .File }
+        let .Token { token: t } = step else { break }
+        let buf = sc.buffer()
+        if t.kind is .Text | .Cdata {
+            if !capture.is_empty() { literal.push(xml.decode(t.content(buf))) }
+            continue
+        }
+        if !(t.kind is .StartTag | .EmptyTag | .EndTag) { continue }
+        let name = std.text.from_utf8_slice(t.local(buf)) ?? ""
+        if t.kind is .StartTag | .EmptyTag {
+            if !data.is_empty() {
+                if name=="number" { number.code.push(ods_number_code(t,buf)) }
+                else if name=="scientific-number" { number.code.push(ods_scientific_code(t,buf)) }
+                else if name=="fraction" { number.code.push(ods_fraction_code(t,buf)) }
+                else if name=="text-content" { number.code.push("@") }
+                else if name=="text" || name=="currency-symbol" {
+                    if t.kind is .StartTag {
+                        capture = name.clone()
+                        literal = ""
+                    }
+                } else if name=="text-properties" { color = ods_color_name(ods_attr(t,buf,"color")) }
+                else if name=="map" {
+                    number.conditions.push(ods_attr(t,buf,"condition"))
+                    number.targets.push(ods_attr(t,buf,"apply-style-name"))
+                } else {
+                    number.code.push(ods_date_code(name,t,buf,elapsed && !hours))
+                    if name=="hours" { hours = true }
+                }
+            } else if ods_data_style_tag(name) {
+                data = ods_attr(t,buf,"name")
+                data_tag = name.clone()
+                number = OdsNumberStyle {}
+                elapsed = ods_attr(t,buf,"truncate-on-overflow")=="false"
+                hours = false
+                color = ""
+                if t.kind is .EmptyTag {
+                    st.numbers.insert(std.mem.take(mut data),std.mem.replace(mut number,OdsNumberStyle {}))
+                }
+            } else if name=="style" {
+                style = ods_attr(t,buf,"name")
+                family = ods_attr(t,buf,"family")
+                if family=="table-cell" {
+                    st.cells.insert(style.clone(),OdsCellStyle { parent: ods_attr(t,buf,"parent-style-name"),data: ods_attr(t,buf,"data-style-name") })
+                }
+                if t.kind is .EmptyTag { style = "" }
+            } else if name=="default-style" {
+                default_family = ods_attr(t,buf,"family")
+                if t.kind is .EmptyTag { default_family = "" }
+            } else if name=="table-column-properties" && (family=="table-column" || default_family=="table-column") {
+                let w = ods_length_pt(ods_attr(t,buf,"column-width"))
+                if w>0.0 {
+                    if !default_family.is_empty() { st.default_width = w }
+                    else if !style.is_empty() { st.widths.insert(style.clone(),w) }
+                }
+            } else if !style.is_empty() {
+                if family=="table-cell" && (name=="text-properties" || name=="table-cell-properties") { ods_update_cell_style(mut st,style,t,buf,name) }
+                if family=="table-row" && name=="table-row-properties" && ods_attr(t,buf,"use-optimal-row-height")!="true" {
+                    let h = ods_length_pt(ods_attr(t,buf,"row-height"))
+                    if h>0.0 { st.heights.insert(style.clone(),h) }
+                }
+                if family=="table" && name=="table-properties" && ods_attr(t,buf,"display")=="false" { let _ = st.hidden_tables.insert(style.clone()) }
+            }
+        }
+        if t.kind is .EndTag | .EmptyTag {
+            if !capture.is_empty() && name==capture {
+                if capture=="text" { number.code.push(ods_literal_code(literal,data_tag=="date-style" || data_tag=="time-style")) }
+                else { number.code.push(ods_currency_code(literal.trim())) }
+                capture = ""
+            }
+            if !data.is_empty() && name==data_tag && t.kind is .EndTag {
+                if !color.is_empty() { number.code = "[$color]${number.code}" }
+                st.numbers.insert(std.mem.take(mut data),std.mem.replace(mut number,OdsNumberStyle {}))
+            }
+            if name=="style" && t.kind is .EndTag { style = "" }
+            if name=="default-style" && t.kind is .EndTag { default_family = "" }
+        }
+    }
+}
+
+priv fn ods_look(st: OdsStyles,name: str) -> OdsLook {
+    let look = OdsLook {}
+    let bold = false
+    let italic = false
+    let fill = false
+    let data = false
+    let current = name.clone()
+    for _ in 0..12 {
+        let .Some(s) = st.cells.lookup(current) else { break }
+        if !bold && s.bold is .Some(b) {
+            look.bold = b
+            bold = true
+        }
+        if !italic && s.italic is .Some(v) {
+            look.italic = v
+            italic = true
+        }
+        if !fill && s.fill_set {
+            look.fill = s.fill
+            fill = true
+        }
+        if !data && !s.data.is_empty() {
+            look.format = ods_format_code(st.numbers,s.data)
+            data = true
+        }
+        if s.parent.is_empty() || s.parent==current { break }
+        current = s.parent.clone()
+    }
+    look
+}
+
+// A date-value (YYYY-MM-DD with an optional THH:MM:SS) as a serial.
+priv fn ods_date_serial(text: str,date1904: bool) -> Option<f64> {
+    if text.len()<10 || text.byte(4)!=45 || text.byte(7)!=45 { return .None }
+    let y = std.num.parse_u64(text[0..4]) ?? 0
+    let m = std.num.parse_u64(text[5..7]) ?? 0
+    let d = std.num.parse_u64(text[8..10]) ?? 0
+    if y<1 || y>9999 || m<1 || m>12 || d<1 || d>31 { return .None }
+    let date = std.time.Date { year: y.to_i32(), month: std.time.Month(m.to_u8()), day: std.time.Day(d.to_u8()) }
+    let days = if date1904 { std.time.days_from_civil(date)+24107 } else { date_number(date) }
+    let n = days.to_f64()
+    if text.len()>=19 && text.byte(10)==84 {
+        let h = std.num.parse_u64(text[11..13]) ?? 0
+        let mi = std.num.parse_u64(text[14..16]) ?? 0
+        let tail = text[17..text.len()].clone().replace("Z","")
+        let s = std.num.parse_f64(tail) ?? 0.0
+        n += ((h*3600+mi*60).to_f64()+s)/86400.0
+    }
+    .Some(n)
+}
+
+// A serial as a date-value, or none outside the calendar.
+priv fn ods_serial_date(n: f64,date1904: bool) -> Option<str> {
+    if !n.is_finite() || n<(if date1904 { 0.0 } else { 1.0 }) || n>=2958466.0 { return .None }
+    let day = std.f64.floor(n)
+    let d = if date1904 { std.time.civil_from_days(day.to_i64()-24107) } else { serial_date(day.to_i64()) }
+    if !date1904 && day.to_i64()==60 { return .None }
+    let secs = std.f64.round((n-day)*86400.0).to_u64()
+    if secs==0 { return .Some(std.time.format_date(d)) }
+    if secs>=86400 { return .None }
+    .Some("${std.time.format_date(d)}T${pivot_two_digits(secs/3600)}:${pivot_two_digits(secs/60%60)}:${pivot_two_digits(secs%60)}")
+}
+
+// An xsd:duration such as PT12H30M00S as a fraction of a day.
+priv fn ods_duration(text: str) -> Option<f64> {
+    let i: u64 = 0
+    let negative = false
+    if i<text.len() && text.byte(i)==45 {
+        negative = true
+        i += 1
+    }
+    if i>=text.len() || text.byte(i)!=80 { return .None }
+    i += 1
+    let time = false
+    let seconds = 0.0
+    while i<text.len() {
+        if text.byte(i)==84 {
+            time = true
+            i += 1
+            continue
+        }
+        let j = i
+        while j<text.len() && (ods_digit(text.byte(j)) || text.byte(j)==46) { j += 1 }
+        if j==i || j>=text.len() { return .None }
+        let .Ok(v) = try std.num.parse_f64(text[i..j]) else { return .None }
+        let unit = text.byte(j)
+        if unit==68 && !time { seconds += v*86400.0 }
+        else if unit==72 && time { seconds += v*3600.0 }
+        else if unit==77 && time { seconds += v*60.0 }
+        else if unit==83 && time { seconds += v }
+        else { return .None }
+        i = j+1
+    }
+    let days = seconds/86400.0
+    .Some(if negative { 0.0-days } else { days })
+}
+
+priv fn ods_time_text(n: f64) -> str {
+    let negative = n<0.0
+    let total = std.f64.round(std.f64.abs(n)*86400000.0)/1000.0
+    let whole = std.f64.floor(total)
+    let secs = whole.to_u64()
+    let fraction = total-whole
+    let s = if fraction>0.0 { std.text.fmt_f64_fixed((secs%60).to_f64()+fraction,3) } else { pivot_two_digits(secs%60) }
+    "${if negative { "-" } else { "" }}PT${pivot_two_digits(secs/3600)}H${pivot_two_digits(secs/60%60)}M${s}S"
+}
+
+priv struct OdsCell { x: u64 = 0, raw: str = "", style: str = "", repeat: u64 = 1, span_cols: u64 = 1, span_rows: u64 = 1, matrix_cols: u64 = 1, matrix_rows: u64 = 1, kind: str = "", dated: bool = false }
+
+priv fn ods_count_attr(t: xml.Token,buf: [u8],name: str) -> u64 {
+    std.num.clamp(std.num.parse_u64(ods_attr(t,buf,name)) ?? 1,1,1048576)
+}
+
+// The stored input of a finished cell.
+priv fn ods_cell_input(cell: OdsCell,formula: str,value: str,text: str) -> str {
+    if !formula.is_empty() { return ods_formula_in(formula) }
+    if !value.is_empty() {
+        if (try std.num.parse_f64(value)) is .Ok(n) && n.is_finite() { return display(.Num(n)) }
+    }
+    if cell.kind=="boolean" { return if value=="true" || value=="1" { "TRUE" } else { "FALSE" } }
+    if text.is_empty() { return "" }
+    label_input(text)
+}
+
+priv fn ods_default_format(kind: str,dated: bool) -> str {
+    if kind=="percentage" { "0%" } else if kind=="currency" { "#,##0.00" } else if kind=="date" {
+        if dated { "yyyy-mm-dd hh:mm:ss" } else { "yyyy-mm-dd" }
+    } else if kind=="time" { "[h]:mm:ss" } else { "" }
+}
+
+priv fn ods_apply_look(mut p: Page,k: u64,look: OdsLook,kind: str,dated: bool) {
+    if look.bold { let _ = p.bold.insert(k) }
+    if look.italic || look.fill.is_some() {
+        let face = CellFont {}
+        if look.italic {
+            face.italic = true
+            face.set_italic = true
+        }
+        if look.fill is .Some(rgb) {
+            face.paper = .Some(rgb)
+            let _ = p.fill.insert(k)
+            let _ = p.fill_edits.insert(k)
+        }
+        assign_font(mut p,k,face)
+    }
+    let format = if look.format.is_empty() { ods_default_format(kind,dated) } else { look.format.clone() }
+    if !format.is_empty() {
+        p.formats.insert(k,format)
+        let _ = p.format_edits.insert(k)
+    }
+}
+
+priv struct OdsReader {
+    pages: Vec<Page> = [],
+    names: Map<str,str> = Map.new(),
+    titles: Map<str,str> = Map.new(),
+    looks: Map<str,OdsLook> = Map.new(),
+    columns: Vec<str> = [],
+    styled: Vec<u64> = [],
+    budget: u64 = 0,
+    date1904: bool = false,
+    // Matrix (array) formula areas whose other cells hold cached results.
+    arrays: Vec<Rect> = [],
+}
+
+priv fn ods_cached_look(mut r: OdsReader,st: OdsStyles,name: str) -> OdsLook {
+    if name.is_empty() { return OdsLook {} }
+    if r.looks.lookup(name) is .Some(look) { return look }
+    let look = ods_look(st,name)
+    r.looks.insert(name.clone(),look.clone())
+    look
+}
+
+// A cell's own style, else its row's or column's default cell style.
+priv fn ods_pick_look(mut r: OdsReader,st: OdsStyles,style: str,row_default: str,x: u64) -> OdsLook {
+    if !style.is_empty() { return ods_cached_look(mut r,st,style) }
+    if !row_default.is_empty() { return ods_cached_look(mut r,st,row_default) }
+    if x>=r.columns.len() { return OdsLook {} }
+    let name = r.columns[x].clone()
+    ods_cached_look(mut r,st,name)
+}
+
+priv fn ods_in_array(arrays: Vec<Rect>,x: u64,y: u64) -> bool {
+    for a in arrays {
+        if x>=a.l && x<=a.r && y>=a.t && y<=a.b && !(x==a.l && y==a.t) { return true }
+    }
+    false
+}
+
+priv fn ods_plain_look(look: OdsLook,cell: OdsCell) -> bool {
+    look==(OdsLook {}) && cell.kind!="percentage" && cell.kind!="date" && cell.kind!="time" && cell.kind!="currency"
+}
+
+priv fn ods_put_cell(mut r: OdsReader,mut p: Page,cell: OdsCell,look: OdsLook,x: u64,y: u64) {
+    let k = y*16384+x
+    if !cell.raw.is_empty() && !ods_in_array(r.arrays,x,y) { p.data.raw.insert(k,cell.raw.clone()) }
+    if !ods_plain_look(look,cell) { ods_apply_look(mut p,k,look,cell.kind,cell.dated) }
+    r.budget += 1
+}
+
+// Expand one finished row, repeated `repeat` times from row `y`. Empty
+// cells matter only for their style. Long empty runs, which LibreOffice
+// writes to pad rows to the grid's edge, are skipped.
+priv fn ods_finish_row(mut r: OdsReader,mut p: Page,st: OdsStyles,cells: Vec<OdsCell>,y: u64,repeat: u64,row_style: str,row_default: str,hidden: bool) {
+    if y>=1048576 { return }
+    let count = std.num.min(repeat,1048576-y)
+    let content = false
+    for cell in cells { if !cell.raw.is_empty() || cell.span_cols>1 || cell.span_rows>1 { content = true } }
+    let height = st.heights.get(row_style) ?? 0.0
+    let sized = height>0.0 || hidden
+    let copies = if content { count } else if sized && count<=10000 { count } else { 1 }
+    for c in 0..copies {
+        let yy = y+c
+        if height>0.0 {
+            p.heights.insert(yy,std.num.clamp(height/0.75,18.0,200.0).to_f32())
+            let _ = p.resized_rows.insert(yy)
+        }
+        if hidden { let _ = p.data.manual_hidden.insert(yy) }
+        for cell in cells {
+            if r.budget>=ods_cell_budget() || cell.x>=16384 { break }
+            let end = std.num.min(cell.x+cell.repeat,16384)
+            if c==0 && (cell.span_cols>1 || cell.span_rows>1) {
+                p.merges.push(Rect { l: cell.x,t: yy,r: std.num.min(cell.x+cell.span_cols-1,16383),b: std.num.min(yy+cell.span_rows-1,1048575) })
+                p.merge_changed = true
+            }
+            if c==0 && cell.matrix_cols*cell.matrix_rows>1 && !cell.raw.is_empty() {
+                r.arrays.push(Rect { l: cell.x,t: yy,r: std.num.min(cell.x+cell.matrix_cols-1,16383),b: std.num.min(yy+cell.matrix_rows-1,1048575) })
+            }
+            if cell.raw.is_empty() && cell.repeat*count>ods_styled_run_limit() { continue }
+            if !cell.style.is_empty() || !row_default.is_empty() {
+                let look = ods_pick_look(mut r,st,cell.style,row_default,cell.x)
+                if cell.raw.is_empty() && ods_plain_look(look,cell) { continue }
+                for x in cell.x..end { ods_put_cell(mut r,mut p,cell,look,x,yy) }
+                continue
+            }
+            if cell.raw.is_empty() {
+                // Only columns with a default cell style can style an empty cell.
+                for i in 0..r.styled.len() {
+                    let x = r.styled[i]
+                    if x<cell.x || x>=end { continue }
+                    let look = ods_pick_look(mut r,st,"","",x)
+                    if !ods_plain_look(look,cell) { ods_put_cell(mut r,mut p,cell,look,x,yy) }
+                }
+                continue
+            }
+            for x in cell.x..end { ods_put_cell(mut r,mut p,cell,ods_pick_look(mut r,st,"","",x),x,yy) }
+        }
+    }
+}
+
+priv fn ods_add_name(mut r: OdsReader,t: xml.Token,buf: [u8],range: bool,scope: str) {
+    let name = ods_attr(t,buf,"name")
+    if name.is_empty() { return }
+    let target = if range { ods_ref_in(ods_attr(t,buf,"cell-range-address")) } else {
+        let f = ods_formula_in(ods_attr(t,buf,"expression"))
+        f[1..f.len()].clone()
+    }
+    if target.is_empty() || target=="#REF!" { return }
+    let key = "$scope:${std.text.upper(name)}"
+    r.names.insert(key.clone(),target)
+    r.titles.insert(key,name)
+}
+
+priv fn ods_read_tables(content: str,st: OdsStyles) -> Vec<Page> fails { Invalid } {
+    let r = OdsReader {}
+    let p = page("")
+    let in_table = false
+    let cells: Vec<OdsCell> = []
+    let cell = OdsCell {}
+    let in_cell = false
+    let in_row = false
+    let x: u64 = 0
+    let y: u64 = 0
+    let column: u64 = 0
+    let row_repeat: u64 = 1
+    let row_style = ""
+    let row_default = ""
+    let row_hidden = false
+    let formula = ""
+    let value = ""
+    let text = ""
+    let paragraphs: u64 = 0
+    let depth_p: u64 = 0
+    let skip: u64 = 0
+    let preset = false
+    let sc = xml.Scanner.new()
+    sc.push(content)
+    sc.finish()
+    loop {
+        let .Ok(step) = try sc.next() else { fail .File }
+        let .Token { token: t } = step else { break }
+        let buf = sc.buffer()
+        if t.kind is .Text | .Cdata {
+            if in_cell && skip==0 && depth_p>0 && !preset { text.push(xml.decode(t.content(buf))) }
+            continue
+        }
+        if !(t.kind is .StartTag | .EmptyTag | .EndTag) { continue }
+        let name = std.text.from_utf8_slice(t.local(buf)) ?? ""
+        if t.kind is .StartTag | .EmptyTag {
+            if in_cell {
+                if name=="annotation" && t.kind is .StartTag { skip += 1 }
+                if skip>0 { continue }
+                if preset { continue }
+                if name=="p" || name=="h" {
+                    if paragraphs>0 { text.push("\n") }
+                    paragraphs += 1
+                    if t.kind is .StartTag { depth_p += 1 }
+                } else if depth_p>0 && name=="s" {
+                    for _ in 0..std.num.min(std.num.parse_u64(ods_attr(t,buf,"c")) ?? 1,1000) { text.push(" ") }
+                } else if depth_p>0 && name=="tab" { text.push("\t") }
+                else if depth_p>0 && name=="line-break" { text.push("\n") }
+                continue
+            }
+            if name=="null-date" && ods_attr(t,buf,"date-value").starts_with("1904-01-01") { r.date1904 = true }
+            if name=="table" && t.kind is .StartTag && !in_table {
+                if r.pages.len()>=512 { fail .File }
+                p = page(ods_attr(t,buf,"name"))
+                if p.name.is_empty() { p.name = "Sheet${r.pages.len()+1}" }
+                if st.hidden_tables.contains(ods_attr(t,buf,"style-name")) { p.state = .Hidden }
+                in_table = true
+                y = 0
+                column = 0
+                r.columns.clear()
+                r.styled.clear()
+                r.arrays.clear()
+                continue
+            }
+            if !in_table {
+                if name=="named-range" || name=="named-expression" { ods_add_name(mut r,t,buf,name=="named-range","") }
+                continue
+            }
+            if name=="named-range" || name=="named-expression" {
+                ods_add_name(mut r,t,buf,name=="named-range","${r.pages.len()}")
+                continue
+            }
+            if name=="table-column" {
+                let repeat = ods_count_attr(t,buf,"number-columns-repeated")
+                let style = ods_attr(t,buf,"style-name")
+                let default = ods_attr(t,buf,"default-cell-style-name")
+                let hidden = ods_attr(t,buf,"visibility")=="collapse"
+                let width = st.widths.get(style) ?? 0.0
+                let end = std.num.min(column+repeat,16384)
+                for c in column..end {
+                    if default.is_empty() || default=="Default" { r.columns.push("") } else {
+                        r.columns.push(default.clone())
+                        r.styled.push(c)
+                    }
+                    if width>0.0 && (width-st.default_width).abs()>0.6 {
+                        p.widths.insert(c,std.num.clamp(width/0.75-5.0,30.0,600.0).to_f32())
+                        let _ = p.resized_cols.insert(c)
+                    }
+                    if hidden { let _ = p.hidden_cols.insert(c) }
+                }
+                column = end
+                continue
+            }
+            if name=="table-row" {
+                in_row = true
+                x = 0
+                cells.clear()
+                row_repeat = ods_count_attr(t,buf,"number-rows-repeated")
+                row_style = ods_attr(t,buf,"style-name")
+                row_default = ods_attr(t,buf,"default-cell-style-name")
+                row_hidden = ods_attr(t,buf,"visibility")=="collapse" || ods_attr(t,buf,"visibility")=="filter"
+                if t.kind is .EmptyTag {
+                    in_row = false
+                    y += row_repeat
+                }
+                continue
+            }
+            if in_row && (name=="table-cell" || name=="covered-table-cell") {
+                cell = OdsCell { x,repeat: ods_count_attr(t,buf,"number-columns-repeated"),style: ods_attr(t,buf,"style-name"),kind: ods_attr(t,buf,"value-type") }
+                if name=="table-cell" {
+                    cell.span_cols = ods_count_attr(t,buf,"number-columns-spanned")
+                    cell.span_rows = ods_count_attr(t,buf,"number-rows-spanned")
+                    cell.matrix_cols = ods_count_attr(t,buf,"number-matrix-columns-spanned")
+                    cell.matrix_rows = ods_count_attr(t,buf,"number-matrix-rows-spanned")
+                }
+                formula = ods_attr(t,buf,"formula")
+                value = ""
+                if cell.kind=="float" || cell.kind=="percentage" || cell.kind=="currency" { value = ods_attr(t,buf,"value") }
+                else if cell.kind=="date" {
+                    let iso = ods_attr(t,buf,"date-value")
+                    cell.dated = iso.contains("T")
+                    if ods_date_serial(iso,r.date1904) is .Some(n) { value = display(.Num(n)) }
+                } else if cell.kind=="time" {
+                    if ods_duration(ods_attr(t,buf,"time-value")) is .Some(n) { value = display(.Num(n)) }
+                } else if cell.kind=="boolean" { value = ods_attr(t,buf,"boolean-value") }
+                text = if cell.kind=="string" { ods_attr(t,buf,"string-value") } else { "" }
+                // A string-value takes precedence over the paragraphs.
+                preset = !text.is_empty()
+                paragraphs = 0
+                depth_p = 0
+                skip = 0
+                if t.kind is .EmptyTag {
+                    cell.raw = ods_cell_input(cell,formula,value,text)
+                    x += cell.repeat
+                    cells.push(std.mem.replace(mut cell,OdsCell {}))
+                } else { in_cell = true }
+                continue
+            }
+        }
+        if t.kind is .EndTag {
+            if in_cell {
+                if name=="annotation" && skip>0 {
+                    skip -= 1
+                    continue
+                }
+                if skip>0 { continue }
+                if (name=="p" || name=="h") && depth_p>0 {
+                    depth_p -= 1
+                    continue
+                }
+                if name=="table-cell" || name=="covered-table-cell" {
+                    in_cell = false
+                    cell.raw = ods_cell_input(cell,formula,value,text)
+                    x += cell.repeat
+                    cells.push(std.mem.replace(mut cell,OdsCell {}))
+                }
+                continue
+            }
+            if name=="table-row" && in_row {
+                in_row = false
+                ods_finish_row(mut r,mut p,st,cells,y,row_repeat,row_style,row_default,row_hidden)
+                y += row_repeat
+                continue
+            }
+            if name=="table" && in_table {
+                in_table = false
+                r.pages.push(std.mem.replace(mut p,page("")))
+            }
+        }
+    }
+    if r.pages.is_empty() { fail .File }
+    for i in 0..r.pages.len() { r.pages[i].data.date1904 = r.date1904 }
+    r.pages[0].data.names = std.mem.take(mut r.names)
+    // Marking the names edited makes an XLSX save write them.
+    r.pages[0].edited_names = r.titles.clone()
+    r.pages[0].name_titles = std.mem.take(mut r.titles)
+    for i in 0..r.pages.len() { recalc(mut r.pages[i]) }
+    recalc_links(mut r.pages,true)
+    std.mem.take(mut r.pages)
+}
+
+priv fn ods_unpack(data: [u8]) -> Vec<Page> fails { Invalid } {
+    let .Ok(z) = try zip.Archive.from_bytes_with(data,xlsx_limits()) else { fail .File }
+    if z.find("mimetype").is_some() {
+        let kind = xml_part(z,"mimetype")?.trim()
+        if !kind.starts_with(ods_mime()) { fail .File }
+    }
+    if z.find("content.xml").is_none() { fail .File }
+    let st = OdsStyles {}
+    if z.find("styles.xml").is_some() { ods_read_styles(xml_part(z,"styles.xml")?,mut st)? }
+    let content = xml_part(z,"content.xml")?
+    ods_read_styles(content,mut st)?
+    ods_read_tables(content,st)?
+}
+
+// Writing.
+
+priv struct OdsWriter {
+    styles: std.bytes.Bytes = std.bytes.Bytes.new(),
+    formats: Map<str,str> = Map.new(),
+    kinds: Map<str,str> = Map.new(),
+    cells: Map<str,str> = Map.new(),
+    columns: Map<str,str> = Map.new(),
+    rows: Map<str,str> = Map.new(),
+}
+
+priv fn ods_format_name(mut w: OdsWriter,code: str) -> str {
+    if code.is_empty() || std.text.eq_ignore_ascii_case(code,"General") { return "" }
+    if w.formats.lookup(code) is .Some(name) { return name }
+    let name = "N${w.formats.len()+1}"
+    let (styles,kind) = ods_data_styles(code,name)
+    if styles.is_empty() {
+        w.formats.insert(code.clone(),"")
+        return ""
+    }
+    w.styles.push_str(styles)
+    w.formats.insert(code.clone(),name.clone())
+    w.kinds.insert(code.clone(),kind)
+    name
+}
+
+// The automatic cell style for a cell's bold, italic, fill and format.
+priv fn ods_cell_style(mut w: OdsWriter,p: Page,k: u64) -> str {
+    let bold = p.bold.contains(k)
+    let face = p.fonts.get(k) ?? CellFont {}
+    let fill: Option<u32> = if p.fill.contains(k) { .Some(face.paper ?? 0xffedcb) } else { .None }
+    let data = ods_format_name(mut w,p.formats.get(k) ?? "")
+    if !bold && !face.italic && fill.is_none() && data.is_empty() { return "" }
+    let key = "$bold:${face.italic}:${fill ?? 16777216}:$data"
+    if w.cells.lookup(key) is .Some(name) { return name }
+    let name = "ce${w.cells.len()+1}"
+    w.styles.push_str("<style:style style:name=\"$name\" style:family=\"table-cell\" style:parent-style-name=\"Default\"")
+    if !data.is_empty() { w.styles.push_str(" style:data-style-name=\"$data\"") }
+    w.styles.push_str(">")
+    if fill is .Some(rgb) { w.styles.push_str("<style:table-cell-properties fo:background-color=\"${ods_hex_text(rgb)}\"/>") }
+    if bold || face.italic {
+        w.styles.push_str("<style:text-properties")
+        if bold { w.styles.push_str(" fo:font-weight=\"bold\" style:font-weight-asian=\"bold\" style:font-weight-complex=\"bold\"") }
+        if face.italic { w.styles.push_str(" fo:font-style=\"italic\" style:font-style-asian=\"italic\" style:font-style-complex=\"italic\"") }
+        w.styles.push_str("/>")
+    }
+    w.styles.push_str("</style:style>")
+    w.cells.insert(key,name.clone())
+    name
+}
+
+priv fn ods_size_style(mut w: OdsWriter,column: bool,points: f64) -> str {
+    let size = "${std.text.fmt_f64_fixed(points,3)}pt"
+    let known = if column { w.columns.lookup(size) } else { w.rows.lookup(size) }
+    if known is .Some(name) { return name }
+    if column {
+        let name = "co${w.columns.len()+1}"
+        w.styles.push_str("<style:style style:name=\"$name\" style:family=\"table-column\"><style:table-column-properties fo:break-before=\"auto\" style:column-width=\"$size\"/></style:style>")
+        w.columns.insert(size,name.clone())
+        return name
+    }
+    let name = "ro${w.rows.len()+1}"
+    w.styles.push_str("<style:style style:name=\"$name\" style:family=\"table-row\"><style:table-row-properties style:row-height=\"$size\" fo:break-before=\"auto\" style:use-optimal-row-height=\"false\"/></style:style>")
+    w.rows.insert(size,name.clone())
+    name
+}
+
+// ODF collapses white space in paragraphs. Keep a single space between
+// words literal and write other spaces as text:s.
+priv fn ods_text_paragraphs(mut out: std.bytes.Bytes,text: str) {
+    for line in text.split("\n") {
+        out.push_str("<text:p>")
+        let n = line.len()
+        let last: u64 = 0
+        let i: u64 = 0
+        while i<n {
+            let c = line.byte(i)
+            if c==32 {
+                let j = i
+                while j<n && line.byte(j)==32 { j += 1 }
+                let run = j-i
+                let inner = i>0 && j<n
+                if run==1 && inner {
+                    i = j
+                    continue
+                }
+                xml.escape_text(mut out,line[last..i].clone())
+                if inner {
+                    out.push_str(" ")
+                    run -= 1
+                }
+                out.push_str("<text:s")
+                if run>1 { out.push_str(" text:c=\"$run\"") }
+                out.push_str("/>")
+                i = j
+                last = j
+                continue
+            }
+            if c==9 {
+                xml.escape_text(mut out,line[last..i].clone())
+                out.push_str("<text:tab/>")
+                last = i+1
+            }
+            i += 1
+        }
+        xml.escape_text(mut out,line[last..n].clone())
+        out.push_str("</text:p>")
+    }
+}
+
+priv fn ods_value_xml(mut out: std.bytes.Bytes,a: Atom,kind: str,date1904: bool) -> str {
+    match a {
+        .Num(n) => {
+            let shown = display(.Num(n))
+            if kind=="date" && ods_serial_date(n,date1904) is .Some(iso) {
+                out.push_str(" office:value-type=\"date\" office:date-value=\"$iso\"")
+            } else if kind=="time" && n.is_finite() {
+                out.push_str(" office:value-type=\"time\" office:time-value=\"${ods_time_text(n)}\"")
+            } else if kind=="percentage" {
+                out.push_str(" office:value-type=\"percentage\" office:value=\"$shown\"")
+            } else { out.push_str(" office:value-type=\"float\" office:value=\"$shown\"") }
+            shown
+        },
+        .Text(t) => {
+            out.push_str(" office:value-type=\"string\"")
+            t.clone()
+        },
+        .Bool(b) => {
+            out.push_str(" office:value-type=\"boolean\" office:boolean-value=\"${if b { "true" } else { "false" }}\"")
+            if b { "TRUE" } else { "FALSE" }
+        },
+        .Blank => "",
+        _ => display(a),
+    }
+}
+
+priv fn ods_cell_xml(mut out: std.bytes.Bytes,mut w: OdsWriter,p: Page,k: u64,covered: bool,span: Option<Rect>) {
+    let tag = if covered { "table:covered-table-cell" } else { "table:table-cell" }
+    out.push_str("<$tag")
+    let style = ods_cell_style(mut w,p,k)
+    if !style.is_empty() { out.push_str(" table:style-name=\"$style\"") }
+    if span is .Some(m) { out.push_str(" table:number-columns-spanned=\"${m.r-m.l+1}\" table:number-rows-spanned=\"${m.b-m.t+1}\"") }
+    let raw = p.data.raw.get(k) ?? ""
+    let value: Option<Atom> = .None
+    if raw.starts_with("=") {
+        out.push_str(" table:formula=\"")
+        xml.escape_attr(mut out,ods_formula_out(raw[1..raw.len()].clone()))
+        out.push_str("\"")
+        if p.data.shapes.lookup(k) is .Some(area) && (area.r>area.l || area.b>area.t) {
+            out.push_str(" table:number-matrix-columns-spanned=\"${area.r-area.l+1}\" table:number-matrix-rows-spanned=\"${area.b-area.t+1}\"")
+        }
+        value = formula_value(p,k)
+    } else if raw.is_empty() {
+        if p.data.spills.lookup(k) is .Some(a) { value = .Some(a) }
+    } else if cell_constant(raw) is .Some(a) {
+        if a is .Error(_) {
+            out.push_str(" table:formula=\"of:=")
+            xml.escape_attr(mut out,raw)
+            out.push_str("\"")
+        }
+        value = .Some(a)
+    } else if (try std.num.parse_f64(raw)) is .Ok(n) && n.is_finite() && !(raw.starts_with("0") && raw.len()>1 && !raw.starts_with("0.")) {
+        value = .Some(.Num(n))
+    } else { value = .Some(.Text(input_label(raw))) }
+    let format = p.formats.get(k) ?? ""
+    let kind = w.kinds.get(format) ?? ""
+    let shown = if value is .Some(a) { ods_value_xml(mut out,a,kind,p.data.date1904) } else { "" }
+    // The paragraph holds the displayed text, as LibreOffice writes it.
+    if !format.is_empty() && value is .Some(.Num(n)) { shown = format_value(.Num(n),format) ?? shown }
+    if shown.is_empty() {
+        out.push_str("/>")
+        return
+    }
+    out.push_str(">")
+    ods_text_paragraphs(mut out,shown)
+    out.push_str("</$tag>")
+}
+
+priv fn ods_sorted_unique(move v: Vec<u64>) -> Vec<u64> {
+    v.sort()
+    let out: Vec<u64> = []
+    for k in v {
+        if out.is_empty() || out[out.len()-1]!=k { out.push(k) }
+    }
+    out
+}
+
+priv fn ods_table_xml(mut out: std.bytes.Bytes,mut w: OdsWriter,p: Page,index: u64,names: Map<str,str>,titles: Map<str,str>) {
+    let keys: Vec<u64> = p.data.raw.keys_view().to_vec()
+    for k in p.bold.items_view() { keys.push(k) }
+    for k in p.fill.items_view() { keys.push(k) }
+    for k in p.fonts.keys_view() { if (p.fonts.get(k) ?? CellFont {}).italic { keys.push(k) } }
+    for k in p.formats.keys_view() { keys.push(k) }
+    for k in p.data.spills.keys_view() { keys.push(k) }
+    let covered: std.Set<u64> = std.Set.new()
+    let anchors: Map<u64,Rect> = Map.new()
+    let area_left: u64 = 1000000
+    for m in p.merges {
+        let size = (m.r-m.l+1)*(m.b-m.t+1)
+        if size>area_left || size<2 { continue }
+        area_left -= size
+        anchors.insert(m.t*16384+m.l,m)
+        for y in m.t..=m.b {
+            for x in m.l..=m.r {
+                let k = y*16384+x
+                keys.push(k)
+                if k!=m.t*16384+m.l { let _ = covered.insert(k) }
+            }
+        }
+    }
+    let cells = ods_sorted_unique(move keys)
+    let row_keys: Vec<u64> = []
+    for k in cells { row_keys.push(k/16384) }
+    for y in p.heights.keys_view() { if y<1048576 { row_keys.push(y) } }
+    for y in p.data.manual_hidden.items_view() { if y<1048576 { row_keys.push(y) } }
+    let rows = ods_sorted_unique(move row_keys)
+    let last_col: u64 = 0
+    for k in cells { last_col = std.num.max(last_col,k%16384) }
+    for c in p.widths.keys_view() { if c<16384 { last_col = std.num.max(last_col,c) } }
+    for c in p.hidden_cols.items_view() { if c<16384 { last_col = std.num.max(last_col,c) } }
+    out.push_str("<table:table table:name=\"")
+    xml.escape_attr(mut out,p.name)
+    out.push_str("\" table:style-name=\"${if p.state is .Visible { "ta1" } else { "ta2" }}\">")
+    let c: u64 = 0
+    while c<=last_col {
+        let style = if p.widths.lookup(c) is .Some(px) { ods_size_style(mut w,true,(px.to_f64()+5.0)*0.75) } else { "" }
+        let hidden = p.hidden_cols.contains(c)
+        let j = c+1
+        while j<=last_col {
+            let next = if p.widths.lookup(j) is .Some(px) { ods_size_style(mut w,true,(px.to_f64()+5.0)*0.75) } else { "" }
+            if next!=style || p.hidden_cols.contains(j)!=hidden { break }
+            j += 1
+        }
+        out.push_str("<table:table-column")
+        if !style.is_empty() { out.push_str(" table:style-name=\"$style\"") }
+        if j-c>1 { out.push_str(" table:number-columns-repeated=\"${j-c}\"") }
+        if hidden { out.push_str(" table:visibility=\"collapse\"") }
+        out.push_str(" table:default-cell-style-name=\"Default\"/>")
+        c = j
+    }
+    let width = last_col+1
+    let next_row: u64 = 0
+    let cursor: u64 = 0
+    for y in rows {
+        if y>next_row {
+            out.push_str("<table:table-row")
+            if y-next_row>1 { out.push_str(" table:number-rows-repeated=\"${y-next_row}\"") }
+            out.push_str("><table:table-cell")
+            if width>1 { out.push_str(" table:number-columns-repeated=\"$width\"") }
+            out.push_str("/></table:table-row>")
+        }
+        out.push_str("<table:table-row")
+        if p.heights.lookup(y) is .Some(px) { out.push_str(" table:style-name=\"${ods_size_style(mut w,false,px.to_f64()*0.75)}\"") }
+        if p.data.manual_hidden.contains(y) { out.push_str(" table:visibility=\"collapse\"") }
+        out.push_str(">")
+        let x: u64 = 0
+        while cursor<cells.len() && cells[cursor]/16384<y { cursor += 1 }
+        while cursor<cells.len() && cells[cursor]/16384==y {
+            let k = cells[cursor]
+            let col = k%16384
+            if col>x {
+                out.push_str("<table:table-cell")
+                if col-x>1 { out.push_str(" table:number-columns-repeated=\"${col-x}\"") }
+                out.push_str("/>")
+            }
+            ods_cell_xml(mut out,mut w,p,k,covered.contains(k),anchors.lookup(k))
+            x = col+1
+            cursor += 1
+        }
+        if x<width {
+            out.push_str("<table:table-cell")
+            if width-x>1 { out.push_str(" table:number-columns-repeated=\"${width-x}\"") }
+            out.push_str("/>")
+        }
+        out.push_str("</table:table-row>")
+        next_row = y+1
+    }
+    if rows.is_empty() { out.push_str("<table:table-row><table:table-cell/></table:table-row>") }
+    ods_names_xml(mut out,names,titles,"$index",p.name)
+    out.push_str("</table:table>")
+}
+
+// Named ranges of one scope: "" for the workbook or a sheet index.
+priv fn ods_names_xml(mut out: std.bytes.Bytes,names: Map<str,str>,titles: Map<str,str>,scope: str,base: str) {
+    let started = false
+    for key in names.keys_view() {
+        if !key.starts_with("$scope:") { continue }
+        let upper = key[scope.len()+1..key.len()].clone()
+        if upper.contains(":") { continue }
+        let title = titles.get(key) ?? ""
+        let name = if title.is_empty() { upper } else { title }
+        let target = names.get(key) ?? ""
+        let formula = ods_formula_out(target)
+        let body = formula[4..formula.len()].clone()
+        if !started {
+            out.push_str("<table:named-expressions>")
+            started = true
+        }
+        let origin = "${ods_sheet_prefix(base)}$$A$$1"
+        if body.starts_with("[") && ods_bracket_end(body,0)==body.len() {
+            out.push_str("<table:named-range table:name=\"")
+            xml.escape_attr(mut out,name)
+            out.push_str("\" table:base-cell-address=\"")
+            xml.escape_attr(mut out,origin)
+            out.push_str("\" table:cell-range-address=\"")
+            xml.escape_attr(mut out,body[1..body.len()-1].clone())
+            out.push_str("\"/>")
+        } else {
+            out.push_str("<table:named-expression table:name=\"")
+            xml.escape_attr(mut out,name)
+            out.push_str("\" table:base-cell-address=\"")
+            xml.escape_attr(mut out,origin)
+            out.push_str("\" table:expression=\"")
+            xml.escape_attr(mut out,formula)
+            out.push_str("\"/>")
+        }
+    }
+    if started { out.push_str("</table:named-expressions>") }
+}
+
+priv fn ods_manifest() -> str {
+    let m = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\" manifest:version=\"1.3\">"
+    m.push("<manifest:file-entry manifest:full-path=\"/\" manifest:version=\"1.3\" manifest:media-type=\"${ods_mime()}\"/>")
+    for part in ["content.xml","styles.xml","meta.xml"] {
+        m.push("<manifest:file-entry manifest:full-path=\"$part\" manifest:media-type=\"text/xml\"/>")
+    }
+    m.push("</manifest:manifest>")
+    m
+}
+
+priv fn ods_namespaces() -> str {
+    "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" xmlns:number=\"urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0\" xmlns:of=\"urn:oasis:names:tc:opendocument:xmlns:of:1.2\" xmlns:meta=\"urn:oasis:names:tc:opendocument:xmlns:meta:1.0\" office:version=\"1.3\""
+}
+
+priv fn ods_pack(pages: Vec<Page>) -> Vec<u8> fails { Invalid } {
+    if pages.is_empty() { fail .File }
+    let w = OdsWriter {}
+    w.styles.push_str("<style:style style:name=\"ta1\" style:family=\"table\"><style:table-properties table:display=\"true\" style:writing-mode=\"lr-tb\"/></style:style><style:style style:name=\"ta2\" style:family=\"table\"><style:table-properties table:display=\"false\" style:writing-mode=\"lr-tb\"/></style:style>")
+    let body = std.bytes.Bytes.new()
+    body.push_str("<office:body><office:spreadsheet>")
+    if pages[0].data.date1904 { body.push_str("<table:calculation-settings><table:null-date table:date-value=\"1904-01-01\"/></table:calculation-settings>") }
+    let names = pages[0].data.names
+    let titles = pages[0].name_titles
+    for i in 0..pages.len() { ods_table_xml(mut body,mut w,pages[i],i,names,titles) }
+    ods_names_xml(mut body,names,titles,"",pages[0].name)
+    body.push_str("</office:spreadsheet></office:body>")
+    let content = std.bytes.Bytes.new()
+    content.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<office:document-content ${ods_namespaces()}><office:automatic-styles>")
+    content.push_bytes(w.styles.view_of())
+    content.push_str("</office:automatic-styles>")
+    content.push_bytes(body.view_of())
+    content.push_str("</office:document-content>")
+    let styles = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<office:document-styles ${ods_namespaces()}><office:styles><style:default-style style:family=\"table-cell\"><style:table-cell-properties style:decimal-places=\"2\"/></style:default-style><style:style style:name=\"Default\" style:family=\"table-cell\"/></office:styles></office:document-styles>"
+    let meta = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<office:document-meta ${ods_namespaces()}><office:meta><meta:generator>Sheets</meta:generator></office:meta></office:document-meta>"
+    let z = zip.Archive.new()
+    if (try z.put("mimetype",ods_mime(),.Stored)).is_err() { fail .File }
+    store_part(mut z,"META-INF/manifest.xml",ods_manifest())?
+    store_part(mut z,"content.xml",content.view_of())?
+    store_part(mut z,"styles.xml",styles)?
+    store_part(mut z,"meta.xml",meta)?
+    z.to_bytes()
+}

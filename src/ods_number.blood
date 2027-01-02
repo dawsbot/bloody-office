@@ -1,0 +1,482 @@
+namespace sheets
+
+// ODF data styles (number:number-style, currency-style, percentage-style,
+// date-style, time-style, text-style) and Excel number format codes.
+// Reading turns each style's children into code tokens in order. Style
+// maps with value() conditions become extra sections. Writing reverses
+// this. Conditions other than the sign, fill characters, locale tags and
+// colours outside the eight named ones are dropped.
+
+// A data style being read: the code so far and its value() maps.
+priv struct OdsNumberStyle { code: str = "", conditions: Vec<str> = [], targets: Vec<str> = [] }
+
+priv fn ods_color_name(hex: str) -> str {
+    let h = std.text.ascii_lower_str(hex)
+    if h=="#ff0000" { "Red" } else if h=="#0000ff" { "Blue" } else if h=="#00ff00" { "Green" } else if h=="#000000" { "Black" }
+    else if h=="#ffffff" { "White" } else if h=="#ffff00" { "Yellow" } else if h=="#ff00ff" { "Magenta" } else if h=="#00ffff" { "Cyan" } else { "" }
+}
+
+priv fn ods_color_hex(name: str) -> str {
+    let n = std.text.ascii_lower_str(name)
+    if n=="red" { "#ff0000" } else if n=="blue" { "#0000ff" } else if n=="green" { "#00ff00" } else if n=="black" { "#000000" }
+    else if n=="white" { "#ffffff" } else if n=="yellow" { "#ffff00" } else if n=="magenta" { "#ff00ff" } else if n=="cyan" { "#00ffff" } else { "" }
+}
+
+priv fn ods_repeat(s: str,n: u64) -> str {
+    let out = ""
+    for _ in 0..std.num.min(n,30) { out.push(s) }
+    out
+}
+
+// Literal text inside a format code. Punctuation Excel shows as itself
+// stays bare. Anything else is quoted.
+priv fn ods_literal_code(text: str,dates: bool) -> str {
+    if text.is_empty() { return "" }
+    let bare = true
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let plain = c==32 || c==36 || c==45 || c==43 || c==47 || c==40 || c==41 || c==58 || c==33 || c==94 || c==38 || c==39 || c==126 || c==123 || c==125 || c==60 || c==62 || c==61 || c==37 || (dates && c==44)
+        if !plain { bare = false }
+    }
+    if bare { return text.clone() }
+    "\"${text.replace("\"","")}\""
+}
+
+priv fn ods_currency_code(symbol: str) -> str {
+    if symbol.is_empty() { return "" }
+    if symbol=="$" { return "$$" }
+    "[$$${symbol}]"
+}
+
+priv fn ods_attr_u64(t: xml.Token,buf: [u8],name: str,fallback: u64) -> u64 {
+    std.num.parse_u64(attr(t,buf,name)) ?? fallback
+}
+
+// number:number as an Excel digit run. One without decimal places and
+// grouping is the General format.
+priv fn ods_number_code(t: xml.Token,buf: [u8]) -> str {
+    let places = attr(t,buf,"decimal-places")
+    let grouping = attr(t,buf,"grouping")=="true"
+    let integers = ods_attr_u64(t,buf,"min-integer-digits",1)
+    if places.is_empty() && !grouping && integers<=1 { return "General" }
+    let dp = std.num.parse_u64(places) ?? 0
+    let min = std.num.min(ods_attr_u64(t,buf,"min-decimal-places",dp),dp)
+    let code = if grouping {
+        if integers==0 { "#,###" } else if integers==1 { "#,##0" } else if integers==2 { "#,#00" } else { "#,000" }
+    } else if integers==0 { "#" } else { ods_repeat("0",integers) }
+    if dp>0 { code.push(".${ods_repeat("0",min)}${ods_repeat("#",dp-min)}") }
+    let factor = std.num.parse_f64(attr(t,buf,"display-factor")) ?? 1.0
+    while factor>=1000.0 {
+        code.push(",")
+        factor = factor/1000.0
+    }
+    code
+}
+
+priv fn ods_scientific_code(t: xml.Token,buf: [u8]) -> str {
+    let dp = ods_attr_u64(t,buf,"decimal-places",0)
+    let integers = std.num.max(ods_attr_u64(t,buf,"min-integer-digits",1),1)
+    let exponent = std.num.max(ods_attr_u64(t,buf,"min-exponent-digits",2),1)
+    let code = ods_repeat("0",integers)
+    if dp>0 { code.push(".${ods_repeat("0",dp)}") }
+    code.push("E+${ods_repeat("0",exponent)}")
+    code
+}
+
+priv fn ods_fraction_code(t: xml.Token,buf: [u8]) -> str {
+    let code = ""
+    let integers = attr(t,buf,"min-integer-digits")
+    if !integers.is_empty() {
+        let n = std.num.parse_u64(integers) ?? 0
+        code.push(if n==0 { "#" } else { ods_repeat("0",n) })
+        code.push(" ")
+    }
+    code.push(ods_repeat("?",std.num.max(ods_attr_u64(t,buf,"min-numerator-digits",1),1)))
+    code.push("/")
+    let fixed = attr(t,buf,"denominator-value")
+    if (std.num.parse_u64(fixed) ?? 0)>0 { code.push(fixed) }
+    else { code.push(ods_repeat("?",std.num.max(ods_attr_u64(t,buf,"min-denominator-digits",1),1))) }
+    code
+}
+
+// A date or time field. `elapsed` wraps the first hours field in brackets.
+priv fn ods_date_code(name: str,t: xml.Token,buf: [u8],elapsed: bool) -> str {
+    let long = attr(t,buf,"style")=="long"
+    if name=="day" { return if long { "dd" } else { "d" } }
+    if name=="month" {
+        if attr(t,buf,"textual")=="true" { return if long { "mmmm" } else { "mmm" } }
+        return if long { "mm" } else { "m" }
+    }
+    if name=="year" { return if long { "yyyy" } else { "yy" } }
+    if name=="day-of-week" { return if long { "dddd" } else { "ddd" } }
+    if name=="hours" {
+        let h = if long { "hh" } else { "h" }
+        return if elapsed { "[$h]" } else { h }
+    }
+    if name=="minutes" { return if long { "mm" } else { "m" } }
+    if name=="seconds" {
+        let s = if long { "ss" } else { "s" }
+        let dp = ods_attr_u64(t,buf,"decimal-places",0)
+        if dp>0 { s.push(".${ods_repeat("0",dp)}") }
+        return s
+    }
+    if name=="am-pm" { return "AM/PM" }
+    ""
+}
+
+// The Excel code of a data style, with its mapped sections first.
+priv fn ods_format_code(styles: Map<str,OdsNumberStyle>,name: str) -> str {
+    let .Some(style) = styles.lookup(name) else { return "" }
+    let positive = ""
+    let negative = ""
+    for i in 0..style.conditions.len() {
+        let condition = style.conditions[i].replace(" ","")
+        let target = styles.lookup(style.targets[i]) ?? OdsNumberStyle {}
+        if condition=="value()>=0" || condition=="value()>0" { positive = target.code.clone() }
+        else if condition=="value()<0" || condition=="value()<=0" { negative = target.code.clone() }
+    }
+    let code = if !positive.is_empty() && !negative.is_empty() { "$positive;$negative;${style.code}" }
+        else if !positive.is_empty() { "$positive;${style.code}" }
+        else if !negative.is_empty() { "${style.code};$negative" }
+        else { style.code.clone() }
+    if code=="General" { "" } else { code }
+}
+
+// One token of an Excel format section.
+// kind: 0 text, 1 digits, 2 date or time field, 3 AM/PM, 4 currency,
+// 5 @, 6 General, 7 scientific, 8 fraction, 9 elapsed field.
+priv struct OdsPart { kind: u8, text: str = "", count: u64 = 0, digits: u64 = 0 }
+
+priv struct OdsSection { parts: Vec<OdsPart> = [], color: str = "", kind: str = "number", elapsed: bool = false }
+
+priv fn ods_push_text(mut parts: Vec<OdsPart>,text: str) {
+    if text.is_empty() { return }
+    if !parts.is_empty() && parts[parts.len()-1].kind==0 {
+        parts[parts.len()-1].text.push(text)
+        return
+    }
+    parts.push(OdsPart { kind: 0,text: text.clone() })
+}
+
+priv fn ods_char_end(text: str,i: u64) -> u64 {
+    let j = i+1
+    while j<text.len() && !text.is_char_boundary(j) { j += 1 }
+    j
+}
+
+priv fn ods_starts_ci(text: str,i: u64,word: str) -> bool {
+    i+word.len()<=text.len() && std.text.eq_ignore_ascii_case(text[i..i+word.len()],word)
+}
+
+// Split a format code into sections at top-level semicolons.
+priv fn ods_code_sections(code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let last: u64 = 0
+    let i: u64 = 0
+    while i<code.len() {
+        let c = code.byte(i)
+        if c==34 {
+            let j = i+1
+            while j<code.len() && code.byte(j)!=34 { j += 1 }
+            i = j+1
+            continue
+        }
+        if c==92 || c==95 || c==42 { i = if i+1<code.len() { ods_char_end(code,i+1) } else { i+1 }
+            continue }
+        if c==91 {
+            let j = i
+            while j<code.len() && code.byte(j)!=93 { j += 1 }
+            i = j+1
+            continue
+        }
+        if c==59 {
+            out.push(code[last..i].clone())
+            last = i+1
+        }
+        i += 1
+    }
+    out.push(code[last..code.len()].clone())
+    out
+}
+
+priv fn ods_digit_run(section: str,i: u64) -> u64 {
+    let j = i
+    while j<section.len() {
+        let c = section.byte(j)
+        if c==48 || c==35 || c==63 || c==44 { j += 1
+            continue }
+        if c==46 && j+1<section.len() && (section.byte(j+1)==48 || section.byte(j+1)==35 || section.byte(j+1)==63) { j += 1
+            continue }
+        if c==46 && j>i { j += 1
+            continue }
+        break
+    }
+    j
+}
+
+priv fn ods_count(text: str,c: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { if text.byte(i)==c { n += 1 } }
+    n
+}
+
+priv fn ods_section(section: str) -> OdsSection fails { Invalid } {
+    let s = OdsSection {}
+    let i: u64 = 0
+    let n = section.len()
+    while i<n {
+        let c = section.byte(i)
+        if c==34 {
+            let j = i+1
+            while j<n && section.byte(j)!=34 { j += 1 }
+            ods_push_text(mut s.parts,section[i+1..j].clone())
+            i = j+1
+            continue
+        }
+        if c==92 {
+            if i+1<n {
+                let j = ods_char_end(section,i+1)
+                ods_push_text(mut s.parts,section[i+1..j].clone())
+                i = j
+            } else { i += 1 }
+            continue
+        }
+        if c==95 {
+            ods_push_text(mut s.parts," ")
+            i = if i+1<n { ods_char_end(section,i+1) } else { i+1 }
+            continue
+        }
+        if c==42 {
+            i = if i+1<n { ods_char_end(section,i+1) } else { i+1 }
+            continue
+        }
+        if c==91 {
+            let j = i+1
+            while j<n && section.byte(j)!=93 { j += 1 }
+            if j>=n { fail .File }
+            let inner = section[i+1..j].clone()
+            let upper = std.text.ascii_upper_str(inner)
+            if !ods_color_hex(inner).is_empty() { s.color = ods_color_hex(inner) }
+            else if inner.starts_with("$") {
+                let symbol = (inner[1..inner.len()].clone().split("-"))[0].clone()
+                if !symbol.is_empty() { s.parts.push(OdsPart { kind: 4,text: symbol }) }
+            } else if upper=="H" || upper=="HH" || upper=="M" || upper=="MM" || upper=="S" || upper=="SS" {
+                s.elapsed = true
+                let letter = if upper.starts_with("M") { "n" } else { std.text.ascii_lower_str(upper[0..1].clone()) }
+                s.parts.push(OdsPart { kind: 9,text: letter,count: upper.len() })
+            } else if upper.starts_with("<") || upper.starts_with(">") || upper.starts_with("=") { fail .File }
+            i = j+1
+            continue
+        }
+        if c==64 {
+            s.parts.push(OdsPart { kind: 5 })
+            i += 1
+            continue
+        }
+        if ods_starts_ci(section,i,"General") {
+            s.parts.push(OdsPart { kind: 6 })
+            i += 7
+            continue
+        }
+        if ods_starts_ci(section,i,"AM/PM") || ods_starts_ci(section,i,"A/P") {
+            s.parts.push(OdsPart { kind: 3 })
+            i += if ods_starts_ci(section,i,"AM/PM") { 5 } else { 3 }
+            continue
+        }
+        if c==48 || c==35 || c==63 || (c==46 && i+1<n && (section.byte(i+1)==48 || section.byte(i+1)==35 || section.byte(i+1)==63)) {
+            let j = ods_digit_run(section,i)
+            let run = section[i..j].clone()
+            if j+1<n && (section.byte(j)==69 || section.byte(j)==101) && (section.byte(j+1)==43 || section.byte(j+1)==45) {
+                let k = j+2
+                while k<n && (section.byte(k)==48 || section.byte(k)==35) { k += 1 }
+                s.parts.push(OdsPart { kind: 7,text: run,count: k-j-2 })
+                i = k
+                continue
+            }
+            if j<n && section.byte(j)==47 {
+                let k = j+1
+                while k<n && (section.byte(k)==63 || section.byte(k)==35 || ods_digit(section.byte(k))) { k += 1 }
+                let whole = ""
+                let len = s.parts.len()
+                if len>=2 && s.parts[len-1].kind==0 && s.parts[len-1].text==" " && s.parts[len-2].kind==1 {
+                    whole = s.parts[len-2].text.clone()
+                    s.parts.truncate(len-2)
+                }
+                s.parts.push(OdsPart { kind: 8,text: whole,count: j-i,digits: 0 })
+                let denominator = section[j+1..k].clone()
+                let last = s.parts.len()-1
+                let fixed = std.num.parse_u64(denominator) ?? 0
+                if fixed>0 && fixed<1000000 { s.parts[last].digits = fixed + 1000000 }
+                else { s.parts[last].digits = denominator.len() }
+                i = k
+                continue
+            }
+            s.parts.push(OdsPart { kind: 1,text: run })
+            i = j
+            continue
+        }
+        if c==36 {
+            s.parts.push(OdsPart { kind: 4,text: "$$" })
+            i += 1
+            continue
+        }
+        let lower = if c>=65 && c<=90 { c+32 } else { c }
+        if lower==121 || lower==100 || lower==104 || lower==115 || lower==109 {
+            let j = i
+            while j<n && (section.byte(j)==c || section.byte(j)==lower || section.byte(j)+32==lower) { j += 1 }
+            let part = OdsPart { kind: 2,text: section[i..i+1].clone(),count: j-i }
+            part.text = std.text.ascii_lower_str(part.text)
+            if lower==115 && j+1<n && section.byte(j)==46 && section.byte(j+1)==48 {
+                let k = j+1
+                while k<n && section.byte(k)==48 { k += 1 }
+                part.digits = k-j-1
+                j = k
+            }
+            s.parts.push(move part)
+            i = j
+            continue
+        }
+        let j = ods_char_end(section,i)
+        ods_push_text(mut s.parts,section[i..j].clone())
+        i = j
+    }
+    // An m after hours or before seconds is minutes.
+    let previous = ""
+    for k in 0..s.parts.len() {
+        if s.parts[k].kind!=2 && s.parts[k].kind!=9 { continue }
+        if s.parts[k].kind==2 && s.parts[k].text=="m" && s.parts[k].count<=2 {
+            let next = ""
+            for j in k+1..s.parts.len() {
+                if s.parts[j].kind==2 || s.parts[j].kind==9 { next = s.parts[j].text.clone()
+                    break }
+            }
+            if previous=="h" || next=="s" { s.parts[k].text = "n" }
+        }
+        previous = s.parts[k].text.clone()
+    }
+    let dates = false
+    let times = false
+    let currency = false
+    let percent = false
+    let text = false
+    let digits = false
+    for part in s.parts {
+        if part.kind==2 && (part.text=="y" || part.text=="d" || part.text=="m") { dates = true }
+        if part.kind==3 || part.kind==9 || part.kind==2 && (part.text=="h" || part.text=="n" || part.text=="s") { times = true }
+        if part.kind==4 { currency = true }
+        if part.kind==0 && part.text.contains("%") { percent = true }
+        if part.kind==5 { text = true }
+        if part.kind==1 || part.kind==6 || part.kind==7 || part.kind==8 { digits = true }
+    }
+    s.kind = if dates { "date" } else if times { "time" } else if text && !digits { "text" } else if percent { "percentage" } else if currency { "currency" } else { "number" }
+    s
+}
+
+priv fn ods_number_xml(mut out: std.bytes.Bytes,run: str) {
+    let dot = run.find(".") ?? run.len()
+    let whole = run[0..dot].clone()
+    let fraction = if dot<run.len() { run[dot+1..run.len()].clone() } else { "" }
+    let trailing: u64 = 0
+    let scan = if fraction.is_empty() { whole.clone() } else { fraction.clone() }
+    let t = scan.len()
+    while t>0 && scan.byte(t-1)==44 {
+        trailing += 1
+        t -= 1
+    }
+    let integer_part = if fraction.is_empty() { whole[0..t].clone() } else { whole.clone() }
+    let decimals = fraction.replace(",","")
+    let places = ods_count(decimals,48)+ods_count(decimals,35)+ods_count(decimals,63)
+    out.push_str("<number:number number:decimal-places=\"$places\" number:min-decimal-places=\"${ods_count(decimals,48)}\" number:min-integer-digits=\"${ods_count(integer_part,48)}\"")
+    if integer_part.contains(",") { out.push_str(" number:grouping=\"true\"") }
+    if trailing>0 {
+        let factor = "1"
+        for _ in 0..std.num.min(trailing,5) { factor.push("000") }
+        out.push_str(" number:display-factor=\"$factor\"")
+    }
+    out.push_str("/>")
+}
+
+priv fn ods_part_xml(mut out: std.bytes.Bytes,part: OdsPart,elapsed: bool) {
+    if part.kind==0 {
+        out.push_str("<number:text>")
+        xml.escape_text(mut out,part.text)
+        out.push_str("</number:text>")
+    } else if part.kind==1 { ods_number_xml(mut out,part.text) }
+    else if part.kind==3 { out.push_str("<number:am-pm/>") }
+    else if part.kind==4 {
+        out.push_str("<number:currency-symbol>")
+        xml.escape_text(mut out,part.text)
+        out.push_str("</number:currency-symbol>")
+    } else if part.kind==5 { out.push_str("<number:text-content/>") }
+    else if part.kind==6 { out.push_str("<number:number number:min-integer-digits=\"1\"/>") }
+    else if part.kind==7 {
+        let dot = part.text.find(".") ?? part.text.len()
+        let places = if dot<part.text.len() { part.text.len()-dot-1 } else { 0 }
+        out.push_str("<number:scientific-number number:decimal-places=\"$places\" number:min-integer-digits=\"${std.num.max(ods_count(part.text[0..dot],48),1)}\" number:min-exponent-digits=\"${part.count}\"/>")
+    } else if part.kind==8 {
+        out.push_str("<number:fraction")
+        if !part.text.is_empty() { out.push_str(" number:min-integer-digits=\"${ods_count(part.text,48)}\"") }
+        out.push_str(" number:min-numerator-digits=\"${part.count}\"")
+        if part.digits>1000000 {
+            let fixed = "${part.digits-1000000}"
+            out.push_str(" number:min-denominator-digits=\"${fixed.len()}\" number:denominator-value=\"$fixed\"")
+        }
+        else { out.push_str(" number:min-denominator-digits=\"${part.digits}\"") }
+        out.push_str("/>")
+    } else if part.kind==2 || part.kind==9 {
+        let long = part.count>=2
+        let style = if long { " number:style=\"long\"" } else { "" }
+        let t = part.text
+        if t=="y" { out.push_str("<number:year${if part.count>2 { " number:style=\"long\"" } else { "" }}/>") }
+        else if t=="d" && part.count>=3 { out.push_str("<number:day-of-week${if part.count>=4 { " number:style=\"long\"" } else { "" }}/>") }
+        else if t=="d" { out.push_str("<number:day$style/>") }
+        else if t=="m" && part.count>=3 { out.push_str("<number:month number:textual=\"true\"${if part.count==4 { " number:style=\"long\"" } else { "" }}/>") }
+        else if t=="m" { out.push_str("<number:month$style/>") }
+        else if t=="h" { out.push_str("<number:hours$style/>") }
+        else if t=="n" { out.push_str("<number:minutes$style/>") }
+        else if t=="s" {
+            out.push_str("<number:seconds$style")
+            if part.digits>0 { out.push_str(" number:decimal-places=\"${part.digits}\"") }
+            out.push_str("/>")
+        }
+    }
+    let _ = elapsed
+}
+
+priv fn ods_section_xml(mut out: std.bytes.Bytes,s: OdsSection,name: str,maps: Vec<(str,str)>) {
+    out.push_str("<number:${s.kind}-style style:name=\"$name\"")
+    if s.elapsed { out.push_str(" number:truncate-on-overflow=\"false\"") }
+    out.push_str(">")
+    if !s.color.is_empty() { out.push_str("<style:text-properties fo:color=\"${s.color}\"/>") }
+    for part in s.parts { ods_part_xml(mut out,part,s.elapsed) }
+    for (condition,target) in maps {
+        out.push_str("<style:map style:condition=\"")
+        xml.escape_attr(mut out,condition)
+        out.push_str("\" style:apply-style-name=\"$target\"/>")
+    }
+    out.push_str("</number:${s.kind}-style>")
+}
+
+// The data styles for an Excel code and the value type its cells use.
+// An unsupported code gives no styles, and its cells keep General.
+priv fn ods_data_styles(code: str,name: str) -> (str,str) {
+    let sections = ods_code_sections(code)
+    let parsed: Vec<OdsSection> = []
+    for i in 0..std.num.min(sections.len(),3) {
+        let .Ok(s) = try ods_section(sections[i]) else { return ("","") }
+        parsed.push(move s)
+    }
+    if parsed.is_empty() { return ("","") }
+    let out = std.bytes.Bytes.new()
+    let kind = parsed[0].kind.clone()
+    if parsed.len()==1 { ods_section_xml(mut out,parsed[0],name,[]) }
+    else if parsed.len()==2 {
+        ods_section_xml(mut out,parsed[0],"${name}P0",[])
+        ods_section_xml(mut out,parsed[1],name,[("value()>=0","${name}P0")])
+    } else {
+        ods_section_xml(mut out,parsed[0],"${name}P0",[])
+        ods_section_xml(mut out,parsed[1],"${name}P1",[])
+        ods_section_xml(mut out,parsed[2],name,[("value()>0","${name}P0"),("value()<0","${name}P1")])
+    }
+    (out.to_str() ?? "",kind)
+}

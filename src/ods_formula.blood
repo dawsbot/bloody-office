@@ -1,0 +1,474 @@
+namespace sheets
+
+// OpenFormula (the ODF "of:" namespace) writes references in brackets, as
+// [.A1], [.A1:.B2] or [$Sheet2.A1], separates arguments with semicolons
+// and array columns with semicolons and rows with pipes. Excel-only
+// functions carry a COM.MICROSOFT. prefix and a few legacy statistics
+// functions a LEGACY. prefix. Everything else passes through unchanged.
+
+priv fn ods_letter(c: u8) -> bool { (c>=65 && c<=90) || (c>=97 && c<=122) }
+
+priv fn ods_digit(c: u8) -> bool { c>=48 && c<=57 }
+
+priv fn ods_word_char(c: u8) -> bool { ods_letter(c) || ods_digit(c) || c==95 || c==46 || c==92 }
+
+// The end of a quoted run starting at `i`, where a doubled quote escapes.
+priv fn ods_quoted_end(text: str,i: u64,quote: u8) -> u64 {
+    let j = i+1
+    while j<text.len() {
+        if text.byte(j)==quote {
+            if j+1<text.len() && text.byte(j+1)==quote { j += 2
+                continue }
+            return j+1
+        }
+        j += 1
+    }
+    text.len()
+}
+
+// The index just past the bracket closing the one at `i`, or 0.
+priv fn ods_bracket_end(text: str,i: u64) -> u64 {
+    let j = i+1
+    while j<text.len() {
+        let c = text.byte(j)
+        if c==39 { j = ods_quoted_end(text,j,39)
+            continue }
+        if c==93 { return j+1 }
+        j += 1
+    }
+    0
+}
+
+// Error literals such as #DIV/0! and #NAME? hold operator characters.
+priv fn ods_error_end(text: str,i: u64) -> u64 {
+    let j = i+1
+    while j<text.len() {
+        let c = text.byte(j)
+        if !ods_letter(c) && !ods_digit(c) && c!=47 && c!=95 { break }
+        j += 1
+    }
+    if j<text.len() && (text.byte(j)==33 || text.byte(j)==63) { j += 1 }
+    j
+}
+
+priv fn ods_next_char(text: str,i: u64) -> u64 {
+    let j = i
+    while j<text.len() && text.byte(j)==32 { j += 1 }
+    j
+}
+
+// Sheet names Excel and OpenFormula accept without quotes: letters, digits
+// and underscores, not starting with a digit and not read as a reference.
+priv fn ods_plain_sheet(name: str) -> bool {
+    if name.is_empty() || ods_digit(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !ods_letter(c) && !ods_digit(c) && c!=95 { return false }
+    }
+    let upper = std.text.upper(name)
+    if ods_cell_token(upper) || upper=="TRUE" || upper=="FALSE" { return false }
+    if upper.starts_with("R") || upper.starts_with("C") {
+        let rest = upper[1..upper.len()].clone()
+        let digits = true
+        for i in 0..rest.len() { if !ods_digit(rest.byte(i)) && rest.byte(i)!=67 { digits = false } }
+        if digits { return false }
+    }
+    true
+}
+
+priv fn ods_quote_sheet(name: str) -> str {
+    if ods_plain_sheet(name) { return name.clone() }
+    "'${name.replace("'","''")}'"
+}
+
+// Column letters and row digits of a cell, with any $ markers kept.
+priv fn ods_cell_parts(t: str) -> (str,str) {
+    let i: u64 = 0
+    if i<t.len() && t.byte(i)==36 { i += 1 }
+    while i<t.len() && ods_letter(t.byte(i)) { i += 1 }
+    (t[0..i].clone(),t[i..t.len()].clone())
+}
+
+priv fn ods_column_number(letters: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..letters.len() {
+        let c = letters.byte(i)
+        if c==36 { continue }
+        let v = if c>=97 { c-96 } else { c-64 }
+        n = n*26+v.to_u64()
+        if n>100000 { return n }
+    }
+    n
+}
+
+priv fn ods_col_token(t: str) -> bool {
+    let i: u64 = 0
+    if i<t.len() && t.byte(i)==36 { i += 1 }
+    let start = i
+    while i<t.len() && ods_letter(t.byte(i)) { i += 1 }
+    i==t.len() && i>start && i-start<=3 && ods_column_number(t)<=16384
+}
+
+priv fn ods_row_token(t: str) -> bool {
+    let i: u64 = 0
+    if i<t.len() && t.byte(i)==36 { i += 1 }
+    let start = i
+    while i<t.len() && ods_digit(t.byte(i)) { i += 1 }
+    if i!=t.len() || i==start || i-start>7 { return false }
+    let n = std.num.parse_u64(t[start..t.len()]) ?? 0
+    n>=1 && n<=1048576
+}
+
+priv fn ods_cell_token(t: str) -> bool {
+    let (col,row) = ods_cell_parts(t)
+    if !ods_col_token(col) { return false }
+    let r = if row.starts_with("$") { row[1..row.len()].clone() } else { row }
+    !r.is_empty() && !r.starts_with("$") && ods_row_token(r)
+}
+
+// One side of an OpenFormula reference: an optional sheet and the cell.
+priv fn ods_ref_side(part: str) -> Option<(str,str)> {
+    let s = part.trim()
+    if s.is_empty() || s.contains("#") { return .None }
+    let i: u64 = 0
+    if s.byte(0)==36 { i = 1 }
+    if i<s.len() && s.byte(i)==39 {
+        let end = ods_quoted_end(s,i,39)
+        if end>=s.len() || s.byte(end)!=46 || end<i+2 { return .None }
+        let name = s[i+1..end-1].clone().replace("''","'")
+        return .Some((name,s[end+1..s.len()].clone()))
+    }
+    if i<s.len() && s.byte(i)==46 { return .Some(("",s[i+1..s.len()].clone())) }
+    let .Ok(dot) = try std.text.rfind(s,".") else { return .Some(("",s[i..s.len()].clone())) }
+    if dot<i { return .None }
+    .Some((s[i..dot].clone(),s[dot+1..s.len()].clone()))
+}
+
+// Split a range at its colon, outside quoted sheet names.
+priv fn ods_range_sides(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let last: u64 = 0
+    let i: u64 = 0
+    while i<text.len() {
+        let c = text.byte(i)
+        if c==39 { i = ods_quoted_end(text,i,39)
+            continue }
+        if c==58 {
+            out.push(text[last..i].clone())
+            last = i+1
+        }
+        i += 1
+    }
+    out.push(text[last..text.len()].clone())
+    out
+}
+
+priv fn ods_strip_dollar(t: str) -> str { t.replace("$","") }
+
+// An OpenFormula bracket reference, without its brackets, in Excel syntax.
+priv fn ods_ref_in(content: str) -> str {
+    let sides = ods_range_sides(content)
+    if sides.is_empty() || sides.len()>2 { return "#REF!" }
+    let .Some((s1,c1)) = ods_ref_side(sides[0]) else { return "#REF!" }
+    let s2 = ""
+    let c2 = ""
+    if sides.len()==2 {
+        let .Some((a,b)) = ods_ref_side(sides[1]) else { return "#REF!" }
+        s2 = a
+        c2 = b
+    }
+    let first = c1.clone()
+    let second = c2.clone()
+    if !c2.is_empty() && ods_cell_token(c1) && ods_cell_token(c2) {
+        let (col1,row1) = ods_cell_parts(c1)
+        let (col2,row2) = ods_cell_parts(c2)
+        let last_col = std.text.upper(ods_strip_dollar(col2))
+        if ods_strip_dollar(row1)=="1" && ods_strip_dollar(row2)=="1048576" {
+            first = col1
+            second = col2
+        } else if std.text.upper(ods_strip_dollar(col1))=="A" && (last_col=="XFD" || last_col=="AMJ") {
+            first = row1
+            second = row2
+        }
+    }
+    let area = if second.is_empty() { first } else { "$first:$second" }
+    if s1.is_empty() { return area }
+    if s2.is_empty() || s2==s1 { return "${ods_quote_sheet(s1)}!$area" }
+    if c1==c2 { area = c1.clone() }
+    let both = "$s1:$s2"
+    if ods_plain_sheet(s1) && ods_plain_sheet(s2) { return "$both!$area" }
+    "'${both.replace("'","''")}'!$area"
+}
+
+priv fn ods_function_in(name: str) -> str {
+    let upper = std.text.upper(name)
+    for prefix in ["COM.MICROSOFT.","LEGACY.","ORG.OPENOFFICE.","ORG.LIBREOFFICE.","_XLFN."] {
+        if upper.starts_with(prefix) { return name[prefix.len()..name.len()].clone() }
+    }
+    name.clone()
+}
+
+// OpenFormula text from a table:formula or table:expression attribute as
+// an Excel formula, starting with "=".
+priv fn ods_formula_in(text: str) -> str {
+    let start: u64 = 0
+    if text.starts_with("msoxl:") {
+        let rest = text[6..text.len()].clone()
+        return if rest.starts_with("=") { rest } else { "=$rest" }
+    }
+    if text.starts_with("of:") { start = 3 } else if text.starts_with("ooow:") { start = 5 }
+    if start<text.len() && text.byte(start)==61 { start += 1 }
+    "=${ods_excel_tokens(text[start..text.len()].clone())}"
+}
+
+priv fn ods_excel_tokens(body: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let last: u64 = 0
+    let braces: u64 = 0
+    let n = body.len()
+    while i<n {
+        let c = body.byte(i)
+        if c==34 {
+            i = ods_quoted_end(body,i,34)
+            continue
+        }
+        if c==35 {
+            i = ods_error_end(body,i)
+            continue
+        }
+        if c==91 {
+            let end = ods_bracket_end(body,i)
+            if end==0 { break }
+            out.push(body[last..i])
+            out.push(ods_ref_in(body[i+1..end-1].clone()))
+            i = end
+            last = i
+            continue
+        }
+        // OpenFormula may mark a named expression with "$$" (Excel writes
+        // $$Prices); Excel syntax has no marker.
+        if c==36 && i+2<n && body.byte(i+1)==36 && (ods_letter(body.byte(i+2)) || body.byte(i+2)==95) {
+            out.push(body[last..i])
+            i += 2
+            last = i
+            continue
+        }
+        if ods_letter(c) || c==95 {
+            let j = i
+            while j<n && ods_word_char(body.byte(j)) { j += 1 }
+            let word = body[i..j].clone()
+            let after = ods_next_char(body,j)
+            if after<n && body.byte(after)==40 {
+                let upper = std.text.upper(word)
+                let close = ods_next_char(body,after+1)
+                if (upper=="TRUE" || upper=="FALSE") && close<n && body.byte(close)==41 {
+                    out.push(body[last..i])
+                    out.push(upper)
+                    i = close+1
+                    last = i
+                    continue
+                }
+                let mapped = ods_function_in(word)
+                if mapped!=word {
+                    out.push(body[last..i])
+                    out.push(mapped)
+                    last = j
+                }
+            }
+            i = j
+            continue
+        }
+        let replacement = if c==59 { "," } else if c==124 && braces>0 { ";" } else if c==126 { "," } else if c==33 { " " } else { "" }
+        if c==123 { braces += 1 } else if c==125 && braces>0 { braces -= 1 }
+        if !replacement.is_empty() {
+            out.push(body[last..i])
+            out.push(replacement)
+            last = i+1
+        }
+        i += 1
+    }
+    out.push(body[last..n])
+    out
+}
+
+priv fn ods_function_out(name: str) -> str {
+    let upper = std.text.upper(name)
+    if upper.starts_with("COM.") || upper.starts_with("ORG.") || upper.starts_with("LEGACY.") { return name.clone() }
+    for legacy in ["CHIDIST","CHIINV","CHITEST","FDIST","FINV","NORMSDIST","NORMSINV","TDIST"] {
+        if upper==legacy { return "LEGACY.$name" }
+    }
+    if upper.contains(".") && upper!="ISO.CEILING" && upper!="ERROR.TYPE" { return "COM.MICROSOFT.$name" }
+    for modern in ["IFS","SWITCH","MAXIFS","MINIFS","CONCAT","TEXTJOIN","XLOOKUP","XMATCH","FILTER","SORT","SORTBY","UNIQUE","SEQUENCE","RANDARRAY","LET","CEILING","FLOOR"] {
+        if upper==modern { return "COM.MICROSOFT.$name" }
+    }
+    name.clone()
+}
+
+priv fn ods_sheet_prefix(name: str) -> str {
+    if name.is_empty() { return "." }
+    if ods_plain_sheet(name) { return "$$${name}." }
+    "$$'${name.replace("'","''")}'."
+}
+
+// A bracketed OpenFormula reference. Whole columns and rows become the
+// full-height or full-width rectangles OpenFormula can express.
+priv fn ods_ref_out(s1: str,s2: str,a: str,b: str) -> str {
+    let first = a.clone()
+    let second = b.clone()
+    if !b.is_empty() && ods_col_token(a) && ods_col_token(b) {
+        first = "$a$$1"
+        second = "$b$$1048576"
+    } else if !b.is_empty() && ods_row_token(a) && ods_row_token(b) {
+        first = "$$A$a"
+        second = "$$XFD$b"
+    }
+    if second.is_empty() && !s2.is_empty() && s2!=s1 { second = first.clone() }
+    if second.is_empty() { return "[${ods_sheet_prefix(s1)}$first]" }
+    let tail = if s2.is_empty() || s2==s1 { "." } else { ods_sheet_prefix(s2) }
+    "[${ods_sheet_prefix(s1)}$first:$tail$second]"
+}
+
+priv fn ods_ref_word(text: str,i: u64) -> u64 {
+    let j = i
+    while j<text.len() && (ods_letter(text.byte(j)) || ods_digit(text.byte(j)) || text.byte(j)==36) { j += 1 }
+    j
+}
+
+// A reference after "Sheet!" or in place: a cell, or a range of cells,
+// columns or rows. Returns the two ends and the index after them.
+priv fn ods_area_at(text: str,i: u64) -> Option<(str,str,u64)> {
+    let j = ods_ref_word(text,i)
+    if j==i { return .None }
+    let a = text[i..j].clone()
+    if j<text.len() && text.byte(j)==58 {
+        let k = ods_ref_word(text,j+1)
+        let b = text[j+1..k].clone()
+        let same = (ods_cell_token(a) && ods_cell_token(b)) || (ods_col_token(a) && ods_col_token(b)) || (ods_row_token(a) && ods_row_token(b))
+        if same { return .Some((a,b,k)) }
+    }
+    if ods_cell_token(a) { return .Some((a,"",j)) }
+    .None
+}
+
+// An Excel formula body (without "=") as a table:formula value.
+priv fn ods_formula_out(body: str) -> str {
+    let text = if body.starts_with("=") { body[1..body.len()].clone() } else { body.clone() }
+    let out = "of:="
+    let i: u64 = 0
+    let last: u64 = 0
+    let braces: u64 = 0
+    let n = text.len()
+    while i<n {
+        let c = text.byte(i)
+        if c==34 {
+            i = ods_quoted_end(text,i,34)
+            continue
+        }
+        if c==35 {
+            i = ods_error_end(text,i)
+            continue
+        }
+        let sheets: Option<(str,str,u64)> = .None
+        if c==39 {
+            let end = ods_quoted_end(text,i,39)
+            if end<n && text.byte(end)==33 && end>=i+2 {
+                let name = text[i+1..end-1].clone().replace("''","'")
+                let pair = name.split(":")
+                sheets = if pair.len()==2 { .Some((pair[0].clone(),pair[1].clone(),end+1)) } else { .Some((name,"",end+1)) }
+            }
+        } else if ods_letter(c) || c==95 || c==36 || ods_digit(c) {
+            if i>0 && (ods_word_char(text.byte(i-1)) || text.byte(i-1)==36) {
+                i += 1
+                continue
+            }
+            let j = i
+            while j<n && (ods_word_char(text.byte(j)) || text.byte(j)==36) { j += 1 }
+            let word = text[i..j].clone()
+            if j<n && text.byte(j)==33 {
+                sheets = .Some((word.clone(),"",j+1))
+            } else if j<n && text.byte(j)==58 && !ods_digit(c) {
+                let k = j+1
+                while k<n && ods_word_char(text.byte(k)) { k += 1 }
+                if k<n && text.byte(k)==33 && k>j+1 { sheets = .Some((word.clone(),text[j+1..k].clone(),k+1)) }
+            }
+            if sheets.is_none() {
+                let after = ods_next_char(text,j)
+                if after<n && text.byte(after)==40 && !ods_digit(c) {
+                    out.push(text[last..i])
+                    out.push(ods_function_out(word))
+                    i = j
+                    last = j
+                    continue
+                }
+                if text.byte(i)!=46 && ods_area_at(text,i) is .Some((a,b,end)) && (end>j || !b.is_empty() || ods_cell_token(word)) {
+                    out.push(text[last..i])
+                    out.push(ods_ref_out("","",a,b))
+                    i = end
+                    last = end
+                    continue
+                }
+                let upper = std.text.upper(word)
+                if upper=="TRUE" || upper=="FALSE" {
+                    out.push(text[last..i])
+                    out.push("${upper}()")
+                    last = j
+                }
+                i = j
+                continue
+            }
+        }
+        if sheets is .Some((s1,s2,start)) {
+            if ods_area_at(text,start) is .Some((a,b,end)) {
+                out.push(text[last..i])
+                out.push(ods_ref_out(s1,s2,a,b))
+                i = end
+                last = end
+                continue
+            }
+            i = start
+            continue
+        }
+        let replacement = if c==44 { ";" } else if c==59 && braces>0 { "|" } else if c==64 { "@" } else { "" }
+        if c==123 { braces += 1 } else if c==125 && braces>0 { braces -= 1 }
+        if !replacement.is_empty() {
+            out.push(text[last..i])
+            if c!=64 { out.push(replacement) }
+            last = i+1
+        }
+        i += 1
+    }
+    out.push(text[last..n])
+    out
+}
+
+test "OpenFormula references, separators and functions read as Excel formulas" {
+    assert ods_formula_in("of:=SUM([.A1:.B2])")=="=SUM(A1:B2)"
+    assert ods_formula_in("of:=[$$Sheet2.A1]+[.$$B$$3]")=="=Sheet2!A1+$$B$$3"
+    assert ods_formula_in("of:=SUM([$$'Q1 Sales'.B2:.B10];1)")=="=SUM('Q1 Sales'!B2:B10,1)"
+    assert ods_formula_in("of:=IF([.A1]>0;\"a;b\";\"[x]\")")=="=IF(A1>0,\"a;b\",\"[x]\")"
+    assert ods_formula_in("of:=SUM({1;2|3;4})")=="=SUM({1,2;3,4})"
+    assert ods_formula_in("of:=COM.MICROSOFT.XLOOKUP([.A1];[.B1:.B3];[.C1:.C3])")=="=XLOOKUP(A1,B1:B3,C1:C3)"
+    assert ods_formula_in("of:=LEGACY.NORMSDIST(1)+TRUE()")=="=NORMSDIST(1)+TRUE"
+    assert ods_formula_in("of:=SUM([.A1:.A1048576])+SUM([.$$A$$2:.$$XFD$$3])")=="=SUM(A:A)+SUM($$2:$$3)"
+    assert ods_formula_in("of:=SUM([$$Jan.B2:$$Mar.B2])")=="=SUM(Jan:Mar!B2)"
+    assert ods_formula_in("of:=['file:///x.ods'#$$Sheet1.A1]")=="=#REF!"
+    assert ods_formula_in("msoxl:=SUM(A1:A2)")=="=SUM(A1:A2)"
+    assert ods_formula_in("of:=[$$'it''s'.A1]")=="='it''s'!A1"
+}
+
+test "Excel formulas write as OpenFormula" {
+    assert ods_formula_out("=SUM(A1:B2)")=="of:=SUM([.A1:.B2])"
+    assert ods_formula_out("Sheet2!A1+$$B$$3")=="of:=[$$Sheet2.A1]+[.$$B$$3]"
+    assert ods_formula_out("SUM('Q1 Sales'!B2:B10,1)")=="of:=SUM([$$'Q1 Sales'.B2:.B10];1)"
+    assert ods_formula_out("IF(A1>0,\"a,b\",TRUE)")=="of:=IF([.A1]>0;\"a,b\";TRUE())"
+    assert ods_formula_out("SUM({1,2;3,4})")=="of:=SUM({1;2|3;4})"
+    assert ods_formula_out("XLOOKUP(A1,B1:B3,C1:C3)")=="of:=COM.MICROSOFT.XLOOKUP([.A1];[.B1:.B3];[.C1:.C3])"
+    assert ods_formula_out("SUM(A:A)+SUM($$2:$$3)+LOG10(100)")=="of:=SUM([.A$$1:.A$$1048576])+SUM([.$$A$$2:.$$XFD$$3])+LOG10(100)"
+    assert ods_formula_out("SUM(Jan:Mar!B2)+Rates*1.5E+3")=="of:=SUM([$$Jan.B2:$$Mar.B2])+Rates*1.5E+3"
+    assert ods_formula_out("STDEV.S(A1:A3)")=="of:=COM.MICROSOFT.STDEV.S([.A1:.A3])"
+    for f in ["=SUM(A1:B2)","=Sheet2!A1+$$B$$3","=SUM('Q1 Sales'!B2:B10,1)","=IF(A1>0,\"a,b\",TRUE)","=SUM({1,2;3,4})",
+        "=XLOOKUP(A1,B1:B3,C1:C3)","=SUM(A:A)+SUM($$2:$$3)","=SUM(Jan:Mar!B2)","=AVERAGE(Rates)*2","=ROUND(A1/3,2)&\" units\"","=-A1%^2"] {
+        assert ods_formula_in(ods_formula_out(f))==f
+    }
+}
