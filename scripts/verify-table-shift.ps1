@@ -44,14 +44,18 @@ try {
     Write-Output 'Verified the moved and grown table, its columns, calculated column and structured references'
     $book.SaveAs($savedFile,51)
     # Excel's own Insert and Delete Cells on B3:E7, against Sheets' result:
-    # the table's new range, or refused. Close without saving after.
+    # the table's new range, or refused, its column names when given, and
+    # whether it has a totals row. A sixth field starts the table with a
+    # totals row (B3:E8) and says whether Sheets keeps it ('on') or removes
+    # it ('off'). Close without saving after.
     $cases = @(
         @('A1:F2','insert','down','B5:E9',''), @('B1:E1','delete','up','B2:E6',''), @('A3:A7','insert','right','C3:F7',''),
         @('B5:E6','insert','down','B3:E9',''), @('C3:D7','insert','right','B3:G7','Code Column1 Column2 Units Price Total'),
         @('B4:E5','delete','up','B3:E5',''), @('C3:C7','delete','left','B3:D7','Code Price Total'), @('C1','insert','down','refused',''),
         @('B1:C1','delete','up','refused',''), @('A2:A5','insert','right','refused',''), @('C4:C6','insert','right','refused',''),
-        @('B3:E3','delete','up','refused',''), @('B4:E7','delete','up','refused',''), @('B2:E4','delete','up','refused',''),
-        @('A3:B7','delete','left','refused',''), @('B3:E7','delete','left','refused',''), @('B8:E8','delete','up','totals',''))
+        @('B3:E3','delete','up','refused',''), @('B4:E7','delete','up','B3:E4','Code Units Price Total'), @('B2:E4','delete','up','refused',''),
+        @('A3:B7','delete','left','refused',''), @('B3:E7','delete','left','refused',''), @('B8:E8','delete','up','B3:E7','Code Units Price Total','off'),
+        @('B4:E7','delete','up','refused','','on'))
     $failed = 0
     foreach ($case in $cases) {
         if ($tab.ListObjects.Count) { [void]$tab.ListObjects.Item(1).Unlist() }
@@ -68,10 +72,10 @@ try {
         $t = $tab.ListObjects.Add(1,$tab.Range('B3:E7'),$null,1)
         $t.Name = 'Orders'
         $tab.Range('E4:E7').Formula = '=[@Units]*[@Price]'
+        $totals = $case.Count -gt 5
+        if ($totals) { $t.ShowTotals = $true }
         $expect = $case[3]
-        # The last case deletes the totals row, so it needs one.
-        if ($expect -eq 'totals') { $t.ShowTotals = $true
-            $expect = 'refused' }
+        $expectTotals = if ($expect -eq 'refused') { '' } elseif ($totals -and $case[5] -eq 'on') { 'totals on' } else { 'totals off' }
         $shift = switch ($case[2]) { 'down' { -4121 } 'right' { -4161 } 'up' { -4162 } 'left' { -4159 } }
         $got = ''
         try {
@@ -79,9 +83,15 @@ try {
             $got = $tab.ListObjects.Item(1).Range.Address(0,0)
         } catch { $got = 'refused' }
         $names = ''
-        if ($got -ne 'refused') { $names = (@($tab.ListObjects.Item(1).ListColumns | ForEach-Object { $_.Name }) -join ' ') }
-        if ($got -eq $expect -and ($case[4] -eq '' -or $names -eq $case[4])) { Write-Output "Same: $($case[0]) $($case[1]) $($case[2]) -> $got $names" }
-        else { Write-Output "DIFFERENT: $($case[0]) $($case[1]) $($case[2]) Excel $got $names, Sheets $expect $($case[4])"
+        $gotTotals = ''
+        if ($got -ne 'refused') {
+            $after = $tab.ListObjects.Item(1)
+            $names = (@($after.ListColumns | ForEach-Object { $_.Name }) -join ' ')
+            $gotTotals = if ($after.ShowTotals) { 'totals on' } else { 'totals off' }
+        }
+        $label = "$($case[0]) $($case[1]) $($case[2])$(if ($totals) { ' (with totals row)' })"
+        if ($got -eq $expect -and ($case[4] -eq '' -or $names -eq $case[4]) -and $gotTotals -eq $expectTotals) { Write-Output "Same: $label -> $got $names $gotTotals" }
+        else { Write-Output "DIFFERENT: $label Excel $got $names $gotTotals, Sheets $expect $($case[4]) $expectTotals"
             $failed++ }
     }
     $book.Close($false)
