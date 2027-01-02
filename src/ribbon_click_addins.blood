@@ -1,0 +1,56 @@
+namespace sheets
+
+// --verify-ribbon click-through for Developer → Add-ins.
+
+// The module of the add-in the checks and tests install: a worksheet
+// function, one over a range, a macro and an Auto_Open that marks C1.
+priv fn addin_probe_code() -> str {
+    "Attribute VB_Name = \"SheetsTools\"\r\nOption Explicit\r\n\r\nPublic Function SheetsDouble(x)\r\n    SheetsDouble = x * 2\r\nEnd Function\r\n\r\nPublic Function SheetsTotal(r)\r\n    Dim v, t\r\n    t = 0\r\n    For Each v In r\r\n        t = t + v\r\n    Next v\r\n    SheetsTotal = t\r\nEnd Function\r\n\r\nPrivate Function Hidden()\r\n    Hidden = 1\r\nEnd Function\r\n\r\nSub MarkD1()\r\n    Range(\"D1\").Value = \"marked\"\r\nEnd Sub\r\n\r\nSub Auto_Open()\r\n    Range(\"C1\").Value = \"opened\"\r\nEnd Sub\r\n"
+}
+
+// An .xlam package holding `sources`, as Save As Excel Add-in writes it.
+priv fn addin_probe_package(sources: Vec<VbaSource>) -> Vec<u8> fails { Invalid } {
+    let b = Book { pages: [page("Tools")] }
+    let typed = macro_package_as(workbook_bytes(b)?,true,true)?
+    let .Ok(out) = try xlsm_write_project(typed,sources,macro_project_seed(sources,"SheetsTools.xlam")) else { fail .File }
+    out
+}
+
+// Developer → Add-ins → Excel Add-ins → Browse… (a Sheets add-in) → check it
+// → OK: its function calculates, Auto_Open ran and its macro is listed;
+// then Add-ins and COM Add-ins each explain why they list nothing.
+priv fn check_addins_ribbon() -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let (pid,nonce) = std.sys.Fs.temp_seed("addins")
+    let path = std.path.join(std.sys.temp_dir(),"sheets-addin-$pid-$nonce.xlam")
+    let .Ok(bytes) = try addin_probe_package([VbaSource { name: "SheetsTools",text: addin_probe_code() }]) else { return false }
+    if (try std.sys.Fs.write_atomic(path,bytes)).is_err() { return false }
+    defer { let _ = try std.sys.Fs.remove(path) }
+    let b = Book { pages: [page("Data")] }
+    put(mut b.pages[0],0,"21")
+    put(mut b.pages[0],1,"=SheetsDouble(A1)")
+    recalc(mut b.pages[0])
+    if shown(b.pages[0],1)!="#NAME?" { return false }
+    b.addins.probe = [path.clone()]
+    let scene = ui.Scene.new<Msg>(scene_width(),760.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    if !click_path(mut scene,mut b,mut shell,"Developer",["addins","excelAddins"]) || b.addins.dialog!="excel" { return false }
+    let dialog = ui.key("addins").child("dialog").child("body")
+    if !click_node(mut scene,mut b,mut shell,dialog.child("buttons").child("browse")) || b.addins.draft.len()!=1 || addin_checked(b.addins.draft[0]) { return false }
+    if !click_node(mut scene,mut b,mut shell,dialog.child("names").child("list").child("row0").child("check")) || !addin_checked(b.addins.draft[0]) { return false }
+    if !click_node(mut scene,mut b,mut shell,dialog.child("buttons").child("ok")) || !b.addins.dialog.is_empty() || b.addins.loaded.len()!=1 { return false }
+    addins_sync(mut b)
+    if shown(b.pages[0],1)!="42" || shown(b.pages[0],2)!="opened" { return false }
+    let names = macro_choices(b)
+    if names.len()!=2 || names[0].name!="'${addin_name(path)}'!Auto_Open" || names[1].addin!=addin_name(path) { return false }
+    if !click_path(mut scene,mut b,mut shell,"Developer",["addins","officeAddins"]) || b.addins.dialog!="office" { return false }
+    if !click_node(mut scene,mut b,mut shell,ui.key("officeAddins").child("dialog").child("buttons").child("close")) || !b.addins.dialog.is_empty() { return false }
+    if !click_path(mut scene,mut b,mut shell,"Developer",["addins","comAddins"]) || b.addins.dialog!="com" { return false }
+    click_node(mut scene,mut b,mut shell,ui.key("comAddins").child("dialog").child("body").child("buttons").child("ok")) && b.addins.dialog.is_empty()
+}
+
+test "Ribbon Developer Add-ins, Excel Add-ins and COM Add-ins" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } { assert check_addins_ribbon() }
+    }
+}
