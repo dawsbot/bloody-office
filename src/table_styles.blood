@@ -1,0 +1,448 @@
+namespace sheets
+
+// Home → Format as Table: Excel's built-in table styles (Light 1-21,
+// Medium 1-28, Dark 1-11) drawn from the workbook theme, Table Style
+// Options, and custom table styles saved in styles.xml tableStyles with
+// their dxfs.
+
+// tableStyleInfo switches, as bits of TableRef.options.
+priv const TABLE_FIRST_COLUMN: u64 = 1
+priv const TABLE_LAST_COLUMN: u64 = 2
+priv const TABLE_ROW_STRIPES: u64 = 4
+priv const TABLE_COLUMN_STRIPES: u64 = 8
+
+// A custom table style: its elements' fills and font colours (from dxfs)
+// and, for one read from a file, nothing to write back.
+priv struct TableStyleDef {
+    name: str,
+    whole: Option<u32> = .None,
+    header: Option<u32> = .None,
+    header_ink: Option<u32> = .None,
+    total: Option<u32> = .None,
+    stripe: Option<u32> = .None,
+    column_stripe: Option<u32> = .None,
+    first_column: Option<u32> = .None,
+    last_column: Option<u32> = .None,
+    fresh: bool = false,
+}
+
+priv struct TableStyles { custom: Vec<TableStyleDef> = [], changed: bool = false }
+
+// How one table cell draws.
+@derive(Copy)
+priv struct TablePaint { bg: Option<u32> = .None, ink: Option<u32> = .None, bold: bool = false }
+
+priv fn builtin_table_styles() -> Vec<str> {
+    let out: Vec<str> = []
+    for n in 1..=21 { out.push("TableStyleLight$n") }
+    for n in 1..=28 { out.push("TableStyleMedium$n") }
+    for n in 1..=11 { out.push("TableStyleDark$n") }
+    out
+}
+
+priv fn table_style_label(name: str) -> str {
+    for kind in ["Light","Medium","Dark"] {
+        let prefix = "TableStyle$kind"
+        if name.starts_with(prefix) { return "$kind ${name[prefix.len()..name.len()]}" }
+    }
+    name.clone()
+}
+
+// The family and number of a built-in style: 0 light, 1 medium, 2 dark.
+priv fn table_style_kind(name: str) -> Option<(u64,u64)> {
+    let kinds = ["Light","Medium","Dark"]
+    let limits = [21u64,28,11]
+    for i in 0..3 {
+        let prefix = "TableStyle${kinds[i]}"
+        if !name.starts_with(prefix) { continue }
+        let n = std.num.parse_u64(name[prefix.len()..name.len()]) ?? 0
+        if n>=1 && n<=limits[i] { return .Some((i,n)) }
+    }
+    .None
+}
+
+// The colour a built-in style is drawn in: Text 1 for the first of each
+// group of seven, then Accent 1 to 6.
+priv fn table_accent(t: WorkbookTheme,n: u64) -> u32 {
+    let a = (n-1)%7
+    if a==0 { return theme_rgb(t,ThemeColor { slot: 1 }) }
+    theme_rgb(t,ThemeColor { slot: 3+a })
+}
+
+priv fn tinted(t: WorkbookTheme,n: u64,tint: f64) -> u32 { theme_tint(table_accent(t,n),tint) }
+
+// Role: 0 body, 1 header, 2 total. `stripe` is a banded row or column.
+priv fn builtin_paint(t: WorkbookTheme,kind: u64,n: u64,role: u64,stripe: bool,edge: bool) -> TablePaint {
+    let c = table_accent(t,n)
+    let white = theme_rgb(t,ThemeColor { slot: 0 })
+    let group = (n-1)/7
+    if kind==2 {
+        // Dark: a black header over a dark body with lighter bands.
+        let body = if n<=7 { theme_tint(c,-0.5) } else { tinted(t,2*(n-8)+2,0.6) }
+        if role==1 || role==2 { return TablePaint { bg: .Some(theme_rgb(t,ThemeColor { slot: 1 })),ink: .Some(white),bold: true } }
+        if n<=7 { return TablePaint { bg: .Some(if stripe { theme_tint(c,-0.25) } else { body }),ink: .Some(white),bold: edge } }
+        return TablePaint { bg: .Some(if stripe { tinted(t,2*(n-8)+2,0.4) } else { body }),bold: edge }
+    }
+    if kind==1 {
+        if role==1 {
+            if group==3 { return TablePaint { bg: .Some(theme_tint(c,0.6)),bold: true } }
+            return TablePaint { bg: .Some(if group==1 { theme_rgb(t,ThemeColor { slot: 1 }) } else { c }),ink: .Some(white),bold: true }
+        }
+        if role==2 { return TablePaint { bg: if group==3 { .Some(theme_tint(c,0.6)) } else { .None },bold: true } }
+        let band = if group==3 || group==1 { theme_tint(c,0.6) } else { theme_tint(c,0.8) }
+        let body: Option<u32> = if group==3 || group==1 { .Some(theme_tint(c,0.8)) } else { .None }
+        return TablePaint { bg: if stripe { .Some(band) } else { body },bold: edge }
+    }
+    if role==1 {
+        if group==1 { return TablePaint { bg: .Some(c),ink: .Some(white),bold: true } }
+        return TablePaint { ink: if group==0 && (n-1)%7!=0 { .Some(theme_tint(c,-0.25)) } else { .None },bold: true }
+    }
+    if role==2 { return TablePaint { bold: true } }
+    if group==1 { return TablePaint { bold: edge } }
+    TablePaint { bg: if stripe { .Some(theme_tint(c,0.8)) } else { .None },bold: edge,
+        ink: if group==0 && (n-1)%7!=0 { .Some(theme_tint(c,-0.25)) } else { .None } }
+}
+
+priv fn either(a: Option<u32>,b: Option<u32>) -> Option<u32> { if a.is_some() { a } else { b } }
+
+priv fn custom_paint(s: TableStyleDef,role: u64,stripe: bool,column_stripe: bool,first: bool,last: bool) -> TablePaint {
+    if role==1 { return TablePaint { bg: either(s.header,s.whole),ink: s.header_ink,bold: true } }
+    if role==2 { return TablePaint { bg: either(s.total,s.whole),bold: true } }
+    if first && s.first_column.is_some() { return TablePaint { bg: s.first_column,bold: true } }
+    if last && s.last_column.is_some() { return TablePaint { bg: s.last_column,bold: true } }
+    if stripe && s.stripe.is_some() { return TablePaint { bg: s.stripe } }
+    if column_stripe && s.column_stripe.is_some() { return TablePaint { bg: s.column_stripe } }
+    TablePaint { bg: s.whole }
+}
+
+priv fn table_options(def: TableRef) -> u64 { if def.options_set { def.options } else { TABLE_ROW_STRIPES } }
+
+// How cell `k` of the current tab draws inside a table, if it is in one.
+priv fn table_paint(b: Book,tab: u64,k: u64) -> Option<TablePaint> {
+    let j = k/16384
+    let i = k%16384
+    for def in b.pages[0].data.tables {
+        if def.area.t/1048576!=tab || j<def.area.t%1048576 || j>def.area.b%1048576 || i<def.area.l || i>def.area.r { continue }
+        let r = local_area(def.area)
+        let role: u64 = if def.headers==1 && j==r.t { 1 } else if def.totals>0 && j==r.b { 2 } else { 0 }
+        let options = table_options(def)
+        let first_row = r.t+def.headers
+        let stripe = has_part(options,TABLE_ROW_STRIPES) && (j-first_row)%2==0
+        let column_stripe = has_part(options,TABLE_COLUMN_STRIPES) && (i-r.l)%2==0
+        let first = has_part(options,TABLE_FIRST_COLUMN) && i==r.l
+        let last = has_part(options,TABLE_LAST_COLUMN) && i==r.r
+        let style = if def.style.is_empty() { "TableStyleMedium2" } else { def.style.clone() }
+        for s in b.pages[0].table_styles.custom {
+            if s.name==style { return .Some(custom_paint(s,role,stripe,column_stripe,first,last)) }
+        }
+        let .Some((kind,n)) = table_style_kind(style) else { return .None }
+        return .Some(builtin_paint(b.pages[0].theme,kind,n,role,stripe || column_stripe,first || last))
+    }
+    .None
+}
+
+// ---- Commands ----
+
+priv fn table_at(b: Book) -> Option<u64> {
+    let p = b.pages[b.tab]
+    for i in 0..b.pages[0].data.tables.len() {
+        if contains_cell(b.pages[0].data.tables[i].area,b.tab*TAB_SIZE+p.selected) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn unique_table_name(b: Book) -> str {
+    let n: u64 = 1
+    loop {
+        let name = "Table$n"
+        let taken = for def in b.pages[0].data.tables { if def.name==std.text.upper(name) { break true } } else { false }
+        if !taken && !b.pages[0].data.names.contains(":${std.text.upper(name)}") { return name }
+        n += 1
+    }
+}
+
+// Converts the selection to a table in `style`. Without headers, a row of
+// Column1, Column2… goes into the empty row above, as Excel inserts one.
+priv fn format_as_table(mut b: Book,style: str) -> bool {
+    let tab = b.tab
+    let r = selection(b.pages[tab])
+    if r.l==r.r && r.t==r.b {
+        // One cell: the current region, as Excel picks it.
+        r = current_region(b.pages[tab],r.t*16384+r.l) ?? r
+    }
+    if !b.table_headers {
+        if r.t==0 { b.info = "Leave an empty row above the data for headers"
+            return false }
+        for x in r.l..=r.r {
+            if b.pages[tab].data.raw.contains((r.t-1)*16384+x) { b.info = "Leave an empty row above the data for headers"
+                return false }
+        }
+        for x in r.l..=r.r { put(mut b.pages[tab],(r.t-1)*16384+x,"Column${x-r.l+1}") }
+        r.t -= 1
+    }
+    if r.t==r.b { b.info = "Select headers plus data"
+        return false }
+    let saved = b.pages[tab].anchor
+    b.pages[tab].anchor = .Some(r.t*16384+r.l)
+    b.pages[tab].selected = r.b*16384+r.r
+    b.range_name = unique_table_name(b)
+    let made = define_selection(mut b,true)
+    b.pages[tab].anchor = saved
+    b.pages[tab].selected = r.t*16384+r.l
+    if !made { return false }
+    let index = b.pages[0].data.tables.len()-1
+    b.pages[0].data.tables[index].style = style.clone()
+    b.pages[0].data.tables[index].options = TABLE_ROW_STRIPES
+    b.pages[0].data.tables[index].options_set = true
+    recalc(mut b.pages[tab])
+    true
+}
+
+priv fn table_style_command(mut b: Book,op: str) -> bool {
+    if !op.starts_with("ts:") { return false }
+    let action = op[3..op.len()].clone()
+    if action=="headers" { b.table_headers = !b.table_headers
+        return true }
+    if action.starts_with("apply:") {
+        let style = action[6..action.len()].clone()
+        if let_index(b) is .Some(i) {
+            b.pages[0].data.tables[i].style = style.clone()
+            b.pages[0].data.tables[i].edited = true
+            b.info = "Table style ${table_style_label(style)}"
+        } else if format_as_table(mut b,style) { b.info = "Table created with ${table_style_label(style)}" }
+        else { return true }
+        b.dirty = true
+        return true
+    }
+    if action.starts_with("option:") {
+        let bit = std.num.parse_u64(action[7..action.len()]) ?? 0
+        let .Some(i) = let_index(b) else { b.info = "Select a table cell"
+            return true }
+        let options = table_options(b.pages[0].data.tables[i])
+        b.pages[0].data.tables[i].options = if has_part(options,bit) { options-bit } else { options+bit }
+        b.pages[0].data.tables[i].options_set = true
+        b.pages[0].data.tables[i].edited = true
+        b.dirty = true
+        return true
+    }
+    if action=="total" {
+        if let_index(b).is_none() { b.info = "Select a table cell"
+            return true }
+        table_tool(mut b,"total")
+        return true
+    }
+    if action=="new" { b.table_style_dialog = .Some(TableStyleDialog { name: unique_table_style(b) })
+        return true }
+    let .Some(d) = std.mem.take(mut b.table_style_dialog) else { return true }
+    if action=="cancel" { return true }
+    if action=="ok" {
+        let error = save_table_style(mut b,d)
+        if error.is_empty() { return true }
+        d.error = error
+    }
+    b.table_style_dialog = .Some(move d)
+    true
+}
+
+priv fn let_index(b: Book) -> Option<u64> { table_at(b) }
+
+priv fn unique_table_style(b: Book) -> str {
+    let n: u64 = 1
+    loop {
+        let name = "Table Style $n"
+        let taken = for s in b.pages[0].table_styles.custom { if s.name==name { break true } } else { false }
+        if !taken { return name }
+        n += 1
+    }
+}
+
+priv struct TableStyleDialog { name: str = "", whole: str = "", header: str = "", stripe: str = "", total: str = "", error: str = "" }
+
+priv fn optional_rgb(s: str) -> Option<Option<u32>> {
+    let t = s.trim()
+    if t.is_empty() { return .Some(.None) }
+    let .Some(rgb) = rule_rgb(t) else { return .None }
+    .Some(.Some(rgb))
+}
+
+priv fn save_table_style(mut b: Book,d: TableStyleDialog) -> str {
+    let name = d.name.trim()
+    if name.is_empty() || name.len()>255 { return "Enter a style name" }
+    if table_style_kind(name).is_some() { return "That name belongs to a built-in style" }
+    for s in b.pages[0].table_styles.custom { if s.name==name { return "A table style named $name already exists" } }
+    let .Some(whole) = optional_rgb(d.whole) else { return "Enter colors as #RRGGBB" }
+    let .Some(header) = optional_rgb(d.header) else { return "Enter colors as #RRGGBB" }
+    let .Some(stripe) = optional_rgb(d.stripe) else { return "Enter colors as #RRGGBB" }
+    let .Some(total) = optional_rgb(d.total) else { return "Enter colors as #RRGGBB" }
+    b.pages[0].table_styles.custom.push(TableStyleDef { name: name.clone(),whole,header,stripe,total,fresh: true })
+    b.pages[0].table_styles.changed = true
+    b.dirty = true
+    b.info = "Table style $name added"
+    if let_index(b) is .Some(i) {
+        b.pages[0].data.tables[i].style = name.clone()
+        b.pages[0].data.tables[i].edited = true
+    }
+    ""
+}
+
+priv fn table_style_setting(mut b: Book,key: str,text: str) -> bool {
+    if !key.starts_with("tsd") { return false }
+    let .Some(d) = std.mem.take(mut b.table_style_dialog) else { return true }
+    if key=="tsdName" { d.name = text.clone() } else if key=="tsdWhole" { d.whole = text.clone() }
+    else if key=="tsdHeader" { d.header = text.clone() } else if key=="tsdStripe" { d.stripe = text.clone() } else if key=="tsdTotal" { d.total = text.clone() }
+    b.table_style_dialog = .Some(move d)
+    true
+}
+
+priv fn table_style_dialog_view(d: TableStyleDialog,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    v.key(.Enter,ui.Mods {},.Run { op: "ts:ok" })
+    v.key(.Escape,ui.Mods {},.Run { op: "ts:cancel" })
+    macro_frame(mut v,s,"tableStyle",480.0,380.0) { mut v =>
+        v.text_box("title","New Table Style",.Fill,.Fixed(30.0),s.title)
+        let rows = [("name","Name:","tsdName",d.name.clone()),("whole","Whole Table fill:","tsdWhole",d.whole.clone()),("header","Header Row fill:","tsdHeader",d.header.clone()),
+            ("stripe","First Row Stripe fill:","tsdStripe",d.stripe.clone()),("total","Total Row fill:","tsdTotal",d.total.clone())]
+        for (key,label,setting,value) in rows {
+            v.row(key,ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+                v.text_box("label",label,.Fixed(170.0),.Fill,s.muted)
+                let name = setting.clone()
+                v.field("input",if key=="name" { "" } else { "#RRGGBB or empty" },value,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: name.clone(),text: t } }
+            }
+        }
+        v.text_box("error",d.error,.Fill,.Fixed(22.0),s.strong)
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("ok","OK",.Fixed(96.0),.Fill,s.primary,.Run { op: "ts:ok" })
+            v.button_box("cancel","Cancel",.Fixed(96.0),.Fill,s.plain,.Run { op: "ts:cancel" })
+        }
+    }
+}
+
+priv fn table_style_buttons(b: Book,mut strip: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId) {
+    let current = if let_index(b) is .Some(i) { b.pages[0].data.tables[i].style.clone() } else { "" }
+    ribbon_button(mut strip,"tableHeaders",if b.table_headers { "☑ My table has headers" } else { "☐ My table has headers" },normal,.Run { op: "ts:headers" })
+    for s in b.pages[0].table_styles.custom {
+        ribbon_button(mut strip,"tsCustom${style_key(s.name)}",s.name,if s.name==current { marked } else { normal },.Run { op: "ts:apply:${s.name}" })
+    }
+    for name in builtin_table_styles() {
+        ribbon_button(mut strip,name,table_style_label(name),if name==current { marked } else { normal },.Run { op: "ts:apply:$name" })
+    }
+    ribbon_button(mut strip,"tableStyleNew","New Table Style…",normal,.Run { op: "ts:new" })
+    if let_index(b) is .Some(i) {
+        let def = b.pages[0].data.tables[i]
+        let o = table_options(def)
+        ribbon_button(mut strip,"tableTotalRow","${if def.totals>0 { "☑" } else { "☐" }} Total Row",normal,.Run { op: "ts:total" })
+        let labels = ["First Column","Last Column","Banded Rows","Banded Columns"]
+        let bits = [TABLE_FIRST_COLUMN,TABLE_LAST_COLUMN,TABLE_ROW_STRIPES,TABLE_COLUMN_STRIPES]
+        for n in 0..4 {
+            ribbon_button(mut strip,"tableOption$n","${if has_part(o,bits[n]) { "☑" } else { "☐" }} ${labels[n]}",normal,.Run { op: "ts:option:${bits[n]}" })
+        }
+    }
+}
+
+// ---- styles.xml and table parts ----
+
+priv fn dxf_paint(dxf: str,t: WorkbookTheme) -> (Option<u32>,Option<u32>) {
+    let (fill,_) = style_color(dxf,"bgColor",t)
+    let (fg,_) = style_color(dxf,"fgColor",t)
+    let ink: Option<u32> = .None
+    if (try element(dxf,"font")) is .Ok(e) && e.tag.kind is .StartTag {
+        let (c,_) = style_color(dxf[e.tag.start..e.end],"color",t)
+        ink = c
+    }
+    (either(fill,fg),ink)
+}
+
+priv fn read_table_styles(source: str,t: WorkbookTheme) -> Vec<TableStyleDef> fails { Invalid } {
+    let dxfs = records(source,"dxfs","dxf") ?? []
+    let out: Vec<TableStyleDef> = []
+    for e in elements(source,"tableStyle")? {
+        if e.tag.kind is .EmptyTag { continue }
+        let node = source[e.tag.start..e.end].clone()
+        let s = TableStyleDef { name: attr(e.tag,source,"name") }
+        for el in elements(node,"tableStyleElement")? {
+            let id = std.num.parse_u64(attr(el.tag,node,"dxfId")) ?? std.u64.MAX
+            if id>=dxfs.len() { continue }
+            let (fill,ink) = dxf_paint(dxfs[id],t)
+            match attr(el.tag,node,"type") {
+                "wholeTable" => { s.whole = fill },
+                "headerRow" => { s.header = fill
+                    s.header_ink = ink },
+                "totalRow" => { s.total = fill },
+                "firstRowStripe" => { s.stripe = fill },
+                "firstColumnStripe" => { s.column_stripe = fill },
+                "firstColumn" => { s.first_column = fill },
+                "lastColumn" => { s.last_column = fill },
+                _ => {},
+            }
+        }
+        if !s.name.is_empty() { out.push(s) }
+    }
+    out
+}
+
+priv fn table_dxf(rgb: u32) -> str {
+    "<dxf><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF${rule_hex(rgb)}\"/><bgColor rgb=\"FF${rule_hex(rgb)}\"/></patternFill></fill></dxf>"
+}
+
+// Appends new custom table styles and their dxfs to styles.xml.
+priv fn table_styles_xml(source: str,styles: TableStyles) -> str fails { Invalid } {
+    let fresh: Vec<TableStyleDef> = []
+    for s in styles.custom { if s.fresh { fresh.push(s.clone()) } }
+    if fresh.is_empty() { return source.clone() }
+    let text = source.clone()
+    let next = (records(text,"dxfs","dxf") ?? []).len()
+    let dxfs = ""
+    let nodes = ""
+    for s in fresh {
+        let elements_xml = ""
+        let count: u64 = 0
+        let kinds = [("wholeTable",s.whole),("headerRow",s.header),("totalRow",s.total),("firstRowStripe",s.stripe)]
+        for (kind,fill) in kinds {
+            let .Some(rgb) = fill else { continue }
+            dxfs.push(table_dxf(rgb))
+            elements_xml.push("<tableStyleElement type=\"$kind\" dxfId=\"$next\"/>")
+            next += 1
+            count += 1
+        }
+        nodes.push("<tableStyle name=\"${escaped_attr(s.name)}\" pivot=\"0\" count=\"$count\">$elements_xml</tableStyle>")
+    }
+    if !dxfs.is_empty() {
+        if elements(text,"dxfs")?.is_empty() { text = insert_xml(text,"styleSheet",["tableStyles","colors","extLst"],"<dxfs count=\"0\"></dxfs>")? }
+        else if element(text,"dxfs")?.tag.kind is .EmptyTag { text = replace_element(text,element(text,"dxfs")?,"<dxfs count=\"0\"></dxfs>") }
+        text = extend_table(text,"dxfs",dxfs,next)?
+    }
+    let total = (elements(text,"tableStyle")?).len()+fresh.len()
+    if elements(text,"tableStyles")?.is_empty() {
+        text = insert_xml(text,"styleSheet",["colors","extLst"],"<tableStyles count=\"0\" defaultTableStyle=\"TableStyleMedium2\" defaultPivotStyle=\"PivotStyleLight16\"></tableStyles>")?
+    } else if element(text,"tableStyles")?.tag.kind is .EmptyTag {
+        let e = element(text,"tableStyles")?
+        let tag = text[e.tag.start..e.tag.end].clone()
+        text = replace_element(text,e,"${tag[0..tag.len()-2]}></tableStyles>")
+    }
+    extend_table(text,"tableStyles",nodes,total)?
+}
+
+priv fn table_options_xml(text: str,def: TableRef) -> str fails { Invalid } {
+    if !def.options_set || elements(text,"tableStyleInfo")?.is_empty() { return text.clone() }
+    let out = text.clone()
+    let names = ["showFirstColumn","showLastColumn","showRowStripes","showColumnStripes"]
+    let bits = [TABLE_FIRST_COLUMN,TABLE_LAST_COLUMN,TABLE_ROW_STRIPES,TABLE_COLUMN_STRIPES]
+    for i in 0..4 { out = set_attr(out,element(out,"tableStyleInfo")?.tag,names[i],if has_part(def.options,bits[i]) { 1 } else { 0 }) }
+    out
+}
+
+priv fn read_table_options(text: str) -> Option<u64> fails { Invalid } {
+    for e in elements(text,"tableStyleInfo")? {
+        let names = ["showFirstColumn","showLastColumn","showRowStripes","showColumnStripes"]
+        let bits = [TABLE_FIRST_COLUMN,TABLE_LAST_COLUMN,TABLE_ROW_STRIPES,TABLE_COLUMN_STRIPES]
+        let out: u64 = 0
+        for i in 0..4 {
+            let v = attr(e.tag,text,names[i])
+            if v=="1" || v=="true" { out += bits[i] }
+        }
+        return .Some(out)
+    }
+    .None
+}
