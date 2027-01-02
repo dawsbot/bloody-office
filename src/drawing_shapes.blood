@@ -21,12 +21,23 @@ priv struct FloatShape {
     locked: bool = false,
     added: bool = false,
     text_changed: bool = false,
+    // EMU extent, and for absolute placement the EMU position from A1.
+    // Objects that do not size with cells keep these when rows and columns
+    // change; the frame's far corner is derived from them (placed_frame).
+    cx: u64 = 0,
+    cy: u64 = 0,
+    x: u64 = 0,
+    y: u64 = 0,
+    // A stable id for VBA Shape objects (vba_excel_shapes.blood); not saved.
+    uid: u64 = 0,
 }
 
 priv const SHAPE_MEDIA_LIMIT: u64 = 8388608
 priv const EMU_PER_PIXEL: u64 = 9525
 
+// Hidden rows and columns are zero EMU high or wide, as in Excel.
 priv fn emu_size(p: Page,col: bool,index: u64) -> u64 {
+    if col && p.hidden_cols.contains(index) || !col && (p.data.manual_hidden.contains(index) || p.data.filtered.contains(index)) { return 0 }
     let px = axis_size(p,col,index)
     if !(px>0.0) { return 0 }
     (px*9525.0).to_u64()
@@ -63,6 +74,104 @@ priv fn emu_span(p: Page,col: bool,from: u64,from_off: u64,to: u64,to_off: u64) 
 
 priv fn shape_width_emu(p: Page,f: ChartFrame) -> u64 { emu_span(p,true,f.area.l,f.left,f.area.r,f.right) }
 priv fn shape_height_emu(p: Page,f: ChartFrame) -> u64 { emu_span(p,false,f.area.t,f.top,f.area.b,f.bottom) }
+
+// Walk a signed EMU distance from a point, backwards when negative.
+priv fn emu_move(p: Page,col: bool,index: u64,offset: u64,delta: i64) -> (u64,u64) {
+    if delta>=0 { return emu_walk(p,col,index,0,offset+delta.to_u64()) }
+    let back = (0-delta).to_u64()
+    if back<=offset { return (index,offset-back) }
+    let rest = back-offset
+    let i = index
+    let steps: u64 = 0
+    while i>0 && steps<100000 {
+        i -= 1
+        steps += 1
+        let size = emu_size(p,col,i)
+        if rest<=size { return (i,size-rest) }
+        rest -= size
+    }
+    (0,0)
+}
+
+// Signed EMU from point a to point b on one axis.
+priv fn emu_between(p: Page,col: bool,a: u64,a_off: u64,b: u64,b_off: u64) -> i64 {
+    let lo = std.num.min(a,b)
+    let hi = std.num.max(a,b)
+    let total: u64 = 0
+    let i = lo
+    while i<hi && i-lo<100000 {
+        total += emu_size(p,col,i)
+        i += 1
+    }
+    let span = if b>=a { total.to_i64() } else { 0-total.to_i64() }
+    span+b_off.to_i64()-a_off.to_i64()
+}
+
+// Excel's placement: a one-cell anchor moves without sizing, an absolute
+// anchor neither moves nor sizes, and a two-cell anchor follows editAs.
+priv fn shape_placement(s: FloatShape) -> str {
+    if s.anchor=="one" { return "oneCell" }
+    if s.anchor=="abs" { return "absolute" }
+    frame_placement(s.frame)
+}
+
+priv fn frame_placement(f: ChartFrame) -> str {
+    if f.edit_as=="oneCell" || f.edit_as=="absolute" { return f.edit_as.clone() }
+    "twoCell"
+}
+
+// Record the extent and position the object keeps when lines change.
+priv fn settle_shape(p: Page,mut s: FloatShape) {
+    s.cx = shape_width_emu(p,s.frame)
+    s.cy = shape_height_emu(p,s.frame)
+    s.x = emu_span(p,true,0,0,s.frame.area.l,s.frame.left)
+    s.y = emu_span(p,false,0,0,s.frame.area.t,s.frame.top)
+}
+
+priv fn same_place(a: ChartFrame,b: ChartFrame) -> bool {
+    a.area==b.area && a.left==b.left && a.top==b.top && a.right==b.right && a.bottom==b.bottom
+}
+
+// Where the object sits now. Move-and-size objects use their cells; the
+// others keep their EMU size (and absolute ones their EMU position), so
+// resizing, hiding, inserting or deleting lines moves their far corner.
+priv fn placed_frame(p: Page,s: FloatShape) -> ChartFrame {
+    let mode = shape_placement(s)
+    let f = s.frame.clone()
+    if mode=="twoCell" || s.cx==0 && s.cy==0 && s.x==0 && s.y==0 { return f }
+    if mode=="absolute" {
+        if emu_span(p,true,0,0,f.area.l,f.left)!=s.x {
+            let (l,left) = emu_walk(p,true,0,0,s.x)
+            f.area.l = l
+            f.left = left
+        }
+        if emu_span(p,false,0,0,f.area.t,f.top)!=s.y {
+            let (t,top) = emu_walk(p,false,0,0,s.y)
+            f.area.t = t
+            f.top = top
+        }
+    }
+    if shape_width_emu(p,f)!=s.cx || f.area.r<f.area.l {
+        let (r,right) = emu_walk(p,true,f.area.l,0,f.left+s.cx)
+        f.area.r = r
+        f.right = right
+    }
+    if shape_height_emu(p,f)!=s.cy || f.area.b<f.area.t {
+        let (b,bottom) = emu_walk(p,false,f.area.t,0,f.top+s.cy)
+        f.area.b = b
+        f.bottom = bottom
+    }
+    f
+}
+
+// An object whose place changed with the sheet's lines, not by an edit.
+priv fn shape_drifted(p: Page,s: FloatShape) -> bool {
+    shape_placement(s)!="twoCell" && !same_place(placed_frame(p,s),s.frame)
+}
+
+priv fn shape_dirty(p: Page,s: FloatShape) -> bool {
+    !s.added && (s.frame.changed || s.text_changed || shape_drifted(p,s))
+}
 
 priv fn anchor_kind(t: xml.Token,text: str) -> str {
     if t.named(text,"oneCellAnchor") { return "one" }
@@ -228,14 +337,16 @@ priv fn locked_object(obj: str) -> bool {
     false
 }
 
-priv fn read_shape(p: Page,body: str,kind: str,drawing: str,images: Map<str,str>) -> FloatShape fails { Invalid } {
+priv fn read_shape(p: Page,body: str,kind: str,placement: str,drawing: str,images: Map<str,str>) -> FloatShape fails { Invalid } {
     let obj = shape_object(body)?
     let id = object_id(body,obj)?
     let frame = shape_frame(p,body,kind,obj)?
     frame.drawing = drawing.clone()
     frame.id = id
+    frame.edit_as = placement.clone()
     let part = body[obj.tag.start..obj.end].clone()
     let s = FloatShape { frame,anchor: kind.clone(),locked: locked_object(part) }
+    settle_shape(p,mut s)
     let names = element(part,"cNvPr")?
     s.name = attr(names.tag,part,"name")
     if obj.tag.named(body,"pic") {
@@ -291,7 +402,8 @@ priv fn read_shapes(z: zip.Archive,mut p: Page) {
         for node in nodes {
             let body = text[node.tag.start..node.end]
             let kind = anchor_kind(node.tag,text)
-            let .Ok(s) = try read_shape(p,body,kind,d.path,images) else { continue }
+            let placement = if kind=="two" { attr(node.tag,text,"editAs") } else { "" }
+            let .Ok(s) = try read_shape(p,body,kind,placement,d.path,images) else { continue }
             seen.insert(s.frame.id.clone(),(seen.get(s.frame.id) ?? 0)+1)
             found.push(move s)
             if found.len()>=256 { break }
@@ -411,10 +523,11 @@ priv fn set_shape_text(body: str,s: FloatShape) -> str fails { Invalid } {
 priv fn update_shape_anchor(text: str,p: Page,s: FloatShape) -> str fails { Invalid } {
     let node = shape_anchor(text,s.frame.id)?
     let body = text[node.tag.start..node.end].clone()
-    let f = s.frame
-    if f.changed {
-        let cx = shape_width_emu(p,f)
-        let cy = shape_height_emu(p,f)
+    let f = placed_frame(p,s)
+    let mode = shape_placement(s)
+    if f.changed || !same_place(f,s.frame) {
+        let cx = if mode=="twoCell" { shape_width_emu(p,f) } else { s.cx }
+        let cy = if mode=="twoCell" { shape_height_emu(p,f) } else { s.cy }
         if s.anchor=="two" {
             body = move_anchor(body,"from",f.area.l,f.area.t,f.left,f.top)?
             body = move_anchor(body,"to",f.area.r,f.area.b,f.right,f.bottom)?
@@ -422,7 +535,7 @@ priv fn update_shape_anchor(text: str,p: Page,s: FloatShape) -> str fails { Inva
             body = move_anchor(body,"from",f.area.l,f.area.t,f.left,f.top)?
             body = set_ext(body,"ext",cx,cy)?
         } else {
-            body = set_ext(body,"pos",emu_span(p,true,0,0,f.area.l,f.left),emu_span(p,false,0,0,f.area.t,f.top))?
+            body = set_ext(body,"pos",s.x,s.y)?
             body = set_ext(body,"ext",cx,cy)?
         }
         body = set_object_extent(body,cx,cy)?
@@ -441,7 +554,7 @@ priv fn paint_xml(s: FloatShape) -> str {
 
 priv fn new_anchor_xml(p: Page,s: FloatShape,id: u64,rid: str) -> str {
     let ns = "http://schemas.openxmlformats.org/drawingml/2006"
-    let f = s.frame
+    let f = placed_frame(p,s)
     let cx = shape_width_emu(p,f)
     let cy = shape_height_emu(p,f)
     let flips = "${if s.flip_h { " flipH=\"1\"" } else { "" }}${if s.flip_v { " flipV=\"1\"" } else { "" }}"
@@ -458,7 +571,8 @@ priv fn new_anchor_xml(p: Page,s: FloatShape,id: u64,rid: str) -> str {
         let anchor = if s.text_box { "t" } else { "ctr" }
         "<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"$id\" name=\"$name\"/><xdr:cNvSpPr$flag/></xdr:nvSpPr><xdr:spPr>$xfrm$prst${paint_xml(s)}</xdr:spPr><xdr:txBody><a:bodyPr vertOverflow=\"clip\" rtlCol=\"0\" anchor=\"$anchor\"/><a:lstStyle/>${text_paragraphs(s.text,default_run(s),!s.text_box)}</xdr:txBody></xdr:sp>"
     }
-    let edit = if s.kind=="pic" { " editAs=\"oneCell\"" } else { "" }
+    let placement = shape_placement(s)
+    let edit = if placement!="twoCell" { " editAs=\"$placement\"" } else { "" }
     "<xdr:twoCellAnchor xmlns:xdr=\"$ns/spreadsheetDrawing\" xmlns:a=\"$ns/main\"$edit><xdr:from><xdr:col>${f.area.l}</xdr:col><xdr:colOff>${f.left}</xdr:colOff><xdr:row>${f.area.t}</xdr:row><xdr:rowOff>${f.top}</xdr:rowOff></xdr:from><xdr:to><xdr:col>${f.area.r}</xdr:col><xdr:colOff>${f.right}</xdr:colOff><xdr:row>${f.area.b}</xdr:row><xdr:rowOff>${f.bottom}</xdr:rowOff></xdr:to>$object<xdr:clientData/></xdr:twoCellAnchor>"
 }
 
@@ -493,13 +607,13 @@ priv fn has_shape_edits(p: Page) -> bool { p.shapes_changed }
 priv fn save_page_shapes(mut z: zip.Archive,p: Page,sheet: str) fails { Invalid } {
     let drawings: Vec<str> = []
     for s in p.shapes {
-        if !s.added && (s.frame.changed || s.text_changed) && !drawings.contains(s.frame.drawing) { drawings.push(s.frame.drawing.clone()) }
+        if shape_dirty(p,s) && !drawings.contains(s.frame.drawing) { drawings.push(s.frame.drawing.clone()) }
     }
     for f in p.deleted_shapes { if !drawings.contains(f.drawing) { drawings.push(f.drawing.clone()) } }
     for drawing in drawings {
         let text = xml_part(z,drawing)?
         for s in p.shapes {
-            if !s.added && s.frame.drawing==drawing && (s.frame.changed || s.text_changed) { text = update_shape_anchor(text,p,s)? }
+            if s.frame.drawing==drawing && shape_dirty(p,s) { text = update_shape_anchor(text,p,s)? }
         }
         for f in p.deleted_shapes {
             if f.drawing==drawing { text = replace_element(text,shape_anchor(text,f.id)?,"") }
@@ -532,8 +646,13 @@ priv fn save_page_shapes(mut z: zip.Archive,p: Page,sheet: str) fails { Invalid 
 
 priv fn save_shapes(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
     for i in 0..pages.len() {
-        if pages[i].shapes_changed { save_page_shapes(mut z,pages[i],paths[i])? }
+        if pages[i].shapes_changed || shapes_drifted(pages[i]) { save_page_shapes(mut z,pages[i],paths[i])? }
     }
+}
+
+priv fn shapes_drifted(p: Page) -> bool {
+    for s in p.shapes { if !s.added && shape_drifted(p,s) { return true } }
+    false
 }
 
 priv fn shape_label(s: FloatShape) -> str {
@@ -546,4 +665,25 @@ priv fn shape_label(s: FloatShape) -> str {
         "rightArrow" => "Arrow: Right",
         _ => if s.text_box { "TextBox" } else { "Rectangle" },
     }
+}
+
+// Objects of a copied sheet are new: they are written to the copy's own
+// drawing part, and pictures to new media parts, when the book is saved.
+priv fn copied_shapes(src: Page) -> Vec<FloatShape> {
+    let out: Vec<FloatShape> = []
+    for s in src.shapes {
+        let c = s.clone()
+        c.frame = placed_frame(src,s)
+        c.frame.drawing = ""
+        c.frame.id = ""
+        c.frame.changed = true
+        c.added = true
+        c.text_changed = false
+        if c.anchor!="two" {
+            c.frame.edit_as = shape_placement(s)
+            c.anchor = "two"
+        }
+        out.push(move c)
+    }
+    out
 }

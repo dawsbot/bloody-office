@@ -1,0 +1,235 @@
+namespace sheets
+
+// ActiveSheet.Shapes: the floating pictures, shapes and text boxes of a
+// worksheet (drawing_shapes.blood). A Shape object keeps the shape's `uid`
+// in host.row, so it survives deleting an earlier shape. Positions and
+// sizes are in points from the top-left of A1 (12700 EMU per point).
+// Changes are recorded as one undo step per sheet (macro_apply_changes).
+
+priv const VBA_EMU_PER_POINT: f64 = 12700.0
+
+priv fn vba_xl_shapes(mut rt: VbaRuntime,tab: u64) -> VbaValue fails { VbaError } {
+    vba_xl_object(mut rt,"SHAPES",0,VbaHostRef { book: 1, sheet: rt.excel.ids[tab] })?
+}
+
+// Give every shape on the page a uid, once.
+priv fn vba_xl_shape_uids(mut p: Page) {
+    let next: u64 = 1
+    for s in p.shapes { next = std.num.max(next,s.uid+1) }
+    for i in 0..p.shapes.len() {
+        if p.shapes[i].uid!=0 { continue }
+        p.shapes[i].uid = next
+        next += 1
+    }
+}
+
+priv fn vba_xl_shape(mut rt: VbaRuntime,tab: u64,index: u64) -> VbaValue fails { VbaError } {
+    vba_xl_shape_uids(mut rt.excel.pages[tab])
+    if index>=rt.excel.pages[tab].shapes.len() { fail vba_fail(9) }
+    let uid = rt.excel.pages[tab].shapes[index].uid
+    vba_xl_object(mut rt,"SHAPE",0,VbaHostRef { book: 1, sheet: rt.excel.ids[tab], row: uid })?
+}
+
+// The page and current index of a Shape (or text) object.
+priv fn vba_xl_shape_at(rt: VbaRuntime,h: u64) -> (u64,u64) fails { VbaError } {
+    let o = rt.objects[h]
+    let tab = vba_xl_tab_of(rt,o.host.sheet)?
+    let shapes = rt.excel.pages[tab].shapes
+    for i in 0..shapes.len() { if shapes[i].uid==o.host.row { return (tab,i) } }
+    fail vba_xl_error(-2147024809,"The item with the specified name wasn't found.")
+}
+
+priv fn vba_xl_shape_item(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,key: VbaValue) -> VbaValue fails { VbaError } {
+    let v = vba_xl_scalar(prog,mut rt,key.clone())?
+    if v.tag==.String {
+        let want = std.text.upper(v.s)
+        let shapes = rt.excel.pages[tab].shapes
+        for i in 0..shapes.len() { if std.text.upper(shapes[i].name)==want { return vba_xl_shape(mut rt,tab,i)? } }
+        fail vba_xl_error(-2147024809,"The item with the specified name wasn't found.")
+    }
+    let n = vba_xl_long(prog,mut rt,v)?
+    if n<1 || n.to_u64()>rt.excel.pages[tab].shapes.len() { fail vba_xl_error(-2147024809,"The index into the specified collection is out of bounds.") }
+    vba_xl_shape(mut rt,tab,n.to_u64()-1)?
+}
+
+priv fn vba_xl_points(prog: VbaProgram,mut rt: VbaRuntime,args: Vec<VbaArg>,k: u64,name: str) -> u64 fails { VbaError } {
+    let .Some(v) = vba_arg(args,k,name) else { fail vba_fail(449) }
+    let x = vba_to_tag(vba_xl_scalar(prog,mut rt,v.clone())?,.Double)?.f
+    if !(x>=0.0) || x>169000000.0 { fail vba_fail(5) }
+    (x*VBA_EMU_PER_POINT).to_u64()
+}
+
+// Put a shape at an EMU position and size from A1.
+priv fn vba_xl_place(p: Page,mut s: FloatShape,x: u64,y: u64,cx: u64,cy: u64) {
+    let (l,left) = emu_walk(p,true,0,0,x)
+    let (t,top) = emu_walk(p,false,0,0,y)
+    let (r,right) = emu_walk(p,true,l,0,left+cx)
+    let (b,bottom) = emu_walk(p,false,t,0,top+cy)
+    s.frame = ChartFrame { area: Rect { l,t,r,b },left,top,right,bottom,changed: true,..s.frame.clone() }
+    settle_shape(p,mut s)
+}
+
+priv fn vba_xl_touch_shapes(mut p: Page) {
+    p.shapes_changed = true
+    p.shape_rev += 1
+}
+
+// Shapes.AddShape(Type, Left, Top, Width, Height) and
+// Shapes.AddTextbox(Orientation, Left, Top, Width, Height).
+priv fn vba_xl_add_shape(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,args: Vec<VbaArg>,text_box: bool) -> VbaValue fails { VbaError } {
+    let p = rt.excel.pages[tab]
+    if p.locked { fail vba_xl_error(1004,"The sheet is protected") }
+    if p.shapes.len()>=256 { fail vba_xl_error(1004,"This sheet has too many objects") }
+    let .Some(kind_arg) = vba_arg(args,0,if text_box { "ORIENTATION" } else { "TYPE" }) else { fail vba_fail(449) }
+    let code = vba_xl_long(prog,mut rt,kind_arg)?
+    let kind = if text_box { "rect" } else {
+        match code { 1 => "rect", 5 => "roundRect", 9 => "ellipse", 33 => "rightArrow", _ => fail vba_fail(5) }
+    }
+    let x = vba_xl_points(prog,mut rt,args,1,"LEFT")?
+    let y = vba_xl_points(prog,mut rt,args,2,"TOP")?
+    let cx = vba_xl_points(prog,mut rt,args,3,"WIDTH")?
+    let cy = vba_xl_points(prog,mut rt,args,4,"HEIGHT")?
+    let s = new_shape(rt.excel.pages[tab],kind,text_box,ChartFrame {})
+    vba_xl_place(rt.excel.pages[tab],mut s,x,y,cx,cy)
+    rt.excel.pages[tab].shapes.push(move s)
+    vba_xl_touch_shapes(mut rt.excel.pages[tab])
+    vba_xl_shape(mut rt,tab,rt.excel.pages[tab].shapes.len()-1)?
+}
+
+priv fn vba_xl_shapes_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let tab = vba_xl_tab_of(rt,rt.objects[h].host.sheet)?
+    match key {
+        "COUNT" => vba_long(rt.excel.pages[tab].shapes.len().to_i64()),
+        "ITEM" | "" => {
+            let .Some(k) = vba_arg(args,0,"INDEX") else { fail vba_fail(449) }
+            vba_xl_shape_item(prog,mut rt,tab,k)?
+        },
+        "ADDSHAPE" => vba_xl_add_shape(prog,mut rt,tab,args,false)?,
+        "ADDTEXTBOX" => vba_xl_add_shape(prog,mut rt,tab,args,true)?,
+        "PARENT" => vba_xl_sheet(mut rt,tab)?,
+        _ => fail vba_fail(438),
+    }
+}
+
+priv fn vba_xl_shape_type(s: FloatShape) -> i64 {
+    if s.kind=="pic" { return 13 }
+    if s.text_box { return 17 }
+    if s.kind=="line" || s.kind=="arrow" { return 9 }
+    1
+}
+
+priv fn vba_xl_shape_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let (tab,i) = vba_xl_shape_at(rt,h)?
+    let p = rt.excel.pages[tab]
+    let s = p.shapes[i]
+    let f = placed_frame(p,s)
+    let host = rt.objects[h].host
+    match key {
+        "NAME" => vba_str(s.name),
+        "LEFT" => vba_double(emu_span(p,true,0,0,f.area.l,f.left).to_f64()/VBA_EMU_PER_POINT),
+        "TOP" => vba_double(emu_span(p,false,0,0,f.area.t,f.top).to_f64()/VBA_EMU_PER_POINT),
+        "WIDTH" => vba_double(shape_width_emu(p,f).to_f64()/VBA_EMU_PER_POINT),
+        "HEIGHT" => vba_double(shape_height_emu(p,f).to_f64()/VBA_EMU_PER_POINT),
+        "TYPE" => vba_long(vba_xl_shape_type(s)),
+        "ID" => vba_long((std.num.parse_u64(s.frame.id) ?? 0).to_i64()),
+        "VISIBLE" => vba_long(-1),
+        "TEXTFRAME2" => vba_xl_object(mut rt,"TEXTFRAME2",0,host)?,
+        "TEXTFRAME" => vba_xl_object(mut rt,"TEXTFRAME",0,host)?,
+        "PARENT" => vba_xl_sheet(mut rt,tab)?,
+        "DELETE" => {
+            if p.locked || s.locked { fail vba_xl_error(1004,"The object is protected") }
+            let gone = s.frame.clone()
+            let added = s.added
+            let _ = rt.excel.pages[tab].shapes.remove(i) catch { _ => fail vba_fail(9) }
+            if !added { rt.excel.pages[tab].deleted_shapes.push(gone) }
+            vba_xl_touch_shapes(mut rt.excel.pages[tab])
+            vba_empty()
+        },
+        "SELECT" => vba_empty(),
+        _ => fail vba_fail(438),
+    }
+}
+
+priv fn vba_xl_shape_set(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,move value: VbaValue) fails { VbaError } {
+    let (tab,i) = vba_xl_shape_at(rt,h)?
+    if rt.excel.pages[tab].locked || rt.excel.pages[tab].shapes[i].locked { fail vba_xl_error(1004,"The object is protected") }
+    if key=="NAME" {
+        let name = vba_xl_text(prog,mut rt,value)?
+        if name.is_empty() || name.len()>255 { fail vba_fail(5) }
+        rt.excel.pages[tab].shapes[i].name = name
+        vba_xl_touch_shapes(mut rt.excel.pages[tab])
+        return
+    }
+    if !(key=="LEFT" || key=="TOP" || key=="WIDTH" || key=="HEIGHT") { fail vba_fail(438) }
+    let x = vba_to_tag(vba_xl_scalar(prog,mut rt,move value)?,.Double)?.f
+    if !(x>=0.0) || x>169000000.0 { fail vba_fail(5) }
+    let emu = (x*VBA_EMU_PER_POINT).to_u64()
+    let p = rt.excel.pages[tab]
+    let s = p.shapes[i].clone()
+    let f = placed_frame(p,s)
+    let left = emu_span(p,true,0,0,f.area.l,f.left)
+    let top = emu_span(p,false,0,0,f.area.t,f.top)
+    let cx = shape_width_emu(p,f)
+    let cy = shape_height_emu(p,f)
+    match key {
+        "LEFT" => left = emu,
+        "TOP" => top = emu,
+        "WIDTH" => cx = emu,
+        _ => cy = emu,
+    }
+    vba_xl_place(p,mut s,left,top,cx,cy)
+    rt.excel.pages[tab].shapes[i] = move s
+    vba_xl_touch_shapes(mut rt.excel.pages[tab])
+}
+
+// TextFrame2.TextRange.Text and TextFrame.Characters.Text.
+priv fn vba_xl_text_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let (tab,i) = vba_xl_shape_at(rt,h)?
+    let o = rt.objects[h].clone()
+    match o.class {
+        "TEXTFRAME2" => match key {
+            "TEXTRANGE" => vba_xl_object(mut rt,"TEXTRANGE2",0,o.host)?,
+            "HASTEXT" => vba_long(if rt.excel.pages[tab].shapes[i].text.is_empty() { 0 } else { -1 }),
+            _ => fail vba_fail(438),
+        },
+        "TEXTFRAME" => match key {
+            "CHARACTERS" => vba_xl_object(mut rt,"CHARACTERS",0,o.host)?,
+            _ => fail vba_fail(438),
+        },
+        _ => match key {
+            "TEXT" | "" => vba_str(rt.excel.pages[tab].shapes[i].text.replace("\n","\r")),
+            _ => fail vba_fail(438),
+        },
+    }
+}
+
+priv fn vba_xl_text_set(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,move value: VbaValue) fails { VbaError } {
+    let class = rt.objects[h].class.clone()
+    if !(class=="TEXTRANGE2" || class=="CHARACTERS") || !(key=="TEXT" || key=="") { fail vba_fail(438) }
+    let (tab,i) = vba_xl_shape_at(rt,h)?
+    let s = rt.excel.pages[tab].shapes[i]
+    if rt.excel.pages[tab].locked || s.locked { fail vba_xl_error(1004,"The object is protected") }
+    if !shape_has_text(s) { fail vba_xl_error(-2147024809,"This object has no text") }
+    let text = vba_xl_text(prog,mut rt,value)?.replace("\r\n","\n").replace("\r","\n")
+    if text.len()>32767 { fail vba_fail(5) }
+    rt.excel.pages[tab].shapes[i].text = text
+    rt.excel.pages[tab].shapes[i].text_changed = true
+    vba_xl_touch_shapes(mut rt.excel.pages[tab])
+}
+
+priv fn vba_xl_shape_items(mut rt: VbaRuntime,tab: u64) -> Vec<VbaValue> fails { VbaError } {
+    let out: Vec<VbaValue> = []
+    for i in 0..rt.excel.pages[tab].shapes.len() { out.push(vba_xl_shape(mut rt,tab,i)?) }
+    out
+}
+
+// Office (mso) constants used with Shapes.
+priv fn vba_office_constant(key: str) -> Option<VbaValue> {
+    let n: i64 = match key {
+        "MSOSHAPERECTANGLE" => 1, "MSOSHAPEROUNDEDRECTANGLE" => 5, "MSOSHAPEOVAL" => 9, "MSOSHAPERIGHTARROW" => 33,
+        "MSOTEXTORIENTATIONHORIZONTAL" => 1, "MSOAUTOSHAPE" => 1, "MSOPICTURE" => 13, "MSOTEXTBOX" => 17, "MSOLINE" => 9,
+        "MSOTRUE" => -1, "MSOFALSE" => 0,
+        _ => return .None,
+    }
+    .Some(vba_long(n))
+}
