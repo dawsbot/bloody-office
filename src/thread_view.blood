@@ -1,0 +1,245 @@
+namespace sheets
+
+// Review → New Threaded Comment, Reply, Resolve or Reopen, Delete Thread
+// and Convert to Comments. Selecting a cell with a thread opens its card
+// under the formula bar; the purple corner marks threads and the red one
+// notes, as in Excel. New comments carry the Options user name.
+
+priv struct ThreadDialog { text: str = "",reply: bool = false,error: str = "" }
+
+priv fn thread_indicator(mut v: ui.View<Msg>,resolved: bool) {
+    let ink = if resolved { 0x8a8886 } else { 0x7b4fc2 }
+    for n in 0..8 {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(-1.0,n.to_f32()+1.0,8.0-n.to_f32(),1.0),
+            pin_x: .End,fill: ui.Color.from_rgb(ink,1.0) })
+    }
+}
+
+// Excel's dT form, UTC, and a seed for new ids.
+priv fn thread_stamp() -> (str,u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let d = std.time.utc(now)
+    let t = d.time
+    let when = "${std.time.format_date(d.date)}T${pivot_two_digits(t.hour.to_u64())}:${pivot_two_digits(t.minute.to_u64())}:${pivot_two_digits(t.second.to_u64())}.00"
+    (when,now.ns.to_u64())
+}
+
+priv fn thread_time(when: str) -> str {
+    if when.len()<16 { return when.clone() }
+    "${when[0..10]} ${when[11..16]}"
+}
+
+priv fn thread_keys(p: Page) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    for k in p.threads.items.keys_view() { keys.push(k) }
+    keys.sort()
+    keys
+}
+
+priv fn delete_selected_threads(mut b: Book) -> str {
+    let i = b.tab
+    let warning = thread_warning(b.pages[i])
+    if !warning.is_empty() { return warning }
+    let areas = selection_areas(b.pages[i])
+    let doomed: Vec<u64> = []
+    for k in thread_keys(b.pages[i]) {
+        for r in areas {
+            if contains_cell(r,k) { doomed.push(k)
+                break }
+        }
+    }
+    if doomed.is_empty() { return "No threaded comments in the selection" }
+    let selected = b.pages[i].selected
+    let start = b.pages[i].undo.len()
+    let batch = b.pages[i].batch+1
+    b.pages[i].batch = batch
+    for k in doomed {
+        let issue = thread_change(mut b.pages[i],k,.None)
+        if !issue.is_empty() { return issue }
+    }
+    merge_batches(mut b.pages[i],start,batch)
+    b.pages[i].selected = selected
+    b.dirty = true
+    if doomed.len()==1 { "Deleted thread from ${label(doomed[0])}" } else { "Deleted ${doomed.len()} threads" }
+}
+
+// Post the dialog's text as a new thread or a reply.
+priv fn thread_post(mut b: Book,when: str,seed: u64) -> bool {
+    let .Some(d) = std.mem.take(mut b.thread_dialog) else { return false }
+    share_people(mut b.pages)
+    let i = b.tab
+    let k = b.pages[i].selected
+    let issue = if b.pages[i].threads.items.contains(k) { reply_thread(mut b.pages[i],k,b.user_name,d.text,when,seed) }
+        else { start_thread(mut b.pages[i],k,b.user_name,d.text,when,seed) }
+    if !issue.is_empty() {
+        b.thread_dialog = .Some(ThreadDialog { error: issue,..d })
+        return false
+    }
+    share_people(mut b.pages)
+    b.dirty = true
+    b.info = if d.reply { "Replied in ${label(k)}" } else { "Comment added to ${label(k)}" }
+    true
+}
+
+priv fn thread_action(mut b: Book,op: str,when: str,seed: u64) {
+    let i = b.tab
+    let k = b.pages[i].selected
+    let existing = b.pages[i].threads.items.lookup(k)
+    if op=="new" || op=="reply" {
+        let warning = thread_warning(b.pages[i])
+        if !warning.is_empty() { b.info = warning
+            return }
+        if existing.is_none() && op=="reply" { b.info = "No threaded comment in ${label(k)}"
+            return }
+        if existing.is_none() && b.pages[i].notes.items.contains(k) { b.info = "${label(k)} has a note. Use Convert to Comments first."
+            return }
+        b.thread_dialog = .Some(ThreadDialog { reply: existing.is_some() })
+    } else if op=="post" { let _ = thread_post(mut b,when,seed) }
+    else if op=="cancel" { b.thread_dialog = .None }
+    else if op=="resolve" {
+        let .Some(t) = existing else { b.info = "No threaded comment in ${label(k)}"
+            return }
+        let done = !thread_resolved(t)
+        let issue = resolve_thread(mut b.pages[i],k,done)
+        if issue.is_empty() { b.dirty = true
+            b.info = if done { "Resolved thread in ${label(k)}" } else { "Reopened thread in ${label(k)}" } }
+        else { b.info = issue }
+    } else if op=="delete" { b.info = delete_selected_threads(mut b) }
+    else if op=="convert" {
+        share_people(mut b.pages)
+        let (n,issue) = convert_notes(mut b.pages[i],when,seed)
+        if n>0 { share_people(mut b.pages)
+            b.dirty = true }
+        b.info = if !issue.is_empty() { issue } else if n==1 { "Converted 1 note to a comment" } else { "Converted $n notes to comments" }
+    }
+    b.clip_notice = true
+}
+
+priv fn thread_command(mut b: Book,op: str,mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Clock } {
+    if !op.starts_with("thread:") { return false }
+    let (when,seed) = thread_stamp()
+    thread_action(mut b,op[7..op.len()],when,seed)
+    if b.thread_dialog.is_some() { cmds.focus(ui.key("threadDialog").child("dialog").child("input").child("field")) }
+    else { cmds.focus(ui.key("root").child("grid")) }
+    true
+}
+
+priv fn thread_setting(mut b: Book,key: str,text: str) -> bool {
+    if key!="threadText" { return false }
+    if std.mem.take(mut b.thread_dialog) is .Some(d) { b.thread_dialog = .Some(ThreadDialog { text: text.clone(),error: "",..d }) }
+    true
+}
+
+// Options → User name, kept beside the preferences file. Sheets never
+// reads the operating system's account name.
+priv fn user_name_path(store: str) -> str {
+    let settings = settings_path(store)
+    if settings.is_empty() { return "" }
+    let .Ok(dir) = try std.path.parent(settings) else { return "" }
+    std.path.join(dir,"user-name-v1.txt")
+}
+
+priv fn clean_user_name(text: str) -> str {
+    let name = ""
+    for c in text.replace("\r"," ").replace("\n"," ").trim().chars() {
+        if c>=32 && c!=127 { name.push_char(c) }
+    }
+    if std.utf16.utf8_to_utf16(name).len()>255 { return "" }
+    name
+}
+
+priv fn user_setting(mut b: Book,key: str,text: str) -> bool needs { std.sys.Fs } {
+    if key!="userName" { return false }
+    let name = clean_user_name(text)
+    b.user_name = if name.is_empty() { "Author" } else { name.clone() }
+    b.note_author = b.user_name.clone()
+    let path = user_name_path(b.recent.store)
+    b.option_status = "Applied to this window"
+    if path.is_empty() { return true }
+    let .Ok(dir) = try std.path.parent(path) else { return true }
+    if (try std.sys.Fs.make_dir_all(dir)).is_ok() && (try std.sys.Fs.write_atomic(path,"${b.user_name}\n")).is_ok() {
+        b.option_status = "Saved on this computer"
+    }
+    true
+}
+
+priv fn load_user_name(mut b: Book) needs { std.sys.Fs } {
+    let path = user_name_path(b.recent.store)
+    if path.is_empty() { return }
+    let name = clean_user_name(std.sys.Fs.read_text(path) ?? "")
+    if name.is_empty() { return }
+    b.user_name = name.clone()
+    b.note_author = name
+}
+
+priv fn thread_buttons(b: Book,mut strip: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId) {
+    let p = b.pages[b.tab]
+    let t = p.threads.items.lookup(p.selected)
+    let resolved = if t is .Some(thread) { thread_resolved(thread) } else { false }
+    ribbon_button(mut strip,"newThread",if t.is_some() { "Reply to Comment" } else { "New Threaded Comment" },normal,.Run { op: "thread:new" })
+    ribbon_button(mut strip,"resolveThread",if resolved { "Reopen Thread" } else { "Resolve Thread" },if resolved { marked } else { normal },.Run { op: "thread:resolve" })
+    ribbon_button(mut strip,"deleteThread","Delete Thread",normal,.Run { op: "thread:delete" })
+    ribbon_button(mut strip,"convertNotes","Convert to Comments",normal,.Run { op: "thread:convert" })
+}
+
+priv fn thread_height(mut v: ui.View<Msg>) -> f32 { std.num.clamp(v.height()*0.2,112.0,196.0) }
+
+priv fn thread_panel(b: Book,mut v: ui.View<Msg>,t: CellThread,id: u64,height: f32,button: ui.StyleId) {
+    let resolved = thread_resolved(t)
+    let paper = v.style(ui.Style { bg: color(if resolved { 0xf3f2f1 } else { 0xf7f3fc }),border: color(0xc8b6e6),border_w: 1.0,clip_children: true })
+    let head = v.style(ui.Style { color: color(0x3b2a5c),font: ui.Font { size_pt: 14.0,face: ui.FACE_BOLD },clip_children: true })
+    let who = v.style(ui.Style { color: color(0x5c2e91),font: ui.Font { size_pt: 13.0,face: ui.FACE_MEDIUM },clip_children: true })
+    let ink = v.style(ui.Style { color: color(0x2b2433),font: ui.Font { size_pt: 14.0 },clip_children: true })
+    let p = b.pages[b.tab]
+    v.col("thread",ui.Box { h: .Fixed(height),pad: ui.Insets.xy(14.0,5.0),gap: 2.0,style: paper }) { mut v =>
+        v.row("head",ui.Box { h: .Fixed(27.0),gap: 6.0 }) { mut v =>
+            let count = t.comments.len()-1
+            let state = if resolved { "Resolved" } else if count==1 { "1 reply" } else { "$count replies" }
+            v.text_box("title","${label(id)}    Thread · $state",.Fill,.Fill,head)
+            v.button_box("reply","Reply",.Fixed(64.0),.Fill,button,.Run { op: "thread:reply" })
+            v.button_box("resolve",if resolved { "Reopen" } else { "Resolve" },.Fixed(76.0),.Fill,button,.Run { op: "thread:resolve" })
+            v.button_box("delete","Delete Thread",.Fixed(112.0),.Fill,button,.Run { op: "thread:delete" })
+        }
+        v.scroll("items$id",ui.Box { h: .Fill }) { mut v =>
+            for i in 0..std.num.min(t.comments.len(),200) {
+                let c = t.comments[i]
+                v.text_box("who$i","${person_name(p.threads,c.person)}    ${thread_time(c.when)}",.Fill,.Fixed(19.0),who)
+                let lines = c.text.split("\n")
+                for j in 0..std.num.min(lines.len(),40) { v.text_box("text${i}_$j",lines[j],.Fill,.Fixed(20.0),ink) }
+            }
+        }
+    }
+}
+
+priv fn thread_dialog_view(b: Book,d: ThreadDialog,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x7b4fc2),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    let warning = v.style(ui.Style { color: color(0xa32920),font: ui.Font { size_pt: 13.0 } })
+    v.key(.Enter,ui.Mods {},.Run { op: "thread:post" })
+    v.key(.Escape,ui.Mods {},.Run { op: "thread:cancel" })
+    let p = b.pages[b.tab]
+    let k = p.selected
+    let t = p.threads.items.lookup(k)
+    macro_frame(mut v,s,"threadDialog",480.0,330.0) { mut v =>
+        v.text_box("title","${if d.reply { "Reply" } else { "New Comment" }}     ${label(k)}",.Fill,.Fixed(30.0),s.title)
+        v.col("thread",ui.Box { h: .Fill,style: s.list,gap: 1.0 }) { mut v =>
+            if t is .Some(thread) {
+                let first = if thread.comments.len()>4 { thread.comments.len()-4 } else { 0 }
+                for i in first..thread.comments.len() {
+                    let c = thread.comments[i]
+                    v.text_box("item$i","${person_name(p.threads,c.person)}: ${c.text.replace("\n"," ")}",.Fill,.Fixed(24.0),s.row)
+                }
+            } else { v.text_box("none","Start a conversation. Others can reply in Excel.",.Fill,.Fixed(24.0),s.muted) }
+        }
+        v.text_box("author","Posting as ${b.user_name}  (File → Options → User name)",.Fill,.Fixed(22.0),s.muted)
+        v.row("input",ui.Box { h: .Fixed(34.0) }) { mut v =>
+            v.field("field","",d.text,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move text => .Setting { key: "threadText",text } }
+        }
+        v.text_box("hint",if d.error.is_empty() { "Enter posts. Esc cancels." } else { d.error },.Fill,.Fixed(20.0),if d.error.is_empty() { s.muted } else { warning })
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("post",if d.reply { "Reply" } else { "Post" },.Fixed(96.0),.Fill,s.primary,.Run { op: "thread:post" })
+            v.button_box("cancel","Cancel",.Fixed(96.0),.Fill,s.plain,.Run { op: "thread:cancel" })
+        }
+    }
+}

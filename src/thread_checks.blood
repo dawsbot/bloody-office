@@ -1,0 +1,244 @@
+namespace sheets
+
+priv const THREAD_WHEN: str = "2026-12-31T09:30:00.00"
+
+priv fn thread_sample() -> Book {
+    let p = page("Review")
+    put(mut p,0,"Item")
+    put(mut p,16384,"Pears")
+    put(mut p,32768,"Apples")
+    let _ = start_thread(mut p,16384,"Ann","Check the price",THREAD_WHEN,11)
+    let _ = reply_thread(mut p,16384,"Bo","Done & dusted <ok>",THREAD_WHEN,12)
+    let _ = note_change(mut p,2,.Some(CellNote { author: "Ann",text: "Plain note" }))
+    Book { pages: [p],user_name: "Ann",note_author: "Ann" }
+}
+
+// An Excel-style file: a thread with a reply and a mention, a resolved
+// thread, the legacy placeholders and their VML shapes, and an extLst.
+priv fn excel_thread_file() -> Vec<u8> fails { Invalid, zip.Error } {
+    let b = Book { pages: [page("Sheet1")] }
+    put(mut b.pages[0],0,"Total")
+    let _ = note_change(mut b.pages[0],1,.Some(CellNote { author: "tc={00000000-0000-4000-8000-0000000000A1}",text: "${THREAD_BANNER}    Old placeholder" }))
+    let _ = note_change(mut b.pages[0],16385,.Some(CellNote { author: "tc={00000000-0000-4000-8000-0000000000B1}",text: "${THREAD_BANNER}    Fixed" }))
+    let _ = note_change(mut b.pages[0],3,.Some(CellNote { author: "Lee",text: "Real note" }))
+    let z = zip.Archive.from_bytes_with(workbook_bytes(b)?,xlsx_limits())?
+    let threads = "<ThreadedComments xmlns=\"$THREAD_NS\" xmlns:x=\"$MAIN_XML\">"
+    threads.push("<threadedComment ref=\"B1\" dT=\"2024-05-01T10:00:00.00\" personId=\"{P1}\" id=\"{00000000-0000-4000-8000-0000000000A1}\" custom=\"keep\"><text>Hello @Bo</text><mentions><mention mentionpersonId=\"{P2}\" mentionId=\"{M1}\" startIndex=\"6\" length=\"3\"/></mentions></threadedComment>")
+    threads.push("<threadedComment ref=\"B1\" dT=\"2024-05-02T10:00:00.00\" personId=\"{P2}\" id=\"{00000000-0000-4000-8000-0000000000A2}\" parentId=\"{00000000-0000-4000-8000-0000000000A1}\"><text>Hi</text></threadedComment>")
+    threads.push("<threadedComment ref=\"B2\" dT=\"2024-05-03T10:00:00.00\" personId=\"{P1}\" id=\"{00000000-0000-4000-8000-0000000000B1}\" done=\"1\"><text>Fixed</text></threadedComment>")
+    threads.push("<extLst><ext uri=\"{X}\"><keep/></ext></extLst></ThreadedComments>")
+    let persons = "<personList xmlns=\"$THREAD_NS\" xmlns:x=\"$MAIN_XML\"><person displayName=\"Ann Lee\" id=\"{P1}\" userId=\"ann\" providerId=\"None\"/><person displayName=\"Bo\" id=\"{P2}\" userId=\"bo@example.com\" providerId=\"AD\" extra=\"1\"/></personList>"
+    store_part(mut z,"xl/threadedComments/threadedComment1.xml",threads)?
+    store_part(mut z,"xl/persons/person.xml",persons)?
+    add_override(mut z,"xl/threadedComments/threadedComment1.xml","application/vnd.ms-excel.threadedcomments+xml")?
+    add_override(mut z,"xl/persons/person.xml","application/vnd.ms-excel.person+xml")?
+    let path = "xl/worksheets/sheet1.xml"
+    let parts = note_parts(z,path,xml_part(z,path)?)?
+    store_part(mut z,parts.rel_path,append_xml(parts.rels,"Relationships","<Relationship Id='rId90' Type='$THREAD_REL' Target='../threadedComments/threadedComment1.xml'/>")?)?
+    let rels = xml_part(z,"xl/_rels/workbook.xml.rels")?
+    store_part(mut z,"xl/_rels/workbook.xml.rels",append_xml(rels,"Relationships","<Relationship Id='rId90' Type='$PERSON_REL' Target='persons/person.xml'/>")?)?
+    z.to_bytes()
+}
+
+test "Excel threaded comments import with replies, resolve state, people and placeholders" {
+    let data = excel_thread_file()?
+    let pages = unpack(data)?
+    let p = pages[0]
+    assert !p.threads.blocked && !p.notes.blocked
+    assert p.threads.items.len()==2 && p.notes.items.len()==1 && p.notes.items.get(3)?.text=="Real note"
+    let t = p.threads.items.get(1)?
+    assert t.comments.len()==2 && t.comments[0].text=="Hello @Bo" && t.comments[1].text=="Hi" && !thread_resolved(t)
+    assert person_name(p.threads,t.comments[0].person)=="Ann Lee" && person_name(p.threads,t.comments[1].person)=="Bo"
+    assert t.legacy.ends_with("Old placeholder")
+    assert thread_resolved(p.threads.items.get(16385)?)
+    // An unrelated edit keeps every thread part byte for byte.
+    let b = Book { pages,original_xlsx: data.clone() }
+    put(mut b.pages[0],5,"x")
+    let _ = b.pages[0].changed_cells.insert(5)
+    let saved = zip.Archive.from_bytes_with(workbook_bytes(b)?,xlsx_limits())?
+    let original = zip.Archive.from_bytes_with(data,xlsx_limits())?
+    assert xml_part(saved,"xl/threadedComments/threadedComment1.xml")?==xml_part(original,"xl/threadedComments/threadedComment1.xml")?
+    assert xml_part(saved,"xl/persons/person.xml")?==xml_part(original,"xl/persons/person.xml")?
+}
+
+test "Editing an Excel thread keeps unknown attributes, mentions and extLst" {
+    let data = excel_thread_file()?
+    let b = Book { pages: unpack(data)?,original_xlsx: data.clone() }
+    assert reply_thread(mut b.pages[0],1,"Ann Lee","Third",THREAD_WHEN,5).is_empty()
+    assert resolve_thread(mut b.pages[0],16385,false).is_empty()
+    let z = zip.Archive.from_bytes_with(workbook_bytes(b)?,xlsx_limits())?
+    let xml = xml_part(z,"xl/threadedComments/threadedComment1.xml")?
+    assert xml.contains("custom=\"keep\"") && xml.contains("mentionpersonId=\"{P2}\"") && xml.contains("<extLst><ext uri=\"{X}\"><keep/></ext></extLst></ThreadedComments>")
+    assert xml.contains("done=\"0\"") && xml.contains("<text>Third</text>")
+    assert elements(xml,"threadedComment")?.len()==4
+    let people = xml_part(z,"xl/persons/person.xml")?
+    assert people.contains("extra=\"1\"") && elements(people,"person")?.len()==2
+    let again = unpack(z.to_bytes())?
+    let t = again[0].threads.items.get(1)?
+    assert t.comments.len()==3 && t.comments[2].text=="Third" && t.comments[2].person==t.comments[0].person
+    assert !thread_resolved(again[0].threads.items.get(16385)?)
+    assert again[0].notes.items.len()==1
+    assert again[0].notes.placeholders.is_empty()
+    let comments = zip.Archive.from_bytes_with(workbook_bytes(Book { pages: again,original_xlsx: z.to_bytes() })?,xlsx_limits())?
+    assert comments.find("xl/comments1.xml").is_some()
+    let legacy = xml_part(z,"xl/comments1.xml")?
+    assert legacy.contains("Reply:") && legacy.contains("    Third") && legacy.contains("tc={00000000-0000-4000-8000-0000000000A1}")
+}
+
+test "New threads save persons, legacy notes, rels and content types" {
+    let b = thread_sample()
+    let bytes = workbook_bytes(b)?
+    let z = zip.Archive.from_bytes_with(bytes,xlsx_limits())?
+    let types = xml_part(z,"[Content_Types].xml")?
+    assert types.contains("application/vnd.ms-excel.threadedcomments+xml") && types.contains("/xl/persons/person.xml")
+    assert xml_part(z,"xl/_rels/workbook.xml.rels")?.contains(PERSON_REL)
+    let rels = xml_part(z,"xl/worksheets/_rels/sheet1.xml.rels")?
+    assert rels.contains(THREAD_REL) && rels.contains("/comments") && rels.contains("vmlDrawing")
+    let people = xml_part(z,"xl/persons/person.xml")?
+    assert people.contains("displayName=\"Ann\"") && people.contains("providerId=\"None\"") && elements(people,"person")?.len()==2
+    let legacy = xml_part(z,"xl/comments1.xml")?
+    assert legacy.contains("[Threaded comment]") && legacy.contains("Plain note")
+    let pages = unpack(bytes)?
+    let t = pages[0].threads.items.get(16384)?
+    assert t.comments.len()==2 && t.comments[1].text=="Done & dusted <ok>" && t.comments[0].when==THREAD_WHEN
+    assert person_name(pages[0].threads,t.comments[1].person)=="Bo"
+    assert pages[0].notes.items.len()==1 && pages[0].notes.items.get(2)?.text=="Plain note"
+    // Deleting the thread drops its placeholder note and VML shape.
+    let next = Book { pages,original_xlsx: bytes.clone() }
+    assert thread_change(mut next.pages[0],16384,.None).is_empty()
+    let gone = zip.Archive.from_bytes_with(workbook_bytes(next)?,xlsx_limits())?
+    assert !xml_part(gone,"xl/comments1.xml")?.contains("[Threaded comment]")
+    assert elements(xml_part(gone,"xl/threadedComments/threadedComment1.xml")?,"threadedComment")?.is_empty()
+    assert replay(mut next.pages[0],true) && next.pages[0].threads.items.contains(16384) && next.pages[0].threads.edited.is_empty()
+    assert workbook_bytes(next)?==bytes
+}
+
+test "Threads move with inserted and deleted rows and with sort, and undo" {
+    let b = thread_sample()
+    b.pages[0].selected = 0
+    grid_tool(mut b,.InsertRow)
+    assert b.pages[0].threads.items.contains(32768) && !b.pages[0].threads.items.contains(16384)
+    let bytes = workbook_bytes(b)?
+    let moved = unpack(bytes)?
+    assert moved[0].threads.items.get(32768)?.comments.len()==2
+    assert replay(mut b.pages[0],true) && b.pages[0].threads.items.contains(16384)
+    b.pages[0].anchor = .Some(16384)
+    b.pages[0].selected = 32768
+    grid_tool(mut b,.Asc)
+    assert shown(b.pages[0],16384)=="Apples" && b.pages[0].threads.items.contains(32768) && !b.pages[0].threads.items.contains(16384)
+    assert replay(mut b.pages[0],true) && b.pages[0].threads.items.contains(16384) && shown(b.pages[0],16384)=="Pears"
+    b.pages[0].selected = 16384
+    b.pages[0].anchor = .None
+    grid_tool(mut b,.RemoveRow)
+    assert b.pages[0].threads.items.is_empty()
+    assert replay(mut b.pages[0],true) && b.pages[0].threads.items.len()==1
+}
+
+test "Threads and notes stay apart, and Convert to Comments is one undo step" {
+    let b = thread_sample()
+    let p = b.pages[0]
+    assert !note_change(mut p,16384,.Some(CellNote { author: "A",text: "n" })).is_empty()
+    assert !start_thread(mut p,2,"A","t",THREAD_WHEN,1).is_empty()
+    assert !start_thread(mut p,16384,"A","t",THREAD_WHEN,1).is_empty()
+    assert !reply_thread(mut p,5,"A","t",THREAD_WHEN,1).is_empty()
+    assert !start_thread(mut p,7,"A","  ",THREAD_WHEN,1).is_empty()
+    let (n,issue) = convert_notes(mut p,THREAD_WHEN,3)
+    assert n==1 && issue.is_empty() && p.notes.items.is_empty() && p.threads.items.get(2)?.comments[0].text=="Plain note"
+    assert replay(mut p,true) && p.notes.items.len()==1 && !p.threads.items.contains(2)
+    p.locked = true
+    assert !start_thread(mut p,9,"A","t",THREAD_WHEN,1).is_empty()
+}
+
+test "Thread ids are braced GUIDs and local people never use the OS name" {
+    let t = CellThreads {}
+    let id = thread_person(mut t,"Author",1)
+    assert id.len()==38 && id.starts_with("{") && thread_person(mut t,"Author",99)==id
+    assert t.people.get(id)?.provider=="None" && t.people.get(id)?.user.len()==38
+    assert thread_person(mut t,"Other",1)!=id
+    assert thread_legacy(CellThread { comments: [ThreadComment { id: "a",person: "p",text: "One" },ThreadComment { id: "b",person: "p",text: "Two" }] }).ends_with("Comment:\n    One\nReply:\n    Two")
+}
+
+// Review → New Threaded Comment → Post, the card's Reply, Resolve Thread
+// twice, Delete Thread and Undo, then Convert to Comments and a save.
+priv fn thread_ribbon_step() -> u64 needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let b = thread_sample()
+    let scene = ui.Scene.new<Msg>(scene_width(),760.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let cmds = ui.Cmds.new<Msg>()
+    let dialog = ui.key("threadDialog").child("dialog")
+    navigate(mut b,"A3")
+    if !click_path(mut scene,mut b,mut shell,"Review",["newThread"]) || b.thread_dialog.is_none() { return 1 }
+    on(mut b,.Setting { key: "threadText",text: "Looks good" },mut cmds)
+    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+    if !click_node(mut scene,mut b,mut shell,dialog.child("buttons").child("post")) || b.thread_dialog.is_some() { return 2 }
+    let .Some(made) = b.pages[0].threads.items.lookup(32768) else { return 3 }
+    if person_name(b.pages[0].threads,made.comments[0].person)!="Ann" || made.comments[0].when.len()!=22 { return 4 }
+    navigate(mut b,"A2")
+    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+    let card = ui.key("root").child("thread")
+    if scene.rect_of(card.child("head").child("title")).is_none() { return 5 }
+    if !click_node(mut scene,mut b,mut shell,card.child("head").child("reply")) || b.thread_dialog.is_none() { return 6 }
+    on(mut b,.Setting { key: "threadText",text: "Thanks" },mut cmds)
+    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+    if !click_node(mut scene,mut b,mut shell,dialog.child("buttons").child("post")) { return 7 }
+    if (b.pages[0].threads.items.lookup(16384) ?? CellThread {}).comments.len()!=3 { return 8 }
+    if !click_path(mut scene,mut b,mut shell,"",["resolveThread"]) || !thread_resolved(b.pages[0].threads.items.lookup(16384) ?? CellThread {}) { return 9 }
+    if !click_path(mut scene,mut b,mut shell,"",["resolveThread"]) || thread_resolved(b.pages[0].threads.items.lookup(16384) ?? CellThread {}) { return 10 }
+    if !click_path(mut scene,mut b,mut shell,"",["deleteThread"]) || b.pages[0].threads.items.contains(16384) { return 11 }
+    on(mut b,.Undo,mut cmds)
+    if !b.pages[0].threads.items.contains(16384) { return 12 }
+    navigate(mut b,"C1")
+    // The card closes when the selection leaves the thread; lay out again.
+    scene.invalidate()
+    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+    let clicked = click_path(mut scene,mut b,mut shell,"",["convertNotes"])
+    if !clicked || !b.pages[0].threads.items.contains(2) || !b.pages[0].notes.items.is_empty() { return 13 }
+    let .Ok(data) = try workbook_bytes(b) else { return 14 }
+    let .Ok(pages) = try unpack(data) else { return 15 }
+    if pages[0].threads.items.len()==3 && pages[0].notes.items.is_empty() && !pages[0].threads.blocked { 0 } else { 99 }
+}
+
+priv fn check_threads_ribbon() -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    thread_ribbon_step()==0
+}
+
+test "Ribbon threaded comments: post, reply, resolve, delete, undo and convert" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } { assert thread_ribbon_step()==0 }
+    }
+}
+
+test "Options user name names new comments and notes, never the OS account" {
+    assert clean_user_name("  Ann\nLee\u{7} ")=="Ann Lee"
+    let b = thread_sample()
+    provide { std.sys.Host } { assert user_setting(mut b,"userName","  Reviewer  ") }
+    assert b.user_name=="Reviewer" && b.note_author=="Reviewer"
+    provide { std.sys.Host } { assert user_setting(mut b,"userName","   ") && b.user_name=="Author" }
+    b.user_name = "Reviewer"
+    b.pages[0].selected = 32768
+    thread_action(mut b,"new",THREAD_WHEN,4)
+    assert b.thread_dialog.is_some() && thread_setting(mut b,"threadText","Hi")
+    thread_action(mut b,"post",THREAD_WHEN,4)
+    let t = b.pages[0].threads.items.get(32768)?
+    assert person_name(b.pages[0].threads,t.comments[0].person)=="Reviewer" && b.dirty
+    b.pages[0].selected = 2
+    thread_action(mut b,"new",THREAD_WHEN,4)
+    assert b.thread_dialog.is_none() && b.info.contains("has a note")
+}
+
+test "People are shared across sheets, so one name keeps one person" {
+    let b = thread_sample()
+    b.pages.push(page("Second"))
+    b.tab = 1
+    b.pages[1].selected = 0
+    thread_action(mut b,"new",THREAD_WHEN,8)
+    assert thread_setting(mut b,"threadText","Other sheet")
+    thread_action(mut b,"post",THREAD_WHEN,8)
+    let first = b.pages[0].threads.items.get(16384)?.comments[0].person
+    assert b.pages[1].threads.items.get(0)?.comments[0].person==first
+    assert b.pages[0].threads.people.len()==b.pages[1].threads.people.len()
+    let z = zip.Archive.from_bytes_with(workbook_bytes(b)?,xlsx_limits())?
+    assert elements(xml_part(z,"xl/persons/person.xml")?,"person")?.len()==2
+    assert xml_part(z,"[Content_Types].xml")?.contains("/xl/threadedComments/threadedComment2.xml")
+}

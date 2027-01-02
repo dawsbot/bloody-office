@@ -1,0 +1,301 @@
+namespace sheets
+
+// Modern (threaded) comments: xl/threadedComments/threadedCommentN.xml per
+// sheet and xl/persons/person.xml per workbook. A thread is its first
+// comment and the replies that name it as parentId; Resolve sets done on
+// the first comment. Excel writes a legacy note beside each thread ("tc="
+// author, placeholder text) for older versions; `legacy` keeps that text,
+// and the note writer saves it with the ordinary notes (thread_write.blood).
+// `raw` keeps each imported element, so unknown attributes, mentions and
+// extLst survive an edit elsewhere in the thread.
+
+@derive(Eq)
+priv struct ThreadComment {
+    id: str,
+    person: str,
+    when: str = "",
+    text: str,
+    done: bool = false,
+    raw: str = "",
+}
+
+@derive(Eq)
+priv struct CellThread { comments: Vec<ThreadComment> = [],legacy: str = "" }
+
+@derive(Eq)
+priv struct ThreadPerson { id: str,name: str,user: str = "",provider: str = "None",raw: str = "" }
+
+priv struct CellThreads {
+    origins: Map<u64,u64> = Map.new(),
+    items: Map<u64,CellThread> = Map.new(),
+    edited: std.Set<u64> = std.Set.new(),
+    // Every person of the workbook, by id; each page has the same list.
+    people: Map<str,ThreadPerson> = Map.new(),
+    blocked: bool = false,
+}
+
+priv const THREAD_BANNER: str = "[Threaded comment]\n\nYour version of Excel allows you to read this threaded comment; however, any edits to it will get removed if the file is opened in a newer version of Excel. Learn more: https://go.microsoft.com/fwlink/?linkid=870924\n\nComment:\n"
+
+priv fn thread_resolved(t: CellThread) -> bool { !t.comments.is_empty() && t.comments[0].done }
+
+priv fn person_name(t: CellThreads,id: str) -> str {
+    if t.people.lookup(id) is .Some(person) { return person.name }
+    "Unknown"
+}
+
+// The legacy note text Excel writes for a thread.
+priv fn thread_legacy(t: CellThread) -> str {
+    let out = THREAD_BANNER.clone()
+    for i in 0..t.comments.len() {
+        if i>0 { out.push("\nReply:\n") }
+        out.push("    ${t.comments[i].text}")
+    }
+    out
+}
+
+priv fn thread_warning(p: Page) -> str {
+    if p.locked { return "Unprotect the worksheet to edit comments." }
+    if p.threads.blocked || p.notes.blocked { return "This sheet has comments Sheets cannot read. Edit them in Excel." }
+    ""
+}
+
+priv fn assign_thread(mut p: Page,k: u64,value: Option<CellThread>,edited: bool,origin: Option<u64>) {
+    if origin is .Some(src) { p.threads.origins.insert(k,src) }
+    else { let _ = p.threads.origins.remove(k) }
+    if value is .Some(t) { p.threads.items.insert(k,t.clone()) }
+    else { let _ = p.threads.items.remove(k) }
+    if edited { let _ = p.threads.edited.insert(k) }
+    else { let _ = p.threads.edited.remove(k) }
+}
+
+priv fn thread_text_issue(text: str) -> str {
+    if text.trim().is_empty() || std.utf16.utf8_to_utf16(text).len()>32767 { return "Enter a comment of up to 32,767 characters." }
+    for c in text.chars() {
+        if c<32 && c!=9 && c!=10 && c!=13 || c==65534 || c==65535 { return "Remove unsupported control characters." }
+    }
+    ""
+}
+
+// Record one thread edit for undo. The legacy placeholder follows the text.
+priv fn thread_change(mut p: Page,k: u64,value: Option<CellThread>) -> str {
+    let warning = thread_warning(p)
+    if !warning.is_empty() { return warning }
+    if value is .Some(t) {
+        if t.comments.is_empty() || t.comments.len()>10000 { return "A thread needs at least one comment." }
+        if p.notes.items.contains(k) { return "${label(k)} has a note. Convert it to a comment first." }
+        for c in t.comments {
+            let issue = thread_text_issue(c.text)
+            if !issue.is_empty() { return issue }
+        }
+    }
+    let after: Option<CellThread> = .None
+    if value is .Some(t) { after = .Some(CellThread { comments: t.comments.clone(),legacy: thread_legacy(t) }) }
+    let before = p.threads.items.lookup(k)
+    if before==after { return "" }
+    let edited = p.threads.edited.contains(k)
+    let src = p.threads.origins.lookup(k)
+    let dest: Option<u64> = if after is .None { .None } else { src }
+    record_layout(mut p,k,.ThreadChange { k,before,after: after.clone(),edited,src,dest })
+    assign_thread(mut p,k,after,true,dest)
+    ""
+}
+
+// A GUID in Excel's braced, upper-case form, unique among `used`.
+priv fn thread_guid(seed: u64,used: std.Set<str>) -> str {
+    let digits = "0123456789ABCDEF"
+    let salt = seed
+    loop {
+        let h = std.rand.splitmix_word(salt,0x7468726561640001)
+        let g = std.rand.splitmix_word(h,salt+1)
+        let hex = ""
+        for n in 0..32 {
+            let v = if n<16 { (h >> (n*4)) & 15 } else { (g >> ((n-16)*4)) & 15 }
+            let d = if n==12 { 4 } else if n==16 { 8+(v&3) } else { v }
+            hex.push(digits[d..d+1])
+        }
+        let guid = "{${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}}"
+        if !used.contains(guid) { return guid }
+        salt = g
+    }
+}
+
+priv fn thread_ids(t: CellThreads) -> std.Set<str> {
+    let used = std.Set.new()
+    for k in t.items.keys_view() {
+        if t.items.lookup(k) is .Some(thread) {
+            for c in thread.comments { let _ = used.insert(c.id.clone()) }
+        }
+    }
+    for id in t.people.keys_view() { let _ = used.insert(id.clone()) }
+    used
+}
+
+// The person for a display name, added to the list when new. A local
+// person has providerId None and a generated userId, never an OS login.
+priv fn thread_person(mut t: CellThreads,name: str,seed: u64) -> str {
+    for id in t.people.keys_view() {
+        if t.people.lookup(id) is .Some(person) && person.name==name && person.provider=="None" { return id.clone() }
+    }
+    let used = thread_ids(t)
+    let id = thread_guid(seed,used)
+    let _ = used.insert(id.clone())
+    let user = thread_guid(seed+7,used)
+    t.people.insert(id.clone(),ThreadPerson { id: id.clone(),name: name.clone(),user })
+    id
+}
+
+// Give every page the union of the workbook's people, so a sheet added
+// later finds the same person for a name. Call before and after an edit.
+priv fn share_people(mut pages: Vec<Page>) {
+    let all: Map<str,ThreadPerson> = Map.new()
+    for p in pages {
+        for id in p.threads.people.keys_view() {
+            if !all.contains(id) && p.threads.people.lookup(id) is .Some(person) { all.insert(id.clone(),person) }
+        }
+    }
+    for i in 0..pages.len() {
+        if pages[i].threads.people.len()!=all.len() { pages[i].threads.people = all.clone() }
+    }
+}
+
+// A comment by `author` at `when`; `seed` picks the new ids.
+priv fn new_thread_comment(mut p: Page,author: str,text: str,when: str,seed: u64) -> ThreadComment {
+    let person = thread_person(mut p.threads,if author.trim().is_empty() { "Author" } else { author.trim() },seed)
+    let id = thread_guid(seed+13,thread_ids(p.threads))
+    ThreadComment { id,person,when: when.clone(),text: text.replace("\r\n","\n").replace("\r","\n") }
+}
+
+priv fn start_thread(mut p: Page,k: u64,author: str,text: str,when: str,seed: u64) -> str {
+    if p.threads.items.contains(k) { return "${label(k)} already has a comment. Reply to it instead." }
+    let warning = thread_warning(p)
+    if !warning.is_empty() { return warning }
+    let issue = thread_text_issue(text)
+    if !issue.is_empty() { return issue }
+    let c = new_thread_comment(mut p,author,text,when,seed)
+    thread_change(mut p,k,.Some(CellThread { comments: [c] }))
+}
+
+priv fn reply_thread(mut p: Page,k: u64,author: str,text: str,when: str,seed: u64) -> str {
+    let .Some(t) = p.threads.items.lookup(k) else { return "No comment in ${label(k)}" }
+    let warning = thread_warning(p)
+    if !warning.is_empty() { return warning }
+    let issue = thread_text_issue(text)
+    if !issue.is_empty() { return issue }
+    let c = new_thread_comment(mut p,author,text,when,seed)
+    t.comments.push(c)
+    thread_change(mut p,k,.Some(t))
+}
+
+priv fn resolve_thread(mut p: Page,k: u64,done: bool) -> str {
+    let .Some(t) = p.threads.items.lookup(k) else { return "No comment in ${label(k)}" }
+    t.comments[0].done = done
+    thread_change(mut p,k,.Some(t))
+}
+
+// Notes to Comments: each note becomes a thread by its author, in one
+// undo step. Returns the number converted, or a reason.
+priv fn convert_notes(mut p: Page,when: str,seed: u64) -> (u64,str) {
+    let warning = thread_warning(p)
+    if !warning.is_empty() { return (0,warning) }
+    let keys: Vec<u64> = []
+    for k in p.notes.items.keys_view() { keys.push(k) }
+    keys.sort()
+    if keys.is_empty() { return (0,"No notes on this sheet") }
+    let start = p.undo.len()
+    let batch = p.batch+1
+    p.batch = batch
+    let n: u64 = 0
+    for k in keys {
+        let .Some(note) = p.notes.items.lookup(k) else { continue }
+        let issue = note_change(mut p,k,.None)
+        if !issue.is_empty() { return (n,issue) }
+        let text = if note.text.trim().is_empty() { "(blank note)" } else { note.text.clone() }
+        let issue2 = start_thread(mut p,k,note.author,text,when,seed+n*31)
+        if !issue2.is_empty() { return (n,issue2) }
+        n += 1
+    }
+    merge_batches(mut p,start,batch)
+    (n,"")
+}
+
+// Plan moves for inserted or deleted lines, as shift_notes does.
+priv fn shift_threads(t: CellThreads,ctx: LineShift,mut edits: Vec<Edit>) fails { Invalid } {
+    if t.items.is_empty() { return }
+    if t.blocked { fail .File }
+    let touched = std.Set.new()
+    let sources: Map<u64,u64> = Map.new()
+    for k in t.items.keys_view() {
+        let pos = if ctx.row { k/16384 } else { k%16384 }
+        if pos<ctx.at { continue }
+        let _ = touched.insert(k)
+        if line_deleted(ctx,pos) { continue }
+        if !ctx.remove && pos+ctx.count>line_edge(ctx) { fail .File }
+        let delta = ctx.count*(if ctx.row { 16384 } else { 1 })
+        let next = if ctx.remove { k-delta } else { k+delta }
+        sources.insert(next,k)
+        let _ = touched.insert(next)
+    }
+    thread_moves(t,touched,sources,0,mut edits)
+}
+
+priv fn thread_moves(t: CellThreads,touched: std.Set<u64>,sources: Map<u64,u64>,batch: u64,mut edits: Vec<Edit>) {
+    for k in touched.items_view() {
+        let src = t.origins.lookup(k)
+        let prior = sources.get(k) ?? TAB_SIZE
+        let dest = t.origins.lookup(prior)
+        let before = t.items.lookup(k)
+        let after = t.items.lookup(prior)
+        let edited = t.edited.contains(k)
+        let change = LayoutChange.ThreadChange { k,before,after,edited,src,dest }
+        edits.push(Edit { id: k,before: "",after: "",batch,layout: boxed_layout(move change) })
+    }
+}
+
+priv fn note_moves(n: CellNotes,touched: std.Set<u64>,sources: Map<u64,u64>,batch: u64,mut edits: Vec<Edit>) {
+    for k in touched.items_view() {
+        let src = n.origins.lookup(k)
+        let prior = sources.get(k) ?? TAB_SIZE
+        let dest = n.origins.lookup(prior)
+        let before = n.items.lookup(k)
+        let after = n.items.lookup(prior)
+        let edited = n.edited.contains(k)
+        let change = LayoutChange.NoteChange { k,before,after,edited,src,dest }
+        edits.push(Edit { id: k,before: "",after: "",batch,layout: boxed_layout(move change) })
+    }
+}
+
+// Sorting moves each record's notes and threads with its row. `order[i]`
+// is the source row of row area.t+i.
+priv fn sort_annotations(mut p: Page,area: Rect,order: Vec<u64>) {
+    let target: Map<u64,u64> = Map.new()
+    for i in 0..order.len() { target.insert(order[i],area.t+i) }
+    let edits: Vec<Edit> = []
+    for pass in 0..2 {
+        let keys: Vec<u64> = []
+        if pass==0 { if !p.notes.blocked { for k in p.notes.items.keys_view() { keys.push(k) } } }
+        else if !p.threads.blocked { for k in p.threads.items.keys_view() { keys.push(k) } }
+        let touched = std.Set.new()
+        let sources: Map<u64,u64> = Map.new()
+        for k in keys {
+            let row = k/16384
+            let col = k%16384
+            if row<area.t || row>area.b || col<area.l || col>area.r { continue }
+            let y = target.get(row) ?? row
+            if y==row { continue }
+            let next = y*16384+col
+            let _ = touched.insert(k)
+            let _ = touched.insert(next)
+            sources.insert(next,k)
+        }
+        if touched.is_empty() { continue }
+        if pass==0 { note_moves(p.notes,touched,sources,p.batch,mut edits) }
+        else { thread_moves(p.threads,touched,sources,p.batch,mut edits) }
+    }
+    for e in edits {
+        if edit_layout(e) is .Some(change) {
+            if change is .NoteChange { k,after,dest,.. } { assign_note(mut p,k,after,true,dest) }
+            if change is .ThreadChange { k,after,dest,.. } { assign_thread(mut p,k,after,true,dest) }
+        }
+        p.undo.push(e.clone())
+    }
+}
