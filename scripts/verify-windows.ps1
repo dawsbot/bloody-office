@@ -23,7 +23,7 @@ try {
         Write-Output "Windows $count"
         if ($count -ne 3) { throw "Workbook.Windows.Count $count, expected 3" }
         foreach ($window in @($book.Windows)) {
-            $n = $window.WindowNumber
+            $n = [int]$window.WindowNumber
             $want = $expected[$n]
             if (-not $want) { throw "Unexpected window number $n" }
             $sheet = $window.ActiveSheet.Name
