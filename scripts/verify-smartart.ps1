@@ -31,7 +31,8 @@ try {
         if ($art.HasSmartArt -ne -1) { throw 'The SmartArt graphic was not read as SmartArt' }
         $layout = $art.SmartArt.Layout.Id
         Write-Output "Layout $layout"
-        if ($layout -ne 'urn:microsoft.com/office/officeart/2005/8/layout/process1') { throw "Layout $layout, expected process1" }
+        # Excel reports the layout id with a #N suffix for the layout's variant.
+        if ($layout -notmatch '^urn:microsoft\.com/office/officeart/2005/8/layout/process1(#\d+)?$') { throw "Layout $layout, expected process1" }
         $nodes = $art.SmartArt.AllNodes
         $texts = @()
         for ($i = 1; $i -le $nodes.Count; $i++) { $texts += $nodes.Item($i).TextFrame2.TextRange.Text }
