@@ -3,12 +3,15 @@ namespace sheets
 priv struct FontPanel {
     points: str = "",
     rgb: str = "",
+    // Row of the theme colour grid: 0 the theme colours, 1-5 their tints.
+    shade: u64 = 0,
 }
 
 priv fn valid_font_action(op: str) -> bool {
     if op.starts_with("fontSize:") { return font_size_value(op[9..op.len()]).is_some() }
     if op.starts_with("fontInk:") { return rule_rgb(op[8..op.len()]).is_some() }
     if op.starts_with("fontFill:") { return rule_rgb(op[9..op.len()]).is_some() }
+    if op.starts_with("fontInkTheme:") || op.starts_with("fontFillTheme:") { return theme_op(op).is_some() }
     false
 }
 
@@ -23,7 +26,19 @@ priv fn nearby_size(half: u64,larger: bool) -> u64 {
     if larger { std.num.min(818,half+20) } else { std.num.max(144,half-20) }
 }
 
-priv fn change_font(before: CellLook,op: str,active: CellFont) -> CellLook {
+// fontInkTheme:<slot>:<tint> or fontFillTheme:<slot>:<tint>.
+priv fn theme_op(op: str) -> Option<ThemeColor> {
+    let parts = op.split(":")
+    if parts.len()!=3 { return .None }
+    let slot: Option<u64> = try std.num.parse_u64(parts[1])
+    let tint: Option<f64> = try std.num.parse_f64(parts[2])
+    let .Some(n) = slot else { return .None }
+    let .Some(t) = tint else { return .None }
+    if n>=12 || t< -1.0 || t>1.0 { return .None }
+    .Some(ThemeColor { slot: n,tint: t })
+}
+
+priv fn change_font(before: CellLook,op: str,active: CellFont,theme: WorkbookTheme) -> CellLook {
     let look = before.clone()
     let face = look.face
     if op=="fontItalic" { face.italic = !active.italic
@@ -40,11 +55,24 @@ priv fn change_font(before: CellLook,op: str,active: CellFont) -> CellLook {
         face.set_size = true
     } else if op=="fontAuto" || op.starts_with("fontInk:") {
         face.ink = if op=="fontAuto" { .None } else { rule_rgb(op[8..op.len()]) }
+        face.ink_theme = .None
         face.set_ink = true
     } else if op=="fontClearFill" || op.starts_with("fontFill:") {
         face.paper = if op=="fontClearFill" { .None } else { rule_rgb(op[9..op.len()]) }
+        face.paper_theme = .None
         look.fill = face.paper.is_some()
         look.change_fill = true
+    } else if theme_op(op) is .Some(c) {
+        if op.starts_with("fontInkTheme:") {
+            face.ink = .Some(theme_rgb(theme,c))
+            face.ink_theme = .Some(c)
+            face.set_ink = true
+        } else {
+            face.paper = .Some(theme_rgb(theme,c))
+            face.paper_theme = .Some(c)
+            look.fill = true
+            look.change_fill = true
+        }
     } else if op=="fontArial" || op=="fontTimes" || op=="fontCourier" {
         face.family = if op=="fontArial" { 1 } else if op=="fontTimes" { 2 } else { 3 }
         face.set_family = true
@@ -87,5 +115,49 @@ priv fn font_ribbon(b: Book,mut v: ui.View<Msg>,mut buttons: RibbonStrip,normal:
         let fg = if light<130000 { 0xffffffu32 } else { 0x101010 }
         let style = v.style(ui.Style { bg: color(rgb),hover_bg: color(rgb),color: color(fg),border: color(fg),border_w: if selected==.Some(rgb) { 2.0 } else { 0.0 },..tool })
         ribbon_button(mut buttons,labels[i],labels[i],style,.Decorate { op: "$op${rule_hex(rgb)}" })
+    }
+    // Standard colours come first so they stay on the first ribbon page.
+    theme_swatches(b,mut v,mut buttons,ink,face,normal,tool)
+}
+
+// Excel's theme grid, one row at a time: Background 1, Text 1, Background 2,
+// Text 2 and the six accents, then five rows of their tints.
+priv fn theme_swatches(b: Book,mut v: ui.View<Msg>,mut buttons: RibbonStrip,ink: bool,face: CellFont,normal: ui.StyleId,tool: ui.Style) {
+    let t = b.pages[b.tab].theme
+    let shade = b.font_panel.shade
+    let rows = ["Theme Colors","Tint Row 1","Tint Row 2","Tint Row 3","Tint Row 4","Tint Row 5"]
+    ribbon_button(mut buttons,"themeShade","${rows[shade%6]} ›",normal,.Setting { key: "themeShade",text: "" })
+    let names = ["Background 1","Text 1","Background 2","Text 2","Accent 1","Accent 2","Accent 3","Accent 4","Accent 5","Accent 6"]
+    let current: Option<ThemeColor> = if ink { face.ink_theme } else if b.pages[b.tab].fill.contains(b.pages[b.tab].selected) { face.paper_theme } else { .None }
+    for slot in 0..10 {
+        let base = t.colors[slot]
+        let tint = if shade==0 { 0.0 } else { theme_grid_tints(base)[shade-1] }
+        let c = ThemeColor { slot,tint }
+        let rgb = theme_rgb(t,c)
+        let light = (rgb/65536)*299+(rgb/256%256)*587+(rgb%256)*114
+        let fg = if light<130000 { 0xffffffu32 } else { 0x101010 }
+        let label = if shade==0 { names[slot].clone() } else { "${names[slot]}, ${tint_label(tint)}" }
+        let style = v.style(ui.Style { bg: color(rgb),hover_bg: color(rgb),color: color(fg),border: color(fg),border_w: if current==.Some(c) { 2.0 } else { 0.0 },..tool })
+        let op = if ink { "fontInkTheme" } else { "fontFillTheme" }
+        ribbon_button(mut buttons,"theme$slot",label,style,.Decorate { op: "$op:$slot:$tint" })
+    }
+}
+
+// Page Layout → Colors and Fonts list the built-in schemes.
+priv fn theme_buttons(b: Book,mut strip: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId,fonts: bool) {
+    let t = b.pages[b.tab].theme
+    if fonts {
+        let sets = theme_font_sets()
+        for i in 0..sets.len() {
+            let set = sets[i]
+            let on = t.major==set.major && t.minor==set.minor
+            ribbon_button(mut strip,"themeFont$i","${set.name}: ${set.minor}",if on { marked } else { normal },.Run { op: "themeFonts:${set.name}" })
+        }
+        return
+    }
+    let palettes = theme_palettes()
+    for i in 0..palettes.len() {
+        let on = palette_theme(t,palettes[i]).colors==t.colors
+        ribbon_button(mut strip,"themePalette$i",palettes[i].name,if on { marked } else { normal },.Run { op: "themeColors:${palettes[i].name}" })
     }
 }
