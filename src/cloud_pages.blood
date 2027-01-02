@@ -1,0 +1,208 @@
+namespace sheets
+
+// File → Share, Publish, Account and Feedback, and Review → Translate. In
+// Excel these are cloud features: OneDrive sharing, Power BI, a Microsoft
+// account, sending feedback to Microsoft and the Translator service. Sheets
+// works offline and never uses the network for them. Share saves a copy to
+// a temporary folder and shows it in Finder or Explorer, so it can be
+// attached to a message by hand. Feedback writes a text file next to the
+// app's settings, or copies a prefilled GitHub issue link; nothing is sent.
+
+// Keep in step with package.blood and scripts/mac.sh (a test checks both).
+priv const APP_VERSION: str = "0.2.115"
+priv const APP_BUILD: str = "117"
+priv const FEEDBACK_ISSUES: str = "https://github.com/dawsbot/bloody-office/issues/new"
+
+priv struct CloudState {
+    notice: str = "",
+    feedback: str = "",
+    // --verify-ribbon and tests: write shared copies and feedback in this
+    // folder and do not open Finder or Explorer.
+    probe: str = "",
+    // The last file Share or Feedback wrote.
+    written: str = "",
+    // Set while Share saves its copy: not remembered as a recent workbook.
+    sharing: bool = false,
+}
+
+priv fn platform_name() -> str {
+    if std.os.macos() { "macOS" } else if std.os.windows() { "Windows" } else { "Linux" }
+}
+
+// The headings of the bundled notices: the first line, and each line after
+// two blank lines.
+priv fn notice_titles(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = text.lines()
+    let blank: u64 = 2
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() { blank += 1
+            continue }
+        if blank>=2 { out.push(t.clone()) }
+        blank = 0
+    }
+    out
+}
+
+priv fn share_stem(path: str) -> str {
+    let name = std.path.file_name(path) ?? "Book1"
+    let dot = std.text.rfind(name,".") ?? name.len()
+    if dot==0 { "Book1" } else { name[0..dot].clone() }
+}
+
+// A new folder for each shared copy, so the file keeps the workbook's name
+// and no earlier copy is replaced.
+priv fn share_folder(b: Book,kind: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !b.cloud.probe.is_empty() { return b.cloud.probe.clone() }
+    let (pid,nonce) = std.sys.Fs.temp_seed(kind)
+    let dir = std.path.join(std.sys.temp_dir(),"Sheets $kind $pid-$nonce")
+    if (try std.sys.Fs.create_dir(dir)).is_err() { return "" }
+    dir
+}
+
+priv fn share_copy(mut b: Book,pdf: bool) needs { std.sys.Fs, std.sys.Env, ui.desktop.Host } {
+    let dir = share_folder(b,"Share")
+    if dir.is_empty() { b.cloud.notice = "Could not make a folder for the copy"
+        return }
+    let ext = if pdf { "pdf" } else if book_has_vba(b) { "xlsm" } else { "xlsx" }
+    let path = std.path.join(dir,"${share_stem(b.path)}.$ext")
+    let info = b.info.clone()
+    let dirty = b.dirty
+    let open = b.file_menu
+    let pane = b.pane
+    b.info = ""
+    b.cloud.sharing = true
+    if pdf { export_pdf_to(mut b,path) } else { save_package(mut b,.SaveCopy,path) }
+    b.cloud.sharing = false
+    let result = b.info.clone()
+    // A shared copy is not a recent workbook and does not change the book.
+    b.dirty = dirty
+    b.file_menu = open
+    b.pane = pane
+    b.info = info
+    if !(try std.sys.Fs.stat(path)).is_ok() || !(result.starts_with("Saved") || result.starts_with("Exported")) {
+        b.cloud.notice = if result.is_empty() { "Could not save the copy" } else { result }
+        return
+    }
+    b.cloud.written = path.clone()
+    if !b.cloud.probe.is_empty() { b.cloud.notice = "Copy saved as ${std.path.file_name(path) ?? path}"
+        return }
+    let shown = (try ui.desktop.reveal_file(path)).is_ok()
+    let place = if std.os.macos() { "Finder" } else { "the folder" }
+    b.cloud.notice = if shown { "Copy saved and shown in $place. Attach it to your message." } else { "Copy saved to $path" }
+}
+
+priv fn feedback_folder(b: Book) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !b.cloud.probe.is_empty() { return b.cloud.probe.clone() }
+    if b.recent.store.is_empty() { return share_folder(b,"Feedback") }
+    let root = std.path.parent(b.recent.store) ?? ""
+    if root.is_empty() { return share_folder(b,"Feedback") }
+    let dir = std.path.join(root,"Feedback")
+    let _ = try std.sys.Fs.create_dir(dir)
+    dir
+}
+
+priv fn feedback_body(b: Book) -> str {
+    let text = b.cloud.feedback.trim()
+    "${if text.is_empty() { "(Describe what happened and what you expected.)" } else { text }}\n\nSheets ${APP_VERSION} (build ${APP_BUILD}) on ${platform_name()}\n"
+}
+
+// A GitHub new-issue link with the text and version filled in. Opening it
+// is left to the user: Sheets does not go online.
+priv fn feedback_issue_url(b: Book) -> str {
+    let text = b.cloud.feedback.trim()
+    let first = text.lines()
+    let title = if first.is_empty() || first[0].trim().is_empty() { "Feedback" } else { first[0].trim() }
+    if std.text.char_count(title)>80 { title = "${title[0..std.text.floor_char_boundary(title,77)]}..." }
+    let t = ""
+    std.url.encode_component(mut t,title)
+    let body = ""
+    std.url.encode_component(mut body,feedback_body(b))
+    "$FEEDBACK_ISSUES?title=$t&body=$body"
+}
+
+priv fn save_feedback(mut b: Book) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.desktop.Host } {
+    if b.cloud.feedback.trim().is_empty() { b.cloud.notice = "Type your feedback first"
+        return }
+    let dir = feedback_folder(b)
+    if dir.is_empty() { b.cloud.notice = "Could not make a folder for the feedback"
+        return }
+    let (when,_) = thread_stamp()
+    let head = when[0..19].clone()
+    let stamp = head.replace(":","-").replace("T"," ")
+    let path = std.path.join(dir,"Sheets feedback $stamp.txt")
+    if (try std.sys.Fs.write_atomic(path,feedback_body(b))).is_err() { b.cloud.notice = "Could not save the feedback"
+        return }
+    b.cloud.written = path.clone()
+    if !b.cloud.probe.is_empty() || (try ui.desktop.reveal_file(path)).is_err() { b.cloud.notice = "Feedback saved to $path"
+        return }
+    b.cloud.notice = "Feedback saved to a file and shown. Nothing was sent."
+}
+
+priv fn cloud_command(mut b: Book,op: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.desktop.Host, ui.WindowHost } {
+    if !op.starts_with("cloud:") { return false }
+    let rest = op[6..op.len()].clone()
+    b.cloud.notice = ""
+    if rest=="xlsx" || rest=="pdf" { share_copy(mut b,rest=="pdf") }
+    else if rest=="powerbi" { b.cloud.notice = "Publishing to Power BI needs a Microsoft account and the Power BI service online. Sheets works offline and cannot publish." }
+    else if rest=="save" { save_feedback(mut b) }
+    else if rest=="link" {
+        let url = feedback_issue_url(b)
+        if ui.engine.host_clipboard_write(b.host,url) {
+            clear_copy(mut b)
+            b.cloud.notice = "Issue link copied. Paste it into your browser to review and submit it; Sheets sent nothing."
+        } else { b.cloud.notice = "Could not copy the link" }
+    }
+    else if rest=="translate" {
+        b.info = "Translate needs Microsoft's online Translator service. Sheets works offline and cannot translate text. TRANSLATE formulas can use a Translations table in the workbook."
+        b.clip_notice = true
+    }
+    true
+}
+
+priv fn cloud_setting(mut b: Book,key: str,text: str) -> bool {
+    if key!="feedback" { return false }
+    b.cloud.feedback = text.clone()
+    true
+}
+
+priv fn cloud_page(b: Book,mut v: ui.View<Msg>,sub: ui.StyleId,body: ui.StyleId,muted: ui.StyleId,action: ui.StyleId,field: ui.StyleId) {
+    v.col("cloud",ui.Box { h: .Fill,gap: 10.0 }) { mut v =>
+        if b.pane == .Share {
+            v.text_box("offline","Sheets works offline. It does not upload to OneDrive or SharePoint, or send email.",.Fill,.Fixed(24.0),body)
+            v.text_box("attach","Attach a copy",.Fill,.Fixed(30.0),sub)
+            v.text_box("how","Saves a copy in a new temporary folder and shows it, ready to attach to a message.",.Fill,.Fixed(24.0),muted)
+            v.row("send",ui.Box { h: .Fixed(38.0),gap: 10.0 }) { mut v =>
+                v.button_box("xlsx","Send as XLSX",.Fill,.Fill,action,.Run { op: "cloud:xlsx" })
+                v.button_box("pdf","Send as PDF",.Fill,.Fill,action,.Run { op: "cloud:pdf" })
+            }
+            v.button_styled("exportPdf","Export as PDF…",action,.Pdf)
+        }
+        if b.pane == .Publish {
+            v.text_box("powerbiTitle","Publish to Power BI",.Fill,.Fixed(30.0),sub)
+            v.text_box("powerbiHow","Power BI is an online service that needs a Microsoft account. Sheets works offline and cannot publish to it. Save or export a copy to share instead.",.Fill,.Fixed(48.0),muted)
+            v.button_styled("powerbi","Publish to Power BI",action,.Run { op: "cloud:powerbi" })
+        }
+        if b.pane == .Account {
+            v.text_box("product","Product information",.Fill,.Fixed(30.0),sub)
+            v.text_box("name","Sheets (Bloody Office)",.Fill,.Fixed(22.0),body)
+            v.text_box("version","Version ${APP_VERSION}   •   Build ${APP_BUILD}   •   ${platform_name()}",.Fill,.Fixed(22.0),body)
+            v.text_box("signIn","No sign-in. Sheets has no accounts, works offline and sends nothing over the network.",.Fill,.Fixed(22.0),muted)
+            v.text_box("licences","Licences",.Fill,.Fixed(30.0),sub)
+            let titles = notice_titles(dependency_notice())
+            for i in 0..titles.len() { v.text_box("licence$i",titles[i],.Fill,.Fixed(20.0),body) }
+            v.text_box("noticeFile","The full texts are in THIRD_PARTY_NOTICES.txt, shipped with the app.",.Fill,.Fixed(22.0),muted)
+        }
+        if b.pane == .Feedback {
+            v.text_box("tell","Tell us what you like, what is wrong or what is missing.",.Fill,.Fixed(24.0),body)
+            v.field("text","Your feedback",b.cloud.feedback,ui.FieldSpec { style: field,h: .Fixed(36.0) }) { move text => .Setting { key: "feedback",text } }
+            v.row("send",ui.Box { h: .Fixed(38.0),gap: 10.0 }) { mut v =>
+                v.button_box("save","Save to a File",.Fill,.Fill,action,.Run { op: "cloud:save" })
+                v.button_box("link","Copy GitHub Issue Link",.Fill,.Fill,action,.Run { op: "cloud:link" })
+            }
+            v.text_box("private","Sheets never sends feedback. The file stays on this computer; the link opens only if you paste it into a browser.",.Fill,.Fixed(40.0),muted)
+        }
+        if !b.cloud.notice.is_empty() { v.text_box("notice",b.cloud.notice,.Fill,.Fixed(40.0),muted) }
+    }
+}
