@@ -1,0 +1,319 @@
+namespace sheets
+
+// View > Page Layout and Page Layout > Background. Page Layout view is the
+// sheet view attribute view="pageLayout": the grid shows a ruler, the
+// header and footer of the first page, which open the Header & Footer
+// editor when clicked, and gaps where pages break. A background is a
+// <picture r:id> worksheet element with an image part, tiled behind the
+// cells on screen and never printed.
+
+@derive(Eq)
+priv struct SheetExtras {
+    header_footer: HeaderFooter = HeaderFooter {},
+    background: str = "",
+}
+
+priv fn sheet_extras(p: Page) -> SheetExtras {
+    SheetExtras { header_footer: p.setup.header_footer.clone(),background: p.setup.background.clone() }
+}
+
+priv fn restore_extras(mut p: Page,e: SheetExtras) {
+    if p.setup.header_footer!=e.header_footer { let _ = p.setup.changes.insert("headerFooter") }
+    if p.setup.background!=e.background { let _ = p.setup.changes.insert("background") }
+    p.setup.header_footer = e.header_footer.clone()
+    p.setup.background = e.background.clone()
+}
+
+// One undo step for a header, footer or background edit.
+priv fn edit_extras(mut b: Book,after: SheetExtras) -> bool {
+    let tab = b.tab
+    let before = sheet_extras(b.pages[tab])
+    if before==after { return false }
+    restore_extras(mut b.pages[tab],after)
+    record_layout(mut b.pages[tab],b.pages[tab].selected,.SheetExtrasChange { before,after: after.clone() })
+    b.dirty = true
+    true
+}
+
+priv fn page_extras_changed(p: Page) -> bool {
+    let c = p.setup.changes
+    c.contains("headerFooter") || c.contains("view") || c.contains("customViews") || c.contains("background")
+}
+
+priv fn read_page_extras(z: zip.Archive,mut p: Page,frame: str) {
+    p.setup.header_footer = read_header_footer(frame) ?? HeaderFooter {}
+    p.setup.layout_view = page_layout_attr(frame) ?? false
+    p.setup.custom_views = read_custom_views(frame) ?? []
+    read_background(z,mut p,frame)
+}
+
+priv fn save_page_extras(mut z: zip.Archive,pages: Vec<Page>,i: u64,path: str,source: str) -> str fails { Invalid } {
+    let p = pages[i]
+    let c = p.setup.changes
+    let text = source.clone()
+    if c.contains("headerFooter") { text = patch_header_footer(text,p.setup.header_footer)? }
+    if c.contains("view") { text = patch_sheet_view(text,p.setup.layout_view)? }
+    if c.contains("customViews") { text = patch_custom_views(text,p)? }
+    if c.contains("background") { text = patch_background(mut z,path,text,p)? }
+    text
+}
+
+priv fn page_layout_attr(text: str) -> bool fails { Invalid } {
+    let views = elements(text,"sheetView")?
+    !views.is_empty() && attr(views[0].tag,text,"view")=="pageLayout"
+}
+
+priv fn patch_sheet_view(source: str,on: bool) -> str fails { Invalid } {
+    let views = elements(source,"sheetView")?
+    if views.is_empty() {
+        if !on { return source.clone() }
+        let node = "<sheetView view=\"pageLayout\" workbookViewId=\"0\"/>"
+        if elements(source,"sheetViews")?.is_empty() { return insert_xml(source,"worksheet",["sheetFormatPr","cols","sheetData"],"<sheetViews>$node</sheetViews>")? }
+        return append_xml(source,"sheetViews",node)?
+    }
+    let t = views[0].tag
+    let head = source[t.start..t.end].clone()
+    let next = print_attribute(head,"view",if on { "pageLayout" } else { "" })?
+    splice(source,t.start,t.end,next)
+}
+
+priv fn read_background(z: zip.Archive,mut p: Page,frame: str) {
+    let .Ok(found) = try sheet_breaks(frame,"picture") else { return }
+    if found.is_empty() { return }
+    let rid = attr(found[0].tag,frame,"id")
+    let .Ok(links) = try xml_part(z,drawing_rels_path(p.worksheet_path)) else { return }
+    let dir = std.path.parent_in(.Posix,p.worksheet_path) ?? ""
+    let .Ok(list) = try elements(links,"Relationship") else { return }
+    for e in list {
+        if attr(e.tag,links,"Id")!=rid || attr(e.tag,links,"TargetMode")=="External" { continue }
+        let target = attr(e.tag,links,"Target")
+        let path = if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"$dir/$target") }
+        if !path.starts_with("xl/") || path.contains("..") { return }
+        let .Some(index) = z.find(path) else { return }
+        let size = z.entries()[index].uncompressed_size
+        if size==0 || size>SHAPE_MEDIA_LIMIT { return }
+        let .Ok(bytes) = try part(z,path) else { return }
+        let key = "background/$path"
+        p.shape_media.insert(key.clone(),bytes)
+        p.setup.background = key
+        return
+    }
+}
+
+priv fn unlink_part(mut z: zip.Archive,parent: str,rid: str) fails { Invalid } {
+    let rel = drawing_rels_path(parent)
+    if z.find(rel).is_none() || rid.is_empty() { return }
+    let text = xml_part(z,rel)?
+    for e in elements(text,"Relationship")? {
+        if attr(e.tag,text,"Id")==rid {
+            store_part(mut z,rel,replace_element(text,e,""))?
+            return
+        }
+    }
+}
+
+priv fn patch_background(mut z: zip.Archive,sheet: str,source: str,p: Page) -> str fails { Invalid } {
+    let text = source.clone()
+    let found = sheet_breaks(text,"picture")?
+    if !found.is_empty() {
+        let rid = attr(found[0].tag,text,"id")
+        text = replace_element(text,found[0],"")
+        unlink_part(mut z,sheet,rid)?
+    }
+    if p.setup.background.is_empty() { return text }
+    let .Some(bytes) = p.shape_media.get_view(p.setup.background) else { return text }
+    let media = add_media(mut z,bytes[0..bytes.len()])?
+    let rid = link_part(mut z,sheet,"$DOC_REL/image",media)?
+    insert_xml(text,"worksheet",["oleObjects","controls","webPublishItems","tableParts","extLst"],"<picture xmlns:r=\"$DOC_REL\" r:id=\"$rid\"/>")?
+}
+
+priv fn set_background(mut b: Book,bytes: Vec<u8>) -> bool {
+    let caps = image.Caps { max_pixels: 4194304,max_chunks: 4096 }
+    if bytes.is_empty() || bytes.len()>SHAPE_MEDIA_LIMIT { b.info = "The picture is too large"
+        return false }
+    let .Ok(info) = try image.inspect(bytes[0..bytes.len()],caps) else { b.info = "Choose a PNG or JPEG picture"
+        return false }
+    if !(info.format is .Png | .Jpeg) || info.w==0 || info.h==0 { b.info = "Choose a PNG or JPEG picture"
+        return false }
+    let n: u64 = 1
+    let ext = media_extension(bytes[0..bytes.len()])
+    while b.pages[b.tab].shape_media.contains("background/new$n.$ext") { n += 1 }
+    let key = "background/new$n.$ext"
+    b.pages[b.tab].shape_media.insert(key.clone(),bytes.clone())
+    let after = SheetExtras { background: key,..sheet_extras(b.pages[b.tab]) }
+    let _ = edit_extras(mut b,after)
+    b.info = "Background added"
+    true
+}
+
+priv fn pick_background(mut b: Book) needs { std.sys.Fs, ui.desktop.Host } {
+    let path = if !b.picture_probe.is_empty() { b.picture_probe.clone() } else if std.os.linux() { b.file_path.clone() } else {
+        let .Some(paths) = ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: ["png","jpg","jpeg"] }) ?? .None else { return }
+        if paths.is_empty() { return }
+        paths[0].clone()
+    }
+    if path.is_empty() { b.info = "Enter the path of a PNG or JPEG picture"
+        return }
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded(path,SHAPE_MEDIA_LIMIT) else { b.info = "Cannot read the picture"
+        return }
+    let _ = set_background(mut b,data.view_of().to_vec())
+}
+
+priv fn page_layout_command(mut b: Book,op: str) -> bool needs { std.sys.Fs, ui.desktop.Host } {
+    let tab = b.tab
+    if op=="layout:on" || op=="layout:off" || op=="layout:toggle" {
+        let on = if op=="layout:toggle" { !b.pages[tab].setup.layout_view } else { op=="layout:on" }
+        if b.pages[tab].setup.layout_view!=on {
+            b.pages[tab].setup.layout_view = on
+            let _ = b.pages[tab].setup.changes.insert("view")
+            b.dirty = true
+        }
+        b.break_preview = false
+        b.pages[tab].scroll_row = .None
+        b.info = if on { "Page Layout" } else { "Normal view" }
+        return true
+    }
+    if op=="bg:add" {
+        if b.pages[tab].locked { b.info = "Protected sheet"
+            return true }
+        pick_background(mut b)
+        return true
+    }
+    if op=="bg:delete" {
+        let after = SheetExtras { background: "",..sheet_extras(b.pages[tab]) }
+        if edit_extras(mut b,after) { b.info = "Background deleted" }
+        return true
+    }
+    false
+}
+
+// Pages across and down the print area, for &N and the status text.
+priv fn layout_pages(b: Book) -> u64 {
+    let lines = page_lines(b)
+    let rows: u64 = 1
+    for i in lines.rows.items_view() { if i>lines.area.t && i<=lines.area.b { rows += 1 } }
+    rows += lines.auto_rows.len()
+    let cols: u64 = 1
+    for i in lines.cols.items_view() { if i>lines.area.l && i<=lines.area.r { cols += 1 } }
+    cols += lines.auto_cols.len()
+    rows*cols
+}
+
+priv const LAYOUT_RULER: f32 = 18.0
+priv const LAYOUT_BAND: f32 = 46.0
+
+priv fn layout_height(p: Page) -> f32 { if p.setup.layout_view { LAYOUT_RULER+2.0*LAYOUT_BAND } else { 0.0 } }
+
+priv fn layout_ruler(b: Book,mut v: ui.View<Msg>) {
+    let p = b.pages[b.tab]
+    let zoom = magnification(p)
+    let o = p.setup.settings
+    let sides: Vec<f64> = [0.7,0.25,1.0]
+    let left = (if o.margins==3 { o.left } else { sides[std.num.min(o.margins,2)] }).to_f32()*96.0*zoom
+    let desk = v.style(ui.Style { bg: color(0xd4d4d4),color: color(0x5a5a5a),clip_children: true,font: ui.Font { size_pt: 9.0 } })
+    let margin = v.style(ui.Style { bg: color(0xbdbdbd) })
+    let tick = v.style(ui.Style { bg: color(0xffffff),color: color(0x5a5a5a),border: color(0xbdbdbd),border_w: 0.5,font: ui.Font { size_pt: 9.0 } })
+    v.row("ruler",ui.Box { h: .Fixed(LAYOUT_RULER),style: desk }) { mut v =>
+        v.spacer("corner",.Fixed(46.0),.Fill)
+        v.rect("margin",ui.Box { w: .Fixed(std.num.max(left,2.0)),h: .Fill,style: margin })
+        let inch = 96.0*zoom
+        let count = std.num.min((std.num.max(v.width()-46.0-left,0.0)/inch).to_u64()+1,60)
+        for n in 0..count { v.text_box("inch$n","${n+1}",.Fixed(inch),.Fill,tick) }
+    }
+}
+
+// The first page's header (or footer) in three boxes that open the editor.
+priv fn layout_band(b: Book,mut v: ui.View<Msg>,footer: bool) {
+    let p = b.pages[b.tab]
+    let h = p.setup.header_footer
+    let code = hf_part(h,hf_page_part(h,1,footer))
+    let parts = hf_sections(code)
+    let ctx = hf_context(b,b.tab,1,layout_pages(b))
+    let paper = v.style(ui.Style { bg: color(0xffffff),color: color(0x242424),hover_bg: color(0xe8f3ec),border: color(0xd0d0d0),border_w: 0.5,radius: 2.0,clip_children: true,font: ui.Font { size_pt: 10.0 } })
+    let empty = v.style(ui.Style { bg: color(0xffffff),color: color(0x8a8a8a),hover_bg: color(0xe8f3ec),border: color(0xd0d0d0),border_w: 0.5,radius: 2.0,clip_children: true,font: ui.Font { size_pt: 10.0 } })
+    let desk = v.style(ui.Style { bg: color(0xd4d4d4) })
+    let name = if footer { "footer" } else { "header" }
+    v.row("page${if footer { "Footer" } else { "Header" }}",ui.Box { h: .Fixed(LAYOUT_BAND),gap: 4.0,pad: ui.Insets { left: 50.0,right: 8.0,top: if footer { 4.0 } else { 8.0 },bottom: if footer { 8.0 } else { 4.0 },specified: true },style: desk }) { mut v =>
+        for i in 0..3 {
+            let text = hf_plain(hf_runs(parts[i],ctx))
+            let label = if text.is_empty() { if i==1 { "Add $name" } else { "" } } else { text.clone() }
+            let look = if text.is_empty() { empty } else { paper }
+            let keys = ["left","center","right"]
+            v.button_box(keys[i],label,.Fill,.Fill,look,.Run { op: "hf:open:$name:$i" })
+        }
+    }
+}
+
+// A tiled background behind the cells, as Excel draws it on screen.
+priv fn background_layer(mut v: ui.View<Msg>,b: Book) {
+    let p = b.pages[b.tab]
+    let key = p.setup.background
+    if key.is_empty() { return }
+    let .Some(texture) = b.shape_textures.lookup(key) else { return }
+    if texture.is_none() { return }
+    let .Some(pic) = b.shape_images.get_view(key) else { return }
+    let zoom = magnification(p)
+    let w = std.num.max(pic.w.to_f32()*zoom,8.0)
+    let h = std.num.max(pic.h.to_f32()*zoom,8.0)
+    let cols = std.num.min((v.width()/w).to_u64()+1,48)
+    let rows = std.num.min((v.height()/h).to_u64()+1,48)
+    v.col("background",ui.Box { w: .Fill,h: .Fill,style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        for y in 0..rows {
+            v.row("tiles$y",ui.Box { h: .Fixed(h) }) { mut v =>
+                for x in 0..cols { v.image("tile$x",ui.Size { w,h },texture) }
+            }
+        }
+    }
+}
+
+test "Page Layout view, headers and backgrounds survive save and reopen" {
+    let b = Book { pages: [sample(),page("Second")] }
+    provide { std.sys.Host,ui.desktop.Host.Live } {
+        assert page_layout_command(mut b,"layout:toggle") && b.pages[0].setup.layout_view
+    }
+    let h = HeaderFooter { odd_header: "&L&BPlan&RPage &P of &N",odd_footer: "&C&A",different_first: true,first_header: "&CCover" }
+    assert edit_extras(mut b,SheetExtras { header_footer: h.clone() })
+    let png = tiny_png()
+    assert set_background(mut b,png.clone())
+    let bytes = workbook_bytes(b)?
+    let z = zip.Archive.from_bytes_with(bytes,xlsx_limits())?
+    let sheet = xml_part(z,"xl/worksheets/sheet1.xml")?
+    assert sheet.contains("view=\"pageLayout\"") && sheet.contains("<picture xmlns:r=") && sheet.contains("<headerFooter differentFirst=\"1\">")
+    assert !xml_part(z,"xl/worksheets/sheet2.xml")?.contains("pageLayout")
+    let pages = unpack(bytes)?
+    assert pages[0].setup.layout_view && !pages[1].setup.layout_view
+    assert pages[0].setup.header_footer==h && hf_empty(pages[1].setup.header_footer)
+    assert !pages[0].setup.background.is_empty() && pages[1].setup.background.is_empty()
+    assert (pages[0].shape_media.get(pages[0].setup.background) ?? [])==png
+    // Reopened and saved untouched, the package is the same bytes.
+    let edited = Book { pages: pages,original_xlsx: bytes.clone() }
+    assert workbook_bytes(edited)?==bytes
+    provide { std.sys.Host,ui.desktop.Host.Live } {
+        assert page_layout_command(mut edited,"bg:delete") && edited.pages[0].setup.background.is_empty()
+        assert page_layout_command(mut edited,"layout:off")
+    }
+    let next = workbook_bytes(edited)?
+    let nz = zip.Archive.from_bytes_with(next,xlsx_limits())?
+    let again = xml_part(nz,"xl/worksheets/sheet1.xml")?
+    assert !again.contains("<picture") && !again.contains("pageLayout") && again.contains("<headerFooter")
+    assert !xml_part(nz,"xl/worksheets/_rels/sheet1.xml.rels")?.contains("/image")
+    let back = unpack(next)?
+    assert back[0].setup.background.is_empty() && !back[0].setup.layout_view && back[0].setup.header_footer==h
+}
+
+test "Header, footer and background edits undo and redo" {
+    let b = Book { pages: [sample()] }
+    assert edit_extras(mut b,SheetExtras { header_footer: HeaderFooter { odd_header: "&CTitle" } })
+    assert set_background(mut b,tiny_png())
+    assert !set_background(mut b,[1u8,2,3])
+    assert replay(mut b.pages[0],true) && b.pages[0].setup.background.is_empty() && b.pages[0].setup.header_footer.odd_header=="&CTitle"
+    assert replay(mut b.pages[0],true) && hf_empty(b.pages[0].setup.header_footer)
+    assert replay(mut b.pages[0],false) && b.pages[0].setup.header_footer.odd_header=="&CTitle"
+    assert b.pages[0].setup.changes.contains("headerFooter") && b.pages[0].setup.changes.contains("background")
+}
+
+// A 2x2 PNG for tests and ribbon checks.
+priv fn tiny_png() -> Vec<u8> {
+    let hex = "89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a730000001249444154789c63f8cf0004ff41e8ffffff001fee05fb6ddccead0000000049454e44ae426082"
+    std.enc.hex_decode_vec(hex) ?? []
+}

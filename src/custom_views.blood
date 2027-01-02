@@ -1,0 +1,530 @@
+namespace sheets
+
+// View > Custom Views. A view has a name and GUID in the workbook's
+// <customWorkbookViews> and one <customSheetView> per sheet with the
+// selection, zoom, view mode and, when chosen, print settings. Hidden rows
+// and columns are the Z_<GUID>_.wvu.Rows and .wvu.Cols defined names.
+
+priv struct SheetCustomView {
+    guid: str = "",
+    zoom: u64 = 100,
+    selected: u64 = 0,
+    anchor: Option<u64> = .None,
+    layout: bool = false,
+    print: bool = true,
+    hidden: bool = true,
+    hidden_rows: Vec<u64> = [],
+    hidden_cols: Vec<u64> = [],
+    settings: PrintOptions = PrintOptions {},
+    header_footer: HeaderFooter = HeaderFooter {},
+    // The imported element, written back unchanged.
+    raw: str = "",
+}
+
+@derive(Eq)
+priv struct CustomViewName {
+    guid: str = "",
+    name: str = "",
+    tab: u64 = 0,
+    print: bool = true,
+    hidden: bool = true,
+    raw: str = "",
+}
+
+priv struct ViewDialog {
+    index: u64 = 0,
+    adding: bool = false,
+    name: str = "",
+    print: bool = true,
+    hidden: bool = true,
+}
+
+priv fn view_key(guid: str) -> str {
+    let out = ""
+    for i in 0..guid.len() {
+        let c = guid.byte(i)
+        if c==123 || c==125 { continue }
+        if c==45 { out.push("_") } else { out.push(std.text.ascii_upper_str(guid[i..i+1].clone()).clone()) }
+    }
+    out
+}
+
+priv fn new_view_guid(names: Vec<CustomViewName>,name: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let salt: u64 = names.len()
+    loop {
+        let h: u64 = salt
+        for i in 0..name.len() { h = std.rand.splitmix_word(h,name.byte(i).to_u64()) }
+        let g = std.rand.splitmix_word(h,salt+1)
+        let hex = ""
+        for n in 0..32 {
+            let v = if n<16 { (h >> (n*4)) & 15 } else { (g >> ((n-16)*4)) & 15 }
+            let d = if n==12 { 4 } else if n==16 { 8+(v&3) } else { v }
+            hex.push(digits[d..d+1])
+        }
+        let guid = "{${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}}"
+        let used = for v in names { if v.guid==guid { break true } } else { false }
+        if !used { return guid }
+        salt += 7919
+    }
+}
+
+priv fn line_list(items: Vec<u64>,rows: bool,sheet: str) -> str {
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i<items.len() && parts.len()<2000 {
+        let start = items[i]
+        let end = start
+        while i+1<items.len() && items[i+1]==end+1 {
+            i += 1
+            end += 1
+        }
+        parts.push(if rows { "$sheet!$$${start+1}:$$${end+1}" } else { "$sheet!$$${column(start)}:$$${column(end)}" })
+        i += 1
+    }
+    std.text.join(parts,",")
+}
+
+priv fn parse_line_list(text: str,rows: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for piece in text.clone().split(",") {
+        let bang = std.text.rfind(piece,"!") ?? std.u64.MAX
+        let range = if bang==std.u64.MAX { piece.clone() } else { piece[bang+1..piece.len()].clone() }
+        let ends = range.replace("$","").split(":")
+        if ends.len()!=2 { continue }
+        let a = if rows { (std.num.parse_u64(ends[0]) ?? 0) } else { column_number(ends[0]) }
+        let b = if rows { (std.num.parse_u64(ends[1]) ?? 0) } else { column_number(ends[1]) }
+        if a==0 || b<a || b-a>1048576 { continue }
+        for k in a-1..b {
+            if out.len()>=1048576 { break }
+            out.push(k)
+        }
+    }
+    out.sort()
+    out
+}
+
+// 1 for column A, 0 when the letters are not a column.
+priv fn column_number(letters: str) -> u64 {
+    let .Ok(id) = try address("${letters}1") else { return 0 }
+    id%16384+1
+}
+
+priv fn view_name(b: Book,guid: str) -> Option<CustomViewName> {
+    for v in b.pages[0].setup.view_names { if v.guid==guid { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn sheet_view_of(p: Page,guid: str) -> Option<SheetCustomView> {
+    for v in p.setup.custom_views { if v.guid==guid { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn hidden_lines(p: Page,rows: bool) -> Vec<u64> {
+    let out: Vec<u64> = if rows { p.data.manual_hidden.items_view().to_vec() } else { p.hidden_cols.items_view().to_vec() }
+    out.sort()
+    out
+}
+
+priv fn capture_view(p: Page,guid: str,print: bool,hidden: bool) -> SheetCustomView {
+    SheetCustomView { guid: guid.clone(),zoom: p.zoom,selected: p.selected,anchor: p.anchor,layout: p.setup.layout_view,print,hidden,
+        hidden_rows: if hidden { hidden_lines(p,true) } else { [] },hidden_cols: if hidden { hidden_lines(p,false) } else { [] },
+        settings: p.setup.settings,header_footer: p.setup.header_footer.clone() }
+}
+
+priv fn margin_values(o: PrintOptions) -> Vec<str> {
+    if o.margins==3 { return ["${o.left}","${o.right}","${o.top}","${o.bottom}"] }
+    let side = ["0.7","0.25","1"]
+    let end = ["0.75","0.5","1"]
+    [side[o.margins].clone(),side[o.margins].clone(),end[o.margins].clone(),end[o.margins].clone()]
+}
+
+priv fn custom_view_xml(v: SheetCustomView) -> str {
+    if !v.raw.is_empty() { return v.raw.clone() }
+    let out = "<customSheetView guid=\"${v.guid}\""
+    if v.zoom!=100 { out.push(" scale=\"${v.zoom}\"") }
+    if v.layout { out.push(" view=\"pageLayout\"") }
+    if !v.hidden_rows.is_empty() { out.push(" hiddenRows=\"1\"") }
+    if !v.hidden_cols.is_empty() { out.push(" hiddenColumns=\"1\"") }
+    out.push(" topLeftCell=\"A1\">")
+    let area = selection(Page { selected: v.selected,anchor: v.anchor,..page("") })
+    let cell = label(v.selected)
+    let sqref = if area.l==area.r && area.t==area.b { cell.clone() } else { area_text(area) }
+    out.push("<selection activeCell=\"$cell\" sqref=\"$sqref\"/>")
+    if v.print {
+        let o = v.settings
+        let m = margin_values(o)
+        out.push("<pageMargins left=\"${m[0]}\" right=\"${m[1]}\" top=\"${m[2]}\" bottom=\"${m[3]}\" header=\"0.3\" footer=\"0.3\"/>")
+        if o.lines || o.headings { out.push("<printOptions${if o.headings { " headings=\"1\"" } else { "" }}${if o.lines { " gridLines=\"1\"" } else { "" }}/>") }
+        let setup = "<pageSetup"
+        let papers = ["","1","9","5",""]
+        if o.paper>0 && o.paper<4 { setup.push(" paperSize=\"${papers[o.paper]}\"") }
+        if o.scale!=100 { setup.push(" scale=\"${o.scale}\"") }
+        if o.fit_width!=1 && (o.fit_width>0 || o.fit_height>0) { setup.push(" fitToWidth=\"${o.fit_width}\"") }
+        if o.fit_height!=1 && (o.fit_width>0 || o.fit_height>0) { setup.push(" fitToHeight=\"${o.fit_height}\"") }
+        if o.orientation>0 { setup.push(" orientation=\"${if o.orientation==1 { "portrait" } else { "landscape" }}\"") }
+        out.push("$setup/>")
+        out.push(header_footer_xml(v.header_footer))
+    }
+    out.push("</customSheetView>")
+    out
+}
+
+priv fn read_custom_views(text: str) -> Vec<SheetCustomView> fails { Invalid } {
+    let out: Vec<SheetCustomView> = []
+    for e in elements(text,"customSheetView")? {
+        let node = text[e.tag.start..e.end].clone()
+        let t = e.tag
+        let v = SheetCustomView { guid: attr(t,text,"guid"),raw: node.clone() }
+        let zoom = std.num.parse_u64(attr(t,text,"scale")) ?? 100
+        v.zoom = if zoom>=10 && zoom<=400 { zoom } else { 100 }
+        v.layout = attr(t,text,"view")=="pageLayout"
+        let picks = elements(node,"selection")?
+        if !picks.is_empty() {
+            let cell = attr(picks[picks.len()-1].tag,node,"activeCell")
+            if (try address(cell)) is .Ok(id) { v.selected = id }
+            let sqref = attr(picks[picks.len()-1].tag,node,"sqref")
+            let first = sqref.split(" ")[0].split(":")
+            if first.len()==2 && (try address(first[0])) is .Ok(a) && (try address(first[1])) is .Ok(z) {
+                v.anchor = .Some(if a==v.selected { z } else { a })
+            }
+        }
+        let inner = if e.tag.kind is .EmptyTag { "<x/>" } else { "<x>${text[e.tag.end..e.close]}</x>" }
+        v.print = inner.contains("<pageSetup") || inner.contains("<pageMargins") || inner.contains(":pageSetup")
+        v.settings = read_print_settings(inner) ?? PrintOptions {}
+        let hf = elements(node,"headerFooter")?
+        if !hf.is_empty() { v.header_footer = parse_header_footer(node[hf[0].tag.start..hf[0].end]) ?? HeaderFooter {} }
+        out.push(move v)
+        if out.len()>=256 { break }
+    }
+    out
+}
+
+priv fn read_view_names(mut pages: Vec<Page>,workbook: str) fails { Invalid } {
+    if pages.is_empty() || !workbook.contains("customWorkbookView") { return }
+    let ids: Vec<str> = []
+    for e in elements(workbook,"sheet")? { ids.push(attr(e.tag,workbook,"sheetId")) }
+    for e in elements(workbook,"customWorkbookView")? {
+        let t = e.tag
+        let sheet = attr(t,workbook,"activeSheetId")
+        let tab = for i in 0..ids.len() { if ids[i]==sheet { break i } } else { 0 }
+        pages[0].setup.view_names.push(CustomViewName { guid: attr(t,workbook,"guid"),name: xml.decode(attr(t,workbook,"name")),tab: std.num.min(tab,pages.len()-1),
+            print: hf_flag(t,workbook,"includePrintSettings",true),hidden: hf_flag(t,workbook,"includeHiddenRowCol",true),raw: workbook[e.tag.start..e.end].clone() })
+        if pages[0].setup.view_names.len()>=256 { break }
+    }
+    for e in elements(workbook,"definedName")? {
+        let name = attr(e.tag,workbook,"name")
+        let upper = std.text.ascii_upper_str(name)
+        let rows = upper.ends_with("_.WVU.ROWS")
+        if !upper.starts_with("Z_") || !(rows || upper.ends_with("_.WVU.COLS")) { continue }
+        let key = upper[2..upper.len()-10].clone()
+        let tab = std.num.parse_u64(attr(e.tag,workbook,"localSheetId")) ?? std.u64.MAX
+        if tab>=pages.len() || e.tag.kind is .EmptyTag { continue }
+        let lines = parse_line_list(xml.decode(workbook[e.tag.end..e.close]),rows)
+        for j in 0..pages[tab].setup.custom_views.len() {
+            if view_key(pages[tab].setup.custom_views[j].guid)!=key { continue }
+            if rows { pages[tab].setup.custom_views[j].hidden_rows = lines.clone() } else { pages[tab].setup.custom_views[j].hidden_cols = lines.clone() }
+        }
+    }
+}
+
+priv fn patch_custom_views(source: str,p: Page) -> str fails { Invalid } {
+    let body = ""
+    for v in p.setup.custom_views { body.push(custom_view_xml(v)) }
+    let node = if body.is_empty() { "" } else { "<customSheetViews>$body</customSheetViews>" }
+    let found = elements(source,"customSheetViews")?
+    if !found.is_empty() { return replace_element(source,found[0],node) }
+    if node.is_empty() { return source.clone() }
+    insert_xml(source,"worksheet",["mergeCells","phoneticPr","conditionalFormatting","dataValidations","hyperlinks","printOptions","pageMargins","pageSetup","headerFooter","rowBreaks","colBreaks","customProperties","cellWatches","ignoredErrors","smartTags","drawing","legacyDrawing","legacyDrawingHF","picture","oleObjects","controls","webPublishItems","tableParts","extLst"],node)?
+}
+
+priv fn views_changed(pages: Vec<Page>) -> bool {
+    for p in pages { if p.setup.changes.contains("customViews") { return true } }
+    false
+}
+
+// The workbook's view list and the hidden-line names of new views.
+priv fn save_view_names(mut z: zip.Archive,pages: Vec<Page>) fails { Invalid } {
+    if pages.is_empty() || !views_changed(pages) { return }
+    let path = "xl/workbook.xml"
+    let wb = xml_part(z,path)?
+    let names = pages[0].setup.view_names
+    let keys = std.Set.new<str>()
+    for v in names { let _ = keys.insert(view_key(v.guid)) }
+    let found = elements(wb,"definedName")?
+    for n in 0..found.len() {
+        let e = found[found.len()-1-n]
+        let upper = std.text.ascii_upper_str(attr(e.tag,wb,"name"))
+        if !upper.starts_with("Z_") || !upper.contains("_.WVU.") { continue }
+        let cut = upper.find("_.WVU.") ?? 2
+        if !keys.contains(upper[2..cut]) { wb = replace_element(wb,e,"") }
+    }
+    let ids: Vec<str> = []
+    for e in elements(wb,"sheet")? { ids.push(attr(e.tag,wb,"sheetId")) }
+    let extra = ""
+    for i in 0..pages.len() {
+        let title = sheet_title(pages[i].name)
+        for v in pages[i].setup.custom_views {
+            if !v.raw.is_empty() { continue }
+            let key = view_key(v.guid)
+            if !v.hidden_rows.is_empty() { extra.push("<definedName name=\"Z_${key}_.wvu.Rows\" localSheetId=\"$i\" hidden=\"1\">${hf_escaped(line_list(v.hidden_rows,true,title))}</definedName>") }
+            if !v.hidden_cols.is_empty() { extra.push("<definedName name=\"Z_${key}_.wvu.Cols\" localSheetId=\"$i\" hidden=\"1\">${hf_escaped(line_list(v.hidden_cols,false,title))}</definedName>") }
+        }
+    }
+    if !extra.is_empty() {
+        if !elements(wb,"definedNames")?.is_empty() { wb = append_xml(wb,"definedNames",extra)? }
+        else { wb = insert_xml(wb,"workbook",["calcPr","oleSize","customWorkbookViews","pivotCaches","smartTagPr","smartTagTypes","webPublishing","fileRecoveryPr","webPublishObjects","extLst"],"<definedNames>$extra</definedNames>")? }
+    }
+    let list = ""
+    for v in names {
+        if !v.raw.is_empty() { list.push(v.raw)
+            continue }
+        let sheet = if v.tab<ids.len() { ids[v.tab].clone() } else { "${v.tab+1}" }
+        list.push("<customWorkbookView name=\"${escaped_attr(v.name)}\" guid=\"${v.guid}\"")
+        if !v.print { list.push(" includePrintSettings=\"0\"") }
+        if !v.hidden { list.push(" includeHiddenRowCol=\"0\"") }
+        list.push(" maximized=\"1\" windowWidth=\"1440\" windowHeight=\"800\" activeSheetId=\"$sheet\"/>")
+    }
+    let node = if list.is_empty() { "" } else { "<customWorkbookViews>$list</customWorkbookViews>" }
+    let old = elements(wb,"customWorkbookViews")?
+    if !old.is_empty() { wb = replace_element(wb,old[0],node) }
+    else if !node.is_empty() { wb = insert_xml(wb,"workbook",["pivotCaches","smartTagPr","smartTagTypes","webPublishing","fileRecoveryPr","webPublishObjects","extLst"],node)? }
+    store_part(mut z,path,wb)?
+}
+
+priv fn mark_views(mut b: Book) {
+    for i in 0..b.pages.len() { let _ = b.pages[i].setup.changes.insert("customViews") }
+    b.dirty = true
+}
+
+priv fn add_custom_view(mut b: Book,name: str,print: bool,hidden: bool) -> bool {
+    let title = name.trim()
+    if title.is_empty() || title.len()>255 { b.info = "Type a name for the view"
+        return false }
+    if b.pages[0].setup.view_names.len()>=256 { b.info = "Delete a view first"
+        return false }
+    // A view with the same name is replaced, as after Excel's question.
+    let lower = std.text.ascii_lower_str(title)
+    let old = for v in b.pages[0].setup.view_names { if std.text.ascii_lower_str(v.name)==lower { break v.guid.clone() } } else { "" }
+    if !old.is_empty() { delete_custom_view(mut b,old) }
+    let guid = new_view_guid(b.pages[0].setup.view_names,title)
+    b.pages[0].setup.view_names.push(CustomViewName { guid: guid.clone(),name: title.clone(),tab: b.tab,print,hidden })
+    for i in 0..b.pages.len() {
+        let v = capture_view(b.pages[i],guid,print,hidden)
+        b.pages[i].setup.custom_views.push(move v)
+    }
+    mark_views(mut b)
+    b.info = "View $title added"
+    true
+}
+
+priv fn delete_custom_view(mut b: Book,guid: str) {
+    let kept: Vec<CustomViewName> = []
+    for v in b.pages[0].setup.view_names { if v.guid!=guid { kept.push(v.clone()) } }
+    b.pages[0].setup.view_names = move kept
+    for i in 0..b.pages.len() {
+        let rest: Vec<SheetCustomView> = []
+        for v in b.pages[i].setup.custom_views { if v.guid!=guid { rest.push(v.clone()) } }
+        b.pages[i].setup.custom_views = move rest
+    }
+    mark_views(mut b)
+}
+
+priv fn apply_hidden(mut p: Page,rows: bool,lines: Vec<u64>) {
+    let want = std.Set.new<u64>()
+    for k in lines { let _ = want.insert(k) }
+    let now = hidden_lines(p,rows)
+    for k in now {
+        if want.contains(k) { continue }
+        if rows { let _ = p.data.manual_hidden.remove(k)
+            let _ = p.visibility_edits.insert(k) }
+        else { let _ = p.hidden_cols.remove(k)
+            let _ = p.column_edits.insert(k) }
+    }
+    for k in want.items_view() {
+        if rows && !p.data.manual_hidden.contains(k) { let _ = p.data.manual_hidden.insert(k)
+            let _ = p.visibility_edits.insert(k) }
+        if !rows && !p.hidden_cols.contains(k) { let _ = p.hidden_cols.insert(k)
+            let _ = p.column_edits.insert(k) }
+    }
+    if rows { p.refresh_cache = true }
+}
+
+// Show restores each sheet's saved state and moves to the view's sheet.
+priv fn show_custom_view(mut b: Book,guid: str) -> bool {
+    let .Some(name) = view_name(b,guid) else { return false }
+    for i in 0..b.pages.len() {
+        let .Some(v) = sheet_view_of(b.pages[i],guid) else { continue }
+        let was_layout = b.pages[i].setup.layout_view
+        let was_hf = b.pages[i].setup.header_footer.clone()
+        b.pages[i].zoom = v.zoom
+        b.pages[i].selected = v.selected
+        b.pages[i].anchor = v.anchor
+        b.pages[i].extra_ranges.clear()
+        b.pages[i].scroll_row = .None
+        if was_layout!=v.layout {
+            b.pages[i].setup.layout_view = v.layout
+            let _ = b.pages[i].setup.changes.insert("view")
+        }
+        if name.hidden {
+            apply_hidden(mut b.pages[i],true,v.hidden_rows)
+            apply_hidden(mut b.pages[i],false,v.hidden_cols)
+        }
+        if name.print && v.print {
+            b.pages[i].setup.settings = v.settings
+            for key in ["orientation","paper","margins","lines","headings","scale"] { let _ = b.pages[i].setup.changes.insert(key.clone()) }
+            if was_hf!=v.header_footer {
+                b.pages[i].setup.header_footer = v.header_footer.clone()
+                let _ = b.pages[i].setup.changes.insert("headerFooter")
+            }
+        }
+    }
+    if name.tab<b.pages.len() && b.pages[name.tab].state is .Visible { b.tab = name.tab }
+    b.dirty = true
+    b.info = "View ${name.name}"
+    true
+}
+
+priv fn custom_view_command(mut b: Book,op: str) -> bool {
+    if !op.starts_with("cv:") { return false }
+    let action = op[3..op.len()].clone()
+    if action=="open" {
+        b.view_dialog = .Some(ViewDialog {})
+        return true
+    }
+    let .Some(d) = std.mem.take(mut b.view_dialog) else { return true }
+    let names = b.pages[0].setup.view_names.clone()
+    let index = std.num.min(d.index,std.num.max(names.len(),1)-1)
+    if action.starts_with("pick:") { d.index = std.num.parse_u64(action[5..action.len()]) ?? 0 }
+    else if action=="close" { return true }
+    else if action=="show" {
+        if index<names.len() {
+            let _ = show_custom_view(mut b,names[index].guid)
+            return true
+        }
+    }
+    else if action=="delete" {
+        if index<names.len() {
+            delete_custom_view(mut b,names[index].guid)
+            b.info = "View ${names[index].name} deleted"
+        }
+    }
+    else if action=="add" { d = ViewDialog { adding: true,index: d.index } }
+    else if action=="print" { d.print = !d.print }
+    else if action=="hidden" { d.hidden = !d.hidden }
+    else if action=="cancel" { d.adding = false }
+    else if action=="ok" {
+        if add_custom_view(mut b,d.name,d.print,d.hidden) { return true }
+    }
+    b.view_dialog = .Some(move d)
+    true
+}
+
+priv fn view_setting(mut b: Book,key: str,text: str) -> bool {
+    if key!="cvName" { return false }
+    if std.mem.take(mut b.view_dialog) is .Some(d) { b.view_dialog = .Some(ViewDialog { name: text.clone(),..d }) }
+    true
+}
+
+priv fn view_dialog_view(b: Book,d: ViewDialog,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    if d.adding {
+        v.key(.Enter,ui.Mods {},.Run { op: "cv:ok" })
+        v.key(.Escape,ui.Mods {},.Run { op: "cv:cancel" })
+        macro_frame(mut v,s,"customViews",440.0,260.0) { mut v =>
+            v.text_box("title","Add View",.Fill,.Fixed(30.0),s.title)
+            v.text_box("nameLabel","Name:",.Fill,.Fixed(22.0),s.muted)
+            v.row("name",ui.Box { h: .Fixed(34.0) }) { mut v =>
+                v.field("input","",d.name,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "cvName",text: t } }
+            }
+            v.text_box("include","Include in view",.Fill,.Fixed(22.0),s.muted)
+            v.button_box("print","${if d.print { "☑" } else { "☐" }} Print settings",.Fill,.Fixed(28.0),s.plain,.Run { op: "cv:print" })
+            v.button_box("hidden","${if d.hidden { "☑" } else { "☐" }} Hidden rows, columns and filter settings",.Fill,.Fixed(28.0),s.plain,.Run { op: "cv:hidden" })
+            v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+                v.spacer("gap",.Fill,.Fill)
+                v.button_box("ok","OK",.Fixed(96.0),.Fill,s.primary,.Run { op: "cv:ok" })
+                v.button_box("cancel","Cancel",.Fixed(96.0),.Fill,s.plain,.Run { op: "cv:cancel" })
+            }
+        }
+        return
+    }
+    v.key(.Escape,ui.Mods {},.Run { op: "cv:close" })
+    let names = b.pages[0].setup.view_names.clone()
+    macro_frame(mut v,s,"customViews",460.0,340.0) { mut v =>
+        v.text_box("title","Custom Views",.Fill,.Fixed(30.0),s.title)
+        v.text_box("label","Views:",.Fill,.Fixed(22.0),s.muted)
+        v.col("list",ui.Box { h: .Fill,style: s.list,gap: 1.0 }) { mut v =>
+            if names.is_empty() { v.text_box("none","No views yet. Add one to save this view.",.Fill,.Fixed(26.0),s.muted) }
+            for i in 0..std.num.min(names.len(),8) {
+                v.button_box("view$i",names[i].name,.Fill,.Fixed(26.0),if i==d.index { s.chosen } else { s.row },.Run { op: "cv:pick:$i" })
+            }
+        }
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.button_box("show","Show",.Fixed(80.0),.Fill,if names.is_empty() { s.disabled } else { s.primary },.Run { op: "cv:show" })
+            v.button_box("add","Add…",.Fixed(80.0),.Fill,s.plain,.Run { op: "cv:add" })
+            v.button_box("delete","Delete",.Fixed(80.0),.Fill,if names.is_empty() { s.disabled } else { s.plain },.Run { op: "cv:delete" })
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("close","Close",.Fixed(80.0),.Fill,s.plain,.Run { op: "cv:close" })
+        }
+    }
+}
+
+test "Hidden line lists use Excel's defined name form" {
+    assert line_list([1,2,3,7],true,"'My Sheet'")=="'My Sheet'!$$2:$$4,'My Sheet'!$$8:$$8"
+    assert line_list([1,2,27],false,"S")=="S!$$B:$$C,S!$$AB:$$AB"
+    assert parse_line_list("'My Sheet'!$$2:$$4,'My Sheet'!$$8:$$8",true)==[1,2,3,7]
+    assert parse_line_list("S!$$B:$$C,S!$$AB:$$AB",false)==[1,2,27]
+    assert view_key("{1a2b3c4d-0000-4000-8000-00000000000A}")=="1A2B3C4D_0000_4000_8000_00000000000A"
+    let g = new_view_guid([],"Print")
+    assert g.len()==38 && g.starts_with("{") && g[15..16]=="4" && new_view_guid([CustomViewName { guid: g.clone() }],"Print")!=g
+}
+
+test "Custom views save, reopen, show and delete with selection, zoom, hidden lines and print settings" {
+    let b = Book { pages: [sample(),page("Two Words")] }
+    b.pages[0].selected = 2*16384+1
+    b.pages[0].anchor = .Some(3*16384+2)
+    b.pages[0].zoom = 150
+    let _ = b.pages[0].data.manual_hidden.insert(4)
+    let _ = b.pages[0].hidden_cols.insert(3)
+    b.pages[0].setup.settings.orientation = 2
+    b.pages[0].setup.header_footer = HeaderFooter { odd_header: "&CWide" }
+    assert add_custom_view(mut b,"Wide print",true,true)
+    b.pages[0].zoom = 100
+    b.pages[0].selected = 0
+    b.pages[0].anchor = .None
+    let _ = b.pages[0].data.manual_hidden.remove(4)
+    let _ = b.pages[0].hidden_cols.remove(3)
+    b.pages[0].setup.settings.orientation = 0
+    b.pages[0].setup.header_footer = HeaderFooter {}
+    b.tab = 1
+    assert add_custom_view(mut b,"Plain",false,false)
+    let bytes = workbook_bytes(b)?
+    let z = zip.Archive.from_bytes_with(bytes,xlsx_limits())?
+    let wb = xml_part(z,"xl/workbook.xml")?
+    assert wb.contains("<customWorkbookView name=\"Wide print\"") && wb.contains("includePrintSettings=\"0\" includeHiddenRowCol=\"0\"")
+    assert wb.contains("_.wvu.Rows\" localSheetId=\"0\" hidden=\"1\">'Budget'!$$5:$$5</definedName>") && wb.contains("_.wvu.Cols\" localSheetId=\"0\" hidden=\"1\">'Budget'!$$D:$$D</definedName>")
+    let sheet = xml_part(z,"xl/worksheets/sheet1.xml")?
+    assert sheet.contains("scale=\"150\" hiddenRows=\"1\" hiddenColumns=\"1\"") && sheet.contains("<selection activeCell=\"B3\" sqref=\"B3:C4\"/>") && sheet.contains("orientation=\"landscape\"")
+    let pages = unpack(bytes)?
+    assert pages[0].setup.view_names.len()==2 && pages[0].setup.view_names[1].name=="Plain" && pages[0].setup.view_names[1].tab==1
+    assert pages[0].setup.custom_views.len()==2 && pages[1].setup.custom_views.len()==2
+    assert pages[0].setup.custom_views[0].hidden_rows==[4] && pages[0].setup.custom_views[0].hidden_cols==[3]
+    assert !pages[0].data.names.contains("0:Z_${view_key(pages[0].setup.view_names[0].guid)}_.WVU.ROWS")
+    let edited = Book { pages: pages,original_xlsx: bytes.clone() }
+    assert workbook_bytes(edited)?==bytes
+    assert show_custom_view(mut edited,edited.pages[0].setup.view_names[0].guid)
+    let p = edited.pages[0]
+    assert edited.tab==0 && p.zoom==150 && p.selected==2*16384+1 && p.anchor==.Some(3*16384+2)
+    assert p.data.manual_hidden.contains(4) && p.hidden_cols.contains(3) && p.setup.settings.orientation==2 && p.setup.header_footer.odd_header=="&CWide"
+    assert show_custom_view(mut edited,edited.pages[0].setup.view_names[1].guid)
+    assert edited.tab==1 && edited.pages[0].zoom==100 && edited.pages[0].data.manual_hidden.contains(4)
+    assert custom_view_command(mut edited,"cv:open")
+    assert custom_view_command(mut edited,"cv:delete")
+    assert edited.view_dialog.is_some() && edited.pages[0].setup.view_names.len()==1
+    let after = workbook_bytes(edited)?
+    let awb = xml_part(zip.Archive.from_bytes_with(after,xlsx_limits())?,"xl/workbook.xml")?
+    assert !awb.contains("Wide print") && !awb.contains("wvu") && awb.contains("name=\"Plain\"")
+    let again = unpack(after)?
+    assert again[0].setup.view_names.len()==1 && again[0].setup.custom_views.len()==1 && again[0].data.manual_hidden.contains(4)
+}
