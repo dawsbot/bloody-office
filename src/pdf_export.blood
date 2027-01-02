@@ -1,0 +1,630 @@
+namespace sheets
+
+// File > Export > PDF and Save As PDF. Pages follow Print: the same print
+// areas and scope (active sheet, entire workbook or selection), manual and
+// automatic page breaks, Scale to Fit, orientation, paper, margins, print
+// titles, gridlines, headings and headers and footers. Pages run down,
+// then over, as Excel's default page order. Sheet sizes are 96 dpi pixels.
+
+@derive(Copy)
+priv struct PdfGeometry {
+    width: f64 = 612.0,
+    height: f64 = 792.0,
+    left: f64 = 50.4,
+    right: f64 = 50.4,
+    top: f64 = 54.0,
+    bottom: f64 = 54.0,
+    header: f64 = 21.6,
+    footer: f64 = 21.6,
+    // Print scale: 1.0 is 100%.
+    zoom: f64 = 1.0,
+}
+
+// One printed page: the rows and columns of its band, after any print titles.
+priv struct PdfPage {
+    tab: u64,
+    piece: u64,
+    rows: Vec<u64>,
+    cols: Vec<u64>,
+    title_rows: u64,
+    title_cols: u64,
+    first: bool,
+    // Page number within its sheet, for Different First Page.
+    local: u64,
+    geometry: PdfGeometry,
+}
+
+priv const PDF_HEADING_ROW: f64 = 20.0
+priv const PDF_SHEET_TITLE: f64 = 26.0
+priv const PDF_PAGE_LIMIT: u64 = 2000
+
+priv fn pdf_geometry(o: PrintOptions,wide: bool) -> PdfGeometry {
+    // Points: Letter for the printer default and custom paper, A4, Legal.
+    let paper: Vec<(f64,f64)> = [(612.0,792.0),(612.0,792.0),(595.28,841.89),(612.0,1008.0),(612.0,792.0)]
+    let (w,h) = paper[std.num.min(o.paper,4)]
+    if o.orientation==2 || o.orientation==0 && wide {
+        let t = w
+        w = h
+        h = t
+    }
+    // Inches: top/bottom, left/right and the header and footer distance.
+    let (tb,lr,hf): (f64,f64,f64) = if o.margins==1 { (0.5,0.25,0.3) } else if o.margins==2 { (1.0,1.0,0.5) } else { (0.75,0.7,0.3) }
+    let g = PdfGeometry { width: w,height: h,left: lr*72.0,right: lr*72.0,top: tb*72.0,bottom: tb*72.0,header: hf*72.0,footer: hf*72.0 }
+    if o.margins==3 {
+        g.left = o.left*72.0
+        g.right = o.right*72.0
+        g.top = o.top*72.0
+        g.bottom = o.bottom*72.0
+    }
+    g
+}
+
+priv fn pdf_hidden(p: Page,col: bool,i: u64) -> bool {
+    if col { p.hidden_cols.contains(i) } else { row_hidden(p,i) }
+}
+
+priv fn pdf_size(p: Page,col: bool,i: u64) -> f64 { axis_size(p,col,i).to_f64() }
+
+// Split the items after the print titles into page bands that fit `room`
+// pixels, starting a band at each manual break. Titles repeat on every band.
+priv fn pdf_bands(p: Page,col: bool,items: Vec<u64>,titles: u64,room: f64,first_cut: f64,manual: Vec<u64>) -> Vec<Vec<u64>> {
+    let title_size: f64 = 0.0
+    for i in 0..titles { title_size += pdf_size(p,col,items[i]) }
+    let bands: Vec<Vec<u64>> = []
+    let band: Vec<u64> = []
+    let used: f64 = 0.0
+    for i in titles..items.len() {
+        let item = items[i]
+        let size = pdf_size(p,col,item)
+        let avail = std.num.max(room-title_size-(if bands.is_empty() { first_cut } else { 0.0 }),room*0.2)
+        if !band.is_empty() && (manual.contains(item) || used+size>avail) {
+            bands.push(std.mem.take(mut band))
+            used = 0.0
+        }
+        band.push(item)
+        used += size
+    }
+    if !band.is_empty() || bands.is_empty() { bands.push(move band) }
+    bands
+}
+
+priv fn pdf_heading_width(p: Page,rows: Vec<u64>) -> f64 {
+    let top: u64 = 1
+    for r in rows { top = std.num.max(top,r+1) }
+    "$top".len().to_f64()*8.0+12.0
+}
+
+// The pages of one print area at a given scale.
+priv fn pdf_area_pages(b: Book,piece_index: u64,piece: PrintArea,zoom: f64,fit: bool,skip_blank: bool) -> Vec<PdfPage> {
+    let p = b.pages[piece.tab]
+    let o = p.setup.settings
+    let g = pdf_geometry(o,piece.area.r-piece.area.l>=6)
+    g.zoom = zoom
+    let (cols,title_cols) = print_axis(p,piece,true,16384)
+    let (rows,title_rows) = print_axis(p,piece,false,1048576)
+    let px = 0.75*zoom
+    let room_w = (g.width-g.left-g.right)/px-(if o.headings { pdf_heading_width(p,rows) } else { 0.0 })
+    let room_h = (g.height-g.top-g.bottom)/px-(if o.headings { PDF_HEADING_ROW } else { 0.0 })
+    // Fit to pages ignores manual breaks, as in Excel.
+    let no_breaks: Vec<u64> = []
+    let col_bands = pdf_bands(p,true,cols,title_cols,room_w,0.0,if fit { no_breaks.clone() } else { p.setup.col_breaks.clone() })
+    let row_bands = pdf_bands(p,false,rows,title_rows,room_h,if o.titles { PDF_SHEET_TITLE } else { 0.0 },if fit { no_breaks } else { p.setup.row_breaks.clone() })
+    let title_r: Vec<u64> = []
+    for i in 0..title_rows { title_r.push(rows[i]) }
+    let title_c: Vec<u64> = []
+    for i in 0..title_cols { title_c.push(cols[i]) }
+    let pages: Vec<PdfPage> = []
+    for c in 0..col_bands.len() {
+        for r in 0..row_bands.len() {
+            let page_rows = title_r.clone()
+            for y in row_bands[r] { if !page_rows.contains(y) { page_rows.push(y) } }
+            let page_cols = title_c.clone()
+            for x in col_bands[c] { if !page_cols.contains(x) { page_cols.push(x) } }
+            if skip_blank && pdf_blank(p,row_bands[r],col_bands[c]) && !(pages.is_empty() && c+1==col_bands.len() && r+1==row_bands.len()) { continue }
+            pages.push(PdfPage { tab: piece.tab,piece: piece_index,rows: page_rows,cols: page_cols,title_rows,title_cols,first: c==0 && r==0,local: 0,geometry: g })
+            if pages.len()>PDF_PAGE_LIMIT { return pages }
+        }
+    }
+    pages
+}
+
+priv fn pdf_band_count(pages: Vec<PdfPage>,col: bool) -> u64 {
+    let seen: Vec<u64> = []
+    for pg in pages {
+        let band = if col { pg.cols } else { pg.rows }
+        let titles = if col { pg.title_cols } else { pg.title_rows }
+        let key = if band.len()>titles { band[titles] } else { 0 }
+        if !seen.contains(key) { seen.push(key) }
+    }
+    seen.len()
+}
+
+// Scale to Fit shrinks the print until the bands fit the page counts.
+// Without a print area Excel prints the used range grown to its objects.
+priv fn pdf_object_area(p: Page,piece: PrintArea) -> PrintArea {
+    if !p.setup.areas.is_empty() || piece.area!=print_used(p) { return piece.clone() }
+    let a = piece.area
+    for c in p.charts {
+        if c.frame.id.is_empty() { continue }
+        a.r = std.num.max(a.r,std.num.min(c.frame.area.r+(if c.frame.right>0 { 1 } else { 0 }),16383))
+        a.b = std.num.max(a.b,std.num.min(c.frame.area.b+(if c.frame.bottom>0 { 1 } else { 0 }),1048575))
+    }
+    for s in p.shapes {
+        if s.hidden { continue }
+        let f = placed_frame(p,s)
+        a.r = std.num.max(a.r,if f.right>0 { f.area.r } else { std.num.max(f.area.r,1)-1 })
+        a.b = std.num.max(a.b,if f.bottom>0 { f.area.b } else { std.num.max(f.area.b,1)-1 })
+    }
+    PrintArea { area: a,..piece.clone() }
+}
+
+priv fn pdf_piece_pages(b: Book,index: u64,piece: PrintArea) -> Vec<PdfPage> {
+    let piece = pdf_object_area(b.pages[piece.tab],piece)
+    let o = b.pages[piece.tab].setup.settings
+    if o.fit_width==0 && o.fit_height==0 {
+        return pdf_area_pages(b,index,piece,std.num.clamp(o.scale,10,400).to_f64()/100.0,false,true)
+    }
+    let zoom: f64 = 1.0
+    for _ in 0..120 {
+        let pages = pdf_area_pages(b,index,piece,zoom,true,false)
+        let wide_ok = o.fit_width==0 || pdf_band_count(pages,true)<=o.fit_width
+        let tall_ok = o.fit_height==0 || pdf_band_count(pages,false)<=o.fit_height
+        if wide_ok && tall_ok || zoom<=0.1 { return pdf_area_pages(b,index,piece,zoom,true,true) }
+        zoom = std.num.max(zoom*0.97,0.1)
+    }
+    pdf_area_pages(b,index,piece,0.1,true,true)
+}
+
+priv fn pdf_pages(b: Book,areas: Vec<PrintArea>) -> Vec<PdfPage> {
+    let pages: Vec<PdfPage> = []
+    let counts: Map<u64,u64> = Map.new()
+    for i in 0..areas.len() {
+        for pg in move pdf_piece_pages(b,i,areas[i]) {
+            let local = (counts.lookup(pg.tab) ?? 0)+1
+            counts.insert(pg.tab,local)
+            pages.push(PdfPage { local,..pg })
+            if pages.len()>PDF_PAGE_LIMIT { return pages }
+        }
+    }
+    pages
+}
+
+// Left edges of the page's columns (or tops of its rows) in points.
+priv fn pdf_edges(p: Page,col: bool,items: Vec<u64>,start: f64,px: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let at = start
+    for i in items {
+        out.push(at)
+        at += pdf_size(p,col,i)*px
+    }
+    out.push(at)
+    out
+}
+
+// Where a sheet line edge plus an EMU offset falls, relative to the first
+// body line of the page, in points. Lines off the page are counted too.
+priv fn pdf_anchor(p: Page,col: bool,first: u64,start: f64,index: u64,offset: u64,px: f64) -> f64 {
+    let at: f64 = 0.0
+    if index>=first {
+        for i in first..std.num.min(index,first+100000) { if !pdf_hidden(p,col,i) { at += pdf_size(p,col,i) } }
+    } else {
+        for i in index..first { if !pdf_hidden(p,col,i) { at -= pdf_size(p,col,i) } }
+    }
+    start+(at+offset.to_f64()/9525.0)*px
+}
+
+@derive(Copy)
+priv struct PdfCellText {
+    font: u64,
+    size: f64,
+    ink: u32,
+    underline: bool,
+    strike: bool,
+}
+
+priv fn pdf_wrap(text: str,font: u64,size: f64,width: f64) -> Vec<Vec<u8>> {
+    let lines: Vec<Vec<u8>> = []
+    for para in text.split("\n") {
+        let line: Vec<u8> = []
+        for word in para.split(" ") {
+            let bytes = pdf_encode_text(word)
+            let trial = line.clone()
+            if !trial.is_empty() { trial.push(32) }
+            for c in bytes { trial.push(c) }
+            if !line.is_empty() && pdf_bytes_width(font,trial.view_of(),size)>width {
+                lines.push(std.mem.take(mut line))
+                for c in pdf_encode_text(word) { line.push(c) }
+            } else { line = trial }
+        }
+        lines.push(move line)
+    }
+    lines
+}
+
+priv fn pdf_cell_text(mut c: PdfCanvas,p: Page,k: u64,text: str,look: PdfCellText,x: f64,y: f64,w: f64,h: f64,clip_w: f64,px: f64) {
+    let lines = p.lines.get(k) ?? CellLines {}
+    let alignment = effective_alignment(p,k)
+    let right = alignment==3 || alignment==0 && (value_at(p,k) is .Num(_))
+    let center = alignment==2
+    let pad = 2.0*px+lines.indent.to_f64()*9.0*px
+    let wrapped = lines.wrapped || text.contains("\n")
+    let rows: Vec<Vec<u8>> = if wrapped { pdf_wrap(text,look.font,look.size,std.num.max(w-2.0*pad,look.size)) } else { [pdf_encode_text(text)] }
+    let leading = look.size*1.2
+    let block = leading*rows.len().to_f64()
+    let top = if lines.vertical==1 { y+1.0*px } else if lines.vertical==2 { y+(h-block)/2.0 } else { y+h-block-1.0*px }
+    pdf_clip(mut c,x,y,if right || center || wrapped { w } else { clip_w },h)
+    for i in 0..rows.len() {
+        let bytes = rows[i].view_of()
+        let tw = pdf_bytes_width(look.font,bytes,look.size)
+        let tx = if right { x+w-pad-tw } else if center { x+(w-tw)/2.0 } else { x+pad }
+        let base = top+leading*i.to_f64()+look.size*0.92
+        pdf_text(mut c,tx,base,look.font,look.size,look.ink,bytes)
+        if look.underline { pdf_line(mut c,tx,base+look.size*0.12,tx+tw,base+look.size*0.12,look.size*0.06,look.ink) }
+        if look.strike { pdf_line(mut c,tx,base-look.size*0.3,tx+tw,base-look.size*0.3,look.size*0.06,look.ink) }
+    }
+    pdf_unclip(mut c)
+}
+
+priv fn pdf_edge(mut c: PdfCanvas,weight: u64,rgb: u32,x1: f64,y1: f64,x2: f64,y2: f64,vertical: bool) {
+    if weight==4 {
+        let d = 0.75
+        if vertical {
+            pdf_line(mut c,x1-d,y1,x2-d,y2,0.4,rgb)
+            pdf_line(mut c,x1+d,y1,x2+d,y2,0.4,rgb)
+        } else {
+            pdf_line(mut c,x1,y1-d,x2,y2-d,0.4,rgb)
+            pdf_line(mut c,x1,y1+d,x2,y2+d,0.4,rgb)
+        }
+        return
+    }
+    pdf_line(mut c,x1,y1,x2,y2,weight.to_f64()*0.5,rgb)
+}
+
+priv fn pdf_borders(mut c: PdfCanvas,p: Page,k: u64,effect: Visual,x: f64,y: f64,w: f64,h: f64) {
+    let own = p.edges.lookup(k)
+    let code = if effect.edges!=0 { effect.edges } else if own is .Some(e) { e.visible } else { 0 }
+    if code==0 { return }
+    for side in 0..4 {
+        let weight = code%5
+        code /= 5
+        if weight==0 { continue }
+        let rgb = if effect.edges!=0 { effect.edge_ink } else if own is .Some(e) { edge_rgb(edge_ink(e,side)) } else { 0 }
+        match side {
+            0 => pdf_edge(mut c,weight,rgb,x,y,x,y+h,true),
+            1 => pdf_edge(mut c,weight,rgb,x+w,y,x+w,y+h,true),
+            2 => pdf_edge(mut c,weight,rgb,x,y,x+w,y,false),
+            _ => pdf_edge(mut c,weight,rgb,x,y+h,x+w,y+h,false),
+        }
+    }
+}
+
+priv fn pdf_span(spans: Map<u64,u64>,k: u64) -> u64 { spans.lookup(k) ?? 16385 }
+
+// Merged width or height: the visible lines of the merge on this page.
+priv fn pdf_extent(edges: Vec<f64>,i: u64,count: u64) -> f64 {
+    let end = std.num.min(i+std.num.max(count,1),edges.len()-1)
+    edges[end]-edges[i]
+}
+
+priv fn pdf_sheet(mut w: PdfWriter,mut c: PdfCanvas,b: Book,pg: PdfPage,piece: PrintArea,charts: Map<u64,Page>) {
+    let p = b.pages[pg.tab]
+    let o = p.setup.settings
+    let g = pg.geometry
+    let px = 0.75*g.zoom
+    let top = g.top
+    if pg.first && o.titles {
+        let size = 14.0*g.zoom
+        pdf_text(mut c,g.left,top+size,1,size,0x232433,pdf_encode_text(p.name).view_of())
+        top += PDF_SHEET_TITLE*px
+    }
+    let head_w = if o.headings { pdf_heading_width(p,pg.rows)*px } else { 0.0 }
+    let head_h = if o.headings { PDF_HEADING_ROW*px } else { 0.0 }
+    let xs = pdf_edges(p,true,pg.cols,g.left+head_w,px)
+    let ys = pdf_edges(p,false,pg.rows,top+head_h,px)
+    let right = xs[xs.len()-1]
+    let bottom = ys[ys.len()-1]
+    let effects = visible_rules(p,pg.rows,pg.cols)
+    let spans = print_merges(p,piece.area)
+    // Fills, data bars and gridlines under the text.
+    for j in 0..pg.rows.len() {
+        for i in 0..pg.cols.len() {
+            let k = pg.rows[j]*16384+pg.cols[i]
+            let span = pdf_span(spans,k)
+            if span==0 { continue }
+            let x = xs[i]
+            let y = ys[j]
+            let cw = if span>16385 { pdf_extent(xs,i,span%16384) } else { xs[i+1]-x }
+            let ch = if span>16385 { pdf_extent(ys,j,span/16384) } else { ys[j+1]-y }
+            let effect = effects.get(k) ?? Visual {}
+            if effect.painted || p.fill.contains(k) {
+                let face = p.fonts.get(k) ?? CellFont {}
+                pdf_fill_rect(mut c,x,y,cw,ch,if effect.painted { effect.tint } else { face.paper ?? 0xffedcb })
+            }
+            if effect.bar>0.0 {
+                let start = effect.bar_start.to_f64()*cw
+                pdf_fill_rect(mut c,x+start+1.0,y+2.0*px,std.num.max(effect.bar.to_f64()*cw-start-2.0,0.0),ch-4.0*px,effect.bar_color)
+            }
+            if o.lines { pdf_stroke_rect(mut c,x,y,cw,ch,0.25,0xbfbfbf) }
+        }
+    }
+    // Pictures, text and borders.
+    for j in 0..pg.rows.len() {
+        for i in 0..pg.cols.len() {
+            let k = pg.rows[j]*16384+pg.cols[i]
+            let span = pdf_span(spans,k)
+            if span==0 { continue }
+            let x = xs[i]
+            let y = ys[j]
+            let cw = if span>16385 { pdf_extent(xs,i,span%16384) } else { xs[i+1]-x }
+            let ch = if span>16385 { pdf_extent(ys,j,span/16384) } else { ys[j+1]-y }
+            let effect = effects.get(k) ?? Visual {}
+            if cell_picture(p,k,false) is .Some(pic) {
+                if p.data.assets.get_view(pic.url) is .Some(bytes) && pdf_image(mut w,"url:${pic.url}",bytes.view_of()) is .Some(obj) {
+                    let size = picture_size(pic,(cw/px).to_f32(),(ch/px).to_f32(),1.0)
+                    let iw = size.w.to_f64()*px
+                    let ih = size.h.to_f64()*px
+                    pdf_clip(mut c,x,y,cw,ch)
+                    pdf_draw_image(mut c,obj,x+(cw-iw)/2.0,y+(ch-ih)/2.0,iw,ih)
+                    pdf_unclip(mut c)
+                }
+            } else {
+                let text = if effect.hide_value { "" } else { rule_value_text(p,k,effect,formatted(p,k)) }
+                if !text.is_empty() {
+                    let face = p.fonts.get(k) ?? CellFont {}
+                    let bold = styled_face(effect,mut face,p.bold.contains(k))
+                    let look = PdfCellText { font: pdf_font_index(face.family,bold,face.italic),size: face.half_points.to_f64()/2.0*g.zoom,ink: face.ink ?? 0,underline: face.underline,strike: face.strike }
+                    // Left-aligned text runs on over empty neighbours, as on screen.
+                    let clip_w = cw
+                    let n = i+1
+                    while span==16385 && n<pg.cols.len() {
+                        let next = pg.rows[j]*16384+pg.cols[n]
+                        if !formatted(p,next).is_empty() || pdf_span(spans,next)!=16385 || cell_picture(p,next,false).is_some() { break }
+                        clip_w += xs[n+1]-xs[n]
+                        n += 1
+                    }
+                    pdf_cell_text(mut c,p,k,text,look,x,y,cw,ch,clip_w,px)
+                }
+            }
+            pdf_borders(mut c,p,k,effect,x,y,cw,ch)
+        }
+    }
+    pdf_objects(mut w,mut c,b,pg,charts,xs,ys)
+    if o.headings {
+        let x0 = g.left
+        let y0 = top
+        pdf_fill_rect(mut c,x0,y0,right-x0,head_h,0xf0f0f0)
+        pdf_fill_rect(mut c,x0,y0,head_w,bottom-y0,0xf0f0f0)
+        let size = 9.0*g.zoom
+        for i in 0..pg.cols.len() {
+            let name = label(pg.cols[i])
+            let bytes = pdf_encode_text(name[0..name.len()-1])
+            let tw = pdf_bytes_width(0,bytes.view_of(),size)
+            pdf_text(mut c,(xs[i]+xs[i+1]-tw)/2.0,y0+head_h-5.0*px,0,size,0x444444,bytes.view_of())
+            pdf_stroke_rect(mut c,xs[i],y0,xs[i+1]-xs[i],head_h,0.25,0x9a9a9a)
+        }
+        for j in 0..pg.rows.len() {
+            let bytes = pdf_encode_text("${pg.rows[j]+1}")
+            let tw = pdf_bytes_width(0,bytes.view_of(),size)
+            pdf_text(mut c,x0+(head_w-tw)/2.0,ys[j+1]-5.0*px,0,size,0x444444,bytes.view_of())
+            pdf_stroke_rect(mut c,x0,ys[j],head_w,ys[j+1]-ys[j],0.25,0x9a9a9a)
+        }
+        pdf_stroke_rect(mut c,x0,y0,head_w,head_h,0.25,0x9a9a9a)
+    }
+}
+
+// Pictures, shapes and charts that overlap the page body, clipped to it.
+priv fn pdf_objects(mut w: PdfWriter,mut c: PdfCanvas,b: Book,pg: PdfPage,charts: Map<u64,Page>,xs: Vec<f64>,ys: Vec<f64>) {
+    let p = b.pages[pg.tab]
+    if p.shapes.is_empty() && p.charts.is_empty() { return }
+    if pg.cols.len()<=pg.title_cols || pg.rows.len()<=pg.title_rows { return }
+    let px = 0.75*pg.geometry.zoom
+    let first_col = pg.cols[pg.title_cols]
+    let first_row = pg.rows[pg.title_rows]
+    let x0 = xs[pg.title_cols]
+    let y0 = ys[pg.title_rows]
+    let x1 = xs[xs.len()-1]
+    let y1 = ys[ys.len()-1]
+    pdf_clip(mut c,x0,y0,x1-x0,y1-y0)
+    for s in p.shapes {
+        if s.hidden || s.kind=="group" { continue }
+        let f = placed_frame(p,s)
+        let l = pdf_anchor(p,true,first_col,x0,f.area.l,f.left,px)
+        let t = pdf_anchor(p,false,first_row,y0,f.area.t,f.top,px)
+        let r = pdf_anchor(p,true,first_col,x0,f.area.r,f.right,px)
+        let bt = pdf_anchor(p,false,first_row,y0,f.area.b,f.bottom,px)
+        if r<x0 || l>x1 || bt<y0 || t>y1 { continue }
+        pdf_shape(mut w,mut c,p,pg.tab,s,l,t,r-l,bt-t,pg.geometry.zoom)
+    }
+    for n in 0..p.charts.len() {
+        let frame = p.charts[n].frame
+        if frame.id.is_empty() { continue }
+        let l = pdf_anchor(p,true,first_col,x0,frame.area.l,frame.left,px)
+        let t = pdf_anchor(p,false,first_row,y0,frame.area.t,frame.top,px)
+        let r = pdf_anchor(p,true,first_col,x0,frame.area.r+1,frame.right,px)
+        let bt = pdf_anchor(p,false,first_row,y0,frame.area.b+1,frame.bottom,px)
+        if r<x0 || l>x1 || bt<y0 || t>y1 || r-l<4.0 || bt-t<4.0 { continue }
+        let caption = if p.charts[n].title.is_empty() { "Chart ${n+1}" } else { p.charts[n].title.clone() }
+        pdf_chart(mut c,charts.lookup(pg.tab*4096+n),caption,l,t,r-l,bt-t,pg.geometry.zoom)
+    }
+    pdf_unclip(mut c)
+}
+
+priv fn pdf_shape(mut w: PdfWriter,mut c: PdfCanvas,p: Page,tab: u64,s: FloatShape,x: f64,y: f64,sw: f64,sh: f64,zoom: f64) {
+    if s.kind=="pic" {
+        if p.shape_media.get_view(s.media) is .Some(bytes) && pdf_image(mut w,"media:$tab:${s.media}",bytes.view_of()) is .Some(obj) {
+            pdf_draw_image(mut c,obj,x,y,sw,sh)
+        }
+        return
+    }
+    if s.kind=="line" || s.kind=="arrow" {
+        let (ax,bx) = if s.flip_h { (x+sw,x) } else { (x,x+sw) }
+        let (ay,by) = if s.flip_v { (y+sh,y) } else { (y,y+sh) }
+        pdf_line(mut c,ax,ay,bx,by,1.0,s.line ?? 0x2f528f)
+        return
+    }
+    if s.kind=="ellipse" { pdf_ellipse(mut c,x,y,sw,sh,s.fill,s.line) }
+    else {
+        if s.fill is .Some(f) { pdf_fill_rect(mut c,x,y,sw,sh,f) }
+        if s.line is .Some(l) { pdf_stroke_rect(mut c,x,y,sw,sh,0.75,l) }
+    }
+    if !s.text.is_empty() {
+        let size = 11.0*zoom
+        let ink = s.ink ?? (if s.text_box || s.fill.is_none() { 0 } else { 0xffffff })
+        let lines = pdf_wrap(s.text,0,size,std.num.max(sw-8.0,size))
+        pdf_clip(mut c,x,y,sw,sh)
+        for i in 0..lines.len() {
+            let tw = pdf_bytes_width(0,lines[i].view_of(),size)
+            let tx = if s.text_box { x+4.0 } else { x+(sw-tw)/2.0 }
+            let ty = if s.text_box { y+4.0+size } else { y+(sh-lines.len().to_f64()*size*1.2)/2.0+size }
+            pdf_text(mut c,tx,ty+i.to_f64()*size*1.2,0,size,ink,lines[i].view_of())
+        }
+        pdf_unclip(mut c)
+    }
+}
+
+// Headers and footers in the page margins, with live page numbers.
+priv fn pdf_header_footer(mut c: PdfCanvas,b: Book,pg: PdfPage,page: u64,pages: u64) {
+    let h = b.pages[pg.tab].setup.header_footer
+    if hf_empty(h) { return }
+    let g = pg.geometry
+    let ctx = hf_context(b,pg.tab,page,pages)
+    let scale = if h.scale_with_doc { g.zoom } else { 1.0 }
+    let left = if h.align_with_margins { g.left } else { 0.5*72.0 }
+    let right = g.width-(if h.align_with_margins { g.right } else { 0.5*72.0 })
+    for footer in [false,true] {
+        let base = if pg.local==1 && h.different_first { 4 } else if page%2==0 && h.different_odd_even { 2 } else { 0 }
+        let code = hf_part(h,base+(if footer { 1 } else { 0 }))
+        if code.is_empty() { continue }
+        let parts = hf_sections(code)
+        for section in 0..3 {
+            // Each line of the section: its runs as (font, size, ink, bytes).
+            let lines: Vec<Vec<(u64,f64,u32,Vec<u8>)>> = [[]]
+            for run in hf_runs(parts[section],ctx) {
+                let font = pdf_font_index(pdf_named_family(run.font),run.bold,run.italic)
+                let size = (if run.size>0 { run.size } else { 11 }).to_f64()*scale
+                let ink = run.ink ?? 0
+                let pieces = run.text.split("\n")
+                for i in 0..pieces.len() {
+                    if i>0 { lines.push([]) }
+                    let n = lines.len()-1
+                    lines[n].push((font,size,ink,pdf_encode_text(pieces[i])))
+                }
+            }
+            let heights: Vec<f64> = []
+            let total: f64 = 0.0
+            for line in lines {
+                let tall: f64 = 11.0*scale
+                for item in line { tall = std.num.max(tall,item.1) }
+                heights.push(tall*1.2)
+                total += tall*1.2
+            }
+            let y = if footer { g.height-g.footer-total } else { g.header }
+            for li in 0..lines.len() {
+                let width: f64 = 0.0
+                for item in lines[li] { width += pdf_bytes_width(item.0,item.3.view_of(),item.1) }
+                let x = if section==0 { left } else if section==1 { (g.width-width)/2.0 } else { right-width }
+                let baseline = y+heights[li]*0.8
+                for item in lines[li] {
+                    pdf_text(mut c,x,baseline,item.0,item.1,item.2,item.3.view_of())
+                    x += pdf_bytes_width(item.0,item.3.view_of(),item.1)
+                }
+                y += heights[li]
+            }
+        }
+    }
+}
+
+// Chart samples by tab*4096+chart, built as the grid builds its previews.
+priv fn pdf_chart_samples(mut b: Book,areas: Vec<PrintArea>) -> Map<u64,Page> {
+    let out: Map<u64,Page> = Map.new()
+    let tab = b.tab
+    let done: Vec<u64> = []
+    for piece in areas {
+        if done.contains(piece.tab) { continue }
+        done.push(piece.tab)
+        b.tab = piece.tab
+        let p = b.pages[piece.tab]
+        for n in 0..std.num.min(p.charts.len(),4096) {
+            let c = p.charts[n]
+            if c.frame.id.is_empty() || c.ex.is_some() { continue }
+            let local = n==0 && p.report is .Some(spec) && spec.chart && (report_chart(c) || c.preview_mode>9 || c.series.is_empty())
+            if local { out.insert(piece.tab*4096+n,p.clone()) }
+            else if sample_for_chart(b,n,false) is .Some(sample) { out.insert(piece.tab*4096+n,move sample) }
+        }
+    }
+    b.tab = tab
+    out
+}
+
+priv fn pdf_export_bytes(mut b: Book,chosen: Vec<PrintArea>) -> Vec<u8> {
+    let areas: Vec<PrintArea> = []
+    for piece in chosen { areas.push(pdf_object_area(b.pages[piece.tab],piece)) }
+    let charts = pdf_chart_samples(mut b,areas)
+    let pages = pdf_pages(b,areas)
+    let name = std.path.file_name(b.path) ?? "Book1"
+    let w = pdf_writer(name)
+    for i in 0..pages.len() {
+        let pg = pages[i]
+        let c = PdfCanvas { height: pg.geometry.height }
+        pdf_sheet(mut w,mut c,b,pg,areas[pg.piece],charts)
+        pdf_header_footer(mut c,b,pg,i+1,pages.len())
+        pdf_add_page(mut w,pg.geometry.width,pg.geometry.height,c)
+    }
+    pdf_finish(mut w)
+}
+
+priv fn pdf_exportable(areas: Vec<PrintArea>) -> str {
+    if areas.is_empty() { return "No visible worksheets to export" }
+    let cells: u64 = 0
+    for piece in areas {
+        if piece.invalid { return "Unsupported print area or titles. Export a selection." }
+        let a = piece.area
+        cells += (a.r-a.l+1)*(a.b-a.t+1)
+        if cells>2000000 { return "Select a smaller range to export" }
+    }
+    ""
+}
+
+priv fn export_pdf_to(mut b: Book,path: str) needs { std.sys.Fs } {
+    let areas = print_areas(b,b.print_options.scope)
+    let problem = pdf_exportable(areas)
+    if !problem.is_empty() {
+        b.info = problem
+        return
+    }
+    let data = pdf_export_bytes(mut b,areas)
+    if (try std.sys.Fs.write_atomic(path,data)).is_err() {
+        b.info = "Export failed"
+        return
+    }
+    let pages = pdf_summary(data.view_of()).pages.len()
+    b.info = if pages==1 { "Exported PDF (1 page)" } else { "Exported PDF ($pages pages)" }
+}
+
+// File > Export: what to export (as in Print), then Export as PDF.
+priv fn pdf_export_controls(b: Book,mut v: ui.View<Msg>,action: ui.StyleId,muted: ui.StyleId) {
+    let base = ui.Style { bg: color(0xf3f5f4),hover_bg: color(0xe3efe8),color: color(0x242424),font: ui.Font { size_pt: 13.0,align: .Center },radius: 4.0,clip_children: true }
+    let normal = v.style(base)
+    let marked = v.style(ui.Style { bg: color(0xd9eee1),color: color(0x075832),border_w: 1.0,border: color(0x107c41),..base })
+    let scope = b.print_options.scope
+    v.row("pdfScope",ui.Box { h: .Fixed(33.0),gap: 6.0,align: .Center }) { mut v =>
+        v.button_box("pdfSheet","Active Sheet",.Fill,.Fill,if scope==.Sheet { marked } else { normal },.PrintOption { name: "sheet" })
+        v.button_box("pdfSelection","Selection",.Fill,.Fill,if scope==.Selection { marked } else { normal },.PrintOption { name: "selection" })
+        v.button_box("pdfBook","Entire Workbook",.Fill,.Fill,if scope==.Workbook { marked } else { normal },.PrintOption { name: "book" })
+    }
+    v.button_styled("pdf","Export as PDF…",action,.Pdf)
+    if v.height()>420.0 { v.text("pdfHint","Uses this sheet's page setup: print areas, breaks, scaling, margins, titles, headers and footers.",muted) }
+}
+
+// Excel leaves out pages with nothing on them. Sheets with floating
+// objects keep every page.
+priv fn pdf_blank(p: Page,rows: Vec<u64>,cols: Vec<u64>) -> bool {
+    if !p.shapes.is_empty() || anchored(p) { return false }
+    for y in rows {
+        for x in cols {
+            let k = y*16384+x
+            if p.data.raw.contains(k) || p.data.spills.contains(k) || p.fill.contains(k) || p.edges.contains(k) { return false }
+        }
+    }
+    true
+}

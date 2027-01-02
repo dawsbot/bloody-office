@@ -1,0 +1,228 @@
+namespace sheets
+
+// Charts in exported PDFs, drawn as vector paths from the same data sample
+// the grid previews use (sample_for_chart): bars and columns, lines and
+// areas, pies and doughnuts, and scatter and bubble points, with a title,
+// a value axis and a legend. Charts without a sample print their title.
+
+priv fn pdf_value_text(v: f64) -> str {
+    let rounded = std.f64.round(v*100.0)/100.0
+    display(.Num(rounded))
+}
+
+// A round axis step for the span: 1, 2 or 5 times a power of ten.
+priv fn pdf_axis_step(span: f64) -> f64 {
+    let raw = span/5.0
+    if raw<=0.0 || !raw.is_finite() { return 1.0 }
+    let unit: f64 = 1.0
+    while unit*10.0<=raw { unit *= 10.0 }
+    while unit>raw { unit /= 10.0 }
+    if raw/unit>=5.0 { unit*5.0 } else if raw/unit>=2.0 { unit*2.0 } else { unit }
+}
+
+priv fn pdf_fit_text(text: str,font: u64,size: f64,width: f64) -> Vec<u8> {
+    let bytes = pdf_encode_text(text)
+    while bytes.len()>1 && pdf_bytes_width(font,bytes.view_of(),size)>width { let _ = try bytes.pop() }
+    bytes
+}
+
+priv fn pdf_arc(cx: f64,cy: f64,r: f64,a0: f64,a1: f64) -> Vec<(f64,f64)> {
+    let out: Vec<(f64,f64)> = []
+    let steps = std.num.max(((a1-a0).abs()/0.08).to_u64(),1)
+    for i in 0..=steps {
+        let a = a0+(a1-a0)*i.to_f64()/steps.to_f64()
+        out.push((cx+r*std.f64.cos(a),cy+r*std.f64.sin(a)))
+    }
+    out
+}
+
+priv fn pdf_chart(mut c: PdfCanvas,sample: Option<Page>,caption: str,x: f64,y: f64,w: f64,h: f64,zoom: f64) {
+    pdf_fill_rect(mut c,x,y,w,h,0xffffff)
+    pdf_stroke_rect(mut c,x,y,w,h,0.75,0xbfbfbf)
+    let title_size = 13.0*zoom
+    let label_size = 8.0*zoom
+    let .Some(p) = sample else {
+        let bytes = pdf_fit_text(caption,1,title_size,w-8.0)
+        pdf_text(mut c,x+(w-pdf_bytes_width(1,bytes.view_of(),title_size))/2.0,y+6.0+title_size,1,title_size,0x183e2e,bytes.view_of())
+        return
+    }
+    let .Some(spec) = p.report else { return }
+    let count = spec.range.b-spec.range.t
+    let limit = std.num.min(count,12)
+    let series = std.num.max(std.num.min(4,spec.range.r-spec.range.l),1)
+    let bars = spec.mode==0 || spec.mode==5 || spec.mode==4
+    let vertical = spec.mode==5 || bars && !p.charts.is_empty() && p.charts[0].bars.direction=="col"
+    let mode = if bars { if vertical { 5 } else { 0 } } else { spec.mode }
+    let pie = mode==2 || mode==7
+    let scatter = mode==3 || mode==8
+    if mode==8 || mode==4 { series = 1 }
+    if pie || scatter { series = std.num.min(series,1) }
+    pdf_clip(mut c,x,y,w,h)
+    let title = if !p.charts.is_empty() && !p.charts[0].title.is_empty() { p.charts[0].title.clone() } else if series>1 { caption.clone() } else { shown(p,1) }
+    let title_bytes = pdf_fit_text(title,1,title_size,w-8.0)
+    pdf_text(mut c,x+(w-pdf_bytes_width(1,title_bytes.view_of(),title_size))/2.0,y+5.0+title_size,1,title_size,0x183e2e,title_bytes.view_of())
+    // Legend along the bottom: series names, or categories for a pie.
+    let keys: Vec<(str,u32)> = []
+    if pie { for j in 1..=limit { keys.push((shown(p,j*16384),chart_palette(j-1))) } }
+    else if series>1 { for s in 0..series { keys.push((shown(p,s+1),plot_ink(p,s))) } }
+    let legend_h = if keys.is_empty() { 0.0 } else { label_size*2.0 }
+    if !keys.is_empty() {
+        let lx = x+8.0
+        let ly = y+h-legend_h*0.75
+        for key in keys {
+            let bytes = pdf_fit_text(key.0,0,label_size,w/4.0)
+            let tw = pdf_bytes_width(0,bytes.view_of(),label_size)
+            if lx+tw+label_size*2.0>x+w { break }
+            pdf_fill_rect(mut c,lx,ly-label_size*0.8,label_size*0.8,label_size*0.8,key.1)
+            pdf_text(mut c,lx+label_size*1.1,ly,0,label_size,0x404040,bytes.view_of())
+            lx += tw+label_size*2.2
+        }
+    }
+    let top = y+title_size*1.8
+    let bottom = y+h-legend_h-(if pie { 4.0 } else { label_size*1.8 })
+    let axis_w = if pie { 0.0 } else { label_size*4.0 }
+    let left = x+6.0+axis_w
+    let right = x+w-8.0
+    if bottom-top<10.0 || right-left<10.0 || limit==0 {
+        pdf_unclip(mut c)
+        return
+    }
+    if pie {
+        let total: f64 = 0.0
+        for j in 1..=limit { total += point_value(p,j,1).abs() }
+        if total<=0.0 {
+            pdf_unclip(mut c)
+            return
+        }
+        let r = std.num.min(right-left,bottom-top)/2.0
+        let cx = (left+right)/2.0
+        let cy = (top+bottom)/2.0
+        let angle: f64 = -1.5707963267948966
+        for j in 1..=limit {
+            let sweep = 6.283185307179586*point_value(p,j,1).abs()/total
+            let outer = pdf_arc(cx,cy,r,angle,angle+sweep)
+            let points: Vec<(f64,f64)> = []
+            if mode==7 {
+                for q in outer { points.push(q) }
+                let inner = pdf_arc(cx,cy,r*0.5,angle,angle+sweep)
+                let i = inner.len()
+                while i>0 {
+                    i -= 1
+                    points.push(inner[i])
+                }
+            } else {
+                points.push((cx,cy))
+                for q in outer { points.push(q) }
+            }
+            pdf_polygon(mut c,points,chart_palette(j-1),.Some(0xffffff))
+            angle += sweep
+        }
+        pdf_unclip(mut c)
+        return
+    }
+    // Value range over every plotted series, always including zero.
+    let low: f64 = 0.0
+    let high: f64 = 0.0
+    let xlow: f64 = 0.0
+    let xhigh: f64 = 0.0
+    for j in 1..=limit {
+        for s in 1..=series {
+            let v = point_value(p,j,s)
+            low = std.num.min(low,v)
+            high = std.num.max(high,v)
+        }
+        let xv = point_value(p,j,0)
+        if j==1 || xv<xlow { xlow = xv }
+        if j==1 || xv>xhigh { xhigh = xv }
+    }
+    if high<=low { high = low+1.0 }
+    if xhigh<=xlow { xhigh = xlow+1.0 }
+    let step = pdf_axis_step(high-low)
+    low = std.f64.floor(low/step)*step
+    high = std.f64.floor(high/step+0.999999)*step
+    if high<=low { high = low+step }
+    let horizontal = mode==0
+    // Value axis gridlines and labels.
+    let tick = low
+    while tick<=high+step*0.001 {
+        let label_bytes = pdf_encode_text(pdf_value_text(tick))
+        let tw = pdf_bytes_width(0,label_bytes.view_of(),label_size)
+        if horizontal {
+            let gx = left+(right-left)*(tick-low)/(high-low)
+            pdf_line(mut c,gx,top,gx,bottom,0.25,0xd9d9d9)
+            pdf_text(mut c,gx-tw/2.0,bottom+label_size*1.2,0,label_size,0x595959,label_bytes.view_of())
+        } else {
+            let gy = bottom-(bottom-top)*(tick-low)/(high-low)
+            pdf_line(mut c,left,gy,right,gy,0.25,0xd9d9d9)
+            pdf_text(mut c,left-tw-3.0,gy+label_size*0.35,0,label_size,0x595959,label_bytes.view_of())
+        }
+        tick += step
+    }
+    let slot = (if horizontal { bottom-top } else { right-left })/limit.to_f64()
+    if horizontal {
+        let zero = left+(right-left)*(0.0-low)/(high-low)
+        pdf_line(mut c,zero,top,zero,bottom,0.5,0x8c8c8c)
+        for j in 1..=limit {
+            let band = top+slot*(j-1).to_f64()
+            let thick = slot*0.7/series.to_f64()
+            for s in 1..=series {
+                let v = point_value(p,j,s)
+                let end = left+(right-left)*(v-low)/(high-low)
+                let by = band+slot*0.15+thick*(s-1).to_f64()
+                pdf_fill_rect(mut c,std.num.min(zero,end),by,(end-zero).abs(),thick,plot_ink(p,s-1))
+            }
+            let name = pdf_fit_text(shown(p,j*16384),0,label_size,axis_w-2.0)
+            pdf_text(mut c,x+4.0,band+slot/2.0+label_size*0.35,0,label_size,0x595959,name.view_of())
+        }
+        pdf_unclip(mut c)
+        return
+    }
+    let zero = bottom-(bottom-top)*(0.0-low)/(high-low)
+    pdf_line(mut c,left,zero,right,zero,0.5,0x8c8c8c)
+    if !scatter {
+        for j in 1..=limit {
+            let name = pdf_fit_text(shown(p,j*16384),0,label_size,slot-2.0)
+            let tw = pdf_bytes_width(0,name.view_of(),label_size)
+            pdf_text(mut c,left+slot*(j.to_f64()-0.5)-tw/2.0,bottom+label_size*1.2,0,label_size,0x595959,name.view_of())
+        }
+    }
+    for s in 1..=series {
+        let ink = plot_ink(p,s-1)
+        let points: Vec<(f64,f64)> = []
+        let peak: f64 = 0.0
+        if mode==8 { for j in 1..=limit { peak = std.num.max(peak,point_value(p,j,2)) } }
+        for j in 1..=limit {
+            let v = point_value(p,j,if mode==8 { 1 } else { s })
+            let px = if scatter { left+(right-left)*(point_value(p,j,0)-xlow)/(xhigh-xlow) } else { left+slot*(j.to_f64()-0.5) }
+            let py = bottom-(bottom-top)*(v-low)/(high-low)
+            if mode==5 {
+                let thick = slot*0.7/series.to_f64()
+                let bx = left+slot*(j-1).to_f64()+slot*0.15+thick*(s-1).to_f64()
+                pdf_fill_rect(mut c,bx,std.num.min(zero,py),thick,(py-zero).abs(),ink)
+                continue
+            }
+            if mode==8 {
+                let size = point_value(p,j,2)
+                if size>0.0 && peak>0.0 {
+                    let r = std.num.max(2.0,std.num.min(slot,bottom-top)*0.2*std.f64.sqrt(size/peak))
+                    pdf_ellipse(mut c,px-r,py-r,2.0*r,2.0*r,.Some(ink),.Some(0xffffff))
+                }
+                continue
+            }
+            points.push((px,py))
+        }
+        if mode==5 || mode==8 { continue }
+        if mode==6 {
+            let area = points.clone()
+            if area.len()>0 {
+                area.push((area[area.len()-1].0,zero))
+                area.push((area[0].0,zero))
+            }
+            pdf_polygon(mut c,area,ink,.None)
+            continue
+        }
+        if !scatter { pdf_polyline(mut c,points,1.5*zoom,ink) }
+        for q in points { pdf_fill_rect(mut c,q.0-2.0*zoom,q.1-2.0*zoom,4.0*zoom,4.0*zoom,ink) }
+    }
+    pdf_unclip(mut c)
+}
