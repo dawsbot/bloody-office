@@ -1,0 +1,205 @@
+namespace sheets
+
+// ActiveX controls from VBA: Worksheet.OLEObjects, OLEObject.Object and
+// the controls by name on their sheet (Sheet1.CommandButton1.Caption). One
+// class, XLACTIVEX, serves both: module 0 is the OLEObject, module 1 the
+// control itself; both reach the properties Excel merges onto worksheet
+// controls. The object keeps the control's `uid` in host.row. Setting
+// Value writes the LinkedCell. No native object is ever created.
+
+priv fn vba_ax_uids(mut p: Page) {
+    let next: u64 = 1
+    for c in p.activex { next = std.num.max(next,c.uid+1) }
+    for i in 0..p.activex.len() {
+        if p.activex[i].uid!=0 { continue }
+        p.activex[i].uid = next
+        next += 1
+    }
+}
+
+priv fn vba_ax(mut rt: VbaRuntime,tab: u64,index: u64,control: bool) -> VbaValue fails { VbaError } {
+    vba_ax_uids(mut rt.excel.pages[tab])
+    if index>=rt.excel.pages[tab].activex.len() { fail vba_fail(9) }
+    let uid = rt.excel.pages[tab].activex[index].uid
+    vba_xl_object(mut rt,"XLACTIVEX",if control { 1 } else { 0 },VbaHostRef { book: 1, sheet: rt.excel.ids[tab], row: uid })?
+}
+
+priv fn vba_ax_at(rt: VbaRuntime,h: u64) -> (u64,u64) fails { VbaError } {
+    let o = rt.objects[h]
+    let tab = vba_xl_tab_of(rt,o.host.sheet)?
+    let list = rt.excel.pages[tab].activex
+    for i in 0..list.len() { if list[i].uid==o.host.row { return (tab,i) } }
+    fail vba_xl_error(-2147024809,"The item with the specified name wasn't found.")
+}
+
+priv fn vba_ax_named(p: Page,key: str) -> Option<u64> {
+    let want = std.text.upper(key)
+    for i in 0..p.activex.len() { if std.text.upper(p.activex[i].name)==want { return .Some(i) } }
+    .None
+}
+
+// A worksheet member that names one of its ActiveX controls, or OLEObjects.
+priv fn vba_ax_sheet_member(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,key: str,args: Vec<VbaArg>) -> Option<VbaValue> fails { VbaError } {
+    if key=="OLEOBJECTS" {
+        let list = vba_xl_object(mut rt,"XLOLEOBJECTS",0,VbaHostRef { book: 1, sheet: rt.excel.ids[tab] })?
+        if args.is_empty() { return .Some(list) }
+        return .Some(vba_ax_list_member(prog,mut rt,list.i.to_u64(),"ITEM",args)?)
+    }
+    let .Some(n) = vba_ax_named(rt.excel.pages[tab],key) else { return .None }
+    let control = vba_ax(mut rt,tab,n,true)?
+    if args.is_empty() { return .Some(control) }
+    .Some(vba_ax_member(prog,mut rt,control.i.to_u64(),"",args)?)
+}
+
+// A sheet's code name (Sheet1) as a global, the way document modules
+// name their worksheet.
+priv fn vba_ax_code_sheet(mut rt: VbaRuntime,key: str) -> Option<VbaValue> fails { VbaError } {
+    for i in 0..std.num.min(rt.excel.code_names.len(),rt.excel.pages.len()) {
+        if std.text.upper(rt.excel.code_names[i])==key { return .Some(vba_xl_sheet(mut rt,i)?) }
+    }
+    .None
+}
+
+priv fn vba_ax_list_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let tab = vba_xl_tab_of(rt,rt.objects[h].host.sheet)?
+    match key {
+        "COUNT" => vba_long(rt.excel.pages[tab].activex.len().to_i64()),
+        "ITEM" | "" => {
+            let .Some(k) = vba_arg(args,0,"INDEX") else { fail vba_fail(449) }
+            let v = vba_xl_scalar(prog,mut rt,k)?
+            if v.tag==.String {
+                let .Some(n) = vba_ax_named(rt.excel.pages[tab],v.s) else { fail vba_xl_error(1004,"Unable to get the OLEObjects property of the Worksheet class") }
+                return vba_ax(mut rt,tab,n,false)?
+            }
+            let n = vba_xl_long(prog,mut rt,v)?
+            if n<1 || n.to_u64()>rt.excel.pages[tab].activex.len() { fail vba_xl_error(1004,"Unable to get the OLEObjects property of the Worksheet class") }
+            vba_ax(mut rt,tab,n.to_u64()-1,false)?
+        },
+        "PARENT" => vba_xl_sheet(mut rt,tab)?,
+        _ => fail vba_fail(438),
+    }
+}
+
+priv fn vba_ax_items(mut rt: VbaRuntime,h: u64) -> Vec<VbaValue> fails { VbaError } {
+    let tab = vba_xl_tab_of(rt,rt.objects[h].host.sheet)?
+    let out: Vec<VbaValue> = []
+    for i in 0..rt.excel.pages[tab].activex.len() { out.push(vba_ax(mut rt,tab,i,false)?) }
+    out
+}
+
+priv fn vba_ax_touch(mut p: Page,n: u64) {
+    p.activex[n].edited = true
+    p.activex_changed = true
+    p.activex_rev += 1
+}
+
+// Value as VBA sees it: True or False for the check controls, a number
+// for scroll bars and spin buttons, text otherwise.
+priv fn vba_ax_value(rt: VbaRuntime,tab: u64,c: AxControl) -> VbaValue {
+    let v = ax_value(rt.excel.pages,tab,c)
+    if ax_checked_kind(c.props.kind) {
+        if v=="1" { return vba_bool(true) }
+        if v=="0" { return vba_bool(false) }
+        return VbaValue { tag: .Null }
+    }
+    if ax_bar(c.props.kind) { return vba_long((try std.num.parse_i64(v)).ok() ?? 0) }
+    vba_str(v)
+}
+
+priv fn vba_ax_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    vba_xl_flush(mut rt.excel)
+    let (tab,i) = vba_ax_at(rt,h)?
+    let p = rt.excel.pages[tab]
+    let c = p.activex[i]
+    let (x,y,w,hh) = ax_box_emu(p,c)
+    let control = rt.objects[h].module==1
+    match key {
+        "NAME" => vba_str(c.name),
+        "PROGID" => vba_str(ax_prog_id(c.props.kind)),
+        "OBJECT" => vba_ax(mut rt,tab,i,true)?,
+        "CAPTION" => vba_str(c.props.caption),
+        "VALUE" | "" => {
+            if key=="" && !args.is_empty() { fail vba_fail(438) }
+            if key=="" && !control { fail vba_fail(438) }
+            vba_ax_value(rt,tab,c)
+        },
+        "TEXT" => vba_str(ax_value(rt.excel.pages,tab,c)),
+        "LINKEDCELL" => vba_str(c.link),
+        "LISTFILLRANGE" => vba_str(c.range),
+        "LISTCOUNT" => vba_long(ax_items(rt.excel.pages,tab,c).len().to_i64()),
+        "BACKCOLOR" => vba_long(c.props.back.to_i64()),
+        "FORECOLOR" => vba_long(c.props.fore.to_i64()),
+        "ENABLED" => vba_bool(c.props.enabled),
+        "VISIBLE" => vba_bool(c.visible),
+        "GROUPNAME" => vba_str(c.props.group),
+        "MIN" => vba_long(c.props.min),
+        "MAX" => vba_long(c.props.max),
+        "SMALLCHANGE" => vba_long(c.props.small),
+        "LARGECHANGE" => vba_long(c.props.large),
+        "LEFT" => vba_double(x.to_f64()/VBA_EMU_PER_POINT),
+        "TOP" => vba_double(y.to_f64()/VBA_EMU_PER_POINT),
+        "WIDTH" => vba_double(w.to_f64()/VBA_EMU_PER_POINT),
+        "HEIGHT" => vba_double(hh.to_f64()/VBA_EMU_PER_POINT),
+        "PARENT" => vba_xl_sheet(mut rt,tab)?,
+        "SELECT" | "ACTIVATE" => vba_empty(),
+        _ => fail vba_fail(438),
+    }
+}
+
+priv fn vba_ax_set(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,move value: VbaValue) fails { VbaError } {
+    vba_xl_flush(mut rt.excel)
+    let (tab,i) = vba_ax_at(rt,h)?
+    if rt.excel.pages[tab].locked { fail vba_xl_error(1004,"The object is protected") }
+    let c = rt.excel.pages[tab].activex[i].clone()
+    if !c.readable { fail vba_xl_error(1004,"Sheets cannot change the properties of ${c.name}") }
+    let v = vba_xl_scalar(prog,mut rt,value)?
+    match key {
+        "VALUE" | "" => {
+            let text = if ax_checked_kind(c.props.kind) { if v.tag==.Null { "" } else if vba_truth(v)? { "1" } else { "0" } }
+                else if ax_bar(c.props.kind) { "${ax_clamp(c,vba_to_tag(v,.Long)?.i)}" } else { vba_text(v)? }
+            if ax_bar(c.props.kind) { rt.excel.pages[tab].activex[i].props.position = (try std.num.parse_i64(text)).ok() ?? 0 }
+            else { rt.excel.pages[tab].activex[i].props.value = text.clone() }
+            vba_ax_touch(mut rt.excel.pages[tab],i)
+            if c.link.is_empty() { return }
+            let .Some((t,k)) = control_cell(rt.excel.pages,tab,c.link) else { return }
+            vba_xl_put(mut rt.excel,t,k,ax_cell_text(c,text),"")?
+            return
+        },
+        "CAPTION" => rt.excel.pages[tab].activex[i].props.caption = vba_text(v)?,
+        "TEXT" => rt.excel.pages[tab].activex[i].props.value = vba_text(v)?,
+        "LINKEDCELL" | "LISTFILLRANGE" => {
+            let text = ax_ref_text(vba_text(v)?)
+            if key=="LINKEDCELL" {
+                if !text.is_empty() && control_cell(rt.excel.pages,tab,text).is_none() { fail vba_xl_error(1004,"Unable to set the LinkedCell property of the OLEObject class") }
+                rt.excel.pages[tab].activex[i].link = text
+            } else {
+                if !text.is_empty() && control_area(rt.excel.pages,tab,text).is_none() { fail vba_xl_error(1004,"Unable to set the ListFillRange property of the OLEObject class") }
+                rt.excel.pages[tab].activex[i].range = text
+            }
+        },
+        "BACKCOLOR" | "FORECOLOR" => {
+            let n = vba_to_tag(v,.Long)?.i
+            let color = if n<0 { (n+4294967296).to_u64() } else { n.to_u64() }
+            if key=="BACKCOLOR" { rt.excel.pages[tab].activex[i].props.back = color } else { rt.excel.pages[tab].activex[i].props.fore = color }
+        },
+        "ENABLED" => rt.excel.pages[tab].activex[i].props.enabled = vba_truth(v)?,
+        "VISIBLE" => rt.excel.pages[tab].activex[i].visible = vba_truth(v)?,
+        "GROUPNAME" => rt.excel.pages[tab].activex[i].props.group = vba_text(v)?,
+        "MIN" | "MAX" | "SMALLCHANGE" | "LARGECHANGE" => {
+            let n = vba_to_tag(v,.Long)?.i
+            if key=="MIN" { rt.excel.pages[tab].activex[i].props.min = n }
+            else if key=="MAX" { rt.excel.pages[tab].activex[i].props.max = n }
+            else if key=="SMALLCHANGE" { rt.excel.pages[tab].activex[i].props.small = n }
+            else { rt.excel.pages[tab].activex[i].props.large = n }
+        },
+        _ => fail vba_fail(438),
+    }
+    vba_ax_touch(mut rt.excel.pages[tab],i)
+}
+
+priv fn vba_ax_type_name(rt: VbaRuntime,h: u64) -> str {
+    if rt.objects[h].module==0 { return "OLEObject" }
+    let .Ok((tab,i)) = try vba_ax_at(rt,h) else { return "Object" }
+    let kind = rt.excel.pages[tab].activex[i].props.kind
+    if kind.is_empty() { "Object" } else { kind.clone() }
+}
