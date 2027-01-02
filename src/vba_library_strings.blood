@@ -255,3 +255,56 @@ priv fn vba_direct_string(key: str,args: Vec<VbaArg>) -> Option<VbaValue> fails 
     }
     .None
 }
+
+// Asc and AscW consume only the first character. Escape analysis for
+// a nested Mid, Left or Right can discard the temporary substring and
+// case conversion when every character is ASCII.
+priv fn vba_ascii_code(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExpression,id: u64) -> Option<VbaValue> fails { VbaError } {
+    if rt.nest { return .None }
+    let at = id
+    let upper = false
+    let lower = false
+    for depth in 0..3 {
+        let call = e.nodes[at]
+        if call.kind!=.Call { return .None }
+        let name = e.nodes[call.children[0]]
+        if name.kind!=.Name || name.local.is_some() || vba_scope_find(rt,f,name.key).is_some() ||
+            rt.constants.contains(name.key) || vba_find_callable(prog,f,name.key,false).is_some() { return .None }
+        if depth==0 {
+            at = call.children[1]
+            continue
+        }
+        if depth==1 && call.children.len()==2 && (name.key=="UCASE" || name.key=="LCASE") {
+            upper = name.key=="UCASE"
+            lower = !upper
+            at = call.children[1]
+            continue
+        }
+        let mid = name.key=="MID"
+        if !mid && name.key!="LEFT" && name.key!="RIGHT" { return .None }
+        if call.children.len()!=3 && !(mid && call.children.len()==4) { return .None }
+        let source = e.nodes[call.children[1]]
+        let .Some(slot) = source.local else { return .None }
+        if slot>=f.slots.len() { return .None }
+        let .Stack(i) = f.slots[slot] else { return .None }
+        if rt.stack[i].auto { return .None }
+        let .Dynamic(text) = rt.stack[i].data else { return .None }
+        if text.tag!=.String || !std.text.is_ascii(text.s) { return .None }
+        let length = text.s.len().to_i64()
+        let count = if call.children.len()==4 { e.nodes[call.children[3]].integer ?? -1 } else { length }
+        if count<0 { return .None }
+        let pos = e.nodes[call.children[2]]
+        if pos.kind is .Named | .Omitted { return .None }
+        // Keep the evaluated source alive even if a later argument changes it.
+        let s = text.s.clone()
+        let arg = vba_eval_arg(prog,mut rt,mut f,e,call.children[2])?
+        let n = vba_to_tag(vba_scalar(prog,mut rt,mut f,arg.value.clone())?,.Long)?.i
+        if n<1 || length==0 || (mid && (n>length || count==0)) { fail vba_fail(5) }
+        let first = if mid { n-1 } else if name.key=="RIGHT" && n<length { length-n } else { 0 }
+        let b = s.byte(first.to_u64())
+        if upper && std.text.is_ascii_lower(b) { return .Some(vba_int(b.to_i64()-32)) }
+        if lower && std.text.is_ascii_upper(b) { return .Some(vba_int(b.to_i64()+32)) }
+        return .Some(vba_int(b.to_i64()))
+    }
+    .None
+}
