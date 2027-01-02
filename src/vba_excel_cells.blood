@@ -6,7 +6,7 @@ namespace sheets
 // entry parsing, formulas and recalculation stay the app's.
 
 @derive(Copy, Eq)
-priv enum VbaXlRead { Value, Value2, Formula, FormulaR1C1, Text }
+priv enum VbaXlRead { Value, Value2, Formula, Formula2, FormulaR1C1, Text }
 
 priv fn vba_xl_fault_code(e: Fault) -> i64 {
     match e {
@@ -58,25 +58,35 @@ priv fn vba_xl_date_to_serial(x: VbaExcel,d: f64) -> f64 {
 
 priv fn vba_xl_read_cell(x: VbaExcel,tab: u64,k: u64,mode: VbaXlRead) -> VbaValue {
     let p = x.pages[tab]
-    if mode==.Formula || mode==.FormulaR1C1 {
+    if mode==.Formula || mode==.Formula2 || mode==.FormulaR1C1 {
         let raw = p.data.raw.lookup(k) ?? ""
+        // Formula shows the legacy form, without the @ Formula2 shows.
+        if mode!=.Formula2 && raw.starts_with("=@") && legacy_intersection(raw[2..raw.len()]) { raw = "=${raw[2..raw.len()]}" }
         if raw.starts_with("=") {
             if mode==.FormulaR1C1 { return vba_str(vba_xl_to_r1c1(raw,k/16384,k%16384)) }
             return vba_str(raw)
         }
         if raw.is_empty() { return vba_str("") }
         if raw.starts_with("'") { return vba_str(input_label(raw)) }
+        // A number constant reads back with Excel's 15 significant digits.
+        if (try std.num.parse_f64(raw)) is .Ok(n) && n.is_finite() && value_at(p,k) is .Num(_) {
+            return vba_str("${if n<0.0 { "-" } else { "" }}${general_digits(n.abs())}")
+        }
         return vba_str(raw)
     }
-    if mode==.Text { return vba_str(formatted(p,k)) }
+    // The grid marks a circular formula #CYCLE!; Excel evaluates it to 0.
+    if (p.answers.lookup(k) ?? "")=="#CYCLE!" && (p.data.raw.lookup(k) ?? "").starts_with("=") {
+        return if mode==.Text { vba_str("0") } else { vba_double(0.0) }
+    }
+    if mode==.Text { return vba_str(formatted_in(p,k,excel_column_digits(p,k),true)) }
     match value_at(p,k) {
         .Blank => vba_empty(),
         .Num(n) => {
             if mode==.Value {
                 let mask = vba_xl_mask(p,k)
                 if !mask.is_empty() && mask!="General" {
-                    let kind = entry_format(mask)
-                    if kind==.Date || kind==.Time { return vba_date(vba_xl_serial_to_date(x,n)) }
+                    // Date formats read as Date; time-only formats stay Double.
+                    if entry_format(mask)==.Date { return vba_date(vba_xl_serial_to_date(x,n)) }
                     if vba_xl_currency_mask(mask) && vba_fits(.Currency,n) { return vba_currency_scaled(vba_round_even(n*10000.0).to_i64()) }
                 }
             }
@@ -102,7 +112,7 @@ priv fn vba_xl_read_area(mut rt: VbaRuntime,tab: u64,r: Rect,mode: VbaXlRead) ->
         // Text of several cells is their common text, or Null.
         let first = vba_xl_read_cell(rt.excel,tab,r.t*16384+r.l,mode).s
         for y in r.t..=r.b {
-            for c in r.l..=r.r { if formatted(rt.excel.pages[tab],y*16384+c)!=first { return vba_null() } }
+            for c in r.l..=r.r { if vba_xl_read_cell(rt.excel,tab,y*16384+c,mode).s!=first { return vba_null() } }
         }
         return vba_str(first)
     }
@@ -133,11 +143,11 @@ priv fn vba_xl_input_of(x: VbaExcel,tab: u64,k: u64,v: VbaValue) -> (str,str) fa
             if !v.f.is_finite() { fail vba_fail(6) }
             (display(.Num(v.f)),"")
         },
-        .Currency => (display(.Num(v.i.to_f64()/10000.0)),"$$#,##0.00"),
+        .Currency => (display(.Num(v.i.to_f64()/10000.0)),"$$#,##0.00_);($$#,##0.00)"),
         .Decimal => (display(.Num(vba_dec_f64(v))),""),
         .Date => {
             let serial = vba_xl_date_to_serial(x,v.f)
-            let mask = if v.f.abs()<1.0 && v.f!=0.0 { "h:mm:ss" } else if v.f!=std.f64.floor(v.f) { "m/d/yyyy h:mm" } else { "m/d/yyyy" }
+            let mask = if v.f.abs()<1.0 && v.f!=0.0 { "h:mm:ss AM/PM" } else if v.f!=std.f64.floor(v.f) { "m/d/yyyy h:mm" } else { "m/d/yyyy" }
             (display(.Num(serial)),mask)
         },
         .Error => (vba_xl_code_text(v.i),""),
@@ -225,9 +235,18 @@ priv fn vba_xl_write_text(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,k: u64,mo
     let item = if v.tag==.Object { vba_xl_scalar(prog,mut rt,v)? } else { v }
     if item.tag==.Array { fail vba_fail(13) }
     if mode==.FormulaR1C1 && item.tag==.String && item.s.starts_with("=") {
-        return (vba_xl_from_r1c1(item.s,k/16384,k%16384)?,"")
+        return (vba_xl_legacy(vba_xl_from_r1c1(item.s,k/16384,k%16384)?),"")
     }
-    vba_xl_input_of(rt.excel,tab,k,item)?
+    let (text,mask) = vba_xl_input_of(rt.excel,tab,k,item)?
+    // Value and Formula keep pre-dynamic-array semantics: a formula that
+    // could spill is entered with implicit intersection. Formula2 spills.
+    if mode!=.Formula2 { text = vba_xl_legacy(text) }
+    (text,mask)
+}
+
+priv fn vba_xl_legacy(text: str) -> str {
+    if text.starts_with("=") && !text.starts_with("=@") && legacy_intersection(text[1..text.len()]) { return "=@${text[1..text.len()]}" }
+    text.clone()
 }
 
 // ClearContents, or Clear with formats. Large areas visit only populated cells.
