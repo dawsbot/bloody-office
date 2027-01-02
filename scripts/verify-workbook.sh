@@ -19,6 +19,7 @@ case ${1:-} in
     --tabs) probe='Excel tabs round trip'; runner=verify-tabs.ps1 ;;
     --themes) probe='Excel themes round trip'; runner=verify-themes.ps1 ;;
     --sheet-views) probe='Excel sheet views round trip'; runner=verify-sheet-views.ps1 ;;
+    --break-preview) probe='Excel page break preview round trip'; runner=verify-break-preview.ps1 ;;
     --names) probe='Excel named formulas round trip'; runner=verify-names.ps1 ;;
     --what-if) probe='Excel what-if round trip'; runner=verify-what-if.ps1 ;;
     --external-cache) probe='Excel embedded external cache round trip'; runner=verify-external-cache.ps1 ;;
@@ -89,7 +90,7 @@ case ${1:-} in
     --rule-edits) probe='Excel edited imported conditional formats round trip'; runner=verify-rule-edits.ps1 ;;
     --xlsb) probe='Excel binary workbook round trip'; runner=verify-xlsb.ps1 ;;
     --xls) probe='Excel xls round trip'; runner=verify-xls.ps1; ext=xls ;;
-    *) echo "Usage: $0 [--sheet-views|--chartex|--stock-surface|--pivots|--tabs|--themes|--charts|--slicers|--fonts|--date-groups|--native-pivots|--rule-imports|--rule-edits|--xls|--names|--what-if|--print|--external-cache|--connections|--spans|--shared|--error-patterns|--outlines|--delete-chart|--duplicate-chart|--embedded-charts|--date-system|--watches|--error-checking|--chart-position|--general-entry|--trend-types|--chart-labels|--go-to-dependencies|--go-to-cells|--constant-cells|--chart-bounds|--text-cells|--trendlines|--number-masks|--series-style|--scoped-names|--go-to-special|--cut-names|--circles|--cut-rules|--bubble|--chart-3d|--chart-type|--cell-metadata|--paste-notes|--chart-source|--what-if-lines|--paste-validation|--note-lines|--filter-area-lines|--multi-lines|--links|--notes|--order|--line-defaults|--elements|--merge-lines|--ranking|--feature-lines|--comparisons|--implicit|--filter-lines|--range-filter|--trim|--table-lines|--lines|--sort|--moves|--chart-groups|--combo-chart|--xlsb]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--sheet-views|--break-preview|--chartex|--stock-surface|--pivots|--tabs|--themes|--charts|--slicers|--fonts|--date-groups|--native-pivots|--rule-imports|--rule-edits|--xls|--names|--what-if|--print|--external-cache|--connections|--spans|--shared|--error-patterns|--outlines|--delete-chart|--duplicate-chart|--embedded-charts|--date-system|--watches|--error-checking|--chart-position|--general-entry|--trend-types|--chart-labels|--go-to-dependencies|--go-to-cells|--constant-cells|--chart-bounds|--text-cells|--trendlines|--number-masks|--series-style|--scoped-names|--go-to-special|--cut-names|--circles|--cut-rules|--bubble|--chart-3d|--chart-type|--cell-metadata|--paste-notes|--chart-source|--what-if-lines|--paste-validation|--note-lines|--filter-area-lines|--multi-lines|--links|--notes|--order|--line-defaults|--elements|--merge-lines|--ranking|--feature-lines|--comparisons|--implicit|--filter-lines|--range-filter|--trim|--table-lines|--lines|--sort|--moves|--chart-groups|--combo-chart|--xlsb]" >&2; exit 2 ;;
 esac
 SHEETS_PROBE_OUT="$work/input.$ext" blood test -k "$probe"
 verify_excel_package() {
