@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 
 def encode(data):
     return base64.b64encode(data).decode('ascii')
@@ -26,6 +27,10 @@ lines = ['& {', 'try {', '$fixtures = [ordered]@{}']
 native_only = set(Path('tests/native-only.txt').read_text().splitlines())
 names = (['ets_benchmark', 'ets_extended', 'ets_validation', 'ets_holdout', 'ets_automatic'] if sys.argv[2] == '--forecast'
          else Path('tests/formulas.txt').read_text().splitlines())
+# EXCEL_FIXTURES=a,b limits the run to those fixtures.
+only = [n for n in os.environ.get('EXCEL_FIXTURES', '').split(',') if n]
+if only:
+    names = [n for n in names if n in only]
 for name in names:
     if name in native_only:
         print(f"{name}.tsv excluded from desktop Excel comparison (native only)", flush=True)
@@ -41,12 +46,22 @@ cmd = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
        '-o', 'StrictHostKeyChecking=yes', '--', sys.argv[1],
        'powershell.exe -NoLogo -NoProfile -NonInteractive -Command -']
 limit = int(os.environ.get('EXCEL_TIMEOUT', '3600'))
-try:
-    result = subprocess.run(cmd, input='\n'.join(lines).encode(), stdout=subprocess.PIPE, timeout=limit)
-except subprocess.TimeoutExpired:
+# Stream Excel's lines as they arrive so a stalled fixture is visible.
+proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+proc.stdin.write('\n'.join(lines).encode())
+proc.stdin.close()
+timer = threading.Timer(limit, proc.kill)
+timer.start()
+seen = []
+for raw in proc.stdout:
+    line = raw.decode(errors='replace').rstrip('\r\n')
+    seen.append(line)
+    print(line, flush=True)
+proc.wait()
+timed_out = not timer.is_alive()
+timer.cancel()
+if timed_out:
     sys.exit(f'Excel verification timed out after {limit} seconds (set EXCEL_TIMEOUT to allow longer)')
-output = result.stdout.decode(errors='replace').replace('\r', '')
-print(output, end='')
-if result.returncode or 'Excel verification complete' not in output.splitlines():
+if proc.returncode or 'Excel verification complete' not in seen:
     sys.exit('Windows Excel verification failed')
 PY
