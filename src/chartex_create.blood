@@ -14,6 +14,7 @@ priv fn ex_mode_kind(mode: u64) -> str {
         14 => "treemap",
         15 => "sunburst",
         16 => "funnel",
+        17 => "regionMap",
         _ => "",
     }
 }
@@ -66,7 +67,7 @@ priv fn build_chartex(b: Book,mode: u64) -> ChartDetails fails { Invalid } {
         }
         if value_cols.is_empty() || value_cols.len()>6 { fail .File }
     } else {
-        if cols<2 || !ex_is_number_column(p,area,area.r) { fail .File }
+        if cols<2 || (kind=="regionMap" && cols>4) || !ex_is_number_column(p,area,area.r) { fail .File }
         has_cats = true
         cats.r = area.r-1
         value_cols.push(area.r)
@@ -84,9 +85,12 @@ priv fn build_chartex(b: Book,mode: u64) -> ChartDetails fails { Invalid } {
     let top = std.num.min(area.t+1+(n%6)*2,1048560)
     let frame = ChartFrame { id: "embedded$n",area: Rect { l: left,t: top,r: left+6,b: top+12 } }
     let labels = kind=="waterfall" || kind=="treemap" || kind=="sunburst" || kind=="funnel"
-    let legend = if kind=="histogram" || kind=="funnel" { "" } else { "t" }
-    let c = ChartDetails { embedded: true,frame,legend,legend_changed: !legend.is_empty(),
-        extras: ChartExtras { can_label: true,labels,details: DataLabels { mixed: true } },ex: .Some(move ex) }
+    let map = kind=="regionMap"
+    let legend = if kind=="histogram" || kind=="funnel" { "" } else if map { "r" } else { "t" }
+    // Excel titles a new filled map with the series name.
+    let title = if map { ex.series[0].name.clone() } else { "" }
+    let c = ChartDetails { embedded: true,frame,legend,legend_changed: !legend.is_empty(),title,
+        extras: ChartExtras { can_label: !map,labels,details: DataLabels { mixed: true } },ex: .Some(move ex) }
     let _ = chartex_xml(c,b.pages)?
     if !p.worksheet_path.is_empty() {
         let .Ok(z) = try zip.Archive.from_bytes_with(b.original_xlsx,xlsx_limits()) else { fail .File }
@@ -98,6 +102,10 @@ priv fn build_chartex(b: Book,mode: u64) -> ChartDetails fails { Invalid } {
 priv fn add_chartex(mut b: Book,mode: u64) {
     if b.pages[b.tab].locked { b.info = "Protected sheet"
         return }
+    if mode==17 {
+        add_filled_map(mut b)
+        return
+    }
     let .Ok(chart) = try build_chartex(b,mode) else {
         b.info = match ex_mode_kind(mode) {
             "waterfall" | "funnel" => "Select labels and one column of numbers with headers",
@@ -109,6 +117,27 @@ priv fn add_chartex(mut b: Book,mode: u64) {
         return
     }
     place_chart(mut b,move chart)
+}
+
+// Insert > Maps > Filled Map: region names (countries or US states, by
+// name, alias or ISO code) and one column of values.
+priv fn add_filled_map(mut b: Book) {
+    let .Ok(chart) = try build_chartex(b,17) else {
+        b.info = "Map charts can't be created from this data. Select region names (countries or US states) and one column of numbers with headers"
+        return
+    }
+    let .Some(ex) = chart.ex else { return }
+    let view = ex_resolve(b.pages,b.tab,ex)
+    let m = map_match(map_regions(),view.paths)
+    let found = false
+    for h in m.hits { if h.is_some() { found = true } }
+    if !found {
+        b.info = "Map charts can't be created from this data. Sheets could not match any of the selected regions"
+        return
+    }
+    place_chart(mut b,move chart)
+    let warning = map_message(m,view.paths.len())
+    if !warning.is_empty() { b.info = warning }
 }
 
 priv fn ex_dim_xml(kind: str,formula: str,levels: Vec<Vec<str>>) -> str {
@@ -176,6 +205,7 @@ priv fn chartex_xml(c: ChartDetails,pages: Vec<Page>) -> str fails { Invalid } {
         for v in ex_live_values(pages,tab,d.values)? { numbers.push(if v is .Some(x) { display(.Num(x)) } else { "" }) }
         let dim = ex_dim_xml("numDim",d.values,[numbers])
         if tree { dim = dim.replace("<cx:numDim type='val'>","<cx:numDim type='size'>") }
+        if ex.kind=="regionMap" { dim = dim.replace("<cx:numDim type='val'>","<cx:numDim type='colorVal'>") }
         data.push_str(dim)
         data.push_str("</cx:data>")
         if data.len()>16000000 { fail .File }
@@ -196,6 +226,7 @@ priv fn chartex_xml(c: ChartDetails,pages: Vec<Page>) -> str fails { Invalid } {
         }
         if c.extras.labels { series.push_str(ex_label_xml(ex.kind).replace(" xmlns:cx='$CHARTEX_NS'","")) }
         series.push_str("<cx:dataId val='${s.data}'/>")
+        if ex.kind=="regionMap" { series.push_str(map_geography_xml(ex,ex_resolve(pages,tab,ex))) }
         series.push_str(ex_layout_xml(ex))
         if ex.kind=="pareto" { series.push_str("<cx:axisId val='1'/>") }
         series.push_str("</cx:series>")
@@ -207,10 +238,13 @@ priv fn chartex_xml(c: ChartDetails,pages: Vec<Page>) -> str fails { Invalid } {
     "<?xml version='1.0' encoding='UTF-8' standalone='yes'?>\n<cx:chartSpace xmlns:a='$RICH_NS' xmlns:r='$DOC_REL' xmlns:cx='$CHARTEX_NS'><cx:chartData>$data_text</cx:chartData><cx:chart>$title<cx:plotArea><cx:plotAreaRegion>$series_text</cx:plotAreaRegion>${ex_axes_xml(ex)}</cx:plotArea>$legend</cx:chart></cx:chartSpace>"
 }
 
-// Funnel charts need the later chartex namespace (cx2); the others cx1.
+// Funnel charts need the later chartex namespace (cx2), filled maps cx4
+// and the others cx1.
 priv fn chartex_anchor_xml(shape: u64,rid: str,kind: str) -> str {
     let ns = "http://schemas.openxmlformats.org/drawingml/2006"
-    let (prefix,uri) = if kind=="funnel" { ("cx2","http://schemas.microsoft.com/office/drawing/2015/10/21/chartex") } else { ("cx1","http://schemas.microsoft.com/office/drawing/2015/9/8/chartex") }
+    let (prefix,uri) = if kind=="funnel" { ("cx2","http://schemas.microsoft.com/office/drawing/2015/10/21/chartex") }
+        else if kind=="regionMap" { ("cx4","http://schemas.microsoft.com/office/drawing/2016/5/10/chartex") }
+        else { ("cx1","http://schemas.microsoft.com/office/drawing/2015/9/8/chartex") }
     let frame = "<xdr:graphicFrame macro=''><xdr:nvGraphicFramePr><xdr:cNvPr id='$shape' name='Chart $shape'/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x='0' y='0'/><a:ext cx='0' cy='0'/></xdr:xfrm><a:graphic><a:graphicData uri='$CHARTEX_NS'><cx:chart xmlns:cx='$CHARTEX_NS' r:id='$rid'/></a:graphicData></a:graphic></xdr:graphicFrame>"
     let fallback = "<xdr:sp macro='' textlink=''><xdr:nvSpPr><xdr:cNvPr id='$shape' name='Chart $shape'/><xdr:cNvSpPr><a:spLocks noTextEdit='1'/></xdr:cNvSpPr></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x='0' y='0'/><a:ext cx='4572000' cy='2743200'/></a:xfrm><a:prstGeom prst='rect'><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody><a:bodyPr vertOverflow='clip' horzOverflow='clip'/><a:lstStyle/><a:p><a:r><a:rPr lang='en-US' sz='1100'/><a:t>This chart isn't available in your version of Excel.</a:t></a:r></a:p><a:p><a:endParaRPr lang='en-US' sz='1100'/></a:p><a:p><a:r><a:rPr lang='en-US' sz='1100'/><a:t>Editing this shape or saving this workbook into a different file format will permanently break the chart.</a:t></a:r></a:p></xdr:txBody></xdr:sp>"
     "<xdr:twoCellAnchor xmlns:xdr='$ns/spreadsheetDrawing' xmlns:a='$ns/main' xmlns:r='$DOC_REL' xmlns:mc='http://schemas.openxmlformats.org/markup-compatibility/2006'><xdr:from><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>11</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>19</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><mc:AlternateContent><mc:Choice xmlns:$prefix='$uri' Requires='$prefix'>$frame</mc:Choice><mc:Fallback>$fallback</mc:Fallback></mc:AlternateContent><xdr:clientData/></xdr:twoCellAnchor>"
@@ -289,6 +323,10 @@ priv fn ex_toggle_total(b: Book,mut c: ChartDetails) -> bool {
 
 priv fn ex_commands(c: ChartDetails,mut buttons: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId) {
     let .Some(ex) = c.ex else { return }
+    if ex.kind=="regionMap" {
+        ribbon_button(mut buttons,"mapProjection","Map Projection: ${map_projection_name(ex.projection)}",normal,.ViewOption { name: "mapProjection" })
+        ribbon_button(mut buttons,"mapArea","Map Area: ${map_area_name(ex.map_area)}",normal,.ViewOption { name: "mapArea" })
+    }
     if ex.kind=="waterfall" {
         let on = !ex.subtotals.is_empty()
         ribbon_button(mut buttons,"chartTotal","Last Point Total",if on { marked } else { normal },.ViewOption { name: "chartTotal" })
