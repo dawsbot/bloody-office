@@ -1,0 +1,609 @@
+namespace sheets
+
+// Review → Protect → Allow Edit Ranges. Each range has a title, the cells
+// it covers and an optional password. While the sheet is protected, locked
+// cells inside a range without a password can be edited; a range with a
+// password asks for it once per session. Ranges are saved as
+// <protectedRanges> after <sheetProtection>, with the password as Excel
+// 2013+ writes it: SHA-512 over the salt and the UTF-16LE password, then
+// 100,000 rounds over the hash and the round number. Files with the
+// legacy 16-bit password attribute are checked with that hash.
+
+priv struct EditRange {
+    title: str = "",
+    areas: Vec<Rect> = [],
+    algorithm: str = "",
+    hash: str = "",
+    salt: str = "",
+    spin: u64 = 0,
+    legacy: str = "",
+    // The element as read, written back unchanged (securityDescriptor
+    // children included) while the range is not edited.
+    raw: str = "",
+}
+
+priv struct RangeForm {
+    // The range Modify edits, or none for New.
+    index: Option<u64> = .None,
+    title: str = "",
+    refers: str = "",
+    password: str = "",
+    confirm: str = "",
+    // Modify keeps the old password while the field is untouched.
+    keep_password: bool = false,
+    error: str = "",
+}
+
+priv struct RangeDialog {
+    selected: u64 = 0,
+    form: Option<RangeForm> = .None,
+}
+
+// The password prompt for a range, and the edit that asked for it.
+priv struct RangePrompt {
+    tab: u64 = 0,
+    index: u64 = 0,
+    password: str = "",
+    error: str = "",
+    pending: Option<Msg> = .None,
+}
+
+priv const RANGE_SPIN: u64 = 100000
+priv const RANGE_FOLLOWERS: [str; 29] = ["scenarios","autoFilter","sortState","dataConsolidate","customSheetViews","mergeCells","phoneticPr","conditionalFormatting","dataValidations","hyperlinks","printOptions","pageMargins","pageSetup","headerFooter","rowBreaks","colBreaks","customProperties","cellWatches","ignoredErrors","smartTags","drawing","legacyDrawing","legacyDrawingHF","drawingHF","picture","oleObjects","controls","webPublishItems","tableParts"]
+
+// ECMA-376 Part 1, 18.2.29 legacy password verifier, as four hex digits.
+priv fn legacy_password_hash(password: str) -> str {
+    let units: Vec<u64> = []
+    for ch in password.chars() { let u: u32 = ch
+        units.push(u.to_u64() & 0xffff) }
+    let h: u64 = 0
+    let i = units.len()
+    while i>0 {
+        i -= 1
+        h = ((h>>14)&1) | ((h<<1)&0x7fff)
+        h ^= units[i]
+    }
+    h = ((h>>14)&1) | ((h<<1)&0x7fff)
+    h ^= units.len()&0xffff
+    h ^= 0xce4b
+    rule_hex(h.to_u32())[2..6].clone()
+}
+
+priv fn utf16le(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for ch in text.chars() {
+        let u: u32 = ch
+        if u>0xffff {
+            let v = u-0x10000
+            for unit in [0xd800+(v>>10),0xdc00+(v&0x3ff)] {
+                out.push((unit&255).to_u8())
+                out.push((unit>>8).to_u8())
+            }
+        } else {
+            out.push((u&255).to_u8())
+            out.push((u>>8).to_u8())
+        }
+    }
+    out
+}
+
+// Excel's agile password hash (MS-OFFCRYPTO 2.3.4.11): H0 = SHA-512(salt
+// + password), then Hn = SHA-512(Hn-1 + n as a 32-bit little-endian int).
+priv fn range_hash(password: str,salt: [u8],spin: u64) -> Vec<u8> {
+    let data: Vec<u8> = []
+    for c in salt { data.push(c) }
+    for c in utf16le(password) { data.push(c) }
+    let first = std.crypto.Sha512.new()
+    first.update(data.view_of())
+    let digest = first.finish()
+    let round: Vec<u8> = []
+    for _ in 0..68 { round.push(0) }
+    for i in 0..spin {
+        for j in 0..64 { round[j] = digest[j] }
+        round[64] = (i&255).to_u8()
+        round[65] = ((i>>8)&255).to_u8()
+        round[66] = ((i>>16)&255).to_u8()
+        round[67] = ((i>>24)&255).to_u8()
+        let h = std.crypto.Sha512.new()
+        h.update(round.view_of())
+        digest = h.finish()
+    }
+    let out: Vec<u8> = []
+    for j in 0..64 { out.push(digest[j]) }
+    out
+}
+
+priv fn range_locked(r: EditRange) -> bool { !r.hash.is_empty() || !r.legacy.is_empty() }
+
+priv fn range_password_ok(r: EditRange,password: str) -> bool {
+    if !r.hash.is_empty() {
+        if std.text.upper(r.algorithm)!="SHA-512" { return false }
+        let .Ok(salt) = try std.enc.base64_decode_vec(std.bytes.of_str(r.salt).view_of(),.Standard) else { return false }
+        let spin = if r.spin==0 { 1 } else { std.num.min(r.spin,10000000) }
+        return std.enc.base64_str(range_hash(password,salt.view_of(),spin).view_of(),.Standard)==r.hash
+    }
+    if !r.legacy.is_empty() { return std.text.upper(r.legacy)==legacy_password_hash(password) }
+    true
+}
+
+priv fn set_range_password(mut r: EditRange,password: str) needs { std.sys.Random } {
+    r.legacy = ""
+    if password.is_empty() {
+        r.algorithm = ""
+        r.hash = ""
+        r.salt = ""
+        r.spin = 0
+        return
+    }
+    let salt = std.sys.Random.bytes(16) ?? std.bytes.of_str("SheetsRangeSalt!")
+    r.algorithm = "SHA-512"
+    r.salt = std.enc.base64_str(salt.view_of(),.Standard)
+    r.spin = RANGE_SPIN
+    r.hash = std.enc.base64_str(range_hash(password,salt.view_of(),RANGE_SPIN).view_of(),.Standard)
+}
+
+priv fn absolute_refers(r: Rect) -> str {
+    if r.l==r.r && r.t==r.b { return absolute_cell(r.l,r.t) }
+    "${absolute_cell(r.l,r.t)}:${absolute_cell(r.r,r.b)}"
+}
+
+priv fn range_refers(r: EditRange) -> str {
+    let parts: Vec<str> = []
+    for a in r.areas { parts.push(absolute_refers(a)) }
+    "=${std.text.join(parts,",")}"
+}
+
+priv fn sqref_text(areas: Vec<Rect>) -> str {
+    let parts: Vec<str> = []
+    for a in areas { parts.push(if a.l==a.r && a.t==a.b { label(a.t*16384+a.l) } else { area_text(a) }) }
+    std.text.join(parts," ")
+}
+
+// "=$B$2:$C$5,E1", "B2:C5 E1" or "Sheet1!B2:C5".
+priv fn parse_refers(text: str) -> Vec<Rect> fails { Invalid } {
+    let clean = text.trim().replace("$","")
+    if clean.starts_with("=") { clean = clean[1..clean.len()].clone() }
+    let out: Vec<Rect> = []
+    for piece in clean.replace(","," ").split(" ") {
+        let item = piece.trim()
+        if item.is_empty() { continue }
+        let at = std.text.rfind(item,"!") ?? std.u64.MAX
+        let local = if at==std.u64.MAX { item.clone() } else { item[at+1..item.len()].clone() }
+        out.push(simple_area(std.text.upper(local))?)
+        if out.len()>512 { fail .File }
+    }
+    if out.is_empty() { fail .File }
+    out
+}
+
+priv fn read_edit_ranges(mut p: Page,text: str) fails { Invalid } {
+    if !text.contains("protectedRange") { return }
+    for e in elements(text,"protectedRange")? {
+        let t = e.tag
+        let refs = attr(t,text,"sqref")
+        let .Ok(areas) = try parse_refers(refs) else { continue }
+        p.edit_ranges.push(EditRange {
+            title: attr(t,text,"name"),areas,algorithm: attr(t,text,"algorithmName"),hash: attr(t,text,"hashValue"),
+            salt: attr(t,text,"saltValue"),spin: std.num.parse_u64(attr(t,text,"spinCount")) ?? 0,legacy: attr(t,text,"password"),
+            raw: text[t.start..e.end].clone(),
+        })
+        if p.edit_ranges.len()>=1024 { break }
+    }
+}
+
+priv fn edit_range_xml(r: EditRange) -> str {
+    if !r.raw.is_empty() { return r.raw.clone() }
+    let out = "<protectedRange"
+    if !r.hash.is_empty() {
+        out.push(" algorithmName=\"${escaped_attr(r.algorithm)}\" hashValue=\"${escaped_attr(r.hash)}\" saltValue=\"${escaped_attr(r.salt)}\" spinCount=\"${r.spin}\"")
+    } else if !r.legacy.is_empty() { out.push(" password=\"${escaped_attr(r.legacy)}\"") }
+    out.push(" sqref=\"${sqref_text(r.areas)}\" name=\"${escaped_attr(r.title)}\"/>")
+    out
+}
+
+// Replace the sheet's protectedRanges; it sits after sheetProtection.
+priv fn write_edit_ranges(source: str,p: Page) -> str fails { Invalid } {
+    let text = source.clone()
+    let old = elements(text,"protectedRanges")?
+    if old.len()>1 { fail .File }
+    if old.len()==1 { text = replace_element(text,old[0],"") }
+    if p.edit_ranges.is_empty() { return text }
+    let node = "<protectedRanges xmlns=\"$MAIN_XML\">"
+    for r in p.edit_ranges { node.push(edit_range_xml(r)) }
+    node.push("</protectedRanges>")
+    let following: Vec<str> = []
+    for name in RANGE_FOLLOWERS { following.push(name.clone()) }
+    following.push("extLst")
+    insert_xml(text,"worksheet",following,node)?
+}
+
+// A locked cell of a protected sheet that an allowed range opens.
+priv fn range_opens(p: Page,k: u64) -> bool {
+    if p.edit_ranges.is_empty() { return false }
+    for r in p.edit_ranges {
+        let inside = for a in r.areas { if contains_cell(a,k) { break true } } else { false }
+        if inside && (!range_locked(r) || p.unlocked_ranges.contains(std.text.upper(r.title))) { return true }
+    }
+    false
+}
+
+// The first password range over the cell that is still closed.
+priv fn closed_range(p: Page,k: u64) -> Option<u64> {
+    for i in 0..p.edit_ranges.len() {
+        let r = p.edit_ranges[i]
+        if !range_locked(r) || p.unlocked_ranges.contains(std.text.upper(r.title)) { continue }
+        for a in r.areas { if contains_cell(a,k) { return .Some(i) } }
+    }
+    .None
+}
+
+// Typing into a locked cell of a closed range asks for its password.
+priv fn range_prompt_for(mut b: Book,msg: Msg) -> bool {
+    let tab = b.tab
+    let p = b.pages[tab]
+    if !p.locked || !(msg is .Type { .. } | .Start { .. }) { return false }
+    let .Some(i) = closed_range(p,p.selected) else { return false }
+    b.range_prompt = .Some(RangePrompt { tab,index: i,pending: .Some(msg.clone()) })
+    true
+}
+
+priv fn next_range_title(p: Page) -> str {
+    let n: u64 = 1
+    loop {
+        let name = "Range$n"
+        let taken = for r in p.edit_ranges { if std.text.upper(r.title)==std.text.upper(name) { break true } } else { false }
+        if !taken { return name }
+        n += 1
+    }
+}
+
+priv fn masked(text: str) -> str { "•".repeat(std.text.char_count(text)) }
+
+// The field shows dots; dots keep the old characters, the rest was typed.
+priv fn unmask(old: str,text: str) -> str {
+    let before: Vec<u32> = []
+    for ch in old.chars() { let u: u32 = ch
+        before.push(u) }
+    let out = ""
+    let k: u64 = 0
+    for ch in text.chars() {
+        let u: u32 = ch
+        std.text.push_scalar(mut out,if u==0x2022 && k<before.len() { before[k] } else { u })
+        k += 1
+    }
+    out
+}
+
+priv fn save_range_form(mut b: Book,f: RangeForm) -> str needs { std.sys.Random } {
+    let tab = b.tab
+    let title = f.title.trim()
+    if title.is_empty() { return "Enter a title for the range" }
+    if title.len()>255 { return "Use a title of 255 characters or fewer" }
+    for i in 0..b.pages[tab].edit_ranges.len() {
+        if f.index!=.Some(i) && std.text.upper(b.pages[tab].edit_ranges[i].title)==std.text.upper(title) { return "A range with this title already exists" }
+    }
+    let .Ok(areas) = try parse_refers(f.refers) else { return "Enter cells such as =$$B$$2:$$C$$5" }
+    if !f.keep_password && f.password!=f.confirm { return "The passwords do not match" }
+    let r = if f.index is .Some(i) { b.pages[tab].edit_ranges[i].clone() } else { EditRange {} }
+    let renamed = std.text.upper(r.title)!=std.text.upper(title)
+    if renamed { let _ = b.pages[tab].unlocked_ranges.remove(std.text.upper(r.title)) }
+    r.title = title.clone()
+    r.areas = areas
+    r.raw = ""
+    if !f.keep_password {
+        set_range_password(mut r,f.password)
+        let _ = b.pages[tab].unlocked_ranges.remove(std.text.upper(title))
+    }
+    if f.index is .Some(i) { b.pages[tab].edit_ranges[i] = move r }
+    else { b.pages[tab].edit_ranges.push(move r) }
+    b.pages[tab].edit_ranges_changed = true
+    b.dirty = true
+    ""
+}
+
+priv fn range_command(mut b: Book,op: str,mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    if op.starts_with("rangePrompt:") {
+        let .Some(q) = b.range_prompt.clone() else { return true }
+        if op=="rangePrompt:cancel" { b.range_prompt = .None
+            b.info = "Protected sheet"
+            return true }
+        if op!="rangePrompt:ok" || q.tab>=b.pages.len() || q.index>=b.pages[q.tab].edit_ranges.len() { return true }
+        let r = b.pages[q.tab].edit_ranges[q.index]
+        if !range_password_ok(r,q.password) {
+            b.range_prompt = .Some(RangePrompt { error: "The password you supplied is not correct.",password: "",..q })
+            return true
+        }
+        let _ = b.pages[q.tab].unlocked_ranges.insert(std.text.upper(r.title))
+        b.range_prompt = .None
+        b.info = "Range ${r.title} unlocked"
+        cmds.focus(ui.key("root").child("grid"))
+        if q.pending is .Some(m) { on(mut b,m.clone(),mut cmds) }
+        return true
+    }
+    if !op.starts_with("ranges:") { return false }
+    let tab = b.tab
+    let rest = op[7..op.len()].clone()
+    if rest=="open" {
+        if b.pages[tab].locked { b.info = "Unprotect the sheet to change the ranges people can edit"
+            return true }
+        b.range_dialog = .Some(RangeDialog {})
+        return true
+    }
+    let .Some(d) = b.range_dialog.clone() else { return true }
+    let count = b.pages[tab].edit_ranges.len()
+    if rest=="close" { b.range_dialog = .None
+        return true }
+    if rest.starts_with("pick:") {
+        d.selected = std.num.min(std.num.parse_u64(rest[5..rest.len()]) ?? 0,if count==0 { 0 } else { count-1 })
+    } else if rest=="new" {
+        d.form = .Some(RangeForm { title: next_range_title(b.pages[tab]),refers: "=${absolute_refers(selection(b.pages[tab]))}" })
+    } else if rest=="modify" {
+        if d.selected>=count { return true }
+        let r = b.pages[tab].edit_ranges[d.selected]
+        d.form = .Some(RangeForm { index: .Some(d.selected),title: r.title.clone(),refers: range_refers(r),keep_password: range_locked(r),password: if range_locked(r) { "********" } else { "" },confirm: if range_locked(r) { "********" } else { "" } })
+    } else if rest=="delete" {
+        if d.selected>=count { return true }
+        let .Ok(gone) = try b.pages[tab].edit_ranges.remove(d.selected) else { return true }
+        let _ = b.pages[tab].unlocked_ranges.remove(std.text.upper(gone.title))
+        b.pages[tab].edit_ranges_changed = true
+        b.dirty = true
+        if d.selected>0 && d.selected+1>=count { d.selected -= 1 }
+    } else if rest=="cancel" {
+        d.form = .None
+    } else if rest=="ok" {
+        let .Some(f) = d.form.clone() else { return true }
+        let problem = save_range_form(mut b,f)
+        if !problem.is_empty() {
+            d.form = .Some(RangeForm { error: problem,..f })
+        } else {
+            d.selected = if f.index is .Some(i) { i } else { b.pages[tab].edit_ranges.len()-1 }
+            d.form = .None
+        }
+    }
+    b.range_dialog = .Some(d)
+    true
+}
+
+priv fn range_setting(mut b: Book,key: str,text: str) -> bool {
+    if key=="rangePromptPassword" {
+        let .Some(q) = b.range_prompt.clone() else { return false }
+        b.range_prompt = .Some(RangePrompt { password: unmask(q.password,text),..q })
+        return true
+    }
+    if !key.starts_with("range") { return false }
+    let .Some(d) = b.range_dialog.clone() else { return false }
+    let .Some(f) = d.form.clone() else { return false }
+    if key=="rangeTitle" { f.title = text.clone() }
+    else if key=="rangeRefers" { f.refers = text.clone() }
+    else if key=="rangePassword" || key=="rangeConfirm" {
+        // Any change to a kept password starts a new one.
+        if f.keep_password { f.keep_password = false
+            f.password = ""
+            f.confirm = ""
+            let typed = text.replace("•","").replace("*","")
+            if key=="rangePassword" { f.password = typed } else { f.confirm = typed }
+        } else if key=="rangePassword" { f.password = unmask(f.password,text) }
+        else { f.confirm = unmask(f.confirm,text) }
+    } else { return false }
+    f.error = ""
+    d.form = .Some(f)
+    b.range_dialog = .Some(d)
+    true
+}
+
+priv fn range_dialog_view(b: Book,d: RangeDialog,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    let p = b.pages[b.tab]
+    if d.form is .Some(f) {
+        v.key(.Enter,ui.Mods {},.Run { op: "ranges:ok" })
+        v.key(.Escape,ui.Mods {},.Run { op: "ranges:cancel" })
+        macro_frame(mut v,s,"rangeForm",480.0,360.0) { mut v =>
+            v.text_box("title",if f.index.is_some() { "Modify Range" } else { "New Range" },.Fill,.Fixed(28.0),s.title)
+            v.text_box("titleLabel","Title:",.Fill,.Fixed(20.0),s.muted)
+            v.field("rangeTitle","Title",f.title,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "rangeTitle",text: t } }
+            v.text_box("refersLabel","Refers to cells:",.Fill,.Fixed(20.0),s.muted)
+            v.field("rangeRefers","=$$B$$2:$$C$$5",f.refers,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "rangeRefers",text: t } }
+            v.row("passwords",ui.Box { h: .Fixed(52.0),gap: 8.0 }) { mut v =>
+                v.col("first",ui.Box { w: .Fill }) { mut v =>
+                    v.text_box("passwordLabel","Range password:",.Fill,.Fixed(20.0),s.muted)
+                    v.field("rangePassword","Optional",masked(f.password),ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "rangePassword",text: t } }
+                }
+                v.col("second",ui.Box { w: .Fill }) { mut v =>
+                    v.text_box("confirmLabel","Reenter password:",.Fill,.Fixed(20.0),s.muted)
+                    v.field("rangeConfirm","Confirm",masked(f.confirm),ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "rangeConfirm",text: t } }
+                }
+            }
+            v.text_box("error",f.error,.Fill,.Fixed(22.0),s.strong)
+            v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+                v.spacer("gap",.Fill,.Fill)
+                v.button_box("ok","OK",.Fixed(96.0),.Fill,s.primary,.Run { op: "ranges:ok" })
+                v.button_box("cancel","Cancel",.Fixed(96.0),.Fill,s.plain,.Run { op: "ranges:cancel" })
+            }
+        }
+        return
+    }
+    v.key(.Escape,ui.Mods {},.Run { op: "ranges:close" })
+    macro_frame(mut v,s,"editRanges",560.0,380.0) { mut v =>
+        v.text_box("title","Allow Users to Edit Ranges",.Fill,.Fixed(28.0),s.title)
+        v.text_box("about","Ranges unlocked by a password when the sheet is protected:",.Fill,.Fixed(22.0),s.muted)
+        v.col("list",ui.Box { h: .Fixed(170.0),style: s.list }) { mut v =>
+            v.row("head",ui.Box { h: .Fixed(24.0) }) { mut v =>
+                v.text_box("t","Title",.Fixed(180.0),.Fill,s.strong)
+                v.text_box("r","Refers to cells",.Fill,.Fill,s.strong)
+                v.text_box("k","Password",.Fixed(90.0),.Fill,s.strong)
+            }
+            if p.edit_ranges.is_empty() { v.text_box("empty","No ranges. Choose New to add one.",.Fill,.Fixed(24.0),s.muted) }
+            for i in 0..std.num.min(p.edit_ranges.len(),6) {
+                let r = p.edit_ranges[i]
+                let style = if i==d.selected { s.chosen } else { s.row }
+                v.row("range$i",ui.Box { h: .Fixed(24.0) }) { mut v =>
+                    v.button_box("title",r.title,.Fixed(180.0),.Fill,style,.Run { op: "ranges:pick:$i" })
+                    v.button_box("refers",range_refers(r),.Fill,.Fill,style,.Run { op: "ranges:pick:$i" })
+                    v.button_box("locked",if range_locked(r) { "Yes" } else { "None" },.Fixed(90.0),.Fill,style,.Run { op: "ranges:pick:$i" })
+                }
+            }
+        }
+        v.row("actions",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.button_box("new","New…",.Fixed(96.0),.Fill,s.plain,.Run { op: "ranges:new" })
+            v.button_box("modify","Modify…",.Fixed(96.0),.Fill,if p.edit_ranges.is_empty() { s.disabled } else { s.plain },.Run { op: "ranges:modify" })
+            v.button_box("delete","Delete",.Fixed(96.0),.Fill,if p.edit_ranges.is_empty() { s.disabled } else { s.plain },.Run { op: "ranges:delete" })
+        }
+        v.text_box("hint","Then choose Protect Sheet. Locked cells in these ranges stay editable.",.Fill,.Fixed(22.0),s.muted)
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("close","OK",.Fixed(96.0),.Fill,s.primary,.Run { op: "ranges:close" })
+        }
+    }
+}
+
+priv fn range_prompt_view(b: Book,q: RangePrompt,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    let title = if q.tab<b.pages.len() && q.index<b.pages[q.tab].edit_ranges.len() { b.pages[q.tab].edit_ranges[q.index].title.clone() } else { "" }
+    v.key(.Enter,ui.Mods {},.Run { op: "rangePrompt:ok" })
+    v.key(.Escape,ui.Mods {},.Run { op: "rangePrompt:cancel" })
+    macro_frame(mut v,s,"unlockRange",440.0,220.0) { mut v =>
+        v.text_box("title","Unlock Range",.Fill,.Fixed(28.0),s.title)
+        v.text_box("about","A cell you are trying to change is password protected. Enter the password for $title:",.Fill,.Fixed(40.0),s.muted)
+        v.field("rangePromptPassword","Password",masked(q.password),ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "rangePromptPassword",text: t } }
+        v.text_box("error",q.error,.Fill,.Fixed(22.0),s.strong)
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("ok","OK",.Fixed(96.0),.Fill,s.primary,.Run { op: "rangePrompt:ok" })
+            v.button_box("cancel","Cancel",.Fixed(96.0),.Fill,s.plain,.Run { op: "rangePrompt:cancel" })
+        }
+    }
+}
+
+test "Range passwords use Excel's SHA-512 hash and the legacy verifier" {
+    assert legacy_password_hash("test")=="CBEB" && legacy_password_hash("abc")=="CC1A"
+    assert utf16le("Aé")==[65,0,233,0]
+    // Two rounds by hand: H0 = SHA-512(salt + "pw"), H1 = SHA-512(H0 + 0).
+    let salt: Vec<u8> = [1,2,3]
+    let seed: Vec<u8> = [1,2,3,112,0,119,0]
+    let d0 = std.crypto.sha512(seed.view_of())
+    let h0: Vec<u8> = []
+    for j in 0..64 { h0.push(d0[j]) }
+    assert range_hash("pw",salt.view_of(),0)==h0
+    let next: Vec<u8> = h0.clone()
+    for c in [0u8,0,0,0] { next.push(c) }
+    let d1 = std.crypto.sha512(next.view_of())
+    let h1: Vec<u8> = []
+    for j in 0..64 { h1.push(d1[j]) }
+    assert range_hash("pw",salt.view_of(),1)==h1
+    provide { std.sys.Host } {
+        let r = EditRange { title: "Budget",areas: [Rect { l: 1,t: 1,r: 2,b: 4 }] }
+        set_range_password(mut r,"s3cret")
+        assert r.algorithm=="SHA-512" && r.spin==100000 && r.salt.len()==24 && r.hash.len()==88
+        assert range_password_ok(r,"s3cret") && !range_password_ok(r,"S3cret") && !range_password_ok(r,"")
+        assert range_password_ok(EditRange { legacy: "CBEB" },"test") && !range_password_ok(EditRange { legacy: "CBEB" },"tess")
+    }
+    assert parse_refers("=$$B$$2:$$C$$5,E1")?==[Rect { l: 1,t: 1,r: 2,b: 4 },Rect { l: 4,t: 0,r: 4,b: 0 }]
+    assert parse_refers("Sheet1!b2:c5 E1")?.len()==2 && (try parse_refers("=")).is_err() && (try parse_refers("=Nope")).is_err()
+    assert range_refers(EditRange { areas: [Rect { l: 1,t: 1,r: 2,b: 4 },Rect { l: 4,t: 0,r: 4,b: 0 }] })=="=$$B$$2:$$C$$5,$$E$$1"
+    assert unmask("ab","••c")=="abc" && unmask("abc","•")=="a" && masked("héllo")=="•••••"
+}
+
+test "Allow Edit Ranges opens locked cells of a protected sheet, after the password" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [page("Budget")] }
+            let cmds = ui.Cmds.new<Msg>()
+            navigate(mut b,"B2:C3")
+            on(mut b,.Run { op: "ranges:open" },mut cmds)
+            on(mut b,.Run { op: "ranges:new" },mut cmds)
+            assert b.range_dialog is .Some(d) && d.form is .Some(f) && f.title=="Range1" && f.refers=="=$$B$$2:$$C$$3"
+            on(mut b,.Run { op: "ranges:ok" },mut cmds)
+            navigate(mut b,"E5")
+            on(mut b,.Run { op: "ranges:new" },mut cmds)
+            on(mut b,.Setting { key: "rangeTitle",text: "Secret" },mut cmds)
+            on(mut b,.Setting { key: "rangePassword",text: "p" },mut cmds)
+            on(mut b,.Setting { key: "rangePassword",text: "•w" },mut cmds)
+            on(mut b,.Setting { key: "rangeConfirm",text: "pX" },mut cmds)
+            on(mut b,.Run { op: "ranges:ok" },mut cmds)
+            assert b.range_dialog is .Some(d2) && d2.form is .Some(f2) && f2.error=="The passwords do not match" && f2.password=="pw"
+            on(mut b,.Setting { key: "rangeConfirm",text: "•" },mut cmds)
+            on(mut b,.Setting { key: "rangeConfirm",text: "•w" },mut cmds)
+            on(mut b,.Run { op: "ranges:ok" },mut cmds)
+            assert b.pages[0].edit_ranges.len()==2 && range_locked(b.pages[0].edit_ranges[1]) && !range_locked(b.pages[0].edit_ranges[0])
+            // A title that is taken is refused.
+            on(mut b,.Run { op: "ranges:new" },mut cmds)
+            on(mut b,.Setting { key: "rangeTitle",text: "secret" },mut cmds)
+            on(mut b,.Run { op: "ranges:ok" },mut cmds)
+            assert b.range_dialog is .Some(d3) && d3.form is .Some(f3) && f3.error=="A range with this title already exists"
+            on(mut b,.Run { op: "ranges:cancel" },mut cmds)
+            on(mut b,.Run { op: "ranges:close" },mut cmds)
+            on(mut b,.Run { op: "protect" },mut cmds)
+            assert b.pages[0].locked
+            navigate(mut b,"A1")
+            on(mut b,.Start { text: "1" },mut cmds)
+            assert b.info=="Protected sheet" && b.range_prompt.is_none()
+            navigate(mut b,"C3")
+            assert can_edit(b.pages[0],2*16384+2)
+            on(mut b,.Start { text: "7" },mut cmds)
+            on(mut b,.Traverse { vertical: true,reverse: false },mut cmds)
+            assert shown(b.pages[0],2*16384+2)=="7"
+            navigate(mut b,"E5")
+            assert !can_edit(b.pages[0],4*16384+4)
+            on(mut b,.Start { text: "9" },mut cmds)
+            assert b.range_prompt.is_some()
+            on(mut b,.Setting { key: "rangePromptPassword",text: "px" },mut cmds)
+            on(mut b,.Run { op: "rangePrompt:ok" },mut cmds)
+            assert b.range_prompt is .Some(q) && q.error=="The password you supplied is not correct." && q.password==""
+            on(mut b,.Setting { key: "rangePromptPassword",text: "pw" },mut cmds)
+            on(mut b,.Run { op: "rangePrompt:ok" },mut cmds)
+            assert b.range_prompt.is_none() && b.pages[0].editing
+            on(mut b,.Traverse { vertical: true,reverse: false },mut cmds)
+            assert shown(b.pages[0],4*16384+4)=="9" && can_edit(b.pages[0],4*16384+4)
+            // The dialog stays closed while the sheet is protected.
+            on(mut b,.Run { op: "ranges:open" },mut cmds)
+            assert b.range_dialog.is_none()
+        }
+    }
+}
+
+test "Allowed ranges save as protectedRanges after sheetProtection and round trip" {
+    provide { std.sys.Host } {
+        let b = Book { pages: [page("Budget")] }
+        put(mut b.pages[0],0,"Plan")
+        b.pages[0].merges.push(Rect { l: 0,t: 9,r: 1,b: 9 })
+        b.pages[0].merge_changed = true
+        let open = EditRange { title: "Inputs & notes",areas: [Rect { l: 1,t: 1,r: 2,b: 4 },Rect { l: 4,t: 0,r: 4,b: 0 }] }
+        let secret = EditRange { title: "Secret",areas: [Rect { l: 5,t: 5,r: 5,b: 5 }] }
+        set_range_password(mut secret,"pw")
+        b.pages[0].edit_ranges = [open,secret]
+        b.pages[0].edit_ranges_changed = true
+        b.pages[0].locked = true
+        b.pages[0].lock_changed = true
+        let bytes = workbook_bytes(b)?
+        let z = zip.Archive.from_bytes(bytes)?
+        let sheet = xml_part(z,"xl/worksheets/sheet1.xml")?
+        let protection = sheet.find("<sheetProtection") ?? 0
+        let ranges = sheet.find("<protectedRanges") ?? 0
+        let merges = sheet.find("<mergeCells") ?? 0
+        assert protection>0 && ranges>protection && merges>ranges
+        assert sheet.contains("<protectedRange sqref=\"B2:C5 E1\" name=\"Inputs &amp; notes\"/>")
+        assert sheet.contains("algorithmName=\"SHA-512\"") && sheet.contains("spinCount=\"100000\" sqref=\"F6\" name=\"Secret\"/>")
+        let pages = unpack(bytes)?
+        let got = pages[0].edit_ranges
+        assert got.len()==2 && got[0].title=="Inputs & notes" && got[0].areas.len()==2 && !range_locked(got[0])
+        assert got[1].title=="Secret" && range_password_ok(got[1],"pw") && pages[0].locked && pages[0].lock_imported==false
+        // An untouched file keeps its ranges byte for byte; a legacy password still works.
+        let legacy = sheet.replace("<protectedRange sqref=\"B2:C5 E1\"","<protectedRange password=\"CBEB\" sqref=\"B2:C5 E1\"")
+        store_part(mut z,"xl/worksheets/sheet1.xml",legacy)?
+        let data = z.to_bytes()
+        let c = Book { pages: unpack(data)?,original_xlsx: data }
+        assert range_password_ok(c.pages[0].edit_ranges[0],"test")
+        put(mut c.pages[0],1,"x")
+        let _ = c.pages[0].edit_ranges.remove(1)?
+        c.pages[0].edit_ranges_changed = true
+        let after = workbook_bytes(c)?
+        let text = xml_part(zip.Archive.from_bytes(after)?,"xl/worksheets/sheet1.xml")?
+        assert text.contains("<protectedRanges xmlns=\"$MAIN_XML\"><protectedRange password=\"CBEB\" sqref=\"B2:C5 E1\" name=\"Inputs &amp; notes\"/></protectedRanges>")
+        assert unpack(after)?[0].edit_ranges.len()==1
+        provide { std.sys.Host } {
+            if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        }
+    }
+}
