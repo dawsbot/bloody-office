@@ -1,0 +1,156 @@
+namespace sheets
+
+priv fn icon_index(b: Book,name: str) -> u64 {
+    for i in 0..b.icons.len() { if b.icons[i].name==name { return i } }
+    std.u64.MAX
+}
+
+// A workbook whose drawing holds an icon as Excel 365 writes one: the
+// PNG fallback in a:blip and the SVG in asvg:svgBlip, beside a rectangle.
+priv fn excel_icon_book() -> Vec<u8> fails { Invalid } {
+    let b = Book { pages: [page("Icons")] }
+    insert_shape(mut b,"rect",false)
+    let bytes = workbook_bytes(b)?
+    let .Ok(z) = try zip.Archive.from_bytes_with(bytes,xlsx_limits()) else { fail .File }
+    let drawing = "xl/drawings/drawing1.xml"
+    let png = icon_fallback(excel_icon_svg(),914400,914400)?
+    let png_path = add_media(mut z,png.view_of())?
+    let svg_path = add_media(mut z,std.bytes.of_str(excel_icon_svg()).view_of())?
+    let png_rid = link_part(mut z,drawing,"$DOC_REL/image",png_path)?
+    let svg_rid = link_part(mut z,drawing,"$DOC_REL/image",svg_path)?
+    let ns = "xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"$DOC_REL\""
+    let anchor = "<xdr:twoCellAnchor editAs=\"oneCell\" $ns><xdr:from><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>5</xdr:col><xdr:colOff>304800</xdr:colOff><xdr:row>6</xdr:row><xdr:rowOff>152400</xdr:rowOff></xdr:to><xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"5\" name=\"Graphic 4\" descr=\"Checkmark\"><a:extLst><a:ext uri=\"{FF2B5EF4-FFF2-40B4-BE49-F238E27FC236}\"><a16:creationId xmlns:a16=\"http://schemas.microsoft.com/office/drawing/2014/main\" id=\"{6D1C0F55-1A2B-4C3D-8E9F-0A1B2C3D4E5F}\"/></a:ext></a:extLst></xdr:cNvPr><xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip r:embed=\"$png_rid\"><a:extLst><a:ext uri=\"$SVG_BLIP_EXT\"><asvg:svgBlip xmlns:asvg=\"$SVG_NS\" r:embed=\"$svg_rid\"/></a:ext></a:extLst></a:blip><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x=\"2438400\" y=\"381000\"/><a:ext cx=\"914400\" cy=\"914400\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:twoCellAnchor>"
+    let text = xml_part(z,drawing)?
+    store_part(mut z,drawing,add_chart_child(text,"wsDr",anchor)?)?
+    z.to_bytes()
+}
+
+test "The icon catalogue unpacks with categories, tags and drawable SVG" {
+    let list = icon_catalog()
+    assert list.len()>=300 && list.len()<=500
+    let cats = icon_categories()
+    assert cats.len()>=20 && cats[0]=="Analytics"
+    let b = Book { pages: [page("I")],icons: list.clone() }
+    let house = icon_index(b,"house")
+    assert house!=std.u64.MAX && list[house].tags.contains("home")
+    // Every icon parses and draws as strokes, and no canvas runs out of room.
+    for e in list {
+        let art = svg_parse(icon_svg(e,0x000000))?
+        assert svg_strokes_only(art)
+        let ctx = ui.canvas.Ctx.new(ui.Rect.new(0.0,0.0,40.0,40.0),0)
+        paint_svg_strokes(mut ctx,art,40.0,40.0,0)
+        assert ctx.len()>0 && ctx.dropped()==0
+    }
+    assert icon_title("chart-bar")=="Chart bar"
+    let d = IconDraft { search: "home" }
+    assert icon_matches(list,d).contains(house)
+    assert icon_matches(list,IconDraft { category: 1 }).len()>=15 && icon_matches(list,IconDraft {}).len()==list.len()
+}
+
+test "Insert Icons places SVG pictures with PNG fallbacks that save and read back" {
+    let b = Book { pages: [page("Icons")] }
+    b.pages[0].selected = 2*16384+3
+    let cmds = ui.Cmds.new<Msg>()
+    icon_command(mut b,"icon:open")
+    assert b.icon_dialog.is_some()
+    icon_setting(mut b,"iconSearch","house")
+    let found = icon_matches(b.icons,b.icon_dialog.clone() ?? IconDraft {})
+    assert found.len()>=1
+    let house = icon_index(b,"house")
+    let star = icon_index(b,"star")
+    icon_command(mut b,"icon:pick:$house")
+    icon_command(mut b,"icon:pick:$star")
+    icon_command(mut b,"icon:pick:$star")
+    icon_command(mut b,"icon:pick:$star")
+    assert (b.icon_dialog.clone() ?? IconDraft {}).chosen==[house,star]
+    icon_command(mut b,"icon:insert")
+    let shapes = b.pages[0].shapes
+    assert b.icon_dialog.is_none() && shapes.len()==2 && b.ribbon=="Shape Format"
+    assert shapes[0].kind=="pic" && !shapes[0].svg.is_empty() && shapes[0].frame.descr=="House" && shapes[0].name=="Graphic 1" && shapes[0].frame.area.l==3 && shapes[0].frame.area.t==2
+    assert shape_label(shapes[0])=="Graphic" && shapes[0].cx==ICON_EMU
+    let fallback = b.pages[0].shape_media.get(shapes[0].media) ?? []
+    let pic = image.decode(fallback.view_of(),image.Caps { max_pixels: 4194304,max_chunks: 4096 })?
+    assert pic.w==192 && pic.h==192
+    // Drawn from the SVG, not the fallback.
+    decode_shape_media(mut b)
+    assert b.svg_arts.contains(shapes[0].svg) && !b.shape_images.contains("${shapes[0].svg}#svg")
+    let bytes = workbook_bytes(b)?
+    let drawing = drawing_text(bytes)?
+    assert drawing.contains("<asvg:svgBlip xmlns:asvg=\"$SVG_NS\" r:embed=") && drawing.contains("uri=\"$SVG_BLIP_EXT\"") && drawing.contains("descr=\"House\"")
+    let .Ok(z) = try zip.Archive.from_bytes_with(bytes,xlsx_limits()) else { assert false
+        return }
+    assert xml_part(z,"[Content_Types].xml")?.contains("Extension='svg' ContentType='image/svg+xml'")
+    let back = unpack(bytes)?[0]
+    assert back.shapes.len()==2 && !back.shapes[1].svg.is_empty()
+    let svg = std.text.from_utf8(back.shape_media.get(back.shapes[1].svg) ?? [])?
+    assert svg.contains("viewBox=\"0 0 24 24\"") && svg.contains("stroke=\"#000000\"")
+    // One undo step removes both.
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } { on(mut b,.Undo,mut cmds) }
+    }
+    assert b.pages[0].shapes.is_empty()
+}
+
+test "Graphics Fill recolours an icon's SVG and fallback" {
+    let b = Book { pages: [page("Icons")] }
+    b.icons = icon_catalog()
+    insert_icons(mut b,[icon_index(b,"heart")])?
+    icon_command(mut b,"icon:fill:C00000")
+    let s = b.pages[0].shapes[0]
+    let svg = std.text.from_utf8(b.pages[0].shape_media.get(s.svg) ?? [])?
+    assert svg.contains("stroke=\"#C00000\"") && svg.contains("fill=\"none\"") && b.info.contains("C00000")
+    let png = image.decode((b.pages[0].shape_media.get(s.media) ?? []).view_of(),image.Caps { max_pixels: 4194304,max_chunks: 4096 })?
+    let red = for i in 0..png.pixels.len()/4 { if png.pixels[i*4+3]==255 { break png.pixels[i*4]==192 && png.pixels[i*4+1]==0 } } else { false }
+    assert red
+    let back = unpack(workbook_bytes(b)?)?[0]
+    assert std.text.from_utf8(back.shape_media.get(back.shapes[0].svg) ?? [])?.contains("#C00000")
+}
+
+test "Excel's SVG icons read, draw, keep their XML and recolour" {
+    let bytes = excel_icon_book()?
+    let pages = unpack(bytes)?
+    let list = pages[0].shapes
+    assert list.len()==2 && list[1].kind=="pic" && !list[1].svg.is_empty() && list[1].frame.descr=="Checkmark" && shape_label(list[1])=="Graphic"
+    let b = Book { pages: pages.clone(),original_xlsx: bytes.clone() }
+    decode_shape_media(mut b)
+    assert b.svg_arts.contains(list[1].svg) && b.shape_images.contains("${list[1].svg}#svg")
+    // Moving the rectangle keeps the icon's anchor byte for byte.
+    let original = drawing_text(bytes)?
+    let start = original.find("<xdr:twoCellAnchor editAs=\"oneCell\"")?
+    let icon_xml = original[start..original.len()].clone()
+    let icon_xml = icon_xml[0..(icon_xml.find("</xdr:twoCellAnchor>")?+20)].clone()
+    let next = b.pages[0].shapes.clone()
+    next[0].frame.area.t += 1
+    next[0].frame.area.b += 1
+    next[0].frame.changed = true
+    b.pages[0].shapes = next
+    b.pages[0].shapes_changed = true
+    let saved = workbook_bytes(b)?
+    assert drawing_text(saved)?.contains(icon_xml)
+    // Graphics Fill on Excel's icon rewrites its SVG, class rule included.
+    let c = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+    c.shape_index = 1
+    c.ribbon = "Shape Format"
+    icon_command(mut c,"icon:fill:00B050")
+    let s = c.pages[0].shapes[1]
+    assert s.added && c.pages[0].deleted_shapes.len()==1
+    let out = workbook_bytes(c)?
+    let back = unpack(out)?[0]
+    assert back.shapes.len()==2 && back.shapes[1].frame.descr=="Checkmark"
+    let svg = std.text.from_utf8(back.shape_media.get(back.shapes[1].svg) ?? [])?
+    assert svg.contains("fill:#00B050;") && svg.contains("fill=\"#00B050\"") && !drawing_text(out)?.contains("Graphic 4\" descr=\"Checkmark\"><a:extLst>")
+}
+
+test "Copying an icon carries its SVG" {
+    let b = Book { pages: [page("A"),page("B")] }
+    b.icons = icon_catalog()
+    insert_icons(mut b,[icon_index(b,"star")])?
+    assert shape_clipboard(mut b,.Copy)
+    b.tab = 1
+    b.ribbon = "Home"
+    assert shape_clipboard(mut b,.Paste)
+    let s = b.pages[1].shapes[0]
+    assert b.pages[1].shapes.len()==1 && !s.svg.is_empty() && b.pages[1].shape_media.contains(s.svg)
+    let back = unpack(workbook_bytes(b)?)?
+    assert !back[1].shapes[0].svg.is_empty()
+}
