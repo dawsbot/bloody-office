@@ -1,0 +1,246 @@
+namespace sheets
+
+priv const THREAD_REL: str = "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment"
+priv const PERSON_REL: str = "http://schemas.microsoft.com/office/2017/10/relationships/person"
+priv const THREAD_NS: str = "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"
+
+priv fn thread_body(node: str) -> str fails { Invalid } {
+    let list = elements(node,"text")?
+    if list.len()!=1 { fail .File }
+    let e = list[0]
+    if e.tag.kind is .EmptyTag { return "" }
+    xml.decode(node[e.tag.end..e.close])
+}
+
+priv fn person_part(z: zip.Archive) -> str fails { Invalid } {
+    let rels = xml_part(z,"xl/_rels/workbook.xml.rels")?
+    let found = ""
+    for e in elements(rels,"Relationship")? {
+        if attr(e.tag,rels,"Type")!=PERSON_REL { continue }
+        if !found.is_empty() || attr(e.tag,rels,"TargetMode")=="External" { fail .File }
+        let target = attr(e.tag,rels,"Target")
+        found = if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"xl/$target") }
+        if !found.starts_with("xl/") || found.contains("..") || !z.find(found).is_some() { fail .File }
+    }
+    found
+}
+
+priv fn read_people(z: zip.Archive) -> Map<str,ThreadPerson> fails { Invalid } {
+    let out: Map<str,ThreadPerson> = Map.new()
+    let path = person_part(z)?
+    if path.is_empty() { return out }
+    let text = xml_part(z,path)?
+    for e in elements(text,"person")? {
+        let id = attr(e.tag,text,"id")
+        if id.is_empty() || out.contains(id) || out.len()>=100000 { fail .File }
+        let raw = text[e.tag.start..e.end].clone()
+        out.insert(id.clone(),ThreadPerson { id: id.clone(),name: attr(e.tag,text,"displayName"),user: attr(e.tag,text,"userId"),provider: attr(e.tag,text,"providerId"),raw })
+    }
+    out
+}
+
+// Take the legacy placeholders of the sheet's threads from `notes`; any
+// left without a thread stay as ordinary notes.
+priv fn read_threads(z: zip.Archive,path: str,sheet: str,mut notes: CellNotes,people: Map<str,ThreadPerson>) -> CellThreads fails { Invalid } {
+    let parts = note_parts(z,path,sheet)?
+    let state = CellThreads { people: people.clone() }
+    if !parts.thread_path.is_empty() {
+        let text = xml_part(z,parts.thread_path)?
+        let roots: Map<str,u64> = Map.new()
+        let count: u64 = 0
+        for e in elements(text,"threadedComment")? {
+            count += 1
+            if count>200000 { fail .File }
+            let node = text[e.tag.start..e.end].clone()
+            let k = comment_ref(e,text)?
+            let id = attr(e.tag,text,"id")
+            if id.is_empty() || roots.contains(id) { fail .File }
+            let parent = attr(e.tag,text,"parentId")
+            let done = attr(e.tag,text,"done")
+            let c = ThreadComment { id: id.clone(),person: attr(e.tag,text,"personId"),when: attr(e.tag,text,"dT"),text: thread_body(node)?,done: done=="1" || done=="true",raw: node }
+            if parent.is_empty() {
+                if state.items.contains(k) { fail .File }
+                roots.insert(id.clone(),k)
+                state.items.insert(k,CellThread { comments: [c] })
+            } else {
+                let .Some(root) = roots.lookup(parent) else { fail .File }
+                let .Some(t) = state.items.lookup(root) else { fail .File }
+                t.comments.push(c)
+                state.items.insert(root,t)
+            }
+        }
+    }
+    let keys: Vec<u64> = []
+    for k in state.items.keys_view() { keys.push(k) }
+    for k in keys {
+        state.origins.insert(k,k)
+        let .Some(t) = state.items.lookup(k) else { continue }
+        let legacy = if notes.placeholders.lookup(k) is .Some(n) { n.text.clone() } else { thread_legacy(t) }
+        let _ = notes.placeholders.remove(k)
+        t.legacy = legacy
+        state.items.insert(k,t)
+        if notes.items.contains(k) { fail .File }
+    }
+    let rest: Vec<u64> = []
+    for k in notes.placeholders.keys_view() { rest.push(k) }
+    for k in rest {
+        if notes.placeholders.lookup(k) is .Some(n) {
+            notes.items.insert(k,n)
+            notes.origins.insert(k,k)
+        }
+    }
+    notes.placeholders = Map.new()
+    state
+}
+
+// The notes the note writer saves: the sheet's notes and a legacy
+// placeholder for each thread, as Excel writes them.
+priv fn saved_notes(p: Page) -> CellNotes {
+    let n = p.notes.clone()
+    if p.threads.blocked { return n }
+    for k in p.threads.items.keys_view() {
+        let .Some(t) = p.threads.items.lookup(k) else { continue }
+        if t.comments.is_empty() { continue }
+        n.items.insert(k,CellNote { author: "tc=${t.comments[0].id}",text: t.legacy.clone() })
+        if p.threads.origins.lookup(k) is .Some(src) { n.origins.insert(k,src) }
+    }
+    for k in p.threads.edited.items_view() { let _ = n.edited.insert(k) }
+    n
+}
+
+priv fn thread_text_node(text: str) -> str { "<text>${note_text_xml(text)}</text>" }
+
+priv fn attr_xml(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    xml.escape_attr(mut out,text)
+    out.to_str() ?? ""
+}
+
+priv fn thread_node(k: u64,c: ThreadComment,parent: str,first: bool) -> str fails { Invalid } {
+    if c.raw.is_empty() {
+        let out = "<threadedComment ref=\"${label(k)}\" dT=\"${attr_xml(c.when)}\" personId=\"${attr_xml(c.person)}\" id=\"${attr_xml(c.id)}\""
+        if !first { out.push(" parentId=\"${attr_xml(parent)}\"") }
+        if first && c.done { out.push(" done=\"1\"") }
+        out.push(">${thread_text_node(c.text)}</threadedComment>")
+        return out
+    }
+    let node = c.raw.clone()
+    node = set_text_attr(node,element(node,"threadedComment")?.tag,"ref",label(k))
+    if first {
+        let tag = element(node,"threadedComment")?.tag
+        if c.done { node = set_text_attr(node,tag,"done","1") }
+        else if tag.attr_qualified(node,"done").is_some() { node = set_text_attr(node,tag,"done","0") }
+    }
+    if thread_body(node)?!=c.text {
+        node = replace_element(node,element(node,"text")?,thread_text_node(c.text))
+        for m in elements(node,"mentions")? {
+            node = replace_element(node,m,"")
+            break
+        }
+    }
+    node
+}
+
+// Rewrite the comment list in cell order and keep everything else of the
+// part, including its namespaces and extLst.
+priv fn thread_xml(source: str,t: CellThreads) -> str fails { Invalid } {
+    let out = ""
+    let offset: u64 = 0
+    for e in elements(source,"threadedComment")? {
+        out.push(source[offset..e.tag.start])
+        offset = e.end
+    }
+    out.push(source[offset..source.len()])
+    let keys: Vec<u64> = []
+    for k in t.items.keys_view() { keys.push(k) }
+    keys.sort()
+    let extra = ""
+    for k in keys {
+        let .Some(thread) = t.items.lookup(k) else { continue }
+        if thread.comments.is_empty() { continue }
+        let root = thread.comments[0].id.clone()
+        for i in 0..thread.comments.len() { extra.push(thread_node(k,thread.comments[i],root,i==0)?) }
+    }
+    insert_xml(out,"ThreadedComments",["extLst"],extra)?
+}
+
+priv fn free_part(z: zip.Archive,types: str,stem: str) -> str fails { Invalid } {
+    let n: u64 = 1
+    loop {
+        let path = "$stem$n.xml"
+        if !z.find(path).is_some() && !types.contains("/$path") { return path }
+        n += 1
+        if n>65535 { fail .File }
+    }
+}
+
+priv fn add_override(mut z: zip.Archive,path: str,kind: str) fails { Invalid } {
+    let types = xml_part(z,"[Content_Types].xml")?
+    types = append_xml(types,"Types","<Override PartName='/$path' ContentType='$kind'/>")?
+    store_part(mut z,"[Content_Types].xml",types)?
+}
+
+priv fn free_rel(rels: str) -> str fails { Invalid } {
+    let used = std.Set.new()
+    for rel in elements(rels,"Relationship")? { let _ = used.insert(attr(rel.tag,rels,"Id")) }
+    let i: u64 = 1
+    while used.contains("rId$i") { i += 1 }
+    "rId$i"
+}
+
+// Add the people the edited threads name and person.xml lacks.
+priv fn save_people(mut z: zip.Archive,pages: Vec<Page>) fails { Invalid } {
+    let path = person_part(z)?
+    let fresh = path.is_empty()
+    let source = if fresh { "<personList xmlns=\"$THREAD_NS\" xmlns:x=\"$MAIN_XML\"/>" } else { xml_part(z,path)? }
+    let have = std.Set.new()
+    for e in elements(source,"person")? { let _ = have.insert(attr(e.tag,source,"id")) }
+    let extra = ""
+    for p in pages {
+        for k in p.threads.items.keys_view() {
+            let .Some(t) = p.threads.items.lookup(k) else { continue }
+            for c in t.comments {
+                if have.contains(c.person) { continue }
+                let _ = have.insert(c.person.clone())
+                let person = p.threads.people.lookup(c.person) ?? ThreadPerson { id: c.person.clone(),name: "Author" }
+                extra.push("<person displayName=\"${attr_xml(person.name)}\" id=\"${attr_xml(c.person)}\" userId=\"${attr_xml(person.user)}\" providerId=\"${attr_xml(if person.provider.is_empty() { "None" } else { person.provider })}\"/>")
+            }
+        }
+    }
+    if extra.is_empty() && !fresh { return }
+    if fresh {
+        let types = xml_part(z,"[Content_Types].xml")?
+        path = if !z.find("xl/persons/person.xml").is_some() && !types.contains("/xl/persons/person.xml") { "xl/persons/person.xml" } else { free_part(z,types,"xl/persons/person")? }
+        add_override(mut z,path,"application/vnd.ms-excel.person+xml")?
+        let rels = xml_part(z,"xl/_rels/workbook.xml.rels")?
+        let id = free_rel(rels)?
+        rels = append_xml(rels,"Relationships","<Relationship Id='$id' Type='$PERSON_REL' Target='/$path'/>")?
+        store_part(mut z,"xl/_rels/workbook.xml.rels",rels)?
+    }
+    store_part(mut z,path,append_xml(source,"personList",extra)?)?
+}
+
+priv fn save_threads(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
+    let any = false
+    for p in pages { if !p.threads.edited.is_empty() { any = true } }
+    if !any { return }
+    save_people(mut z,pages)?
+    for i in 0..pages.len() {
+        let t = pages[i].threads
+        if t.edited.is_empty() { continue }
+        if t.blocked { fail .File }
+        let sheet = xml_part(z,paths[i])?
+        let parts = note_parts(z,paths[i],sheet)?
+        if parts.thread_path.is_empty() && t.items.is_empty() { continue }
+        let source = "<ThreadedComments xmlns=\"$THREAD_NS\" xmlns:x=\"$MAIN_XML\"/>"
+        if parts.thread_path.is_empty() {
+            let types = xml_part(z,"[Content_Types].xml")?
+            parts.thread_path = free_part(z,types,"xl/threadedComments/threadedComment")?
+            add_override(mut z,parts.thread_path,"application/vnd.ms-excel.threadedcomments+xml")?
+            let id = free_rel(parts.rels)?
+            parts.rels = append_xml(parts.rels,"Relationships","<Relationship Id='$id' Type='$THREAD_REL' Target='/${parts.thread_path}'/>")?
+            store_part(mut z,parts.rel_path,parts.rels)?
+        } else { source = xml_part(z,parts.thread_path)? }
+        store_part(mut z,parts.thread_path,thread_xml(source,t)?)?
+    }
+}

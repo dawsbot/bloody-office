@@ -1,0 +1,167 @@
+namespace sheets
+
+// Range.CommentThreaded, Range.AddCommentThreaded and
+// Worksheet.CommentsThreaded (threads.blood). A CommentThreaded object
+// keeps its cell in host.row and its place in the thread in host.col:
+// 0 for the first comment, n for the nth reply. New comments carry the
+// Options user name; macro_apply_changes records one undo step.
+
+priv fn vba_xl_thread(mut rt: VbaRuntime,tab: u64,k: u64,index: u64) -> VbaValue fails { VbaError } {
+    vba_xl_object(mut rt,"COMMENTTHREADED",0,VbaHostRef { book: 1, sheet: rt.excel.ids[tab], row: k, col: index })?
+}
+
+// The page, cell, thread and comment index of a thread object.
+priv fn vba_xl_thread_at(rt: VbaRuntime,h: u64) -> (u64,u64,CellThread) fails { VbaError } {
+    let o = rt.objects[h]
+    let tab = vba_xl_tab_of(rt,o.host.sheet)?
+    let .Some(t) = rt.excel.pages[tab].threads.items.lookup(o.host.row) else { fail vba_xl_error(1004,"The comment was deleted") }
+    if o.host.col>=t.comments.len() { fail vba_xl_error(1004,"The comment was deleted") }
+    (tab,o.host.row,t)
+}
+
+priv fn vba_xl_thread_stamp(mut rt: VbaRuntime) -> (str,u64) {
+    let day = std.f64.floor(rt.now)
+    let d = serial_date(day.to_i64())
+    let secs = ((rt.now-day)*86400.0).round().to_u64()%86400
+    rt.excel.thread_seed += 1
+    let when = "${std.time.format_date(d)}T${pivot_two_digits(secs/3600)}:${pivot_two_digits(secs/60%60)}:${pivot_two_digits(secs%60)}.00"
+    (when,(rt.now*86400000.0).to_u64()*977+rt.excel.thread_seed)
+}
+
+priv fn vba_xl_thread_issue(issue: str) fails { VbaError } {
+    if !issue.is_empty() { fail vba_xl_error(1004,issue) }
+}
+
+priv fn vba_xl_thread_text(prog: VbaProgram,mut rt: VbaRuntime,args: Vec<VbaArg>) -> str fails { VbaError } {
+    let .Some(v) = vba_arg(args,0,"TEXT") else { fail vba_fail(449) }
+    vba_xl_text(prog,mut rt,v)?.replace("\r\n","\n").replace("\r","\n")
+}
+
+// Range.AddCommentThreaded(Text) on the range's first cell.
+priv fn vba_xl_add_thread(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,k: u64,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let text = vba_xl_thread_text(prog,mut rt,args)?
+    let (when,seed) = vba_xl_thread_stamp(mut rt)
+    let author = rt.excel.user_name.clone()
+    share_people(mut rt.excel.pages)
+    vba_xl_thread_issue(start_thread(mut rt.excel.pages[tab],k,author,text,when,seed))?
+    share_people(mut rt.excel.pages)
+    vba_xl_thread(mut rt,tab,k,0)?
+}
+
+priv fn vba_xl_range_thread(mut rt: VbaRuntime,tab: u64,k: u64) -> VbaValue fails { VbaError } {
+    if !rt.excel.pages[tab].threads.items.contains(k) { return vba_nothing() }
+    vba_xl_thread(mut rt,tab,k,0)?
+}
+
+priv fn vba_xl_thread_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let o = rt.objects[h].clone()
+    if o.class=="THREADAUTHOR" {
+        let (tab,_,t) = vba_xl_thread_at(rt,h)?
+        if key!="NAME" && key!="" { fail vba_fail(438) }
+        return vba_str(person_name(rt.excel.pages[tab].threads,t.comments[o.host.col].person))
+    }
+    if o.class=="THREADREPLIES" {
+        let (tab,k,t) = vba_xl_thread_at(rt,h)?
+        return match key {
+            "COUNT" => vba_long((t.comments.len()-1).to_i64()),
+            "ITEM" | "" => {
+                let .Some(v) = vba_arg(args,0,"INDEX") else { fail vba_fail(449) }
+                let n = vba_xl_long(prog,mut rt,v)?
+                if n<1 || n.to_u64()>=t.comments.len() { fail vba_fail(9) }
+                vba_xl_thread(mut rt,tab,k,n.to_u64())?
+            },
+            _ => fail vba_fail(438),
+        }
+    }
+    let (tab,k,t) = vba_xl_thread_at(rt,h)?
+    let i = o.host.col
+    match key {
+        "TEXT" => {
+            if args.is_empty() { return vba_str(t.comments[i].text.replace("\n","\r")) }
+            let text = vba_xl_thread_text(prog,mut rt,args)?
+            t.comments[i].text = text.clone()
+            vba_xl_thread_issue(thread_change(mut rt.excel.pages[tab],k,.Some(t)))?
+            vba_str(text.replace("\n","\r"))
+        },
+        "AUTHOR" => vba_xl_object(mut rt,"THREADAUTHOR",0,o.host)?,
+        "REPLIES" => {
+            let list = vba_xl_object(mut rt,"THREADREPLIES",0,VbaHostRef { col: 0,..o.host })?
+            if args.is_empty() { return list }
+            vba_xl_thread_member(prog,mut rt,list.i.to_u64(),"ITEM",args)?
+        },
+        "DATE" => vba_str(t.comments[i].when),
+        "RESOLVED" => vba_bool(thread_resolved(t)),
+        "PARENT" => vba_xl_range(mut rt,tab,Rect { l: k%16384,r: k%16384,t: k/16384,b: k/16384 },VBA_XL_CELLS)?,
+        "ADDREPLY" => {
+            let text = vba_xl_thread_text(prog,mut rt,args)?
+            let (when,seed) = vba_xl_thread_stamp(mut rt)
+            let author = rt.excel.user_name.clone()
+            share_people(mut rt.excel.pages)
+            vba_xl_thread_issue(reply_thread(mut rt.excel.pages[tab],k,author,text,when,seed))?
+            share_people(mut rt.excel.pages)
+            vba_xl_thread(mut rt,tab,k,t.comments.len())?
+        },
+        "DELETE" => {
+            if i==0 { vba_xl_thread_issue(thread_change(mut rt.excel.pages[tab],k,.None))? }
+            else {
+                let _ = t.comments.remove(i) catch { _ => fail vba_fail(9) }
+                vba_xl_thread_issue(thread_change(mut rt.excel.pages[tab],k,.Some(t)))?
+            }
+            vba_empty()
+        },
+        _ => fail vba_fail(438),
+    }
+}
+
+priv fn vba_xl_thread_set(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,move value: VbaValue) fails { VbaError } {
+    if rt.objects[h].class!="COMMENTTHREADED" || key!="RESOLVED" { fail vba_fail(438) }
+    let (tab,k,_) = vba_xl_thread_at(rt,h)?
+    let on = vba_to_tag(vba_xl_scalar(prog,mut rt,move value)?,.Long)?.i!=0
+    vba_xl_thread_issue(resolve_thread(mut rt.excel.pages[tab],k,on))?
+}
+
+// Worksheet.CommentsThreaded: the sheet's threads in row order.
+priv fn vba_xl_threads_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let tab = vba_xl_tab_of(rt,rt.objects[h].host.sheet)?
+    let keys = thread_keys(rt.excel.pages[tab])
+    match key {
+        "COUNT" => vba_long(keys.len().to_i64()),
+        "ITEM" | "" => {
+            let .Some(v) = vba_arg(args,0,"INDEX") else { fail vba_fail(449) }
+            let n = vba_xl_long(prog,mut rt,v)?
+            if n<1 || n.to_u64()>keys.len() { fail vba_fail(9) }
+            vba_xl_thread(mut rt,tab,keys[n.to_u64()-1],0)?
+        },
+        "PARENT" => vba_xl_sheet(mut rt,tab)?,
+        _ => fail vba_fail(438),
+    }
+}
+
+priv fn vba_xl_thread_items(mut rt: VbaRuntime,h: u64) -> Vec<VbaValue> fails { VbaError } {
+    let o = rt.objects[h].clone()
+    let tab = vba_xl_tab_of(rt,o.host.sheet)?
+    let out: Vec<VbaValue> = []
+    if o.class=="THREADREPLIES" {
+        let (_,k,t) = vba_xl_thread_at(rt,h)?
+        for i in 1..t.comments.len() { out.push(vba_xl_thread(mut rt,tab,k,i)?) }
+        return out
+    }
+    for k in thread_keys(rt.excel.pages[tab]) { out.push(vba_xl_thread(mut rt,tab,k,0)?) }
+    out
+}
+
+// One undo step for the threads a macro changed on a sheet.
+priv fn macro_thread_edits(old: CellThreads,now: CellThreads,batch: u64,selected: u64) -> Vec<Edit> {
+    let keys = std.Set.new()
+    for k in old.items.keys_view() { let _ = keys.insert(k) }
+    for k in now.items.keys_view() { let _ = keys.insert(k) }
+    let out: Vec<Edit> = []
+    for k in keys.items_view() {
+        let before = old.items.lookup(k)
+        let after = now.items.lookup(k)
+        if before==after { continue }
+        let change = LayoutChange.ThreadChange { k,before,after,edited: old.edited.contains(k),src: old.origins.lookup(k),dest: now.origins.lookup(k) }
+        out.push(Edit { id: selected,before: "",after: "",batch,layout: boxed_layout(move change) })
+    }
+    out
+}

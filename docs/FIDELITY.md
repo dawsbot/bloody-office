@@ -110,6 +110,17 @@ without repair is what `./scripts/verify-workbook.sh --chartex` checks
 (it also compares bin edges and quartiles). The lab was unavailable, so it
 has not run.
 
+### Threaded comments
+
+| | Feature | Excel |
+|---|---|---|
+| [x] | `xl/threadedComments/threadedCommentN.xml` (worksheet relationship `…/2017/10/relationships/threadedComment`) and `xl/persons/person.xml` (workbook relationship `…/relationships/person`) are read: `ref`, `id`, `dT`, `personId`, `parentId` replies, `done` and `text`; people keep displayName, userId and providerId | Unverified |
+| [x] | The legacy note Excel writes beside each thread (author `tc={id}`, "[Threaded comment] Your version of Excel allows you to read this threaded comment…") and its VML shape are kept for older Excel and not shown as a note; a placeholder without a thread shows as a note | Unverified |
+| [x] | An unrelated edit keeps both parts byte for byte. A thread edit rewrites the comment list in cell order from each comment's original element, changing only `ref`, `done` and, for an edited text, `text` (dropping its now stale `mentions`); unknown attributes, mentions and extLst survive, and person.xml only gains new people | Tested in Sheets |
+| [x] | New threads write the threaded part with its Override content type (`application/vnd.ms-excel.threadedcomments+xml`) and relationship, person.xml (`application/vnd.ms-excel.person+xml`) with a generated GUID `userId` and providerId `None`, and the legacy placeholder note and VML shape with the reply text, as Excel does | Unverified: Excel has not opened these files yet |
+| [x] | Threads, their placeholders and VML shapes move with row and column inserts and deletes and with sort (notes now move with sort too), and every change undoes | Tested in Sheets |
+| [ ] | `mentions` are kept but not shown or created; a cell with both a note and a thread, `xr:uid` on new placeholders, and threads in cut and paste or copied sheets | Not started |
+
 ### Pictures, shapes and text boxes
 
 | | Feature | Excel |

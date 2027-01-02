@@ -21,7 +21,7 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 87 | 44 | 24 |
+| Ribbon commands (below) | 87 | 46 | 23 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
 
@@ -76,6 +76,11 @@ counts were 87 / 33 / 28.
 A later change added Header & Footer, Page Layout view, Custom Views and
 Background. The Text and Workbook Views rows were split, so the totals
 differ. Before it the ribbon counts were 87 / 40 / 26.
+
+A later change added threaded comments: Review → New Threaded Comment,
+Reply, Resolve or Reopen, Delete Thread and Convert to Comments, and moved
+Insert → Comment (threaded) from missing to partial. Before it the ribbon
+counts were 87 / 44 / 24.
 
 ## File (Backstage)
 
@@ -154,7 +159,7 @@ differ. Before it the ribbon counts were 87 / 40 / 26.
 | Filters | Slicer | partial | One linked PivotTable slicer |
 | Filters | Timeline | missing | |
 | Links | Link | yes | |
-| Comments | Comment (threaded) | missing | Notes work |
+| Comments | Comment (threaded) | partial | **Review → New Threaded Comment** adds one; there is no Insert tab button yet |
 | Text | Text Box | partial | Inserts a white box with a gray outline at the selected cell; type its text in **Shape Format**. Text is one font and size; rich text and fonts from the file are drawn plain |
 | Text | Header & Footer | partial | New. Opens the editor (and Page Layout view, as in Excel) with left, centre and right boxes for the header, footer and, when turned on, the first-page and even-page versions. Buttons insert Page Number, Number of Pages, Date, Time, File Path, File Name, Sheet Name, Bold, Italic and Underline, and common presets; fields show as `&[Page]` like Excel's dialog. Different First Page, Different Odd & Even Pages, Scale with Document and Align with Page Margins. OK is one undo step. Saved and read as `<headerFooter>` with Excel's codes (`&L &C &R`, `&P &N &D &T &F &A &Z`, `&"font,style"`, size, `&B &I &U &S`, `&K` colours). Print preview and printed or PDF pages draw them in the page margins with live page numbers; the Print pane sample shows them. Pictures in headers (`&G`) and theme colours are not drawn, and a whole section prints in its first run's font |
 | Text | WordArt, Signature Line, Object | missing | |
@@ -233,7 +238,8 @@ differ. Before it the ribbon counts were 87 / 40 / 26.
 | Proofing | Spelling, Thesaurus | missing | |
 | Accessibility | Check Accessibility | missing | |
 | Language | Translate | missing | |
-| Comments | New Comment, Delete, Previous, Next, Show Comments | partial | Built on notes. New Comment opens the note editor, Delete removes every note in the selection in one undo step, Previous and Next walk notes row by row, and Show Comments toggles a pane listing the sheet's notes in that order. Threaded replies are missing |
+| Comments | New Comment, Delete, Previous, Next, Show Comments | partial | Built on notes. New Comment opens the note editor, Delete removes every note in the selection in one undo step, Previous and Next walk notes row by row, and Show Comments toggles a pane listing the sheet's notes in that order. Threads have their own commands (next row) |
+| Comments | New Threaded Comment, Reply, Resolve or Reopen, Delete Thread, Convert to Comments | partial | New. At the end of the Review tab. A purple corner marks a thread (grey when resolved) and the red one a note. Selecting the cell opens a card under the formula bar with each comment's author, time (UTC) and text, and Reply, Resolve or Reopen and Delete Thread buttons. New Threaded Comment (Reply to Comment on a thread) opens a box; Enter posts. Delete Thread removes every thread in the selection, and Convert to Comments turns the sheet's notes into threads by their authors, each in one undo step. Comments carry the **File → Options → User name** (default "Author"), never the computer's account name. A cell holds a note or a thread, not both. Threads move with row and column inserts and deletes and with sort, not with cut and paste or Move or Copy Sheet. Editing a comment's text in the app, @mentions and Previous or Next for threads are missing |
 | Notes | New, Edit, Delete, Previous, Next, Show or Hide | yes | |
 | Protect | Protect Sheet, Unprotect Sheet | yes | |
 | Protect | Protect Workbook | partial | Workbook structure locks are respected, not set |

@@ -8,6 +8,7 @@ priv struct NoteParts {
     comments: str = "",
     vml: str = "",
     threaded: bool = false,
+    thread_path: str = "",
 }
 
 priv fn note_parts(z: zip.Archive,path: str,sheet: str) -> NoteParts fails { Invalid } {
@@ -26,15 +27,19 @@ priv fn note_parts(z: zip.Archive,path: str,sheet: str) -> NoteParts fails { Inv
     }
     for e in elements(parts.rels,"Relationship")? {
         let kind = attr(e.tag,parts.rels,"Type")
-        if std.text.ascii_lower_str(kind).contains("threadedcomment") { parts.threaded = true }
+        let threaded = std.text.ascii_lower_str(kind).contains("threadedcomment")
+        if threaded { parts.threaded = true }
         let comments = kind.ends_with("/comments")
         let vml = !legacy.is_empty() && legacy==attr(e.tag,parts.rels,"Id")
-        if !comments && !vml { continue }
+        if !comments && !vml && !threaded { continue }
         if attr(e.tag,parts.rels,"TargetMode")=="External" { fail .File }
         let target = attr(e.tag,parts.rels,"Target")
         let part = if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"$dir/$target") }
         if !part.starts_with("xl/") || part.contains("..") || !z.find(part).is_some() { fail .File }
-        if comments {
+        if threaded {
+            if kind!=THREAD_REL || !parts.thread_path.is_empty() || !part.ends_with(".xml") { fail .File }
+            parts.thread_path = part.clone()
+        } else if comments {
             if kind!="$DOC_REL/comments" || !parts.comments.is_empty() || !part.ends_with(".xml") { fail .File }
             parts.comments = part.clone()
         } else {
@@ -86,7 +91,7 @@ priv fn note_shape_id(node: str) -> Option<u64> fails { Invalid } {
 
 priv fn read_notes(z: zip.Archive,path: str,sheet: str) -> CellNotes fails { Invalid } {
     let parts = note_parts(z,path,sheet)?
-    let state = CellNotes { blocked: parts.threaded }
+    let state = CellNotes {}
     if !parts.comments.is_empty() {
         let text = xml_part(z,parts.comments)?
         let authors = note_authors(text)?
@@ -96,9 +101,11 @@ priv fn read_notes(z: zip.Archive,path: str,sheet: str) -> CellNotes fails { Inv
             let k = comment_ref(e,text)?
             let id = std.num.parse_u64(attr(e.tag,text,"authorId")) ?? authors.len()
             if id>=authors.len() || state.items.contains(k) || state.items.len()>=200000 { fail .File }
-            if authors[id].starts_with("tc=") { state.blocked = true
-                continue }
             let body = note_body(text[e.tag.start..e.end])?
+            if authors[id].starts_with("tc=") {
+                state.placeholders.insert(k,CellNote { author: authors[id].clone(),text: body })
+                continue
+            }
             state.origins.insert(k,k)
             state.items.insert(k,CellNote { author: authors[id].clone(),text: body })
         }
@@ -109,10 +116,10 @@ priv fn read_notes(z: zip.Archive,path: str,sheet: str) -> CellNotes fails { Inv
         let seen = std.Set.new()
         for shape in elements(vml,"shape")? {
             if note_shape_id(vml[shape.tag.start..shape.end])? is .Some(k) {
-                if !state.items.contains(k) || !seen.insert(k) { state.blocked = true }
+                if !state.items.contains(k) && !state.placeholders.contains(k) || !seen.insert(k) { state.blocked = true }
             }
         }
-        if seen.len()!=state.items.len() { state.blocked = true }
-    } else if !state.items.is_empty() { state.blocked = true }
+        if seen.len()!=state.items.len()+state.placeholders.len() { state.blocked = true }
+    } else if !state.items.is_empty() || !state.placeholders.is_empty() { state.blocked = true }
     state
 }
