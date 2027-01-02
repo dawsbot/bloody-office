@@ -1,0 +1,1257 @@
+namespace sheets
+
+// Developer → XML: XML maps (ECMA-376 Part 1 §18.16, [MS-OI29500]).
+// xl/xmlMaps.xml holds a MapInfo with Schema elements (each an inline XSD)
+// and Map elements with the map's options. A worksheet relates a
+// tableSingleCells part for single mapped cells, and a mapped table keeps
+// xmlColumnPr in each mapped tableColumn. This file reads the XSD into the
+// element tree the XML Source pane shows, infers a schema from a sample
+// file, and reads and writes the package parts. xml_data.blood maps,
+// imports and exports; xml_source.blood is the pane and the commands.
+
+priv const XSD_NS: str = "http://www.w3.org/2001/XMLSchema"
+priv const XML_FILE_LIMIT: u64 = 16777216
+priv const XML_NODE_LIMIT: u64 = 400000
+priv const XML_TREE_LIMIT: u64 = 4096
+
+priv struct XmlProblem { message: str }
+
+priv fn xml_problem(message: str) -> XmlProblem { XmlProblem { message: message.clone() } }
+
+// One parsed XML element, in document order; node 0 is the document.
+priv struct XNode {
+    name: str = "",
+    local: str = "",
+    prefix: str = "",
+    ns: str = "",
+    parent: u64 = 0,
+    kids: Vec<u64> = [],
+    attrs: Vec<XAttr> = [],
+    text: str = "",
+}
+
+priv struct XAttr { name: str, local: str, prefix: str, value: str, ns: str = "" }
+
+// One element or attribute of a map, in the preorder the pane lists.
+priv struct XmlElementDef {
+    name: str,
+    path: str,
+    parent: u64,
+    depth: u64 = 0,
+    attribute: bool = false,
+    // maxOccurs above 1 on the element or a compositor around it.
+    repeats: bool = false,
+    required: bool = false,
+    // The XSD built-in type of a value (string, integer, date...); empty
+    // for an element that only has child elements.
+    kind: str = "",
+    ns: str = "",
+}
+
+priv struct XmlMapDef {
+    id: u64,
+    name: str,
+    root: str,
+    schema_id: str,
+    validate: bool = false,
+    auto_fit: bool = true,
+    append: bool = false,
+    preserve_sort: bool = true,
+    preserve_format: bool = true,
+    // SaveDataSourceDefinition: the last data file is kept as a DataBinding
+    // with a connection (FileBinding), so Refresh Data can read it again.
+    save_source: bool = true,
+    source: str = "",
+    connection: u64 = 0,
+    binding_edited: bool = false,
+    // The imported <Map> element, rewritten attribute by attribute.
+    raw: str = "",
+    tree: Vec<XmlElementDef> = [],
+    // The schema could not be read into a tree: the map is kept as it is.
+    opaque: bool = false,
+    edited: bool = false,
+}
+
+priv struct XmlSchemaDef {
+    id: str,
+    // The whole imported <Schema> element, or the new XSD text.
+    raw: str = "",
+    xsd: str = "",
+    uri: str = "",
+}
+
+// A mapped table column: `col` counts from the table's first column.
+priv struct XmlColumnMap { col: u64, map_id: u64, xpath: str, kind: str, unique: str }
+
+priv struct XmlTableMap { title: str, columns: Vec<XmlColumnMap> = [] }
+
+priv struct XmlMaps {
+    schemas: Vec<XmlSchemaDef> = [],
+    maps: Vec<XmlMapDef> = [],
+    // Prefix and namespace pairs of SelectionNamespaces.
+    prefixes: Vec<(str,str)> = [],
+    // The imported part and its path; empty for a new part.
+    part: str = "",
+    path: str = "",
+    tables: Vec<XmlTableMap> = [],
+    // Tables whose XML mapping was removed; their xmlColumnPr goes.
+    dropped: Vec<str> = [],
+    // Connections of deleted maps, removed on save.
+    gone_connections: Vec<u64> = [],
+    changed: bool = false,
+    // The part could not be read; it is kept as it is and not edited.
+    blocked: bool = false,
+}
+
+priv struct XmlCell {
+    id: u64 = 0,
+    cell: u64,
+    map_id: u64,
+    xpath: str,
+    kind: str = "string",
+    unique: str = "",
+    // The imported <singleXmlCell>, kept while the cell stays put.
+    raw: str = "",
+    raw_cell: u64 = 0,
+}
+
+priv struct XmlCells {
+    items: Vec<XmlCell> = [],
+    path: str = "",
+    part: str = "",
+    changed: bool = false,
+    blocked: bool = false,
+}
+
+// XML text values: reject entities other than the five predefined ones and
+// character references; a document type declaration is refused earlier.
+priv fn xml_text_value(raw: [u8]) -> str fails { XmlProblem } {
+    let text = std.text.from_utf8_lossy(raw)
+    let at: u64 = 0
+    while (try text.find_from("&",at)) is .Ok(first) {
+        let .Ok(last) = try text.find_from(";",first+1) else { fail xml_problem("The file has an unfinished entity reference") }
+        let entity = text[first..last+1]
+        if xml.decode(entity)==entity { fail xml_problem("The file uses an entity Sheets does not expand: $entity") }
+        at = last+1
+    }
+    xml.decode(raw)
+}
+
+priv fn xml_nodes(source: str) -> Vec<XNode> fails { XmlProblem } {
+    let scan = xml.Scanner.new()
+    scan.push(source)
+    scan.finish()
+    let nodes: Vec<XNode> = [XNode {}]
+    let current: u64 = 0
+    let depth: u64 = 0
+    loop {
+        let .Ok(step) = try scan.next() else { fail xml_problem("The file is not well-formed XML") }
+        let .Token { token: t } = step else { break }
+        let data = scan.buffer()
+        if t.kind is .Declaration { fail xml_problem("Sheets does not read XML with a document type declaration") }
+        if t.kind is .Text | .Cdata {
+            let value = if t.kind is .Cdata { std.text.from_utf8_lossy(t.content(data)) } else { xml_text_value(t.content(data))? }
+            if current==0 {
+                if !value.trim().is_empty() { fail xml_problem("The file has text outside its root element") }
+                continue
+            }
+            nodes[current].text.push(value)
+            continue
+        }
+        if t.kind is .Comment | .Pi { continue }
+        let name = std.text.from_utf8_lossy(t.qualified(data))
+        if t.kind is .EndTag {
+            if current==0 || nodes[current].name!=name { fail xml_problem("The file is not well-formed XML") }
+            current = nodes[current].parent
+            depth -= 1
+            continue
+        }
+        if current==0 && nodes.len()>1 { fail xml_problem("The file has more than one root element") }
+        if nodes.len()>=XML_NODE_LIMIT { fail xml_problem("The file has too many elements") }
+        let node = XNode { name, local: std.text.from_utf8_lossy(t.local(data)), prefix: std.text.from_utf8_lossy(t.prefix(data)), parent: current }
+        let it = t.attrs(data)
+        while it.next(data) is .Some(a) {
+            node.attrs.push(XAttr { name: std.text.from_utf8_lossy(a.qualified(data)), local: std.text.from_utf8_lossy(a.local(data)),
+                prefix: std.text.from_utf8_lossy(a.prefix(data)), value: xml_text_value(a.raw_value(data))? })
+        }
+        let index = nodes.len()
+        nodes[current].kids.push(index)
+        nodes.push(move node)
+        if t.kind is .StartTag {
+            current = index
+            depth += 1
+            if depth>256 { fail xml_problem("The file nests elements too deeply") }
+        }
+    }
+    if current!=0 || nodes.len()<2 { fail xml_problem("The file is not well-formed XML") }
+    for i in 1..nodes.len() {
+        let ns = xml_namespace(nodes,i,nodes[i].prefix.clone())?
+        nodes[i].ns = ns
+        for j in 0..nodes[i].attrs.len() {
+            let prefix = nodes[i].attrs[j].prefix.clone()
+            if !prefix.is_empty() && prefix!="xmlns" {
+                let attr_ns = xml_namespace(nodes,i,prefix)?
+                nodes[i].attrs[j].ns = attr_ns
+            }
+        }
+    }
+    nodes
+}
+
+// The namespace a prefix names at node `i` (the default one for "").
+priv fn xml_namespace(nodes: Vec<XNode>, i: u64, prefix: str) -> str fails { XmlProblem } {
+    if prefix=="xml" { return "http://www.w3.org/XML/1998/namespace" }
+    let j = i
+    while j!=0 {
+        for a in nodes[j].attrs {
+            if prefix.is_empty() && a.name=="xmlns" { return a.value.clone() }
+            if !prefix.is_empty() && a.prefix=="xmlns" && a.local==prefix { return a.value.clone() }
+        }
+        j = nodes[j].parent
+    }
+    if !prefix.is_empty() { fail xml_problem("The file uses the undeclared prefix $prefix") }
+    ""
+}
+
+priv fn node_attr(n: XNode, name: str) -> str {
+    for a in n.attrs { if a.name==name { return a.value.clone() } }
+    ""
+}
+
+priv fn has_node_attr(n: XNode, name: str) -> bool {
+    for a in n.attrs { if a.name==name { return true } }
+    false
+}
+
+// The element tree of one map's schema, read from the XSD text.
+priv struct XsdReader {
+    nodes: Vec<XNode>,
+    schema: u64,
+    target: str,
+    qualified: bool,
+    attr_qualified: bool,
+    prefix: str,
+    out: Vec<XmlElementDef> = [],
+}
+
+priv fn xsd_kids(c: XsdReader, i: u64, local: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in c.nodes[i].kids {
+        if c.nodes[k].ns==XSD_NS && (local.is_empty() || c.nodes[k].local==local) { out.push(k) }
+    }
+    out
+}
+
+priv fn xsd_local(qname: str) -> str {
+    let at = qname.find(":") ?? std.u64.MAX
+    if at==std.u64.MAX { return qname.clone() }
+    qname[at+1..qname.len()].clone()
+}
+
+priv fn xsd_qname_ns(c: XsdReader, at: u64, qname: str) -> str fails { XmlProblem } {
+    let split = qname.find(":") ?? std.u64.MAX
+    xml_namespace(c.nodes,at,if split==std.u64.MAX { "" } else { qname[0..split].clone() })?
+}
+
+priv fn xsd_global(c: XsdReader, kind: str, name: str) -> Option<u64> {
+    for k in xsd_kids(c,c.schema,kind) {
+        if node_attr(c.nodes[k],"name")==name { return .Some(k) }
+    }
+    .None
+}
+
+priv fn xsd_occurs(n: XNode) -> (u64,u64) {
+    let low = std.num.parse_u64(node_attr(n,"minOccurs")) ?? 1
+    let max = node_attr(n,"maxOccurs")
+    let high = if max=="unbounded" { std.u64.MAX } else { std.num.parse_u64(max) ?? 1 }
+    (low,high)
+}
+
+// The built-in type a simple type restricts, or string for lists and unions.
+priv fn xsd_simple_kind(c: XsdReader, st: u64, depth: u64) -> str fails { XmlProblem } {
+    if depth>16 { return "string" }
+    for r in xsd_kids(c,st,"restriction") {
+        let base = node_attr(c.nodes[r],"base")
+        if base.is_empty() {
+            for inner in xsd_kids(c,r,"simpleType") { return xsd_simple_kind(c,inner,depth+1)? }
+            return "string"
+        }
+        return xsd_type_kind(c,r,base,depth+1)?
+    }
+    "string"
+}
+
+priv fn xsd_type_kind(c: XsdReader, at: u64, qname: str, depth: u64) -> str fails { XmlProblem } {
+    let ns = xsd_qname_ns(c,at,qname)?
+    let local = xsd_local(qname)
+    if ns==XSD_NS { return local }
+    let .Some(st) = xsd_global(c,"simpleType",local) else { fail xml_problem("The schema does not define the simple type $local") }
+    xsd_simple_kind(c,st,depth)?
+}
+
+priv fn xsd_path(c: XsdReader, parent: u64, qname: str, attribute: bool) -> str {
+    let base = if parent==std.u64.MAX { "" } else { c.out[parent].path.clone() }
+    if attribute { "$base/@$qname" } else { "$base/$qname" }
+}
+
+priv fn xsd_element(mut c: XsdReader, at: u64, parent: u64, depth: u64, repeats: bool, required: bool) fails { XmlProblem } {
+    if depth>32 { return }
+    if c.out.len()>=XML_TREE_LIMIT { fail xml_problem("The schema has more than $XML_TREE_LIMIT elements") }
+    let occurs = xsd_occurs(c.nodes[at])
+    let low = occurs.0
+    let high = occurs.1
+    if high==0 { return }
+    let def = at
+    let global = c.nodes[at].parent==c.schema
+    let reference = node_attr(c.nodes[at],"ref")
+    if !reference.is_empty() {
+        let .Some(g) = xsd_global(c,"element",xsd_local(reference)) else { fail xml_problem("The schema does not define the element $reference") }
+        def = g
+        global = true
+    }
+    if parent==std.u64.MAX { low = 1
+        high = 1 }
+    let name = node_attr(c.nodes[def],"name")
+    if name.is_empty() { fail xml_problem("The schema has an element without a name") }
+    // Guard recursive types: an element may not contain itself.
+    let up = parent
+    while up!=std.u64.MAX {
+        if c.out[up].name==name && c.out[up].depth+4<depth { return }
+        up = c.out[up].parent
+    }
+    let form = node_attr(c.nodes[def],"form")
+    let qualified = !c.target.is_empty() && (global || form=="qualified" || form.is_empty() && c.qualified)
+    let qname = if qualified { "${c.prefix}:$name" } else { name.clone() }
+    let index = c.out.len()
+    let path = xsd_path(c,parent,qname,false)
+    c.out.push(XmlElementDef { name: name.clone(), path, parent, depth,
+        repeats: repeats || high>1, required: required && low>0, ns: if qualified { c.target.clone() } else { "" } })
+    let type_name = node_attr(c.nodes[def],"type")
+    if !type_name.is_empty() {
+        let ns = xsd_qname_ns(c,def,type_name)?
+        let local = xsd_local(type_name)
+        if ns==XSD_NS {
+            c.out[index].kind = local
+            return
+        }
+        if xsd_global(c,"complexType",local) is .Some(ct) {
+            xsd_complex(mut c,ct,index,depth,0)?
+            return
+        }
+        c.out[index].kind = xsd_type_kind(c,def,type_name,0)?
+        return
+    }
+    for ct in xsd_kids(c,def,"complexType") {
+        xsd_complex(mut c,ct,index,depth,0)?
+        return
+    }
+    for st in xsd_kids(c,def,"simpleType") {
+        c.out[index].kind = xsd_simple_kind(c,st,0)?
+        return
+    }
+    c.out[index].kind = "anyType"
+}
+
+// Attributes first (as Excel lists them), then the child elements.
+priv fn xsd_complex(mut c: XsdReader, ct: u64, owner: u64, depth: u64, nested: u64) fails { XmlProblem } {
+    if nested>16 { return }
+    xsd_content(mut c,ct,owner,depth,nested,true)?
+    xsd_content(mut c,ct,owner,depth,nested,false)?
+}
+
+priv fn xsd_content(mut c: XsdReader, ct: u64, owner: u64, depth: u64, nested: u64, attributes: bool) fails { XmlProblem } {
+    for k in xsd_kids(c,ct,"") {
+        let local = c.nodes[k].local.clone()
+        if local=="attribute" || local=="attributeGroup" {
+            if attributes { xsd_attributes(mut c,k,owner,depth,0)? }
+        } else if local=="sequence" || local=="choice" || local=="all" || local=="group" {
+            if !attributes { xsd_particles(mut c,k,owner,depth,false,true,0)? }
+        } else if local=="simpleContent" || local=="complexContent" {
+            for d in xsd_kids(c,k,"") {
+                let how = c.nodes[d].local.clone()
+                if how!="extension" && how!="restriction" { continue }
+                let base = node_attr(c.nodes[d],"base")
+                if !base.is_empty() {
+                    let ns = xsd_qname_ns(c,d,base)?
+                    let name = xsd_local(base)
+                    let inherited: Option<u64> = if ns==XSD_NS { .None } else { xsd_global(c,"complexType",name) }
+                    if inherited is .Some(ct2) {
+                        // Only an extension inherits; a restriction restates its content.
+                        if how=="extension" { xsd_content(mut c,ct2,owner,depth,nested+1,attributes)? }
+                    } else if local=="simpleContent" && attributes {
+                        let kind = if ns==XSD_NS { name } else { xsd_type_kind(c,d,base,0)? }
+                        c.out[owner].kind = kind
+                    }
+                }
+                xsd_content(mut c,d,owner,depth,nested+1,attributes)?
+            }
+        }
+    }
+}
+
+priv fn xsd_particles(mut c: XsdReader, at: u64, owner: u64, depth: u64, repeats: bool, required: bool, nested: u64) fails { XmlProblem } {
+    if nested>16 { return }
+    let node = at
+    let local = c.nodes[at].local.clone()
+    let occurs = xsd_occurs(c.nodes[at])
+    let low = occurs.0
+    let high = occurs.1
+    if high==0 { return }
+    if local=="group" {
+        let reference = node_attr(c.nodes[at],"ref")
+        let .Some(g) = xsd_global(c,"group",xsd_local(reference)) else { fail xml_problem("The schema does not define the group $reference") }
+        node = g
+    }
+    let rep = repeats || high>1
+    let req = required && low>0 && local!="choice"
+    for k in xsd_kids(c,node,"") {
+        let kind = c.nodes[k].local.clone()
+        if kind=="element" { xsd_element(mut c,k,owner,depth+1,rep,req)? }
+        else if kind=="sequence" || kind=="choice" || kind=="all" || kind=="group" { xsd_particles(mut c,k,owner,depth,rep,req && local!="choice",nested+1)? }
+    }
+}
+
+priv fn xsd_attributes(mut c: XsdReader, at: u64, owner: u64, depth: u64, nested: u64) fails { XmlProblem } {
+    if nested>16 { return }
+    let n = c.nodes[at]
+    if n.local=="attributeGroup" {
+        let reference = node_attr(n,"ref")
+        let group = if reference.is_empty() { at } else {
+            let .Some(g) = xsd_global(c,"attributeGroup",xsd_local(reference)) else { fail xml_problem("The schema does not define the attribute group $reference") }
+            g
+        }
+        for k in xsd_kids(c,group,"") {
+            if c.nodes[k].local=="attribute" || c.nodes[k].local=="attributeGroup" { xsd_attributes(mut c,k,owner,depth,nested+1)? }
+        }
+        return
+    }
+    if node_attr(n,"use")=="prohibited" { return }
+    let def = at
+    let global = false
+    let reference = node_attr(n,"ref")
+    if !reference.is_empty() {
+        if xsd_qname_ns(c,at,reference)?=="http://www.w3.org/XML/1998/namespace" {
+            let path = xsd_path(c,owner,"xml:${xsd_local(reference)}",true)
+            c.out.push(XmlElementDef { name: xsd_local(reference), path, parent: owner, depth: depth+1, attribute: true, kind: "string", ns: "http://www.w3.org/XML/1998/namespace" })
+            return
+        }
+        let .Some(g) = xsd_global(c,"attribute",xsd_local(reference)) else { fail xml_problem("The schema does not define the attribute $reference") }
+        def = g
+        global = true
+    }
+    let name = node_attr(c.nodes[def],"name")
+    if name.is_empty() { return }
+    let form = node_attr(c.nodes[def],"form")
+    let qualified = !c.target.is_empty() && (global || form=="qualified" || form.is_empty() && c.attr_qualified)
+    let kind = "string"
+    let type_name = node_attr(c.nodes[def],"type")
+    if !type_name.is_empty() { kind = xsd_type_kind(c,def,type_name,0)? }
+    else { for st in xsd_kids(c,def,"simpleType") { kind = xsd_simple_kind(c,st,0)? } }
+    let path = xsd_path(c,owner,if qualified { "${c.prefix}:$name" } else { name.clone() },true)
+    c.out.push(XmlElementDef { name: name.clone(), path,
+        parent: owner, depth: depth+1, attribute: true, required: node_attr(n,"use")=="required", kind, ns: if qualified { c.target.clone() } else { "" } })
+}
+
+priv fn xsd_schema_root(nodes: Vec<XNode>) -> u64 fails { XmlProblem } {
+    let root = nodes[0].kids[0]
+    if nodes[root].local!="schema" || nodes[root].ns!=XSD_NS { fail xml_problem("The file is not an XML Schema (xsd:schema)") }
+    root
+}
+
+// Schemas that pull in other schemas would need another file or a URL;
+// Sheets never fetches one.
+priv fn xsd_refusal(nodes: Vec<XNode>, root: u64) -> str {
+    for k in nodes[root].kids {
+        if nodes[k].ns!=XSD_NS { continue }
+        let local = nodes[k].local
+        if local=="import" || local=="include" || local=="redefine" || local=="override" {
+            let location = node_attr(nodes[k],"schemaLocation")
+            return "The schema uses xsd:$local${if location.is_empty() { "" } else { " ($location)" }}. Sheets never fetches another schema; add one schema file without imports or includes"
+        }
+    }
+    ""
+}
+
+// The global element Excel offers as the root: the first one that no other
+// element refers to, or the named one.
+priv fn xsd_root_name(nodes: Vec<XNode>, root: u64, wanted: str) -> str {
+    let used: std.Set<str> = std.Set.new()
+    for i in 1..nodes.len() {
+        if nodes[i].ns==XSD_NS && nodes[i].local=="element" && nodes[i].parent!=root {
+            let r = node_attr(nodes[i],"ref")
+            if !r.is_empty() { let _ = used.insert(xsd_local(r)) }
+        }
+    }
+    let first = ""
+    for k in nodes[root].kids {
+        if nodes[k].ns!=XSD_NS || nodes[k].local!="element" { continue }
+        let name = node_attr(nodes[k],"name")
+        if !wanted.is_empty() {
+            if name==wanted { return name }
+            continue
+        }
+        if first.is_empty() { first = name.clone() }
+        if !used.contains(name) { return name }
+    }
+    first
+}
+
+priv fn xsd_tree(xsd: str, root_name: str, prefix: str) -> Vec<XmlElementDef> fails { XmlProblem } {
+    let nodes = xml_nodes(xsd)?
+    let root = xsd_schema_root(nodes)?
+    let refused = xsd_refusal(nodes,root)
+    if !refused.is_empty() { fail xml_problem(refused) }
+    let target = node_attr(nodes[root],"targetNamespace")
+    let c = XsdReader { nodes: move nodes, schema: root, target: target.clone(), prefix: prefix.clone(),
+        qualified: false, attr_qualified: false }
+    c.qualified = node_attr(c.nodes[root],"elementFormDefault")=="qualified"
+    c.attr_qualified = node_attr(c.nodes[root],"attributeFormDefault")=="qualified"
+    let name = xsd_root_name(c.nodes,root,root_name)
+    if name.is_empty() { fail xml_problem(if root_name.is_empty() { "The schema has no global element" } else { "The schema has no element $root_name" }) }
+    let .Some(g) = xsd_global(c,"element",name) else { fail xml_problem("The schema has no element $name") }
+    xsd_element(mut c,g,std.u64.MAX,0,false,true)?
+    c.out
+}
+
+priv fn xsd_target(xsd: str) -> str {
+    let .Ok(nodes) = try xml_nodes(xsd) else { return "" }
+    let .Ok(root) = try xsd_schema_root(nodes) else { return "" }
+    node_attr(nodes[root],"targetNamespace")
+}
+
+// Excel's schema for a sample file with no schema: every element nillable
+// and optional, repeated siblings unbounded, values typed from the data.
+priv struct InferNode {
+    name: str,
+    parent: u64,
+    kids: Vec<u64> = [],
+    attrs: Vec<(str,str)> = [],
+    repeats: bool = false,
+    elements: bool = false,
+    kind: str = "",
+}
+
+priv fn infer_value_kind(text: str) -> str {
+    let t = text.trim()
+    if t.is_empty() { return "" }
+    let digits = true
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if !(std.text.is_ascii_digit(c) || i==0 && c==45 && t.len()>1) { digits = false }
+    }
+    if digits && t.len()<=18 { return "integer" }
+    if (try std.num.parse_f64(t)) is .Ok(n) && n.is_finite() && !t.contains("x") && !t.contains("X") && std.text.is_ascii_digit(t.byte(t.len()-1)) { return "double" }
+    if t.len()==10 && ods_date_serial(t,false).is_some() { return "date" }
+    "string"
+}
+
+priv fn infer_join(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() || a==b { return a.clone() }
+    if (a=="integer" || a=="double") && (b=="integer" || b=="double") { return "double" }
+    "string"
+}
+
+priv fn infer_merge(mut model: Vec<InferNode>, m: u64, data: Vec<XNode>, d: u64) {
+    for a in data[d].attrs {
+        if a.name=="xmlns" || !a.prefix.is_empty() { continue }
+        let kind = infer_value_kind(a.value)
+        let found = false
+        for i in 0..model[m].attrs.len() {
+            if model[m].attrs[i].0==a.local {
+                model[m].attrs[i] = (a.local.clone(),infer_join(model[m].attrs[i].1,kind))
+                found = true
+            }
+        }
+        if !found { model[m].attrs.push((a.local.clone(),kind)) }
+    }
+    let counts: Map<str,u64> = Map.new()
+    for k in data[d].kids {
+        let name = data[k].local.clone()
+        counts.insert(name.clone(),(counts.get(name) ?? 0)+1)
+        model[m].elements = true
+        let child = std.u64.MAX
+        for j in model[m].kids { if model[j].name==name { child = j } }
+        if child==std.u64.MAX {
+            child = model.len()
+            model.push(InferNode { name: name.clone(), parent: m })
+            model[m].kids.push(child)
+        }
+        if (counts.get(name) ?? 0)>1 { model[child].repeats = true }
+        infer_merge(mut model,child,data,k)
+    }
+    if data[d].kids.is_empty() { model[m].kind = infer_join(model[m].kind,infer_value_kind(data[d].text)) }
+}
+
+priv fn infer_type(kind: str) -> str { if kind.is_empty() { "string" } else { kind.clone() } }
+
+priv fn infer_xsd_node(model: Vec<InferNode>, i: u64, mut out: str, root: bool, form: str) {
+    let n = model[i]
+    let name = escaped_attr(n.name)
+    let occurs = if root { "" } else if n.repeats { "minOccurs=\"0\" maxOccurs=\"unbounded\" " } else { "minOccurs=\"0\" " }
+    let suffix = if root { "" } else { form.clone() }
+    if !n.elements && n.attrs.is_empty() {
+        out.push("<xsd:element ${occurs}nillable=\"true\" type=\"xsd:${infer_type(n.kind)}\" name=\"$name\"$suffix/>")
+        return
+    }
+    out.push("<xsd:element ${occurs}nillable=\"true\" name=\"$name\"$suffix><xsd:complexType>")
+    let attrs = ""
+    for a in n.attrs { attrs.push("<xsd:attribute name=\"${escaped_attr(a.0)}\" form=\"unqualified\" type=\"xsd:${infer_type(a.1)}\"/>") }
+    if n.elements {
+        out.push("<xsd:sequence minOccurs=\"0\">")
+        for k in n.kids { infer_xsd_node(model,k,mut out,false,form) }
+        out.push("</xsd:sequence>")
+        out.push(attrs)
+    } else {
+        out.push("<xsd:simpleContent><xsd:extension base=\"xsd:${infer_type(n.kind)}\">$attrs</xsd:extension></xsd:simpleContent>")
+    }
+    out.push("</xsd:complexType></xsd:element>")
+}
+
+priv fn infer_xsd(sample: str) -> str fails { XmlProblem } {
+    let data = xml_nodes(sample)?
+    let root = data[0].kids[0]
+    let ns = data[root].ns.clone()
+    for i in 1..data.len() {
+        if data[i].ns!=ns { fail xml_problem("Sheets infers a map only when every element is in the root element's namespace") }
+    }
+    let model: Vec<InferNode> = [InferNode { name: data[root].local.clone(), parent: std.u64.MAX }]
+    infer_merge(mut model,0,data,root)
+    let out = if ns.is_empty() { "<xsd:schema xmlns:xsd=\"$XSD_NS\" xmlns=\"\">" }
+        else { "<xsd:schema xmlns:xsd=\"$XSD_NS\" xmlns=\"${escaped_attr(ns)}\" targetNamespace=\"${escaped_attr(ns)}\" elementFormDefault=\"qualified\">" }
+    infer_xsd_node(model,0,mut out,true,if ns.is_empty() { " form=\"unqualified\"" } else { "" })
+    out.push("</xsd:schema>")
+    out
+}
+
+// The local name an xpath ends with, without a prefix or @.
+priv fn xpath_leaf(xpath: str) -> str {
+    let last = xpath[(std.text.rfind(xpath,"/") ?? 0)+1..xpath.len()].clone()
+    xsd_local(last.replace("@",""))
+}
+
+priv fn map_by_id(s: XmlMaps, id: u64) -> u64 {
+    for i in 0..s.maps.len() { if s.maps[i].id==id { return i } }
+    std.u64.MAX
+}
+
+priv fn tree_index(m: XmlMapDef, xpath: str) -> u64 {
+    for i in 0..m.tree.len() { if m.tree[i].path==xpath { return i } }
+    std.u64.MAX
+}
+
+priv fn xml_bool(text: str) -> bool { text=="true" || text=="1" }
+
+priv fn xml_flag_text(on: bool) -> str { if on { "true" } else { "false" } }
+
+// SelectionNamespaces: xmlns:ns1='http://...' pairs separated by spaces.
+priv fn selection_prefixes(text: str) -> Vec<(str,str)> {
+    let out: Vec<(str,str)> = []
+    for piece in text.split(" ") {
+        let p = piece.trim()
+        if !p.starts_with("xmlns:") { continue }
+        let eq = p.find("=") ?? std.u64.MAX
+        if eq==std.u64.MAX || eq+2>p.len() { continue }
+        let value = p[eq+1..p.len()].clone()
+        if value.len()>=2 && (value.byte(0)==39 || value.byte(0)==34) { value = value[1..value.len()-1].clone() }
+        out.push((p[6..eq].clone(),value))
+    }
+    out
+}
+
+priv fn selection_text(prefixes: Vec<(str,str)>) -> str {
+    let parts: Vec<str> = []
+    for p in prefixes { parts.push("xmlns:${p.0}='${p.1}'") }
+    std.text.join(parts,"  ")
+}
+
+priv fn map_prefix(s: XmlMaps, ns: str) -> str {
+    if ns.is_empty() { return "" }
+    for p in s.prefixes { if p.1==ns { return p.0.clone() } }
+    ""
+}
+
+priv fn claim_prefix(mut s: XmlMaps, ns: str) -> str {
+    if ns.is_empty() { return "" }
+    let found = map_prefix(s,ns)
+    if !found.is_empty() { return found }
+    let n: u64 = 1
+    let taken = true
+    while taken {
+        taken = false
+        for p in s.prefixes { if p.0=="ns$n" { taken = true } }
+        if taken { n += 1 }
+    }
+    s.prefixes.push(("ns$n",ns.clone()))
+    "ns$n"
+}
+
+// One direct child element of the part's root, with its byte span.
+priv struct XmlSpan { local: str, start: u64, tag_end: u64, close: u64, end: u64 }
+
+priv fn root_children(text: str) -> Vec<XmlSpan> fails { Invalid } {
+    let sc = xml.Scanner.new()
+    sc.push(text)
+    sc.finish()
+    let out: Vec<XmlSpan> = []
+    let depth: u64 = 0
+    let open: Option<XmlSpan> = .None
+    loop {
+        let .Ok(step) = try sc.next() else { fail .File }
+        let .Token { token: t } = step else { break }
+        let data = sc.buffer()
+        if t.kind is .StartTag {
+            if depth==1 { open = .Some(XmlSpan { local: std.text.from_utf8_lossy(t.local(data)), start: t.start, tag_end: t.end, close: t.end, end: t.end }) }
+            depth += 1
+        } else if t.kind is .EmptyTag {
+            if depth==1 { out.push(XmlSpan { local: std.text.from_utf8_lossy(t.local(data)), start: t.start, tag_end: t.end, close: t.end, end: t.end }) }
+        } else if t.kind is .EndTag {
+            if depth==0 { fail .File }
+            depth -= 1
+            if depth==1 && open is .Some(s) {
+                out.push(XmlSpan { close: t.start, end: t.end, ..s.clone() })
+                open = .None
+            }
+        }
+    }
+    out
+}
+
+priv fn related_part(z: zip.Archive, owner: str, kind: str) -> str {
+    let folder = std.path.parent_in(.Posix,owner) ?? ""
+    let file = std.path.file_name_in(.Posix,owner) ?? ""
+    let links = "$folder/_rels/$file.rels"
+    if z.find(links).is_none() { return "" }
+    let .Ok(rels) = try xml_part(z,links) else { return "" }
+    let .Ok(found) = try elements(rels,"Relationship") else { return "" }
+    for e in found {
+        if attr(e.tag,rels,"Type").ends_with("/$kind") && attr(e.tag,rels,"TargetMode")!="External" {
+            return rel_target(folder,attr(e.tag,rels,"Target"))
+        }
+    }
+    ""
+}
+
+// The url of a connection's webPr, the data file an XML map was read from.
+priv fn connection_source(z: zip.Archive, id: u64) -> str {
+    let path = related_part(z,"xl/workbook.xml","connections")
+    if path.is_empty() || z.find(path).is_none() { return "" }
+    let .Ok(text) = try xml_part(z,path) else { return "" }
+    let .Ok(found) = try elements(text,"connection") else { return "" }
+    for e in found {
+        if (std.num.parse_u64(attr(e.tag,text,"id")) ?? 0)!=id { continue }
+        let node = text[e.tag.start..e.end].clone()
+        let .Ok(web) = try elements(node,"webPr") else { return "" }
+        for w in web { return xml.decode(attr(w.tag,node,"url")) }
+    }
+    ""
+}
+
+priv fn read_map_element(s: XmlMaps, z: zip.Archive, node: str) -> XmlMapDef fails { Invalid } {
+    let t = element(node,"Map")?.tag
+    let m = XmlMapDef { id: std.num.parse_u64(attr(t,node,"ID")) ?? 0, name: xml.decode(attr(t,node,"Name")),
+        root: xml.decode(attr(t,node,"RootElement")), schema_id: xml.decode(attr(t,node,"SchemaID")), raw: node.clone() }
+    if m.id==0 { fail .File }
+    m.validate = xml_bool(attr(t,node,"ShowImportExportValidationErrors"))
+    m.auto_fit = xml_bool(attr(t,node,"AutoFit"))
+    m.append = xml_bool(attr(t,node,"Append"))
+    m.preserve_sort = xml_bool(attr(t,node,"PreserveSortAFLayout"))
+    m.preserve_format = xml_bool(attr(t,node,"PreserveFormat"))
+    m.save_source = false
+    for d in elements(node,"DataBinding")? {
+        m.save_source = true
+        if xml_bool(attr(d.tag,node,"FileBinding")) {
+            m.connection = std.num.parse_u64(attr(d.tag,node,"ConnectionID")) ?? 0
+            m.source = connection_source(z,m.connection)
+        }
+    }
+    let xsd = ""
+    for sc in s.schemas { if sc.id==m.schema_id { xsd = sc.xsd.clone() } }
+    let local_root = xsd_local(m.root)
+    let prefix = map_prefix(s,xsd_target(xsd))
+    if (try xsd_tree(xsd,local_root,prefix)) is .Ok(tree) { m.tree = tree }
+    else { m.opaque = true }
+    m
+}
+
+priv fn read_xml_map_part(z: zip.Archive, path: str) -> XmlMaps fails { Invalid } {
+    let text = xml_part(z,path)?
+    let s = XmlMaps { part: text.clone(), path: path.clone() }
+    let root = element(text,"MapInfo")?
+    s.prefixes = selection_prefixes(xml.decode(attr(root.tag,text,"SelectionNamespaces")))
+    let maps: Vec<str> = []
+    for c in root_children(text)? {
+        if c.local=="Schema" {
+            let raw = text[c.start..c.end].clone()
+            let head = element(raw,"Schema")?
+            let inner = if c.tag_end<c.close { text[c.tag_end..c.close].clone() } else { "" }
+            let id = xml.decode(attr(head.tag,raw,"ID"))
+            let uri = xml.decode(attr(head.tag,raw,"Namespace"))
+            s.schemas.push(XmlSchemaDef { id, raw, xsd: inner.trim(), uri })
+        } else if c.local=="Map" { maps.push(text[c.start..c.end].clone()) }
+    }
+    for node in maps { s.maps.push(read_map_element(s,z,node)?) }
+    s
+}
+
+priv fn read_xml_cells(z: zip.Archive, sheet: str) -> XmlCells fails { Invalid } {
+    let path = related_part(z,sheet,"tableSingleCells")
+    if path.is_empty() || z.find(path).is_none() { return XmlCells {} }
+    let text = xml_part(z,path)?
+    let out = XmlCells { path: path.clone(), part: text.clone() }
+    for c in root_children(text)? {
+        if c.local!="singleXmlCell" { continue }
+        let node = text[c.start..c.end].clone()
+        let t = element(node,"singleXmlCell")?.tag
+        let .Ok(cell) = try address(attr(t,node,"r")) else { fail .File }
+        let pr = element(node,"xmlPr")?.tag
+        let unique = ""
+        for e in elements(node,"xmlCellPr")? { unique = xml.decode(attr(e.tag,node,"uniqueName")) }
+        out.items.push(XmlCell { id: std.num.parse_u64(attr(t,node,"id")) ?? 0, cell, raw_cell: cell, map_id: std.num.parse_u64(attr(pr,node,"mapId")) ?? 0,
+            xpath: xml.decode(attr(pr,node,"xpath")), kind: attr(pr,node,"xmlDataType"), unique, raw: node })
+    }
+    out
+}
+
+priv fn read_xml_tables(z: zip.Archive, tables: Vec<TableRef>) -> Vec<XmlTableMap> {
+    let out: Vec<XmlTableMap> = []
+    for def in tables {
+        if def.path.is_empty() || z.find(def.path).is_none() { continue }
+        let .Ok(text) = try xml_part(z,def.path) else { continue }
+        if !text.contains("xmlColumnPr") { continue }
+        let .Ok(columns) = try elements(text,"tableColumn") else { continue }
+        let t = XmlTableMap { title: def.title.clone() }
+        for j in 0..columns.len() {
+            let node = text[columns[j].tag.start..columns[j].end].clone()
+            let .Ok(found) = try elements(node,"xmlColumnPr") else { continue }
+            for e in found {
+                t.columns.push(XmlColumnMap { col: j, map_id: std.num.parse_u64(attr(e.tag,node,"mapId")) ?? 0, xpath: xml.decode(attr(e.tag,node,"xpath")),
+                    kind: attr(e.tag,node,"xmlDataType"), unique: xml.decode(attr(columns[j].tag,node,"uniqueName")) })
+            }
+        }
+        if !t.columns.is_empty() { out.push(move t) }
+    }
+    out
+}
+
+// Called by unpack once the tables are known. An unreadable part is kept.
+priv fn read_xml_maps(z: zip.Archive, mut pages: Vec<Page>) {
+    let path = related_part(z,"xl/workbook.xml","xmlMaps")
+    if !path.is_empty() && z.find(path).is_some() {
+        pages[0].xml_maps = read_xml_map_part(z,path) ?? XmlMaps { blocked: true, path: path.clone() }
+    }
+    if pages[0].xml_maps.blocked { return }
+    pages[0].xml_maps.tables = read_xml_tables(z,pages[0].data.tables)
+    for i in 0..pages.len() {
+        if pages[i].worksheet_path.is_empty() { continue }
+        pages[i].xml_cells = read_xml_cells(z,pages[i].worksheet_path) ?? XmlCells { blocked: true }
+    }
+}
+
+// CT_Map, CT_DataBinding, CT_Table, CT_TableColumn and CT_XmlColumnPr
+// attributes in schema order.
+priv fn map_attr_order() -> Vec<str> {
+    ["ID","Name","RootElement","SchemaID","ShowImportExportValidationErrors","AutoFit","Append","PreserveSortAFLayout","PreserveFormat"]
+}
+
+priv fn binding_attr_order() -> Vec<str> { ["DataBindingName","FileBinding","ConnectionID","FileBindingName","DataBindingLoadMode"] }
+
+priv fn table_attr_order() -> Vec<str> {
+    ["id","name","displayName","comment","ref","tableType","headerRowCount","insertRow","insertRowShift","totalsRowCount","totalsRowShown",
+        "published","headerRowDxfId","dataDxfId","totalsRowDxfId","headerRowBorderDxfId","tableBorderDxfId","totalsRowBorderDxfId",
+        "headerRowCellStyle","dataCellStyle","totalsRowCellStyle","connectionId"]
+}
+
+priv fn column_attr_order() -> Vec<str> {
+    ["id","uniqueName","name","totalsRowFunction","totalsRowLabel","queryTableFieldId","headerRowDxfId","dataDxfId","totalsRowDxfId",
+        "headerRowCellStyle","dataCellStyle","totalsRowCellStyle"]
+}
+
+priv fn map_binding_xml(connection: u64) -> str {
+    "<DataBinding FileBinding=\"true\" ConnectionID=\"$connection\" DataBindingLoadMode=\"1\"/>"
+}
+
+priv fn map_xml(m: XmlMapDef, connection: u64) -> str fails { Invalid } {
+    let bound = m.save_source && connection>0
+    if m.raw.is_empty() {
+        let out = "<Map ID=\"${m.id}\" Name=\"${escaped_attr(m.name)}\" RootElement=\"${escaped_attr(m.root)}\" SchemaID=\"${escaped_attr(m.schema_id)}\" ShowImportExportValidationErrors=\"${xml_flag_text(m.validate)}\" AutoFit=\"${xml_flag_text(m.auto_fit)}\" Append=\"${xml_flag_text(m.append)}\" PreserveSortAFLayout=\"${xml_flag_text(m.preserve_sort)}\" PreserveFormat=\"${xml_flag_text(m.preserve_format)}\""
+        if bound { out.push(">${map_binding_xml(connection)}</Map>") } else { out.push("/>") }
+        return out
+    }
+    let node = m.raw.clone()
+    if m.edited {
+        let was = element(node,"Map")?.tag
+        let sets: Vec<AttrSet> = []
+        if xml.decode(attr(was,node,"Name"))!=m.name { sets.push(AttrSet { name: "Name",value: m.name.clone() }) }
+        let flags = [("ShowImportExportValidationErrors",m.validate),("AutoFit",m.auto_fit),("Append",m.append),("PreserveSortAFLayout",m.preserve_sort),("PreserveFormat",m.preserve_format)]
+        for f in flags {
+            let had = attr(was,node,f.0)
+            if had.is_empty() || xml_bool(had)!=f.1 { sets.push(AttrSet { name: f.0.clone(),value: xml_flag_text(f.1) }) }
+        }
+        if !sets.is_empty() { node = splice(node,was.start,was.end,rewrite_tag(node[was.start..was.end].clone(),map_attr_order(),sets)) }
+    }
+    if !m.binding_edited { return node }
+    let found = elements(node,"DataBinding")?
+    if !bound {
+        if found.is_empty() { return node }
+        node = splice(node,found[0].tag.start,found[0].end,"")
+        let map = element(node,"Map")?
+        if map.tag.kind is .StartTag && node[map.tag.end..map.close].trim().is_empty() {
+            let head = node[map.tag.start..map.tag.end-1].clone()
+            node = "$head/>"
+        }
+        return node
+    }
+    if !found.is_empty() {
+        let e = found[0]
+        let sets: Vec<AttrSet> = [AttrSet { name: "FileBinding",value: "true" },AttrSet { name: "ConnectionID",value: "$connection" },AttrSet { name: "FileBindingName",remove: true }]
+        return splice(node,e.tag.start,e.tag.end,rewrite_tag(node[e.tag.start..e.tag.end].clone(),binding_attr_order(),sets))
+    }
+    let map = element(node,"Map")?
+    if map.tag.kind is .EmptyTag { return splice(node,map.close,map.end,">${map_binding_xml(connection)}</Map>") }
+    insert_xml(node,"Map",[],map_binding_xml(connection))?
+}
+
+priv fn schema_xml(s: XmlSchemaDef) -> str {
+    if !s.raw.is_empty() { return s.raw.clone() }
+    let ns = if s.uri.is_empty() { "" } else { " Namespace=\"${escaped_attr(s.uri)}\"" }
+    "<Schema ID=\"${escaped_attr(s.id)}\"$ns>${s.xsd}</Schema>"
+}
+
+priv fn xml_maps_text(s: XmlMaps, connections: Vec<u64>) -> str fails { Invalid } {
+    let selection = escaped_attr(selection_text(s.prefixes))
+    if s.part.is_empty() {
+        let out = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<MapInfo xmlns=\"$MAIN_XML\" SelectionNamespaces=\"$selection\">"
+        for sc in s.schemas { out.push(schema_xml(sc)) }
+        for i in 0..s.maps.len() { out.push(map_xml(s.maps[i],connections[i])?) }
+        out.push("</MapInfo>")
+        return out
+    }
+    let text = s.part.clone()
+    let kids = root_children(text)?
+    let kept_schemas: std.Set<str> = std.Set.new()
+    for sc in s.schemas { if !sc.raw.is_empty() { let _ = kept_schemas.insert(sc.id.clone()) } }
+    let out = ""
+    let pos: u64 = 0
+    let last_schema: u64 = std.u64.MAX
+    let last_map: u64 = std.u64.MAX
+    for c in kids {
+        if c.local!="Schema" && c.local!="Map" { continue }
+        out.push(text[pos..c.start])
+        pos = c.end
+        let node = text[c.start..c.end].clone()
+        if c.local=="Schema" {
+            let id = xml.decode(attr(element(node,"Schema")?.tag,node,"ID"))
+            if kept_schemas.contains(id) { out.push(node) }
+            last_schema = out.len()
+            continue
+        }
+        let id = std.num.parse_u64(attr(element(node,"Map")?.tag,node,"ID")) ?? 0
+        let i = map_by_id(s,id)
+        if i!=std.u64.MAX && !s.maps[i].raw.is_empty() { out.push(map_xml(s.maps[i],connections[i])?) }
+        last_map = out.len()
+    }
+    out.push(text[pos..text.len()])
+    let fresh_maps = ""
+    for i in 0..s.maps.len() { if s.maps[i].raw.is_empty() { fresh_maps.push(map_xml(s.maps[i],connections[i])?) } }
+    let fresh_schemas = ""
+    for sc in s.schemas { if sc.raw.is_empty() { fresh_schemas.push(schema_xml(sc)) } }
+    // Maps follow the schemas (CT_MapInfo is a sequence).
+    if !fresh_maps.is_empty() {
+        if last_map!=std.u64.MAX { out = splice(out,last_map,last_map,fresh_maps) }
+        else { out = append_xml(out,"MapInfo",fresh_maps)? }
+    }
+    if !fresh_schemas.is_empty() {
+        let at = if last_schema!=std.u64.MAX { last_schema } else { element(out,"MapInfo")?.tag.end }
+        out = splice(out,at,at,fresh_schemas)
+    }
+    let root = element(out,"MapInfo")?
+    if xml.decode(attr(root.tag,out,"SelectionNamespaces"))!=selection_text(s.prefixes) {
+        out = splice(out,root.tag.start,root.tag.end,rewrite_tag(out[root.tag.start..root.tag.end].clone(),["SelectionNamespaces"],[AttrSet { name: "SelectionNamespaces",value: selection_text(s.prefixes) }]))
+    }
+    out
+}
+
+priv fn single_cell_xml(c: XmlCell, n: u64, connection: u64) -> str {
+    if !c.raw.is_empty() && c.raw_cell==c.cell && c.id==n {
+        let .Ok(e) = try element(c.raw,"singleXmlCell") else { return c.raw.clone() }
+        if attr(e.tag,c.raw,"connectionId")=="$connection" { return c.raw.clone() }
+        return splice(c.raw,e.tag.start,e.tag.end,rewrite_tag(c.raw[e.tag.start..e.tag.end].clone(),["id","r","connectionId"],[AttrSet { name: "connectionId",value: "$connection" }]))
+    }
+    if !c.raw.is_empty() {
+        let .Ok(e) = try element(c.raw,"singleXmlCell") else { return c.raw.clone() }
+        let sets: Vec<AttrSet> = [AttrSet { name: "id",value: "$n" },AttrSet { name: "r",value: label(c.cell) },AttrSet { name: "connectionId",value: "$connection" }]
+        return splice(c.raw,e.tag.start,e.tag.end,rewrite_tag(c.raw[e.tag.start..e.tag.end].clone(),["id","r","connectionId"],sets))
+    }
+    let unique = if c.unique.is_empty() { xpath_leaf(c.xpath) } else { c.unique.clone() }
+    "<singleXmlCell id=\"$n\" r=\"${label(c.cell)}\" connectionId=\"$connection\"><xmlCellPr id=\"1\" uniqueName=\"${escaped_attr(unique)}\"><xmlPr mapId=\"${c.map_id}\" xpath=\"${escaped_attr(c.xpath)}\" xmlDataType=\"${escaped_attr(c.kind)}\"/></xmlCellPr></singleXmlCell>"
+}
+
+priv fn map_connection(s: XmlMaps, connections: Vec<u64>, map_id: u64) -> u64 {
+    let i = map_by_id(s,map_id)
+    if i==std.u64.MAX || i>=connections.len() { return 0 }
+    connections[i]
+}
+
+priv fn add_rel(mut z: zip.Archive, owner: str, kind: str, target: str) fails { Invalid } {
+    let folder = std.path.parent_in(.Posix,owner) ?? ""
+    let file = std.path.file_name_in(.Posix,owner) ?? ""
+    let path = "$folder/_rels/$file.rels"
+    let rels = if z.find(path).is_some() { xml_part(z,path)? } else { "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>" }
+    let used: std.Set<str> = std.Set.new()
+    for e in elements(rels,"Relationship")? { let _ = used.insert(attr(e.tag,rels,"Id")) }
+    let n: u64 = 1
+    while used.contains("rId$n") { n += 1 }
+    store_part(mut z,path,append_xml(rels,"Relationships","<Relationship Id=\"rId$n\" Type=\"$DOC_REL/$kind\" Target=\"$target\"/>")?)?
+}
+
+priv fn drop_rel(mut z: zip.Archive, owner: str, kind: str) fails { Invalid } {
+    let folder = std.path.parent_in(.Posix,owner) ?? ""
+    let file = std.path.file_name_in(.Posix,owner) ?? ""
+    let path = "$folder/_rels/$file.rels"
+    if z.find(path).is_none() { return }
+    let rels = xml_part(z,path)?
+    let found = elements(rels,"Relationship")?
+    let i = found.len()
+    let out = rels.clone()
+    while i>0 {
+        i -= 1
+        if attr(found[i].tag,rels,"Type").ends_with("/$kind") { out = splice(out,found[i].tag.start,found[i].end,"") }
+    }
+    store_part(mut z,path,out)?
+}
+
+priv fn add_type_override(mut z: zip.Archive, part: str, kind: str) fails { Invalid } {
+    let types = xml_part(z,"[Content_Types].xml")?
+    if types.contains("PartName=\"/$part\"") || types.contains("PartName='/$part'") { return }
+    store_part(mut z,"[Content_Types].xml",append_xml(types,"Types","<Override PartName=\"/$part\" ContentType=\"$kind\"/>")?)?
+}
+
+priv fn drop_override(mut z: zip.Archive, part: str) fails { Invalid } {
+    let types = xml_part(z,"[Content_Types].xml")?
+    let found = elements(types,"Override")?
+    let i = found.len()
+    let out = types.clone()
+    while i>0 {
+        i -= 1
+        if attr(found[i].tag,types,"PartName")=="/$part" { out = splice(out,found[i].tag.start,found[i].end,"") }
+    }
+    if out!=types { store_part(mut z,"[Content_Types].xml",out)? }
+}
+
+// A connection for each map that saves its data source: an existing one is
+// pointed at the current file, a new one is added, and a dropped one goes.
+priv fn save_map_connections(mut z: zip.Archive, s: XmlMaps) -> Vec<u64> fails { Invalid } {
+    let out: Vec<u64> = []
+    let needed = false
+    for m in s.maps {
+        out.push(if m.save_source && !m.source.is_empty() { m.connection } else { 0 })
+        if m.binding_edited { needed = true }
+    }
+    if !needed && s.gone_connections.is_empty() { return out }
+    let path = related_part(z,"xl/workbook.xml","connections")
+    let fresh = path.is_empty() || z.find(path).is_none()
+    if fresh { path = "xl/connections.xml" }
+    let text = if fresh { "<connections xmlns=\"$MAIN_XML\"/>" } else { xml_part(z,path)? }
+    let next: u64 = 1
+    for e in elements(text,"connection")? { next = std.num.max(next,(std.num.parse_u64(attr(e.tag,text,"id")) ?? 0)+1) }
+    for gone in s.gone_connections {
+        let found = elements(text,"connection")?
+        let j = found.len()
+        while j>0 {
+            j -= 1
+            if (std.num.parse_u64(attr(found[j].tag,text,"id")) ?? 0)==gone { text = splice(text,found[j].tag.start,found[j].end,"") }
+        }
+    }
+    for i in 0..s.maps.len() {
+        let m = s.maps[i]
+        if !m.binding_edited { continue }
+        // Drop or repoint the map's own connection.
+        let found = elements(text,"connection")?
+        let j = found.len()
+        while j>0 {
+            j -= 1
+            let e = found[j]
+            if m.connection==0 || (std.num.parse_u64(attr(e.tag,text,"id")) ?? 0)!=m.connection { continue }
+            let node = text[e.tag.start..e.end].clone()
+            if out[i]==0 {
+                text = splice(text,e.tag.start,e.end,"")
+                continue
+            }
+            for w in elements(node,"webPr")? {
+                let updated = splice(node,w.tag.start,w.tag.end,rewrite_tag(node[w.tag.start..w.tag.end].clone(),["xml","sourceData","parsePre","consecutive","firstRow","xl97","textDates","xl2000","url","post","htmlTables","htmlFormat","editPage"],[AttrSet { name: "url",value: m.source.clone() }]))
+                text = splice(text,e.tag.start,e.end,updated)
+                break
+            }
+        }
+        if m.save_source && !m.source.is_empty() && m.connection==0 {
+            let stem = file_stem(m.source)
+            let node = "<connection id=\"$next\" name=\"${escaped_attr(stem)}\" type=\"4\" refreshedVersion=\"8\" background=\"1\"><webPr xml=\"1\" sourceData=\"1\" url=\"${escaped_attr(m.source)}\" htmlTables=\"1\" htmlFormat=\"all\"/></connection>"
+            text = append_xml(text,"connections",node)?
+            out[i] = next
+            next += 1
+        }
+    }
+    if elements(text,"connection")?.is_empty() {
+        if !fresh {
+            let _ = z.remove(path)
+            drop_rel(mut z,"xl/workbook.xml","connections")?
+            drop_override(mut z,path)?
+        }
+        return out
+    }
+    store_part(mut z,path,text)?
+    if fresh {
+        add_rel(mut z,"xl/workbook.xml","connections","connections.xml")?
+        add_type_override(mut z,path,"application/vnd.openxmlformats-officedocument.spreadsheetml.connections+xml")?
+    }
+    out
+}
+
+priv fn table_paths(z: zip.Archive, sheet: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let folder = std.path.parent_in(.Posix,sheet) ?? ""
+    let file = std.path.file_name_in(.Posix,sheet) ?? ""
+    let links = "$folder/_rels/$file.rels"
+    if z.find(links).is_none() { return out }
+    let .Ok(rels) = try xml_part(z,links) else { return out }
+    let .Ok(found) = try elements(rels,"Relationship") else { return out }
+    for e in found {
+        if attr(e.tag,rels,"Type").ends_with("/table") && attr(e.tag,rels,"TargetMode")!="External" { out.push(rel_target(folder,attr(e.tag,rels,"Target"))) }
+    }
+    out
+}
+
+// Set or remove a table's XML mapping: tableType, connectionId and one
+// xmlColumnPr per mapped column; unmapped columns lose theirs.
+priv fn xml_table_text(text: str, t: XmlTableMap, s: XmlMaps, connections: Vec<u64>) -> str fails { Invalid } {
+    let out = text.clone()
+    let columns = elements(out,"tableColumn")?
+    let connection: u64 = 0
+    for c in t.columns { connection = std.num.max(connection,map_connection(s,connections,c.map_id)) }
+    let j = columns.len()
+    while j>0 {
+        j -= 1
+        let e = columns[j]
+        let node = out[e.tag.start..e.end].clone()
+        let mapped: Option<XmlColumnMap> = .None
+        for c in t.columns { if c.col==j { mapped = .Some(c.clone()) } }
+        let existing = elements(node,"xmlColumnPr")?
+        let updated = node.clone()
+        if mapped is .Some(c) {
+            let pr = "<xmlColumnPr mapId=\"${c.map_id}\" xpath=\"${escaped_attr(c.xpath)}\" xmlDataType=\"${escaped_attr(c.kind)}\"/>"
+            if !existing.is_empty() {
+                let x = existing[0]
+                let same = attr(x.tag,node,"mapId")=="${c.map_id}" && xml.decode(attr(x.tag,node,"xpath"))==c.xpath && attr(x.tag,node,"xmlDataType")==c.kind
+                if !same {
+                    let sets: Vec<AttrSet> = [AttrSet { name: "mapId",value: "${c.map_id}" },AttrSet { name: "xpath",value: c.xpath.clone() },AttrSet { name: "xmlDataType",value: c.kind.clone() }]
+                    updated = splice(node,x.tag.start,x.tag.end,rewrite_tag(node[x.tag.start..x.tag.end].clone(),["mapId","xpath","denormalized","xmlDataType"],sets))
+                }
+            } else {
+                let head = element(updated,"tableColumn")?
+                if head.tag.kind is .EmptyTag { updated = splice(updated,head.close,head.end,">$pr</tableColumn>") }
+                else { updated = insert_xml(updated,"tableColumn",["extLst"],pr)? }
+            }
+            let head = element(updated,"tableColumn")?
+            if xml.decode(attr(head.tag,updated,"uniqueName"))!=c.unique && !c.unique.is_empty() {
+                updated = splice(updated,head.tag.start,head.tag.end,rewrite_tag(updated[head.tag.start..head.tag.end].clone(),column_attr_order(),[AttrSet { name: "uniqueName",value: c.unique.clone() }]))
+            }
+        } else if !existing.is_empty() {
+            updated = splice(node,existing[0].tag.start,existing[0].end,"")
+        }
+        if updated!=node { out = splice(out,e.tag.start,e.end,updated) }
+    }
+    let root = element(out,"table")?
+    let sets: Vec<AttrSet> = []
+    if t.columns.is_empty() {
+        sets.push(AttrSet { name: "tableType",remove: true })
+        sets.push(AttrSet { name: "connectionId",remove: true })
+    } else {
+        if attr(root.tag,out,"tableType")!="xml" { sets.push(AttrSet { name: "tableType",value: "xml" }) }
+        let had = attr(root.tag,out,"connectionId")
+        if connection>0 && had!="$connection" { sets.push(AttrSet { name: "connectionId",value: "$connection" }) }
+        if connection==0 && !had.is_empty() { sets.push(AttrSet { name: "connectionId",remove: true }) }
+    }
+    if sets.is_empty() { return out }
+    splice(out,root.tag.start,root.tag.end,rewrite_tag(out[root.tag.start..root.tag.end].clone(),table_attr_order(),sets))
+}
+
+priv fn xml_cells_changed(pages: Vec<Page>) -> bool {
+    for p in pages { if p.xml_cells.changed { return true } }
+    false
+}
+
+priv fn save_xml_maps(mut z: zip.Archive, pages: Vec<Page>, paths: Vec<str>) fails { Invalid } {
+    if pages.is_empty() { return }
+    let s = pages[0].xml_maps
+    if s.blocked || !s.changed && !xml_cells_changed(pages) { return }
+    let connections = save_map_connections(mut z,s)?
+    if s.changed {
+        let path = if s.path.is_empty() { "xl/xmlMaps.xml" } else { s.path.clone() }
+        if s.maps.is_empty() {
+            if z.find(path).is_some() {
+                let _ = z.remove(path)
+                drop_rel(mut z,"xl/workbook.xml","xmlMaps")?
+                drop_override(mut z,path)?
+            }
+        } else {
+            let fresh = z.find(path).is_none()
+            store_part(mut z,path,xml_maps_text(s,connections)?)?
+            if fresh {
+                add_rel(mut z,"xl/workbook.xml","xmlMaps",path[3..path.len()].clone())?
+                add_type_override(mut z,path,"application/xml")?
+            }
+        }
+    }
+    for i in 0..pages.len() {
+        let cells = pages[i].xml_cells
+        if cells.blocked || i>=paths.len() || !cells.changed && !s.changed { continue }
+        if !cells.changed && cells.items.is_empty() { continue }
+        let path = cells.path.clone()
+        if cells.items.is_empty() {
+            if !path.is_empty() && z.find(path).is_some() {
+                let _ = z.remove(path)
+                drop_rel(mut z,paths[i],"tableSingleCells")?
+                drop_override(mut z,path)?
+            }
+            continue
+        }
+        let body = ""
+        for n in 0..cells.items.len() { body.push(single_cell_xml(cells.items[n],n+1,map_connection(s,connections,cells.items[n].map_id))) }
+        let text = if !cells.part.is_empty() && path.len()>0 && z.find(path).is_some() {
+            let kids = root_children(cells.part)?
+            let first = cells.part.len()
+            let last: u64 = 0
+            for c in kids { if c.local=="singleXmlCell" {
+                first = std.num.min(first,c.start)
+                last = std.num.max(last,c.end) } }
+            if last==0 { append_xml(cells.part,"singleXmlCells",body)? } else { splice(cells.part,first,last,body) }
+        } else { "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<singleXmlCells xmlns=\"$MAIN_XML\">$body</singleXmlCells>" }
+        if path.is_empty() || z.find(path).is_none() {
+            let n: u64 = 1
+            while z.find("xl/tables/tableSingleCells$n.xml").is_some() { n += 1 }
+            path = "xl/tables/tableSingleCells$n.xml"
+            add_rel(mut z,paths[i],"tableSingleCells","../tables/tableSingleCells$n.xml")?
+            add_type_override(mut z,path,"application/vnd.openxmlformats-officedocument.spreadsheetml.tableSingleCells+xml")?
+        }
+        store_part(mut z,path,text)?
+    }
+    if !s.changed { return }
+    // Tables, after save_definitions wrote any new ones.
+    for i in 0..pages.len() {
+        if i>=paths.len() { continue }
+        for path in table_paths(z,paths[i]) {
+            let .Ok(text) = try xml_part(z,path) else { continue }
+            let .Ok(root) = try element(text,"table") else { continue }
+            let title = std.text.upper(xml.decode(attr(root.tag,text,"displayName")))
+            let mapped: Option<XmlTableMap> = .None
+            for t in s.tables { if std.text.upper(t.title)==title { mapped = .Some(t.clone()) } }
+            let dropped = false
+            for d in s.dropped { if std.text.upper(d)==title { dropped = true } }
+            if mapped.is_none() && !dropped { continue }
+            let t = mapped ?? XmlTableMap { title: title.clone() }
+            let updated = xml_table_text(text,t,s,connections)?
+            if updated!=text { store_part(mut z,path,updated)? }
+        }
+    }
+}
