@@ -6,7 +6,8 @@ namespace sheets
 @derive(Copy)
 priv struct VbaReduction {
     sum: u64, counter: u64, store: Option<VbaOperand> = .None,
-    subtract: bool = false,
+    subtract: bool = false, heap: bool = false, nested: bool = false,
+    scale: i64 = 1, offset: i64 = 0,
 }
 
 priv fn vba_reduction(plan: VbaPlan,start: u64,end: u64) -> Option<VbaReduction> {
@@ -48,17 +49,25 @@ priv fn vba_reduce(r: VbaReduction,mut rt: VbaRuntime,mut f: VbaFrame,start: u64
     let step = st.step.i
     if step==0 || rt.stack[i].constant || vba_numeric_slot(rt,f,r.counter,.Long)!=.Some(i) { return .None }
     let .Long(n) = rt.stack[i].data else { return .None }
-    let .Some(d) = vba_numeric_slot(rt,f,r.sum,.Double) else { return .None }
-    let .Double(seed) = rt.stack[d].data else { return .None }
-    if rt.stack[d].constant || !seed.is_finite() { return .None }
+    let d = if r.heap { r.sum } else { vba_numeric_slot(rt,f,r.sum,.Double) ?? std.u64.MAX }
+    if d==std.u64.MAX { return .None }
+    let target = if r.heap { rt.heap[d] } else { rt.stack[d] }
+    let .Double(seed) = target.data else { return .None }
+    if target.constant || !seed.is_finite() { return .None }
     let first = n.to_i64()
     let delta = st.limit.i-first
     if (step>0 && delta<0) || (step<0 && delta>0) { return .None }
     let trips = (delta/step).to_u64()+1
-    let count = std.num.min(trips,(extra+1)/width)
+    let cost = if r.nested { width+1 } else { width }
+    let count = std.num.min(trips,(extra+1)/cost)
     if count==0 { return .None }
     let next = first+count.to_i64()*step
     if next< -2147483648 || next>2147483647 { return .None }
+    // The inlined map is affine, so extrema occur at the endpoints.
+    // An overflow must run normally for the original handler and line.
+    let low = first*r.scale+r.offset
+    let high = (next-step)*r.scale+r.offset
+    if low< -2147483648 || low>2147483647 || high< -2147483648 || high>2147483647 { return .None }
     if r.store is .Some(a) {
         if step!=1 { return .None }
         let .Some((h,at)) = vba_indexed_slot(rt,f,a) else { return .None }
@@ -72,17 +81,24 @@ priv fn vba_reduce(r: VbaReduction,mut rt: VbaRuntime,mut f: VbaFrame,start: u64
         }
     }
     let total = seed
-    let value = first
-    if r.subtract {
-        for _ in 0..count { total -= value.to_f64()
-            value += step }
+    // Only reassociate when the seed and every partial result are
+    // exact integers. Otherwise preserve source-order Double rounding.
+    let bound = std.num.max(low.abs(),high.abs()).to_f64()*count.to_f64()
+    if seed.abs()+bound<9007199254740992.0 && seed==seed.to_i64().to_f64() && (seed!=0.0 || low!=0 || high!=0) {
+        let delta = (low+high).to_f64()*count.to_f64()*0.5
+        total = if r.subtract { seed-delta } else { seed+delta }
     } else {
-        for _ in 0..count { total += value.to_f64()
-            value += step }
+        let value = first
+        for _ in 0..count {
+            let term = (value*r.scale+r.offset).to_f64()
+            total = if r.subtract { total-term } else { total+term }
+            value += step
+        }
     }
-    rt.stack[d].data = .Double(total)
+    if r.heap { rt.heap[d].data = .Double(total) } else { rt.stack[d].data = .Double(total) }
+    if r.nested { rt.calls += count }
     rt.stack[i].data = .Long(next.to_i32())
-    rt.steps += count*width-1
+    rt.steps += count*cost-1
     f.line = start+width-1
     .Some(if trips==count { start+width } else { start })
 }

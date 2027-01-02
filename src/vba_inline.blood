@@ -1,0 +1,71 @@
+namespace sheets
+
+// Specialize a single-call loop only after resolving its receiver and
+// checking its storage. No pointers or object handles survive the slice.
+priv fn vba_unary_long(s: VbaStatement,pc: u64) -> bool {
+    if s.mate!=.Some(pc+2) || s.parameters.len()!=1 { return false }
+    let arg = s.parameters[0]
+    arg.mode=="ByVal" && !arg.array && !arg.variadic && std.text.eq_ignore_ascii_case(arg.type_name,"LONG")
+}
+
+priv fn vba_method_sum(prog: VbaProgram,rt: VbaRuntime,f: VbaFrame,e: VbaExpression) -> Option<VbaReduction> {
+    let call = e.nodes[e.root]
+    if call.kind!=.Call || call.children.len()!=2 { return .None }
+    let member = e.nodes[call.children[0]]
+    if member.kind!=.Member || member.text!="." || member.children.len()!=2 { return .None }
+    let .Some(counter) = e.nodes[call.children[1]].local else { return .None }
+    let .Some(slot) = e.nodes[member.children[0]].local else { return .None }
+    if slot>=f.slots.len() { return .None }
+    let .Stack(o) = f.slots[slot] else { return .None }
+    let (tag,handle) = vba_slot_reference(rt.stack[o])
+    if tag!=.Object || handle<=0 || handle.to_u64()>=rt.objects.len() { return .None }
+    let obj = rt.objects[handle.to_u64()]
+    if obj.class!="CLASS" || obj.form!=0 { return .None }
+    let .Some(p) = prog.plans[obj.module].members.lookup(vba_node_key(e.nodes[member.children[1]])) else { return .None }
+    let m = prog.modules[p.module]
+    let s = m.statements[p.stmt]
+    if s.kind!="Sub" || !vba_unary_long(s,p.stmt) || std.text.eq_ignore_ascii_case(s.visibility,"PRIVATE") { return .None }
+    let body = m.statements[p.stmt+1]
+    if !prog.plans[p.module].active[p.stmt+1] || body.kind!="Assignment" || body.expressions.len()!=2 { return .None }
+    let lhs = body.expressions[0]
+    let dest = lhs.nodes[lhs.root]
+    if dest.kind!=.Name || dest.local.is_some() { return .None }
+    let .Some(field) = obj.fields.lookup(dest.key) else { return .None }
+    let rhs = body.expressions[1]
+    let op = rhs.nodes[rhs.root]
+    if op.kind!=.Binary || !(op.text=="+" || op.text=="-") { return .None }
+    let a = rhs.nodes[op.children[0]]
+    if a.kind!=.Name || a.key!=dest.key || rhs.nodes[op.children[1]].local!=.Some(0) { return .None }
+    .Some(VbaReduction { counter, sum: field, heap: true, nested: true, subtract: op.text=="-" })
+}
+
+priv fn vba_inline_sum(prog: VbaProgram,rt: VbaRuntime,f: VbaFrame,start: u64) -> Option<VbaReduction> {
+    if f.me!=0 || rt.depth>=rt.depth_limit || rt.nest { return .None }
+    let stmt = prog.modules[f.module].statements[start]
+    if stmt.kind=="Call" && stmt.expressions.len()==1 { return vba_method_sum(prog,rt,f,stmt.expressions[0]) }
+    if stmt.kind!="Assignment" || stmt.expressions.len()!=2 { return .None }
+    let lhs = stmt.expressions[0]
+    let .Some(sum) = lhs.nodes[lhs.root].local else { return .None }
+    let e = stmt.expressions[1]
+    let op = e.nodes[e.root]
+    if op.kind!=.Binary || !(op.text=="+" || op.text=="-") || e.nodes[op.children[0]].local!=.Some(sum) { return .None }
+    let call = e.nodes[op.children[1]]
+    if call.kind!=.Call || call.children.len()!=2 { return .None }
+    let name = e.nodes[call.children[0]]
+    if name.kind!=.Name || vba_bound_place(rt,f,name).is_some() { return .None }
+    let .Some(counter) = e.nodes[call.children[1]].local else { return .None }
+    let .Some(p) = vba_find_callable(prog,f,name.key,false) else { return .None }
+    let s = prog.modules[p.module].statements[p.stmt]
+    if s.kind!="Function" || !vba_unary_long(s,p.stmt) { return .None }
+    let code = prog.plans[p.module].code[p.stmt+1]
+    if code.dest.slot!=1 || code.dest.tag!=.Long || code.a.slot!=0 || code.b.slot!=std.u64.MAX { return .None }
+    let r = VbaReduction { counter, sum, nested: true, subtract: op.text=="-" }
+    match code.op {
+        .Copy => {},
+        .Multiply => { r.scale = code.b.literal.to_i64() },
+        .Add => { r.offset = code.b.literal.to_i64() },
+        .Subtract => { r.offset = -code.b.literal.to_i64() },
+        _ => return .None,
+    }
+    .Some(r)
+}
