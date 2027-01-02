@@ -1,5 +1,13 @@
 namespace sheets
 
+// One edge's colour. Neither rgb nor theme is Excel's Automatic colour,
+// which draws black. A theme reference keeps following the workbook theme.
+@derive(Copy,Eq)
+priv struct EdgeInk { rgb: Option<u32> = .None, theme: Option<ThemeColor> = .None }
+
+// The colour Sheets gave new borders before Line Color existed.
+priv fn default_pen() -> EdgeInk { EdgeInk { rgb: .Some(0x465466) } }
+
 // Four base-five digits, from left through bottom. Zero means absent in
 // visible edges and unchanged in edits. The 625 marker starts from no border.
 @derive(Copy,Eq)
@@ -10,6 +18,67 @@ priv struct CellEdges {
     // Four 16-bit indices into an import-local dictionary of edge XML.
     // Equal weights alone cannot distinguish dashed or colored borders.
     identity: u64 = 0,
+    left: EdgeInk = EdgeInk {},
+    right: EdgeInk = EdgeInk {},
+    top: EdgeInk = EdgeInk {},
+    bottom: EdgeInk = EdgeInk {},
+}
+
+// Sides are numbered as in CellEdges.visible: left, right, top, bottom.
+priv fn edge_ink(e: CellEdges,side: u64) -> EdgeInk {
+    if side==0 { e.left } else if side==1 { e.right } else if side==2 { e.top } else { e.bottom }
+}
+
+priv fn with_edge_ink(e: CellEdges,side: u64,ink: EdgeInk) -> CellEdges {
+    if side==0 { CellEdges { left: ink,..e } } else if side==1 { CellEdges { right: ink,..e } }
+    else if side==2 { CellEdges { top: ink,..e } } else { CellEdges { bottom: ink,..e } }
+}
+
+priv fn edge_rgb(ink: EdgeInk) -> u32 { ink.rgb ?? 0x000000 }
+
+priv fn edge_color_xml(ink: EdgeInk) -> str {
+    if ink.theme is .Some(c) { return theme_color_xml("color",c) }
+    if ink.rgb is .Some(rgb) { return "<color rgb='FF${rule_hex(rgb)}'/>" }
+    "<color indexed='64'/>"
+}
+
+priv fn edge_ink_key(e: CellEdges) -> str {
+    let out = ""
+    for side in 0..4 {
+        let ink = edge_ink(e,side)
+        if ink.theme is .Some(c) { out.push("t${c.slot}:${c.tint};") }
+        else if ink.rgb is .Some(rgb) { out.push("${rgb};") } else { out.push("a;") }
+    }
+    out
+}
+
+// Home → Borders → Line Color: lineColor:#RRGGBB, lineColorTheme:<slot>:<tint>
+// or lineColorAuto. As in Excel, it sets the pen for the next borders drawn
+// rather than recolouring existing ones. Every sheet shares the pen.
+priv fn choose_line_pen(mut b: Book,op: str) -> bool {
+    let t = b.pages[b.tab].theme
+    let pen = EdgeInk {}
+    if op.starts_with("lineColor:") {
+        let .Some(rgb) = rule_rgb(op[10..op.len()]) else { b.info = "Enter a color as #RRGGBB"
+            return false }
+        pen = EdgeInk { rgb: .Some(rgb) }
+    } else if op.starts_with("lineColorTheme:") {
+        let .Some(c) = theme_op(op) else { return false }
+        pen = EdgeInk { rgb: .Some(theme_rgb(t,c)),theme: .Some(c) }
+    } else if op!="lineColorAuto" { return false }
+    for i in 0..b.pages.len() { b.pages[i].line_pen = pen }
+    b.info = if op=="lineColorAuto" { "Line Color: Automatic" } else { "Line Color: #${rule_hex(edge_rgb(pen))}" }
+    false
+}
+
+// A theme change recolours the edges that refer to the theme.
+priv fn recolor_edges(e: CellEdges,t: WorkbookTheme) -> CellEdges {
+    let out = e
+    for side in 0..4 {
+        let ink = edge_ink(e,side)
+        if ink.theme is .Some(c) { out = with_edge_ink(out,side,EdgeInk { rgb: .Some(theme_rgb(t,c)),theme: .Some(c) }) }
+    }
+    out
 }
 
 priv fn edge_weight(style: str) -> u64 {
@@ -26,13 +95,17 @@ priv fn edge_style(n: u64) -> str {
     if n==4 { "double" } else if n==3 { "thick" } else if n==2 { "medium" } else { "thin" }
 }
 
-priv fn border_codes(source: str) -> Vec<CellEdges> fails { Invalid } {
+priv fn border_codes(source: str,theme: WorkbookTheme) -> Vec<CellEdges> fails { Invalid } {
     let result: Vec<CellEdges> = []
     let ids: Map<str,u64> = Map.new()
+    let names = ["left","right","top","bottom"]
     for node in records(source,"borders","border")? {
         let code: u64 = 0
         let identity: u64 = 0
-        for edge in ["bottom","top","right","left"] {
+        let edges = CellEdges {}
+        for n in 0..4 {
+            let side = 3-n
+            let edge = names[side]
             code *= 5
             identity *= 65536
             if (try element(node,edge)) is .Ok(e) {
@@ -42,14 +115,19 @@ priv fn border_codes(source: str) -> Vec<CellEdges> fails { Invalid } {
                 let key = node[e.tag.name_end..e.close].clone()
                 if !ids.contains(key) && ids.len()<65535 { ids.insert(key.clone(),ids.len()+1) }
                 identity += ids.get(key) ?? 0
+                if e.tag.kind is .StartTag {
+                    let inner = node[e.tag.start..e.end].clone()
+                    let (rgb,ref) = style_color(inner,"color",theme)
+                    edges = with_edge_ink(edges,side,EdgeInk { rgb,theme: ref })
+                }
             }
         }
-        result.push(CellEdges { visible: code,identity })
+        result.push(CellEdges { visible: code,identity,..edges })
     }
     result
 }
 
-priv fn border_variant(mut styles: Styles,base: u64,edits: u64) -> u64 fails { Invalid } {
+priv fn border_variant(mut styles: Styles,base: u64,edits: u64,inks: CellEdges) -> u64 fails { Invalid } {
     if edits==0 { return 0 }
     if base>=styles.borders.len() { fail .File }
     let node = if edits%1250>=625 { "<border><left/><right/><top/><bottom/><diagonal/></border>" } else { styles.borders[base].clone() }
@@ -64,7 +142,7 @@ priv fn border_variant(mut styles: Styles,base: u64,edits: u64) -> u64 fails { I
             if omit && (try element(node,name)) is .Ok(e) { node = replace_element(node,e,"<$name/>") }
             continue
         }
-        let side = "<$name style='${edge_style(weight)}'><color rgb='FF465466'/></$name>"
+        let side = "<$name style='${edge_style(weight)}'>${edge_color_xml(edge_ink(inks,i))}</$name>"
         if (try element(node,name)) is .Ok(e) { node = replace_element(node,e,side) }
         else {
             let after: Vec<str> = []
@@ -80,6 +158,11 @@ priv fn border_variant(mut styles: Styles,base: u64,edits: u64) -> u64 fails { I
 }
 
 priv fn border_look(before: CellLook,op: str,areas: Vec<Rect>,k: u64,enable: bool) -> CellLook {
+    border_look_pen(before,op,areas,k,enable,default_pen())
+}
+
+// Draws the chosen edges with `pen`, Home → Borders → Line Color.
+priv fn border_look_pen(before: CellLook,op: str,areas: Vec<Rect>,k: u64,enable: bool,pen: EdgeInk) -> CellLook {
     let edges = before.edges
     if op=="borderNone" || op=="border" && !enable { edges = CellEdges {} }
     else {
@@ -107,11 +190,12 @@ priv fn border_look(before: CellLook,op: str,areas: Vec<Rect>,k: u64,enable: boo
                 if change {
                     edges.visible = edges.visible-edges.visible/unit%5*unit+weight*unit
                     edges.edits = edges.edits-edges.edits/unit%5*unit+weight*unit
+                    edges = with_edge_ink(edges,i,pen)
                 }
                 unit *= 5
             }
         }
-        if edges.edits==before.edges.edits && edges.visible==before.edges.visible { return before.clone() }
+        if edges==before.edges { return before.clone() }
     }
     CellLook { border: edges.visible!=0,edges,change_border: true,..before.clone() }
 }
@@ -120,18 +204,25 @@ priv fn border_buttons(mut commands: RibbonStrip,normal: ui.StyleId) {
     let ops = ["borderAll","borderNone","borderOutside","borderThick","borderInside","borderBottom","borderTop","borderLeft","borderRight","borderMedium","borderDouble"]
     let labels = ["All Borders","No Border","Outside Borders","Thick Box Border","Inside Borders","Bottom Border","Top Border","Left Border","Right Border","Medium Bottom","Double Bottom"]
     for i in 0..ops.len() { ribbon_button(mut commands,ops[i],labels[i],normal,.Decorate { op: ops[i].clone() }) }
+    ribbon_button(mut commands,"lineColor","Line Color",normal,.Ribbon { name: "Line Color" })
 }
 
 priv fn paint_edges(mut v: ui.View<Msg>,edges: CellEdges,w: f32,h: f32,scale: f32) {
-    paint_edges_ink(mut v,edges,w,h,scale,0x465466)
+    paint_edge_inks(mut v,edges,w,h,scale,.None)
 }
 
 priv fn paint_edges_ink(mut v: ui.View<Msg>,edges: CellEdges,w: f32,h: f32,scale: f32,ink: u32) {
+    paint_edge_inks(mut v,edges,w,h,scale,.Some(ink))
+}
+
+// Each edge draws in its own colour unless `ink` overrides them all.
+priv fn paint_edge_inks(mut v: ui.View<Msg>,edges: CellEdges,w: f32,h: f32,scale: f32,ink: Option<u32>) {
     let unit: u64 = 1
     for i in 0..4 {
         let weight = edges.visible/unit%5
         unit *= 5
         if weight==0 { continue }
+        let rgb = ink ?? edge_rgb(edge_ink(edges,i))
         let count = if weight==4 { 2u64 } else { 1 }
         let size = std.num.max(1.0,(if weight==4 { 1.0 } else { weight.to_f32() })*scale)
         for n in 0..count {
@@ -139,7 +230,7 @@ priv fn paint_edges_ink(mut v: ui.View<Msg>,edges: CellEdges,w: f32,h: f32,scale
             let x = if i==0 { gap } else if i==1 { w-size-gap } else { 0.0 }
             let y = if i==2 { gap } else if i==3 { h-size-gap } else { 0.0 }
             let at = ui.Rect { x,y,w: if i<2 { size } else { w },h: if i<2 { h } else { size } }
-            let _ = v.paint_rect(ui.PaintRect { at,fill: ui.Color.from_rgb(ink,1.0) })
+            let _ = v.paint_rect(ui.PaintRect { at,fill: ui.Color.from_rgb(rgb,1.0) })
         }
     }
 }

@@ -1,0 +1,204 @@
+namespace sheets
+
+// Colours that are not plain rgb: the legacy indexed palette of styles.xml
+// and DrawingML scheme colours with their lumMod, lumOff, tint and shade.
+
+// The 64-colour palette of BIFF and SpreadsheetML (ECMA-376 §18.8.27).
+// Index 64 is the system foreground (automatic) and 65 the system background.
+priv fn default_indexed() -> Vec<u32> {
+    [0x000000,0xffffff,0xff0000,0x00ff00,0x0000ff,0xffff00,0xff00ff,0x00ffff,
+        0x000000,0xffffff,0xff0000,0x00ff00,0x0000ff,0xffff00,0xff00ff,0x00ffff,
+        0x800000,0x008000,0x000080,0x808000,0x800080,0x008080,0xc0c0c0,0x808080,
+        0x9999ff,0x993366,0xffffcc,0xccffff,0x660066,0xff8080,0x0066cc,0xccccff,
+        0x000080,0xff00ff,0xffff00,0x00ffff,0x800080,0x800000,0x008080,0x0000ff,
+        0x00ccff,0xccffff,0xccffcc,0xffff99,0x99ccff,0xff99cc,0xcc99ff,0xffcc99,
+        0x3366ff,0x33cccc,0x99cc00,0xffcc00,0xff9900,0xff6600,0x666699,0x969696,
+        0x003366,0x339966,0x003300,0x333300,0x993300,0x993366,0x333399,0x333333]
+}
+
+// A custom <colors><indexedColors> replaces the palette from index 0 on;
+// an empty list means the default palette.
+priv fn read_indexed(styles: str) -> Vec<u32> {
+    let .Ok(block) = try element(styles,"indexedColors") else { return [] }
+    if block.tag.kind is .EmptyTag { return [] }
+    let inner = styles[block.tag.start..block.end].clone()
+    let out: Vec<u32> = []
+    let .Ok(found) = try elements(inner,"rgbColor") else { return [] }
+    for e in found {
+        if out.len()>=64 { break }
+        out.push(xml_rule_rgb(attr(e.tag,inner,"rgb")) ?? 0)
+    }
+    out
+}
+
+priv fn workbook_indexed(z: zip.Archive) -> Vec<u32> {
+    let .Ok(path) = try style_path(z) else { return [] }
+    if path.is_empty() { return [] }
+    let .Ok(source) = try xml_part(z,path) else { return [] }
+    read_indexed(source)
+}
+
+// Automatic (64) has no colour of its own; callers choose black or none.
+priv fn indexed_rgb(t: WorkbookTheme,n: u64) -> Option<u32> {
+    if n==64 { return .None }
+    if n==65 { return .Some(0xffffff) }
+    if n<t.indexed.len() { return .Some(t.indexed[n]) }
+    let d = default_indexed()
+    if n<d.len() { .Some(d[n]) } else { .None }
+}
+
+// A DrawingML scheme colour (a:schemeClr) with the transforms charts use.
+// Slots use the SpreadsheetML index order of WorkbookTheme.colors.
+@derive(Copy,Eq)
+priv struct SchemeColor {
+    slot: u64 = 0,
+    lum_mod: f64 = 1.0,
+    lum_off: f64 = 0.0,
+    sat_mod: f64 = 1.0,
+    tint: f64 = 1.0,
+    shade: f64 = 1.0,
+}
+
+priv fn scheme_slot_of(name: str) -> Option<u64> {
+    match name {
+        "bg1" | "lt1" => .Some(0),
+        "tx1" | "dk1" => .Some(1),
+        "bg2" | "lt2" => .Some(2),
+        "tx2" | "dk2" => .Some(3),
+        "accent1" => .Some(4), "accent2" => .Some(5), "accent3" => .Some(6),
+        "accent4" => .Some(7), "accent5" => .Some(8), "accent6" => .Some(9),
+        "hlink" => .Some(10), "folHlink" => .Some(11),
+        _ => .None,
+    }
+}
+
+// Percentages are thousandths of a percent: 75000 is 75%.
+priv fn drawing_fraction(tag: xml.Token,text: str) -> Option<f64> {
+    let n: Option<i64> = try std.num.parse_i64(attr(tag,text,"val"))
+    let .Some(v) = n else { return .None }
+    .Some(v.to_f64()/100000.0)
+}
+
+// The first a:schemeClr in `node`, with its transforms.
+priv fn read_scheme_color(node: str) -> Option<SchemeColor> {
+    let .Ok(e) = try element(node,"schemeClr") else { return .None }
+    let .Some(slot) = scheme_slot_of(attr(e.tag,node,"val")) else { return .None }
+    let c = SchemeColor { slot }
+    if e.tag.kind is .EmptyTag { return .Some(c) }
+    let inner = node[e.tag.start..e.end].clone()
+    for (name,which) in [("lumMod",0u64),("lumOff",1),("satMod",2),("tint",3),("shade",4)] {
+        let .Ok(m) = try element(inner,name) else { continue }
+        let .Some(v) = drawing_fraction(m.tag,inner) else { continue }
+        if which==0 { c.lum_mod = v } else if which==1 { c.lum_off = v } else if which==2 { c.sat_mod = v }
+        else if which==3 { c.tint = v } else { c.shade = v }
+    }
+    .Some(c)
+}
+
+priv fn hsl_of(rgb: u32) -> (f64,f64,f64) {
+    let r = (rgb/65536%256).to_f64()/255.0
+    let g = (rgb/256%256).to_f64()/255.0
+    let b = (rgb%256).to_f64()/255.0
+    let hi = std.f64.max(r,std.f64.max(g,b))
+    let lo = std.f64.min(r,std.f64.min(g,b))
+    let l = (hi+lo)/2.0
+    if hi==lo { return (0.0,0.0,l) }
+    let d = hi-lo
+    let s = if l>0.5 { d/(2.0-hi-lo) } else { d/(hi+lo) }
+    let h = if hi==r { (g-b)/d+(if g<b { 6.0 } else { 0.0 }) } else if hi==g { (b-r)/d+2.0 } else { (r-g)/d+4.0 }
+    (h/6.0,s,l)
+}
+
+priv fn hsl_part(p: f64,q: f64,hue: f64) -> f64 {
+    let t = hue
+    if t<0.0 { t += 1.0 }
+    if t>1.0 { t -= 1.0 }
+    if t<1.0/6.0 { return p+(q-p)*6.0*t }
+    if t<0.5 { return q }
+    if t<2.0/3.0 { return p+(q-p)*(2.0/3.0-t)*6.0 }
+    p
+}
+
+priv fn unit_channel(v: f64) -> u32 {
+    std.f64.round(std.f64.clamp(v,0.0,1.0)*255.0).to_u64().to_u32()
+}
+
+priv fn rgb_of_hsl(h: f64,s: f64,l: f64) -> u32 {
+    if s==0.0 {
+        let v = unit_channel(l)
+        return v*65536+v*256+v
+    }
+    let q = if l<0.5 { l*(1.0+s) } else { l+s-l*s }
+    let p = 2.0*l-q
+    unit_channel(hsl_part(p,q,h+1.0/3.0))*65536+unit_channel(hsl_part(p,q,h))*256+unit_channel(hsl_part(p,q,h-1.0/3.0))
+}
+
+// sRGB companding, for tint and shade, which mix in linear light.
+priv fn linear_of(v: f64) -> f64 {
+    if v<=0.04045 { v/12.92 } else { std.f64.pow((v+0.055)/1.055,2.4) }
+}
+
+priv fn companded(v: f64) -> f64 {
+    if v<=0.0031308 { v*12.92 } else { 1.055*std.f64.pow(v,1.0/2.4)-0.055 }
+}
+
+priv fn mix_linear(rgb: u32,scale: f64,add: f64) -> u32 {
+    let out: u32 = 0
+    for shift in [65536u32,256,1] {
+        let v = (rgb/shift%256).to_f64()/255.0
+        out += unit_channel(companded(std.f64.clamp(linear_of(v)*scale+add,0.0,1.0)))*shift
+    }
+    out
+}
+
+// DrawingML transforms (ECMA-376 §20.1.2.3): satMod, lumMod and lumOff
+// work on HSL luminance as fractions, unlike SpreadsheetML's tint, which
+// steps in Excel's whole-number 240-level HLS. A tint mixes with white and
+// a shade with black in linear light.
+priv fn drawing_transform(rgb: u32,c: SchemeColor) -> u32 {
+    let out = rgb
+    if c.sat_mod!=1.0 || c.lum_mod!=1.0 || c.lum_off!=0.0 {
+        let (h,s,l) = hsl_of(rgb)
+        out = rgb_of_hsl(h,std.f64.clamp(s*c.sat_mod,0.0,1.0),std.f64.clamp(l*c.lum_mod+c.lum_off,0.0,1.0))
+    }
+    if c.tint!=1.0 { out = mix_linear(out,c.tint,1.0-c.tint) }
+    if c.shade!=1.0 { out = mix_linear(out,c.shade,0.0) }
+    out
+}
+
+priv fn drawing_rgb(t: WorkbookTheme,c: SchemeColor) -> u32 {
+    let base = if c.slot<t.colors.len() { t.colors[c.slot] } else { 0 }
+    drawing_transform(base,c)
+}
+
+test "Indexed colours use the legacy palette or the workbook's own" {
+    let t = WorkbookTheme {}
+    assert indexed_rgb(t,10)==.Some(0xff0000) && indexed_rgb(t,22)==.Some(0xc0c0c0) && indexed_rgb(t,63)==.Some(0x333333)
+    assert indexed_rgb(t,64).is_none() && indexed_rgb(t,65)==.Some(0xffffff) && indexed_rgb(t,99).is_none()
+    let styles = "<styleSheet><colors><indexedColors><rgbColor rgb='FF010203'/><rgbColor rgb='FFA0B0C0'/></indexedColors></colors></styleSheet>"
+    t.indexed = read_indexed(styles)
+    assert indexed_rgb(t,1)==.Some(0xa0b0c0) && indexed_rgb(t,0)==.Some(0x010203) && indexed_rgb(t,2)==.Some(0xff0000)
+    let (rgb,theme) = style_color("<font><color indexed='1'/></font>","color",t)
+    assert rgb==.Some(0xa0b0c0) && theme.is_none()
+    assert read_indexed("<styleSheet/>").is_empty()
+}
+
+test "DrawingML lumMod and lumOff differ from SpreadsheetML tints" {
+    // PowerPoint's and Excel's chart colour grid for Office 2013-2022 Accent 1.
+    let accent = 0x4472c4u32
+    assert drawing_transform(accent,SchemeColor { lum_mod: 0.2,lum_off: 0.8 })==0xdae3f3
+    assert drawing_transform(accent,SchemeColor { lum_mod: 0.4,lum_off: 0.6 })==0xb4c7e7
+    assert drawing_transform(accent,SchemeColor { lum_mod: 0.6,lum_off: 0.4 })==0x8faadc
+    assert drawing_transform(accent,SchemeColor { lum_mod: 0.75 })==0x2f5597
+    assert drawing_transform(accent,SchemeColor { lum_mod: 0.5 })==0x203864
+    // The same Lighter 40% as a cell tint is one step darker in each channel.
+    assert theme_tint(accent,0.39997558519241921)==0x8ea9db
+    assert drawing_transform(0x000000,SchemeColor { lum_mod: 0.65,lum_off: 0.35 })==0x595959
+    assert drawing_transform(0xffffff,SchemeColor { lum_mod: 0.85 })==0xd9d9d9
+    assert drawing_transform(0xffffff,SchemeColor { shade: 0.5 })==0xbcbcbc && drawing_transform(0x000000,SchemeColor { tint: 0.5 })==0xbcbcbc
+    let c = read_scheme_color("<a:solidFill><a:schemeClr val='tx1'><a:lumMod val='65000'/><a:lumOff val='35000'/></a:schemeClr></a:solidFill>")
+    assert c==.Some(SchemeColor { slot: 1,lum_mod: 0.65,lum_off: 0.35 })
+    assert drawing_rgb(WorkbookTheme {},c ?? SchemeColor {})==0x595959
+    assert read_scheme_color("<a:solidFill><a:schemeClr val='phClr'/></a:solidFill>").is_none()
+    assert drawing_rgb(WorkbookTheme {},read_scheme_color("<a:schemeClr val='accent2'/>") ?? SchemeColor {})==0xe97132
+}

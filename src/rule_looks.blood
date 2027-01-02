@@ -14,6 +14,9 @@ priv struct RuleLook {
     edges: u64 = 0,
     edge_ink: u32 = 0x465466,
     format: str = "",
+    // Theme references behind ink and edge_ink; a theme change recolours them.
+    ink_theme: Option<ThemeColor> = .None,
+    edge_theme: Option<ThemeColor> = .None,
 }
 
 priv fn look_empty(look: RuleLook) -> bool {
@@ -26,7 +29,7 @@ priv fn look_flag(node: str, name: str) -> u64 {
     if value=="0" || value=="false" || value=="none" { 1 } else { 2 }
 }
 
-priv fn read_rule_look(node: str, known: Vec<str>) -> RuleLook {
+priv fn read_rule_look(node: str, known: Vec<str>, theme: WorkbookTheme) -> RuleLook {
     let look = RuleLook {}
     if (try element(node,"font")) is .Ok(f) {
         let font = node[f.tag.start..f.end].clone()
@@ -34,7 +37,9 @@ priv fn read_rule_look(node: str, known: Vec<str>) -> RuleLook {
         look.italic = look_flag(font,"i")
         look.underline = look_flag(font,"u")
         look.strike = look_flag(font,"strike")
-        if (try element(font,"color")) is .Ok(c) { look.ink = xml_rule_rgb(attr(c.tag,font,"rgb")) }
+        let (ink,ink_theme) = style_color(font,"color",theme)
+        look.ink = ink
+        look.ink_theme = ink_theme
     }
     if (try element(node,"numFmt")) is .Ok(n) {
         let code = attr(n.tag,node,"formatCode")
@@ -50,7 +55,9 @@ priv fn read_rule_look(node: str, known: Vec<str>) -> RuleLook {
                 look.edges += weight*unit
                 if weight>0 && e.tag.kind is .StartTag {
                     let inner = border[e.tag.start..e.end].clone()
-                    if (try element(inner,"color")) is .Ok(c) && xml_rule_rgb(attr(c.tag,inner,"rgb")) is .Some(rgb) { look.edge_ink = rgb }
+                    let (rgb,ref) = style_color(inner,"color",theme)
+                    if rgb is .Some(c) { look.edge_ink = c
+                        look.edge_theme = ref }
                 }
             }
             unit *= 5
@@ -60,12 +67,19 @@ priv fn read_rule_look(node: str, known: Vec<str>) -> RuleLook {
 }
 
 // One look per dxf, indexed by dxfId.
-priv fn rule_looks(z: zip.Archive) -> Vec<RuleLook> fails { Invalid } {
+priv fn rule_looks(z: zip.Archive,theme: WorkbookTheme) -> Vec<RuleLook> fails { Invalid } {
     let styles = xml_part(z,style_path(z)?)?
     let known = built_in_formats()
     let result: Vec<RuleLook> = []
-    for node in records(styles,"dxfs","dxf")? { result.push(read_rule_look(node,known)) }
+    for node in records(styles,"dxfs","dxf")? { result.push(read_rule_look(node,known,theme)) }
     result
+}
+
+priv fn recolor_rule_look(look: RuleLook,t: WorkbookTheme) -> RuleLook {
+    let out = look.clone()
+    if look.ink_theme is .Some(c) { out.ink = .Some(theme_rgb(t,c)) }
+    if look.edge_theme is .Some(c) { out.edge_ink = theme_rgb(t,c) }
+    out
 }
 
 priv fn rule_look(p: Page, rule: Rule) -> Option<RuleLook> {
@@ -126,7 +140,8 @@ priv fn look_xml(look: RuleLook) -> str {
         if flag==2 { font.push("<$name/>") } else if flag==1 { font.push("<$name val='0'/>") }
     }
     if look.underline==2 { font.push("<u/>") } else if look.underline==1 { font.push("<u val='none'/>") }
-    if look.ink is .Some(rgb) { font.push("<color rgb='FF${rule_hex(rgb)}'/>") }
+    if look.ink_theme is .Some(c) { font.push(theme_color_xml("color",c)) }
+    else if look.ink is .Some(rgb) { font.push("<color rgb='FF${rule_hex(rgb)}'/>") }
     if !font.is_empty() { out.push("<font>$font</font>") }
     if !look.format.is_empty() { out.push("<numFmt numFmtId='${look_format_id(look.format)}' formatCode='${escaped_attr(look.format)}'/>") }
     out
@@ -140,7 +155,8 @@ priv fn look_border_xml(look: RuleLook) -> str {
         let weight = look.edges/unit%5
         unit *= 5
         if weight==0 { continue }
-        out.push("<$side style='${edge_style(weight)}'><color rgb='FF${rule_hex(look.edge_ink)}'/></$side>")
+        let paint = if look.edge_theme is .Some(c) { theme_color_xml("color",c) } else { "<color rgb='FF${rule_hex(look.edge_ink)}'/>" }
+        out.push("<$side style='${edge_style(weight)}'>$paint</$side>")
     }
     out.push("</border>")
     out
@@ -176,13 +192,13 @@ priv fn restyle_dxf(node: str, look: RuleLook) -> str fails { Invalid } {
 
 test "dxf fonts, borders and number formats read and write back" {
     let node = "<dxf><font><b/><i val='0'/><strike/><u/><color rgb='FF9C0006'/></font><numFmt numFmtId='170' formatCode='0.0%'/><fill><patternFill><bgColor rgb='FFFFC7CE'/></patternFill></fill><border><left style='thin'><color rgb='FF112233'/></left><bottom style='double'/></border></dxf>"
-    let look = read_rule_look(node,built_in_formats())
+    let look = read_rule_look(node,built_in_formats(),WorkbookTheme {})
     assert look.bold==2 && look.italic==1 && look.strike==2 && look.underline==2
     assert look.ink==.Some(0x9c0006) && look.format=="0.0%" && look.edge_ink==0x112233
     assert look.edges==1+4*125
-    let again = read_rule_look(restyle_dxf(node,look)?,built_in_formats())
+    let again = read_rule_look(restyle_dxf(node,look)?,built_in_formats(),WorkbookTheme {})
     assert again==look
-    let plain = read_rule_look(restyle_dxf("<dxf><fill/></dxf>",RuleLook { bold: 2, format: "0.00" })?,built_in_formats())
+    let plain = read_rule_look(restyle_dxf("<dxf><fill/></dxf>",RuleLook { bold: 2, format: "0.00" })?,built_in_formats(),WorkbookTheme {})
     assert plain.bold==2 && plain.format=="0.00" && plain.edges==0
     let v = Visual {}
     let p = page("Looks")
@@ -192,4 +208,20 @@ test "dxf fonts, borders and number formats read and write back" {
     assert v.bold==2 && v.ink==0x9c0006 && v.format==1
     let face = CellFont {}
     assert styled_face(v,mut face,false) && face.strike && !face.italic && face.ink==.Some(0x9c0006)
+}
+
+test "dxf theme and indexed colours resolve, save back and follow the theme" {
+    let node = "<dxf><font><color theme='5' tint='-0.249977111117893'/></font><fill><patternFill><bgColor theme='4' tint='0.79998168889431442'/></patternFill></fill><border><bottom style='thin'><color indexed='10'/></bottom><top style='thin'><color theme='9'/></top></border></dxf>"
+    let t = WorkbookTheme {}
+    let look = read_rule_look(node,built_in_formats(),t)
+    assert look.ink==.Some(0xbe5014) && look.ink_theme==.Some(ThemeColor { slot: 5,tint: -0.249977111117893 })
+    assert look.edge_ink==0xff0000 && look.edge_theme.is_none()
+    let saved = restyle_dxf(node,look)?
+    assert saved.contains("<color theme='5' tint='-0.249977111117893'/>") && saved.contains("<bgColor theme='4'")
+    assert read_rule_look(saved,built_in_formats(),t)==look
+    let old = palette_theme(t,theme_palettes()[1])
+    assert recolor_rule_look(look,old).ink==.Some(0xc65911)
+    let fills = dxf_fill_colors(records("<styleSheet><dxfs>$node<dxf><fill><patternFill><bgColor indexed='13'/></patternFill></fill></dxf></dxfs></styleSheet>","dxfs","dxf")?,t)
+    assert fills.get(0)?==(theme_tint(0x156082,0.79998168889431442),.Some(ThemeColor { slot: 4,tint: 0.79998168889431442 }))
+    assert fills.get(1)?==(0xffff00,.None)
 }
