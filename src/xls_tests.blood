@@ -1,0 +1,353 @@
+namespace sheets
+
+priv fn xls_fixture(name: str) -> Vec<Page> needs { std.sys.Fs } fails { XlsError, std.sys.IoError, Invalid } {
+    let data = std.sys.Fs.read("tests/xls/$name")?
+    unpack(xls_to_xlsx(data)?.xlsx)?
+}
+
+priv fn xls_dump(pages: Vec<Page>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in pages {
+        let keys = p.data.raw.keys_view().to_vec()
+        for k in p.data.spills.keys_view() { keys.push(k) }
+        keys.sort()
+        for k in keys { out.push("${p.name}!${label(k)} ${p.data.raw.get(k) ?? ""} => ${shown(p,k)}") }
+    }
+    out
+}
+
+priv fn xls_opt(v: Option<u32>) -> str {
+    if v is .Some(x) { "${x}" } else { "-" }
+}
+
+priv fn xls_looks(pages: Vec<Page>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in pages {
+        let n = p.name.clone()
+        out.push("$n 1904=${p.data.date1904}")
+        let keys = p.fonts.keys_view().to_vec()
+        keys.sort()
+        for k in keys {
+            let f = p.fonts.get(k) ?? CellFont {}
+            out.push("$n!${label(k)} font ${f.family} ${f.half_points} ${f.italic} ${xls_opt(f.ink)} ${xls_opt(f.paper)}")
+        }
+        let bold = p.bold.items_view().to_vec()
+        bold.sort()
+        for k in bold { out.push("$n!${label(k)} bold") }
+        let fill = p.fill.items_view().to_vec()
+        fill.sort()
+        for k in fill { out.push("$n!${label(k)} fill") }
+        let fk = p.formats.keys_view().to_vec()
+        fk.sort()
+        for k in fk { out.push("$n!${label(k)} format ${p.formats.get(k) ?? ""}") }
+        let ak = p.alignments.keys_view().to_vec()
+        ak.sort()
+        for k in ak { out.push("$n!${label(k)} align ${p.alignments.get(k) ?? 0}") }
+        let ek = p.edges.keys_view().to_vec()
+        ek.sort()
+        for k in ek {
+            let e = p.edges.get(k) ?? CellEdges {}
+            out.push("$n!${label(k)} edges ${e.visible} ${edge_rgb(e.left)} ${edge_rgb(e.right)} ${edge_rgb(e.top)} ${edge_rgb(e.bottom)}")
+        }
+        let wk = p.widths.keys_view().to_vec()
+        wk.sort()
+        for k in wk { out.push("$n col $k width ${p.widths.get(k) ?? 0.0}") }
+        let hk = p.heights.keys_view().to_vec()
+        hk.sort()
+        for k in hk { out.push("$n row $k height ${p.heights.get(k) ?? 0.0}") }
+        let hc = p.hidden_cols.items_view().to_vec()
+        hc.sort()
+        for k in hc { out.push("$n col $k hidden") }
+        let hr = p.data.manual_hidden.items_view().to_vec()
+        hr.sort()
+        for k in hr { out.push("$n row $k hidden") }
+        for m in p.merges { out.push("$n merge ${m.l},${m.t}:${m.r},${m.b}") }
+        let nk = p.data.names.keys_view().to_vec()
+        nk.sort()
+        for k in nk { out.push("$n name $k = ${p.data.names.get(k) ?? ""}") }
+    }
+    out
+}
+
+// What each cell shows and whether it holds a formula. Excel may respell a
+// formula when it saves (Sales!$B:$B on its own sheet becomes $B:$B).
+priv fn xls_results(pages: Vec<Page>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in pages {
+        let keys = p.data.raw.keys_view().to_vec()
+        for k in p.data.spills.keys_view() { keys.push(k) }
+        keys.sort()
+        for k in keys {
+            let kind = if (p.data.raw.get(k) ?? "").starts_with("=") { "formula" } else { "value" }
+            out.push("${p.name}!${label(k)} $kind ${shown(p,k)}")
+        }
+    }
+    out
+}
+
+// Every cell's formula or value with what Sheets shows, then the layout.
+priv fn xls_state(pages: Vec<Page>) -> Vec<str> {
+    let out = xls_dump(pages)
+    for x in xls_looks(pages) { out.push(x.clone()) }
+    for p in pages { out.push("${p.name} state ${if p.state is .Hidden { "hidden" } else if p.state is .VeryHidden { "very" } else { "visible" }}") }
+    out
+}
+
+priv fn xls_same(before: Vec<str>,after: Vec<str>) -> bool {
+    let same = before.len()==after.len()
+    for i in 0..std.num.max(before.len(),after.len()) {
+        let x = if i<before.len() { before[i].clone() } else { "" }
+        let y = if i<after.len() { after[i].clone() } else { "" }
+        if x!=y {
+            let _ = dbg("xls round trip: $x | $y")
+            same = false
+        }
+    }
+    same
+}
+
+priv fn xls_find(p: Page,text: str) -> bool {
+    xls_looks([p.clone()]).contains(text)
+}
+
+test "xls workbook opens values, formulas and formatting" {
+    provide { std.sys.Host } {
+        let pages = xls_fixture("Basic.xls")?
+        assert pages.len()==2 && pages[0].name=="Data" && pages[1].name=="Other Sheet"
+        let p = pages[0]
+        assert shown(p,0)=="2" && shown(p,16384+3)=="#DIV/0!" && shown(p,3)=="TRUE" && shown(p,6)=="30"
+        assert (p.data.raw.get(16385) ?? "")=="=A2*10" && shown(p,2*16384+1)=="12.5"
+        assert shown(p,16384+2)=="Wörld ünïcode" && shown(p,2*16384+2)=="日本語" && shown(p,5*16384+2)=="Rich"
+        assert (p.data.raw.get(11*16384) ?? "")=="=SUM(Total)" && shown(p,11*16384)=="6.25"
+        assert (p.data.raw.get(10*16384) ?? "")=="='Other Sheet'!A1*2" && shown(p,10*16384)=="14"
+        assert (p.data.raw.get(19*16384) ?? "")=="=EOMONTH(A21,0)" && shown(p,19*16384)=="40025"
+        assert (p.data.raw.get(15*16384) ?? "")=="=SUM({1,2;3,4})" && shown(p,24*16384)=="13"
+        assert p.bold.contains(0) && p.bold.contains(2*16384)
+        assert xls_find(p,"Data!A3 font 2 28 false 16711680 -") && xls_find(p,"Data!H2 font 1 20 false - 1223663")
+        assert xls_find(p,"Data!A4 format 0.000") && xls_find(p,"Data!A21 format m/d/yyyy")
+        assert xls_find(p,"Data!B22 align 2") && xls_find(p,"Data!B23 edges 127 16711680 0 0 0")
+        assert xls_find(p,"Data col 0 width 140.0") && xls_find(p,"Data row 0 height 40.0")
+        assert p.hidden_cols.contains(2) && p.hidden_cols.contains(3) && p.data.manual_hidden.contains(5)
+        assert p.merges.len()==1 && p.merges[0]==Rect { l: 2,t: 7,r: 3,b: 8 }
+        assert (p.data.names.get(":TOTAL") ?? "")=="Data!$$A$$1:$$A$$3" && (p.data.names.get("1:RATE") ?? "")=="0.5"
+        assert shown(p,3*16384+2).len()==9000
+        let q = pages[1]
+        assert shown(q,1)=="14" && shown(q,16385)=="16" && shown(q,2*16384)=="legacy label"
+        for line in xls_dump(pages) { assert !line.contains("#NAME?") }
+    }
+}
+
+test "xls save keeps values, formulas and formatting" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("tests/xls/Basic.xls")?
+        let opened = xls_to_xlsx(data)?
+        let b = Book { pages: unpack(opened.xlsx)?, original_xlsx: opened.xlsx.clone() }
+        let saved = xls_save(b.pages,workbook_bytes(b)?)?
+        assert saved.notes.is_empty() && saved.data.len()>=4096
+        let again = unpack(xls_to_xlsx(saved.data)?.xlsx)?
+        assert xls_same(xls_state(b.pages),xls_state(again))
+    }
+}
+
+test "xls dates use the workbook's date system and hidden sheets stay hidden" {
+    provide { std.sys.Host } {
+        let pages = xls_fixture("Dates1904.xls")?
+        assert pages.len()==2 && pages[0].data.date1904 && pages[1].state is .Hidden
+        assert formatted(pages[0],0)=="1/1/1904"
+        let b = Book { pages: pages.clone(), original_xlsx: xls_to_xlsx(std.sys.Fs.read("tests/xls/Dates1904.xls")?)?.xlsx }
+        let again = unpack(xls_to_xlsx(xls_save(b.pages,workbook_bytes(b)?)?.data)?.xlsx)?
+        assert xls_same(xls_state(pages),xls_state(again))
+    }
+}
+
+// A workbook made in Sheets, with the formula forms BIFF8 can store.
+priv fn xls_values() -> Vec<Page> {
+    let p = page("Sales")
+    put(mut p,0,"Item")
+    put(mut p,1,"Units")
+    put(mut p,2,"Price")
+    put(mut p,3,"Total")
+    let rows = [["Pens","12","1.5"],["Paper","3","4.25"],["Ink","7","9"]]
+    for y in 0..rows.len() {
+        let r = (y+1)*16384
+        put(mut p,r,rows[y][0])
+        put(mut p,r+1,rows[y][1])
+        put(mut p,r+2,rows[y][2])
+        put(mut p,r+3,"=B${y+2}*C${y+2}")
+    }
+    put(mut p,4*16384+3,"=SUM(D2:D4)")
+    put(mut p,5*16384,"=IF(D5>50,\"big\",\"small\")&\" order\"")
+    put(mut p,5*16384+1,"=VLOOKUP(\"Ink\",A2:C4,3,FALSE)")
+    put(mut p,5*16384+2,"=ROUND(AVERAGE(C2:C4),2)")
+    put(mut p,5*16384+3,"=Notes!A1*TaxRate")
+    put(mut p,6*16384,"=COUNTIF(B2:B4,\">5\")+-1^2")
+    put(mut p,6*16384+1,"=SUMPRODUCT(B2:B4,C2:C4)")
+    put(mut p,6*16384+2,"=INDEX(A2:A4,MATCH(MAX(B2:B4),B2:B4,0))")
+    put(mut p,6*16384+3,"=DATE(2024,2,29)")
+    put(mut p,7*16384,"=ISERROR(1/0)")
+    put(mut p,7*16384+1,"=LEN(\"say \"\"hi\"\"\")")
+    put(mut p,7*16384+2,"=SUM(Sales!$$B:$$B)")
+    put(mut p,7*16384+3,"=IFERROR(1/0,\"none\")")
+    put(mut p,8*16384,"=TEXT(D5,\"0.00\")")
+    put(mut p,8*16384+1,"=50%")
+    put(mut p,8*16384+2,"TRUE")
+    put(mut p,8*16384+3,"#N/A")
+    put(mut p,10*16384,"Merged note")
+    p.data.names.insert(":TAXRATE","0.08")
+    p.data.names.insert(":UNITS","Sales!$$B$$2:$$B$$4")
+    p.edited_names.insert(":TAXRATE","TaxRate")
+    p.edited_names.insert(":UNITS","Units")
+    let n = page("Notes")
+    put(mut n,0,"10")
+    put(mut n,1,"=SUM(Units)")
+    put(mut n,16384,"Unicode: café ∑ 日本")
+    n.data.names = p.data.names.clone()
+    recalc(mut p)
+    recalc(mut n)
+    let pages = [p,n]
+    recalc_links(mut pages,false)
+    pages
+}
+
+
+// The sample as the app holds it after opening and formatting a workbook:
+// edited cells, columns and rows are marked so the save writes them.
+priv fn xls_sample_book() -> Book fails { Invalid } {
+    let data = pack(xls_values())?
+    let pages = unpack(data)?
+    let p = pages[0].clone()
+    let _ = p.bold.insert(0)
+    let _ = p.bold.insert(1)
+    let _ = p.bold.insert(2)
+    let _ = p.bold.insert(3)
+    let _ = p.fill.insert(3)
+    p.fonts.insert(3,CellFont { paper: .Some(0xFFFF00) })
+    p.fonts.insert(16384,CellFont { italic: true, set_italic: true, ink: .Some(0xC00000), set_ink: true })
+    p.formats.insert(4*16384+3,"#,##0.00")
+    p.formats.insert(6*16384+3,"yyyy-mm-dd")
+    p.widths.insert(0,120.0)
+    p.heights.insert(0,30.0)
+    p.merges.push(Rect { l: 0,t: 10,r: 2,b: 11 })
+    for k in [0u64,1,2,3,16384,4*16384+3,6*16384+3] {
+        let _ = p.format_edits.insert(k)
+        let _ = p.bold_edits.insert(k)
+        let _ = p.fill_edits.insert(k)
+    }
+    let _ = p.resized_cols.insert(0)
+    let _ = p.resized_rows.insert(0)
+    p.merge_changed = true
+    pages[0] = move p
+    Book { pages, original_xlsx: data }
+}
+
+test "Sheets workbooks save as xls and open again the same" {
+    provide { std.sys.Host } {
+        let b = xls_sample_book()?
+        assert shown(b.pages[0],4*16384+3)=="93.75" && shown(b.pages[0],5*16384+3)=="0.8"
+        let saved = xls_save(b.pages,workbook_bytes(b)?)?
+        assert saved.notes.is_empty()
+        let again = unpack(xls_to_xlsx(saved.data)?.xlsx)?
+        assert xls_same(xls_state(b.pages),xls_state(again))
+        assert shown(again[1],1)=="22" && shown(again[0],5*16384)=="big order"
+    }
+}
+
+test "xls saves through Save As and reopens from disk" {
+    provide { std.sys.Host } {
+        let (pid,nonce) = std.sys.Fs.temp_seed("xls")
+        let path = std.path.join(std.sys.temp_dir(),"xls-$pid-$nonce.xls")
+        defer { for f in [path,"$path.backup-1.xls"] { let _ = try std.sys.Fs.remove(f) } }
+        let b = xls_sample_book()?
+        let before = xls_state(b.pages)
+        save_to(mut b,.SaveAs,path)
+        assert b.info=="Saved xls" && !b.dirty && b.path==path
+        let c = Book { pages: [page("Start")] }
+        load(mut c,path)
+        assert c.info==std.path.file_name(path)? && xls_same(before,xls_state(c.pages))
+        assert suggested_filename(c.path,.SaveAs).ends_with(".xlsx") && xls_suggested_path("Book.xlsx")=="Book.xls"
+        save_to(mut c,.Save,path)
+        assert c.info.starts_with("Saved. Original: ") && std.sys.Fs.exists("$path.backup-1.xls")?
+    }
+}
+
+test "xls files Sheets cannot read fail with a clear message" {
+    provide { std.sys.Host } {
+        let b = Book { pages: [page("Start")] }
+        load(mut b,"tests/xls/Encrypted.xls")
+        assert b.info=="This .xls file is password protected. Sheets cannot open encrypted workbooks." && shown(b.pages[0],0)==""
+        load(mut b,"tests/xls/Biff5.xls")
+        assert b.info.contains("Excel 5.0/95")
+        let (pid,nonce) = std.sys.Fs.temp_seed("xls")
+        let path = std.path.join(std.sys.temp_dir(),"xls-bad-$pid-$nonce.xls")
+        defer { let _ = try std.sys.Fs.remove(path) }
+        std.sys.Fs.write_atomic(path,"not a workbook")?
+        load(mut b,path)
+        assert b.info=="Invalid XLS" && b.pages[0].name=="Start"
+    }
+}
+
+test "xls rejects truncated and corrupt streams without crashing" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("tests/xls/Basic.xls")?
+        for cut in [0u64,100,512,1500,3000,data.len()-700] {
+            let _ = try xls_to_xlsx(data[0..cut].to_vec())
+        }
+        for at in [600u64,1100,2400,3900] {
+            let bad = data.clone()
+            for i in at..std.num.min(at+64,bad.len()) { bad[i] = 255 }
+            let _ = try xls_to_xlsx(bad)
+        }
+    }
+}
+
+test "xls keeps VBA projects and never runs them on open" {
+    provide { std.sys.Host } {
+        let stub = Book { pages: [page("Start")] }
+        load(mut stub,"tests/xls/MacroStub.xls")
+        assert stub.pages[0].name!="Start" && !stub.macros.enabled && stub.macros.log.is_empty()
+        let (pid,nonce) = std.sys.Fs.temp_seed("xls")
+        let path = std.path.join(std.sys.temp_dir(),"xls-vba-$pid-$nonce.xls")
+        let copy = std.path.join(std.sys.temp_dir(),"xls-vba-$pid-$nonce-copy.xls")
+        defer { for f in [path,copy] { let _ = try std.sys.Fs.remove(f) } }
+        let b = Book { pages: [page("Start")] }
+        load(mut b,"tests/xlsm/Fixture.xlsm")
+        save_to(mut b,.SaveAs,path)
+        assert b.macro_question.is_none() && b.info=="Saved xls"
+        let c = Book { pages: [page("Start")] }
+        load(mut c,path)
+        assert book_has_vba(c) && !c.macros.enabled && c.macros.log.is_empty()
+        let names: Vec<str> = []
+        for s in vba_sources(c.original_xlsx)? { names.push(s.name.clone()) }
+        assert names.contains("Module1") && names.contains("ThisWorkbook") && names.contains("Counter")
+        save_to(mut c,.SaveAs,copy)
+        let first = cfb_entries(std.sys.Fs.read(path)?)?
+        let second = cfb_entries(std.sys.Fs.read(copy)?)?
+        let vba: u64 = 0
+        for e in first {
+            if !e.path.starts_with("_VBA_PROJECT_CUR") { continue }
+            vba += 1
+            let found = false
+            for f in second { if f.path==e.path && f.data==e.data { found = true } }
+            assert found
+        }
+        assert vba>3
+    }
+}
+
+// Set SHEETS_PROBE_OUT to write the .xls that scripts/verify-xls.ps1 opens
+// in desktop Excel, and SHEETS_PROBE_IN to read back the .xls Excel saved.
+// Without them the test checks Sheets' own file.
+test "Excel xls round trip" {
+    provide { std.sys.Host } {
+        let b = xls_sample_book()?
+        let expected = xls_results(b.pages)
+        let data = xls_save(b.pages,workbook_bytes(b)?)?.data
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,data)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { data = std.sys.Fs.read(path)? }
+        let opened = xls_to_xlsx(data)?
+        assert opened.notes.is_empty()
+        let pages = unpack(opened.xlsx)?
+        assert xls_same(expected,xls_results(pages))
+        assert pages[0].bold.contains(0) && pages[0].merges.len()==1 && (pages[0].formats.get(4*16384+3) ?? "")=="#,##0.00"
+    }
+}

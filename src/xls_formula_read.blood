@@ -1,0 +1,298 @@
+namespace sheets
+
+// Parsed formulas ([MS-XLS] 2.5.198 Ptg) back to A1 text. Tokens are in
+// reverse Polish order. Each stack entry keeps its operator precedence so
+// parentheses are added where a file omits PtgParen.
+
+priv const XLS_ATOM: u64 = 20
+
+priv fn xls_col_text(col: u64,absolute: bool) -> str {
+    if absolute { "$$${column(col)}" } else { column(col) }
+}
+
+priv fn xls_row_text(row: u64,absolute: bool) -> str {
+    if absolute { "$$${row+1}" } else { "${row+1}" }
+}
+
+// Row and column of a BIFF8 reference. Relative parts of RefN and AreaN
+// tokens are signed offsets from the cell that uses the formula.
+@derive(Copy)
+priv struct XlsCellRef { row: u64, col: u64, row_abs: bool, col_abs: bool }
+
+priv fn xls_cell_field(row: u64,field: u64,offsets: bool,base_row: u64,base_col: u64) -> XlsCellRef {
+    let row_rel = field&32768!=0
+    let col_rel = field&16384!=0
+    let r = row
+    let c = field%16384
+    if offsets && row_rel {
+        let delta = if row>=32768 { row.to_i64()-65536 } else { row.to_i64() }
+        r = ((base_row.to_i64()+delta)%65536+65536).to_u64()%65536
+    }
+    if offsets && col_rel {
+        let low = field%256
+        let delta = if low>=128 { low.to_i64()-256 } else { low.to_i64() }
+        c = ((base_col.to_i64()+delta)%256+256).to_u64()%256
+    }
+    XlsCellRef { row: r, col: c, row_abs: !row_rel, col_abs: !col_rel }
+}
+
+priv fn xls_ref_text(a: XlsCellRef) -> str {
+    "${xls_col_text(a.col,a.col_abs)}${xls_row_text(a.row,a.row_abs)}"
+}
+
+// Whole columns and whole rows print as A:B and 1:2, as Excel shows them.
+priv fn xls_area_text(a: XlsCellRef,b: XlsCellRef) -> str {
+    if a.row==0 && b.row==65535 { return "${xls_col_text(a.col,a.col_abs)}:${xls_col_text(b.col,b.col_abs)}" }
+    if a.col==0 && b.col==255 { return "${xls_row_text(a.row,a.row_abs)}:${xls_row_text(b.row,b.row_abs)}" }
+    "${xls_ref_text(a)}:${xls_ref_text(b)}"
+}
+
+// Quote a sheet name unless it is a plain identifier that cannot be read
+// as a cell reference.
+priv fn xls_quote_sheet(name: str) -> str {
+    let plain = !name.is_empty() && !std.text.is_ascii_digit(name.byte(0))
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c==95 || c==46 || c>=128) { plain = false }
+    }
+    let letters: u64 = 0
+    while letters<name.len() && std.text.is_ascii_alpha(name.byte(letters)) { letters += 1 }
+    let digits = letters
+    while digits<name.len() && std.text.is_ascii_digit(name.byte(digits)) { digits += 1 }
+    if letters>0 && letters<=3 && digits==name.len() && digits>letters { plain = false }
+    let upper = std.text.ascii_upper_str(name)
+    if upper=="R" || upper=="C" || upper=="TRUE" || upper=="FALSE" { plain = false }
+    if (upper.starts_with("R") || upper.starts_with("C")) && name.len()>1 && std.text.is_ascii_digit(name.byte(1)) { plain = false }
+    if plain { return name.clone() }
+    "'${name.replace("'","''")}'"
+}
+
+priv fn xls_sheet_prefix(g: XlsGlobals,ixti: u64) -> str fails { XlsError } {
+    if ixti>=g.xtis.len() { fail .Malformed }
+    let x = g.xtis[ixti]
+    if x.book>=g.books.len() || !g.books[x.book].internal { fail .Unsupported }
+    if x.first==65534 { return "" }
+    if x.first>=g.sheets.len() || x.last>=g.sheets.len() { return "#REF!" }
+    let first = g.sheets[x.first].name.clone()
+    if x.last==x.first { return "${xls_quote_sheet(first)}!" }
+    let last = g.sheets[x.last].name.clone()
+    let a = xls_quote_sheet(first)
+    let b = xls_quote_sheet(last)
+    if a==first && b==last { return "$first:$last!" }
+    "'${first.replace("'","''")}:${last.replace("'","''")}'!"
+}
+
+priv fn xls_name_text(g: XlsGlobals,index: u64) -> str fails { XlsError } {
+    if index==0 || index>g.names.len() { fail .Malformed }
+    g.names[index-1].name.clone()
+}
+
+priv fn xls_extern_name(g: XlsGlobals,ixti: u64,index: u64) -> str fails { XlsError } {
+    if ixti>=g.xtis.len() { fail .Malformed }
+    let x = g.xtis[ixti]
+    if x.book>=g.books.len() { fail .Malformed }
+    let book = g.books[x.book]
+    if book.internal { return xls_name_text(g,index)? }
+    if !book.addin || index==0 || index>book.names.len() { fail .Unsupported }
+    book.names[index-1].clone()
+}
+
+priv fn xls_number_text(n: f64) -> str {
+    let s = std.text.show(n)
+    if s.ends_with(".0") { s[0..s.len()-2].clone() } else { s }
+}
+
+priv fn xls_quote_text(s: str) -> str {
+    "\"${s.replace("\"","\"\"")}\""
+}
+
+// One value of a PtgArray constant, advancing `at`.
+priv fn xls_array_value(d: [u8],mut at: u64) -> str fails { XlsError } {
+    let kind = xls_u8(d,at)?
+    at += 1
+    if kind==1 {
+        let n = xls_f64(d,at)?
+        at += 8
+        return xls_number_text(n)
+    }
+    if kind==2 {
+        let count = xls_u16(d,at)?
+        let flags = xls_u8(d,at+2)?
+        let text = xls_plain(d,at+2,count)?
+        at += 3+count*(if flags&1==1 { 2 } else { 1 })
+        return xls_quote_text(text)
+    }
+    let value = xls_u8(d,at)?
+    at += 8
+    if kind==4 { return if value!=0 { "TRUE" } else { "FALSE" } }
+    if kind==16 { return xls_error_text(value) }
+    ""
+}
+
+priv fn xls_pop(mut stack: Vec<(str,u64)>) -> (str,u64) fails { XlsError } {
+    let .Some(top) = stack.try_pop() else { fail .Malformed }
+    top
+}
+
+priv fn xls_wrap(item: (str,u64),need: u64) -> str {
+    let (text,prec) = item
+    if prec<need { "($text)" } else { text.clone() }
+}
+
+priv fn xls_call(mut stack: Vec<(str,u64)>,name: str,count: u64) fails { XlsError } {
+    if count>stack.len() { fail .Malformed }
+    let args: Vec<str> = []
+    for _ in 0..count { args.push(xls_wrap(xls_pop(mut stack)?,1)) }
+    args.reverse()
+    stack.push(("$name(${std.text.join(args,",")})",XLS_ATOM))
+}
+
+// `offsets` decodes RefN and AreaN relative to (row, col), for shared
+// formulas. Returns the text without the leading equals sign.
+priv fn xls_formula_text(g: XlsGlobals,d: [u8],cce: u64,row: u64,col: u64) -> str fails { XlsError } {
+    if cce>d.len() { fail .Malformed }
+    let stack: Vec<(str,u64)> = []
+    let at: u64 = 0
+    let extra = cce
+    while at<cce {
+        let t = xls_u8(d,at)?
+        at += 1
+        let base = if t>=32 { t%32+32 } else { t }
+        if t>=3 && t<=17 {
+            let right = xls_pop(mut stack)?
+            let left = xls_pop(mut stack)?
+            let ops = ["+","-","*","/","^","&","<","<=","=",">=",">","<>"," ",",",":"]
+            let precs: [u64; 15] = [7,7,8,8,9,6,5,5,5,5,5,5,13,0,14]
+            let op = ops[t-3]
+            let prec = precs[t-3]
+            stack.push(("${xls_wrap(left,prec)}$op${xls_wrap(right,prec+1)}",prec))
+        } else if t==18 || t==19 {
+            let inner = xls_pop(mut stack)?
+            stack.push(("${if t==18 { "+" } else { "-" }}${xls_wrap(inner,11)}",11))
+        } else if t==20 {
+            let inner = xls_pop(mut stack)?
+            stack.push(("${xls_wrap(inner,10)}%",10))
+        } else if t==21 {
+            let (inner,_) = xls_pop(mut stack)?
+            stack.push(("($inner)",XLS_ATOM))
+        } else if t==22 {
+            stack.push(("",XLS_ATOM))
+        } else if t==23 {
+            let count = xls_u8(d,at)?
+            let flags = xls_u8(d,at+1)?
+            stack.push((xls_quote_text(xls_plain(d,at+1,count)?),XLS_ATOM))
+            at += 2+count*(if flags&1==1 { 2 } else { 1 })
+        } else if t==25 {
+            let kind = xls_u8(d,at)?
+            if kind&4!=0 {
+                let cases = xls_u16(d,at+1)?
+                at += 3+(cases+1)*2
+            } else {
+                at += 3
+                if kind&16!=0 {
+                    let inner = xls_pop(mut stack)?
+                    stack.push(("SUM(${xls_wrap(inner,1)})",XLS_ATOM))
+                }
+            }
+        } else if t==28 {
+            stack.push((xls_error_text(xls_u8(d,at)?),XLS_ATOM))
+            at += 1
+        } else if t==29 {
+            stack.push((if xls_u8(d,at)?!=0 { "TRUE" } else { "FALSE" },XLS_ATOM))
+            at += 1
+        } else if t==30 {
+            stack.push(("${xls_u16(d,at)?}",XLS_ATOM))
+            at += 2
+        } else if t==31 {
+            stack.push((xls_number_text(xls_f64(d,at)?),XLS_ATOM))
+            at += 8
+        } else if base==32 {
+            at += 7
+            let cols = xls_u8(d,extra)?+1
+            let rows = xls_u16(d,extra+1)?+1
+            extra += 3
+            let lines: Vec<str> = []
+            for _ in 0..rows {
+                let cells: Vec<str> = []
+                for _ in 0..cols { cells.push(xls_array_value(d,mut extra)?) }
+                lines.push(std.text.join(cells,","))
+            }
+            stack.push(("{${std.text.join(lines,";")}}",XLS_ATOM))
+        } else if base==33 {
+            let index = xls_u16(d,at)?
+            at += 2
+            let .Some(i) = g.by_index.lookup(index) else { fail .Unsupported }
+            let f = g.functions[i]
+            xls_call(mut stack,f.name,f.min)?
+        } else if base==34 {
+            let count = xls_u8(d,at)?%128
+            let index = xls_u16(d,at+1)?%32768
+            at += 3
+            if index==255 {
+                if count==0 || count>stack.len() { fail .Malformed }
+                let args: Vec<str> = []
+                for _ in 0..count-1 { args.push(xls_wrap(xls_pop(mut stack)?,1)) }
+                args.reverse()
+                let (name,_) = xls_pop(mut stack)?
+                stack.push(("$name(${std.text.join(args,",")})",XLS_ATOM))
+            } else {
+                let .Some(i) = g.by_index.lookup(index) else { fail .Unsupported }
+                xls_call(mut stack,g.functions[i].name,count)?
+            }
+        } else if base==35 {
+            stack.push((xls_name_text(g,xls_u16(d,at)?)?,XLS_ATOM))
+            at += 4
+        } else if base==36 || base==44 {
+            let a = xls_cell_field(xls_u16(d,at)?,xls_u16(d,at+2)?,base==44,row,col)
+            stack.push((xls_ref_text(a),XLS_ATOM))
+            at += 4
+        } else if base==37 || base==45 {
+            let a = xls_cell_field(xls_u16(d,at)?,xls_u16(d,at+4)?,base==45,row,col)
+            let b = xls_cell_field(xls_u16(d,at+2)?,xls_u16(d,at+6)?,base==45,row,col)
+            stack.push((xls_area_text(a,b),XLS_ATOM))
+            at += 8
+        } else if base==38 {
+            // PtgMemArea: its rectangles follow the tokens, after any arrays.
+            at += 6
+            let count = xls_u16(d,extra)?
+            extra += 2+count*8
+        } else if base==39 || base==40 {
+            at += 6
+        } else if base==41 || base==46 || base==47 {
+            at += 2
+        } else if base==42 {
+            stack.push(("#REF!",XLS_ATOM))
+            at += 4
+        } else if base==43 {
+            stack.push(("#REF!",XLS_ATOM))
+            at += 8
+        } else if base==57 {
+            stack.push((xls_extern_name(g,xls_u16(d,at)?,xls_u16(d,at+2)?)?,XLS_ATOM))
+            at += 6
+        } else if base==58 {
+            let prefix = xls_sheet_prefix(g,xls_u16(d,at)?)?
+            let a = xls_cell_field(xls_u16(d,at+2)?,xls_u16(d,at+4)?,false,row,col)
+            stack.push(("$prefix${xls_ref_text(a)}",XLS_ATOM))
+            at += 6
+        } else if base==59 {
+            let prefix = xls_sheet_prefix(g,xls_u16(d,at)?)?
+            let a = xls_cell_field(xls_u16(d,at+2)?,xls_u16(d,at+6)?,false,row,col)
+            let b = xls_cell_field(xls_u16(d,at+4)?,xls_u16(d,at+8)?,false,row,col)
+            stack.push(("$prefix${xls_area_text(a,b)}",XLS_ATOM))
+            at += 10
+        } else if base==60 {
+            stack.push(("${xls_sheet_prefix(g,xls_u16(d,at)?)?}#REF!",XLS_ATOM))
+            at += 6
+        } else if base==61 {
+            stack.push(("${xls_sheet_prefix(g,xls_u16(d,at)?)?}#REF!",XLS_ATOM))
+            at += 10
+        } else {
+            // PtgExp, PtgTbl and the extended tokens need context this
+            // reader does not have.
+            fail .Unsupported
+        }
+    }
+    if stack.len()!=1 { fail .Malformed }
+    let (text,_) = xls_pop(mut stack)?
+    text
+}

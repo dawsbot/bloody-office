@@ -1,0 +1,738 @@
+namespace sheets
+
+// A1 formula text to BIFF8 parsed formulas. The text is parsed into a
+// small tree first so each operand gets the token class Excel expects:
+// reference (R), value (V) or array (A), from its operator or from the
+// function parameter it fills.
+
+// Node kinds.
+priv const XLS_NUM: u64 = 1
+priv const XLS_STR: u64 = 2
+priv const XLS_BOOL: u64 = 3
+priv const XLS_ERR: u64 = 4
+priv const XLS_REF: u64 = 5
+priv const XLS_NAME: u64 = 6
+priv const XLS_CALL: u64 = 7
+priv const XLS_NEG: u64 = 8
+priv const XLS_PLUS: u64 = 9
+priv const XLS_PERCENT: u64 = 10
+priv const XLS_BINARY: u64 = 11
+priv const XLS_PAREN: u64 = 12
+priv const XLS_ARRAY: u64 = 13
+priv const XLS_MISSING: u64 = 14
+
+priv struct XlsNode {
+    kind: u64,
+    text: str = "",
+    number: f64 = 0.0,
+    args: Vec<u64> = [],
+    // Sheet qualifier of a reference or name: first and last sheet names.
+    sheet: str = "",
+    last_sheet: str = "",
+    area: bool = false,
+    row1: u64 = 0,
+    col1: u64 = 0,
+    row2: u64 = 0,
+    col2: u64 = 0,
+    // Absolute flags: 1 row1, 2 col1, 4 row2, 8 col2.
+    fixed: u64 = 0,
+    rows: u64 = 0,
+    cols: u64 = 0,
+}
+
+priv struct XlsParser { src: str, at: u64 = 0, nodes: Vec<XlsNode> = [] }
+
+priv fn xls_peek(ps: XlsParser) -> u8 {
+    if ps.at<ps.src.len() { ps.src.byte(ps.at) } else { 0 }
+}
+
+priv fn xls_skip(mut ps: XlsParser) {
+    while ps.at<ps.src.len() && (ps.src.byte(ps.at)==32 || ps.src.byte(ps.at)==10 || ps.src.byte(ps.at)==13) { ps.at += 1 }
+}
+
+priv fn xls_node(mut ps: XlsParser,move n: XlsNode) -> u64 {
+    ps.nodes.push(n)
+    ps.nodes.len()-1
+}
+
+priv fn xls_word_char(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c==95 || c==46 || c==36 || c==92 || c==63 || c>=128
+}
+
+priv fn xls_word(mut ps: XlsParser) -> str {
+    let start = ps.at
+    while ps.at<ps.src.len() && xls_word_char(ps.src.byte(ps.at)) { ps.at += 1 }
+    ps.src[start..ps.at].clone()
+}
+
+// Column letters and row digits of an A1 cell, with absolute markers.
+// Returns (row, col, fixed) in Excel 2007 limits; rows and columns are
+// checked against BIFF8 limits when the formula is encoded.
+priv fn xls_cell_word(w: str) -> Option<(u64,u64,u64)> {
+    let i: u64 = 0
+    let fixed: u64 = 0
+    if i<w.len() && w.byte(i)==36 {
+        fixed |= 2
+        i += 1
+    }
+    let col: u64 = 0
+    let letters: u64 = 0
+    while i<w.len() && std.text.is_ascii_alpha(w.byte(i)) {
+        let c = w.byte(i)
+        let v = if c>=97 { (c-96).to_u64() } else { (c-64).to_u64() }
+        col = col*26+v
+        letters += 1
+        i += 1
+    }
+    if letters==0 || letters>3 || col>16384 { return .None }
+    if i<w.len() && w.byte(i)==36 {
+        fixed |= 1
+        i += 1
+    }
+    let digits = i
+    let row: u64 = 0
+    while i<w.len() && std.text.is_ascii_digit(w.byte(i)) {
+        row = row*10+(w.byte(i)-48).to_u64()
+        if row>1048576 { return .None }
+        i += 1
+    }
+    if i!=w.len() || i==digits || row==0 { return .None }
+    .Some((row-1,col-1,fixed))
+}
+
+priv fn xls_column_word(w: str) -> Option<(u64,bool)> {
+    let i: u64 = 0
+    let fixed = false
+    if i<w.len() && w.byte(i)==36 {
+        fixed = true
+        i += 1
+    }
+    let col: u64 = 0
+    let letters: u64 = 0
+    while i<w.len() && std.text.is_ascii_alpha(w.byte(i)) {
+        let c = w.byte(i)
+        col = col*26+(if c>=97 { (c-96).to_u64() } else { (c-64).to_u64() })
+        letters += 1
+        i += 1
+    }
+    if i!=w.len() || letters==0 || letters>3 || col>16384 { return .None }
+    .Some((col-1,fixed))
+}
+
+priv fn xls_row_word(w: str) -> Option<(u64,bool)> {
+    let i: u64 = 0
+    let fixed = false
+    if i<w.len() && w.byte(i)==36 {
+        fixed = true
+        i += 1
+    }
+    let row: u64 = 0
+    let start = i
+    while i<w.len() && std.text.is_ascii_digit(w.byte(i)) {
+        row = row*10+(w.byte(i)-48).to_u64()
+        if row>1048576 { return .None }
+        i += 1
+    }
+    if i!=w.len() || i==start || row==0 { return .None }
+    .Some((row-1,fixed))
+}
+
+priv fn xls_error_code(text: str) -> Option<u64> {
+    match std.text.ascii_upper_str(text) {
+        "#NULL!" => .Some(0),
+        "#DIV/0!" => .Some(7),
+        "#VALUE!" => .Some(15),
+        "#REF!" => .Some(23),
+        "#NAME?" => .Some(29),
+        "#NUM!" => .Some(36),
+        "#N/A" => .Some(42),
+        _ => .None,
+    }
+}
+
+priv fn xls_parse_error(mut ps: XlsParser) -> u64 fails { XlsError } {
+    for e in ["#NULL!","#DIV/0!","#VALUE!","#REF!","#NAME?","#NUM!","#N/A"] {
+        if ps.at+e.len()<=ps.src.len() && std.text.ascii_upper_str(ps.src[ps.at..ps.at+e.len()].clone())==e {
+            ps.at += e.len()
+            return xls_node(mut ps,XlsNode { kind: XLS_ERR, number: (xls_error_code(e) ?? 42).to_f64() })
+        }
+    }
+    fail .Unsupported
+}
+
+priv fn xls_parse_string(mut ps: XlsParser) -> str fails { XlsError } {
+    ps.at += 1
+    let out = std.bytes.Bytes.new()
+    loop {
+        if ps.at>=ps.src.len() { fail .Unsupported }
+        let c = ps.src.byte(ps.at)
+        ps.at += 1
+        if c==34 {
+            if xls_peek(ps)==34 {
+                out.push_byte(34)
+                ps.at += 1
+                continue
+            }
+            break
+        }
+        out.push_byte(c)
+    }
+    let .Ok(text) = try std.bytes.Bytes.into_str(move out) else { fail .Unsupported }
+    text
+}
+
+priv fn xls_parse_number(mut ps: XlsParser) -> f64 fails { XlsError } {
+    let start = ps.at
+    while ps.at<ps.src.len() && (std.text.is_ascii_digit(ps.src.byte(ps.at)) || ps.src.byte(ps.at)==46) { ps.at += 1 }
+    if ps.at<ps.src.len() && (ps.src.byte(ps.at)==69 || ps.src.byte(ps.at)==101) {
+        let mark = ps.at
+        ps.at += 1
+        if xls_peek(ps)==43 || xls_peek(ps)==45 { ps.at += 1 }
+        let digits = ps.at
+        while ps.at<ps.src.len() && std.text.is_ascii_digit(ps.src.byte(ps.at)) { ps.at += 1 }
+        if ps.at==digits { ps.at = mark }
+    }
+    let .Ok(n) = try std.num.parse_f64(ps.src[start..ps.at].clone()) else { fail .Unsupported }
+    n
+}
+
+// A reference, or a name, after an optional sheet qualifier.
+priv fn xls_parse_target(mut ps: XlsParser,sheet: str,last: str) -> u64 fails { XlsError } {
+    if xls_peek(ps)==35 {
+        let e = xls_parse_error(mut ps)?
+        if !sheet.is_empty() { ps.nodes[e].sheet = sheet.clone() }
+        return e
+    }
+    let start = ps.at
+    let first = xls_word(mut ps)
+    if first.is_empty() { fail .Unsupported }
+    let after = ps.at
+    if xls_peek(ps)==58 {
+        ps.at += 1
+        let second = xls_word(mut ps)
+        if xls_cell_word(first) is .Some((r1,c1,f1)) && xls_cell_word(second) is .Some((r2,c2,f2)) {
+            return xls_node(mut ps,XlsNode { kind: XLS_REF, area: true, sheet: sheet.clone(), last_sheet: last.clone(),
+                row1: r1, col1: c1, row2: r2, col2: c2, fixed: f1+f2*4 })
+        }
+        if xls_column_word(first) is .Some((c1,a1)) && xls_column_word(second) is .Some((c2,a2)) {
+            return xls_node(mut ps,XlsNode { kind: XLS_REF, area: true, sheet: sheet.clone(), last_sheet: last.clone(),
+                row1: 0, col1: c1, row2: 65535, col2: c2, fixed: 1+4+(if a1 { 2 } else { 0 })+(if a2 { 8 } else { 0 }) })
+        }
+        if xls_row_word(first) is .Some((r1,a1)) && xls_row_word(second) is .Some((r2,a2)) {
+            return xls_node(mut ps,XlsNode { kind: XLS_REF, area: true, sheet: sheet.clone(), last_sheet: last.clone(),
+                row1: r1, col1: 0, row2: r2, col2: 255, fixed: 2+8+(if a1 { 1 } else { 0 })+(if a2 { 4 } else { 0 }) })
+        }
+        ps.at = after
+    }
+    if xls_cell_word(first) is .Some((r,c,f)) {
+        return xls_node(mut ps,XlsNode { kind: XLS_REF, sheet: sheet.clone(), last_sheet: last.clone(), row1: r, col1: c, fixed: f })
+    }
+    let _ = start
+    let upper = std.text.ascii_upper_str(first)
+    if sheet.is_empty() {
+        xls_skip(mut ps)
+        if xls_peek(ps)==40 { return xls_parse_call(mut ps,first)? }
+        if upper=="TRUE" || upper=="FALSE" { return xls_node(mut ps,XlsNode { kind: XLS_BOOL, number: if upper=="TRUE" { 1.0 } else { 0.0 } }) }
+    }
+    if std.text.is_ascii_digit(first.byte(0)) { fail .Unsupported }
+    xls_node(mut ps,XlsNode { kind: XLS_NAME, text: first, sheet: sheet.clone() })
+}
+
+priv fn xls_parse_call(mut ps: XlsParser,name: str) -> u64 fails { XlsError } {
+    ps.at += 1
+    let args: Vec<u64> = []
+    xls_skip(mut ps)
+    if xls_peek(ps)==41 {
+        ps.at += 1
+        return xls_node(mut ps,XlsNode { kind: XLS_CALL, text: name.clone(), args })
+    }
+    loop {
+        xls_skip(mut ps)
+        let c = xls_peek(ps)
+        if c==44 || c==41 { args.push(xls_node(mut ps,XlsNode { kind: XLS_MISSING })) }
+        else { args.push(xls_parse_compare(mut ps)?) }
+        xls_skip(mut ps)
+        let next = xls_peek(ps)
+        ps.at += 1
+        if next==41 { break }
+        if next!=44 { fail .Unsupported }
+    }
+    xls_node(mut ps,XlsNode { kind: XLS_CALL, text: name.clone(), args })
+}
+
+priv fn xls_parse_array(mut ps: XlsParser) -> u64 fails { XlsError } {
+    ps.at += 1
+    let values: Vec<u64> = []
+    let rows: u64 = 1
+    let cols: u64 = 0
+    let width: u64 = 0
+    loop {
+        xls_skip(mut ps)
+        let c = xls_peek(ps)
+        let sign: f64 = 1.0
+        if c==45 {
+            sign = -1.0
+            ps.at += 1
+        }
+        let c2 = xls_peek(ps)
+        let v = if c2==34 { let s = xls_parse_string(mut ps)?
+            xls_node(mut ps,XlsNode { kind: XLS_STR, text: s }) }
+            else if c2==35 { xls_parse_error(mut ps)? }
+            else if std.text.is_ascii_digit(c2) || c2==46 { let n = xls_parse_number(mut ps)?
+                xls_node(mut ps,XlsNode { kind: XLS_NUM, number: sign*n }) }
+            else {
+                let w = std.text.ascii_upper_str(xls_word(mut ps))
+                if w!="TRUE" && w!="FALSE" { fail .Unsupported }
+                xls_node(mut ps,XlsNode { kind: XLS_BOOL, number: if w=="TRUE" { 1.0 } else { 0.0 } })
+            }
+        values.push(v)
+        width += 1
+        xls_skip(mut ps)
+        let sep = xls_peek(ps)
+        ps.at += 1
+        if sep==44 { continue }
+        if cols==0 { cols = width } else if width!=cols { fail .Unsupported }
+        width = 0
+        if sep==59 {
+            rows += 1
+            continue
+        }
+        if sep==125 { break }
+        fail .Unsupported
+    }
+    if cols>256 || rows>65535 { fail .Limit }
+    xls_node(mut ps,XlsNode { kind: XLS_ARRAY, args: values, rows, cols })
+}
+
+priv fn xls_parse_primary(mut ps: XlsParser) -> u64 fails { XlsError } {
+    xls_skip(mut ps)
+    let c = xls_peek(ps)
+    if c==40 {
+        ps.at += 1
+        let inner = xls_parse_union(mut ps)?
+        xls_skip(mut ps)
+        if xls_peek(ps)!=41 { fail .Unsupported }
+        ps.at += 1
+        return xls_node(mut ps,XlsNode { kind: XLS_PAREN, args: [inner] })
+    }
+    if c==123 { return xls_parse_array(mut ps)? }
+    if c==34 {
+        let s = xls_parse_string(mut ps)?
+        return xls_node(mut ps,XlsNode { kind: XLS_STR, text: s })
+    }
+    if c==35 { return xls_parse_error(mut ps)? }
+    if c==39 {
+        // 'Sheet name'! or 'First:Last'!
+        ps.at += 1
+        let name = std.bytes.Bytes.new()
+        loop {
+            if ps.at>=ps.src.len() { fail .Unsupported }
+            let b = ps.src.byte(ps.at)
+            ps.at += 1
+            if b==39 {
+                if xls_peek(ps)==39 {
+                    name.push_byte(39)
+                    ps.at += 1
+                    continue
+                }
+                break
+            }
+            name.push_byte(b)
+        }
+        if xls_peek(ps)!=33 { fail .Unsupported }
+        ps.at += 1
+        let .Ok(text) = try std.bytes.Bytes.into_str(move name) else { fail .Unsupported }
+        if (try text.find(":")) is .Ok(colon) { return xls_parse_target(mut ps,text[0..colon].clone(),text[colon+1..text.len()].clone())? }
+        return xls_parse_target(mut ps,text.clone(),text.clone())?
+    }
+    if std.text.is_ascii_digit(c) || c==46 {
+        let mark = ps.at
+        let w = xls_word(mut ps)
+        if xls_peek(ps)==58 && xls_row_word(w).is_some() {
+            ps.at = mark
+            return xls_parse_target(mut ps,"","")?
+        }
+        ps.at = mark
+        let n = xls_parse_number(mut ps)?
+        return xls_node(mut ps,XlsNode { kind: XLS_NUM, number: n })
+    }
+    if xls_word_char(c) {
+        let mark = ps.at
+        let w = xls_word(mut ps)
+        if xls_peek(ps)==33 {
+            ps.at += 1
+            return xls_parse_target(mut ps,w.clone(),w.clone())?
+        }
+        if xls_peek(ps)==58 {
+            ps.at += 1
+            let w2 = xls_word(mut ps)
+            if !w2.is_empty() && xls_peek(ps)==33 {
+                ps.at += 1
+                return xls_parse_target(mut ps,w,w2)?
+            }
+        }
+        ps.at = mark
+        return xls_parse_target(mut ps,"","")?
+    }
+    fail .Unsupported
+}
+
+priv fn xls_parse_postfix(mut ps: XlsParser) -> u64 fails { XlsError } {
+    let n = xls_parse_primary(mut ps)?
+    loop {
+        xls_skip(mut ps)
+        if xls_peek(ps)!=37 { break }
+        ps.at += 1
+        n = xls_node(mut ps,XlsNode { kind: XLS_PERCENT, args: [n] })
+    }
+    n
+}
+
+priv fn xls_parse_unary(mut ps: XlsParser) -> u64 fails { XlsError } {
+    xls_skip(mut ps)
+    let c = xls_peek(ps)
+    if c==45 || c==43 {
+        ps.at += 1
+        let inner = xls_parse_unary(mut ps)?
+        return xls_node(mut ps,XlsNode { kind: if c==45 { XLS_NEG } else { XLS_PLUS }, args: [inner] })
+    }
+    // Implicit intersection is the default in BIFF8 formulas.
+    if c==64 {
+        ps.at += 1
+        return xls_parse_unary(mut ps)?
+    }
+    xls_parse_postfix(mut ps)?
+}
+
+priv fn xls_binary(mut ps: XlsParser,op: str,left: u64,right: u64) -> u64 {
+    xls_node(mut ps,XlsNode { kind: XLS_BINARY, text: op.clone(), args: [left,right] })
+}
+
+// Operators at one precedence level, longest spelling first.
+priv fn xls_operator(mut ps: XlsParser,ops: [str]) -> str {
+    xls_skip(mut ps)
+    for op in ops {
+        if ps.at+op.len()<=ps.src.len() && ps.src[ps.at..ps.at+op.len()]==op {
+            ps.at += op.len()
+            return op.clone()
+        }
+    }
+    ""
+}
+
+priv fn xls_parse_power(mut ps: XlsParser) -> u64 fails { XlsError } {
+    let left = xls_parse_unary(mut ps)?
+    loop {
+        let op = xls_operator(mut ps,["^"])
+        if op.is_empty() { break }
+        let right = xls_parse_unary(mut ps)?
+        left = xls_binary(mut ps,op,left,right)
+    }
+    left
+}
+
+priv fn xls_parse_product(mut ps: XlsParser) -> u64 fails { XlsError } {
+    let left = xls_parse_power(mut ps)?
+    loop {
+        let op = xls_operator(mut ps,["*","/"])
+        if op.is_empty() { break }
+        let right = xls_parse_power(mut ps)?
+        left = xls_binary(mut ps,op,left,right)
+    }
+    left
+}
+
+priv fn xls_parse_sum(mut ps: XlsParser) -> u64 fails { XlsError } {
+    let left = xls_parse_product(mut ps)?
+    loop {
+        let op = xls_operator(mut ps,["+","-"])
+        if op.is_empty() { break }
+        let right = xls_parse_product(mut ps)?
+        left = xls_binary(mut ps,op,left,right)
+    }
+    left
+}
+
+priv fn xls_parse_concat(mut ps: XlsParser) -> u64 fails { XlsError } {
+    let left = xls_parse_sum(mut ps)?
+    loop {
+        let op = xls_operator(mut ps,["&"])
+        if op.is_empty() { break }
+        let right = xls_parse_sum(mut ps)?
+        left = xls_binary(mut ps,op,left,right)
+    }
+    left
+}
+
+priv fn xls_parse_compare(mut ps: XlsParser) -> u64 fails { XlsError } {
+    let left = xls_parse_concat(mut ps)?
+    loop {
+        let op = xls_operator(mut ps,["<>","<=",">=","=","<",">"])
+        if op.is_empty() { break }
+        let right = xls_parse_concat(mut ps)?
+        left = xls_binary(mut ps,op,left,right)
+    }
+    left
+}
+
+priv fn xls_parse_union(mut ps: XlsParser) -> u64 fails { XlsError } {
+    let left = xls_parse_compare(mut ps)?
+    loop {
+        let op = xls_operator(mut ps,[","])
+        if op.is_empty() { break }
+        let right = xls_parse_compare(mut ps)?
+        left = xls_binary(mut ps,op,left,right)
+    }
+    left
+}
+
+// Parse a whole formula. `names` allows a top-level union, as in
+// Print_Titles.
+priv fn xls_parse(text: str,names: bool) -> XlsParser fails { XlsError } {
+    let ps = XlsParser { src: text.clone() }
+    let root = if names { xls_parse_union(mut ps)? } else { xls_parse_compare(mut ps)? }
+    xls_skip(mut ps)
+    if ps.at!=ps.src.len() { fail .Unsupported }
+    // The root is the last node created.
+    if root+1!=ps.nodes.len() { fail .Malformed }
+    ps
+}
+
+// Workbook-wide state shared by every formula while saving.
+priv struct XlsEncoder {
+    sheets: Map<str,u64> = Map.new(),
+    sheet_count: u64 = 0,
+    // Upper-case name and scope (0 workbook, otherwise sheet index + 1).
+    names: Map<str,u64> = Map.new(),
+    functions: Vec<XlsFunction> = [],
+    by_name: Map<str,u64> = Map.new(),
+    xtis: Vec<XlsXti> = [],
+    xti_ids: Map<str,u64> = Map.new(),
+    addins: Vec<str> = [],
+    addin_ids: Map<str,u64> = Map.new(),
+}
+
+priv fn xls_encoder(sheets: Vec<str>) -> XlsEncoder {
+    let enc = XlsEncoder { functions: xls_functions(), sheet_count: sheets.len() }
+    for i in 0..enc.functions.len() { enc.by_name.insert(enc.functions[i].name.clone(),i) }
+    for i in 0..sheets.len() { enc.sheets.insert(std.text.upper(sheets[i]),i) }
+    enc
+}
+
+priv fn xls_xti(mut enc: XlsEncoder,book: u64,first: u64,last: u64) -> u64 {
+    let key = "$book:$first:$last"
+    if enc.xti_ids.lookup(key) is .Some(id) { return id }
+    let id = enc.xtis.len()
+    enc.xtis.push(XlsXti { book, first, last })
+    enc.xti_ids.insert(key,id)
+    id
+}
+
+priv fn xls_sheet_xti(mut enc: XlsEncoder,first: str,last: str) -> u64 fails { XlsError } {
+    let .Some(a) = enc.sheets.lookup(std.text.upper(first)) else { fail .Unsupported }
+    let .Some(b) = enc.sheets.lookup(std.text.upper(last)) else { fail .Unsupported }
+    xls_xti(mut enc,0,std.num.min(a,b),std.num.max(a,b))
+}
+
+priv fn xls_push_u16(mut out: Vec<u8>,v: u64) { out.push_u16_le((v%65536).to_u16()) }
+
+// Characters of a BIFF8 string: 8-bit when every unit fits, else UTF-16.
+priv fn xls_units(text: str) -> (Vec<u16>,bool) {
+    let units = std.utf16.utf8_to_utf16(text)
+    let wide = false
+    for u in units { if u>255 { wide = true } }
+    (units,wide)
+}
+
+priv fn xls_push_units(mut out: Vec<u8>,units: Vec<u16>,wide: bool) {
+    for u in units {
+        if wide { out.push_u16_le(u) } else { out.push((u%256).to_u8()) }
+    }
+}
+
+priv fn xls_class_bits(cls: u8) -> u8 {
+    if cls==82 { 32 } else if cls==65 { 96 } else { 64 }
+}
+
+priv fn xls_col_field(col: u64,row_rel: bool,col_rel: bool) -> u64 {
+    col+(if col_rel { 16384 } else { 0 })+(if row_rel { 32768 } else { 0 })
+}
+
+priv struct XlsEmit { out: Vec<u8> = [], extra: Vec<u8> = [], volatile: bool = false }
+
+// `sheet` is the formula's own sheet (names use it for unqualified
+// references); `name` selects 3D tokens throughout, as NAME requires.
+priv fn xls_emit(ps: XlsParser,id: u64,cls: u8,mut enc: XlsEncoder,mut e: XlsEmit,sheet: u64,name: bool) fails { XlsError } {
+    let n = ps.nodes[id]
+    let value: u8 = if cls==65 { 65 } else { 86 }
+    if n.kind==XLS_NUM {
+        if n.number>=0.0 && n.number<=65535.0 && std.f64.floor(n.number)==n.number {
+            e.out.push(30)
+            xls_push_u16(mut e.out,n.number.to_u64())
+        } else {
+            e.out.push(31)
+            e.out.push_u64_le(std.f64.to_bits(n.number))
+        }
+    } else if n.kind==XLS_STR {
+        let (units,wide) = xls_units(n.text)
+        if units.len()>255 { fail .Limit }
+        e.out.push(23)
+        e.out.push(units.len().to_u8())
+        e.out.push(if wide { 1 } else { 0 })
+        xls_push_units(mut e.out,units,wide)
+    } else if n.kind==XLS_BOOL {
+        e.out.push(29)
+        e.out.push(n.number.to_u8())
+    } else if n.kind==XLS_ERR {
+        if !n.sheet.is_empty() {
+            e.out.push(60+xls_class_bits(cls)-32)
+            xls_push_u16(mut e.out,xls_sheet_xti(mut enc,n.sheet,n.sheet)?)
+            e.out.push_u32_le(0)
+        } else {
+            e.out.push(28)
+            e.out.push(n.number.to_u8())
+        }
+    } else if n.kind==XLS_MISSING {
+        e.out.push(22)
+    } else if n.kind==XLS_REF {
+        let row2 = if n.area && n.row1==0 && n.row2==1048575 { 65535 } else { n.row2 }
+        let col2 = if n.area && n.col1==0 && n.col2==16383 { 255 } else { n.col2 }
+        if n.row1>65535 || row2>65535 || n.col1>255 || col2>255 { fail .Limit }
+        let bits = xls_class_bits(cls)-32
+        let three = name || !n.sheet.is_empty()
+        let kind: u8 = if n.area { if three { 59 } else { 37 } } else { if three { 58 } else { 36 } }
+        e.out.push(kind+bits)
+        if three {
+            let ixti = if n.sheet.is_empty() { xls_xti(mut enc,0,sheet,sheet) } else { xls_sheet_xti(mut enc,n.sheet,n.last_sheet)? }
+            xls_push_u16(mut e.out,ixti)
+        }
+        if n.area {
+            xls_push_u16(mut e.out,n.row1)
+            xls_push_u16(mut e.out,row2)
+            xls_push_u16(mut e.out,xls_col_field(n.col1,n.fixed&1==0,n.fixed&2==0))
+            xls_push_u16(mut e.out,xls_col_field(col2,n.fixed&4==0,n.fixed&8==0))
+        } else {
+            xls_push_u16(mut e.out,n.row1)
+            xls_push_u16(mut e.out,xls_col_field(n.col1,n.fixed&1==0,n.fixed&2==0))
+        }
+    } else if n.kind==XLS_NAME {
+        let key = std.text.upper(n.text)
+        let scope = if n.sheet.is_empty() { sheet+1 } else { (enc.sheets.lookup(std.text.upper(n.sheet)) ?? 65535)+1 }
+        let index = if enc.names.lookup("$key|$scope") is .Some(i) { i }
+            else if n.sheet.is_empty() && enc.names.lookup("$key|0") is .Some(i) { i } else { fail .Unsupported }
+        e.out.push(35+xls_class_bits(cls)-32)
+        xls_push_u16(mut e.out,index)
+        xls_push_u16(mut e.out,0)
+    } else if n.kind==XLS_CALL {
+        let upper = std.text.ascii_upper_str(n.text)
+        if xls_volatile(upper) { e.volatile = true }
+        let bare = if upper.starts_with("_XLFN.") { upper[6..upper.len()].clone() } else { upper.clone() }
+        if enc.by_name.lookup(bare) is .Some(i) {
+            let f = enc.functions[i]
+            let count = n.args.len()
+            if count<f.min || count>f.max { fail .Unsupported }
+            for j in 0..count {
+                let p = xls_param_class(f,j)
+                let arg: u8 = if p==82 { 82 } else if p==65 || cls==65 { 65 } else { 86 }
+                xls_emit(ps,n.args[j],arg,mut enc,mut e,sheet,name)?
+            }
+            let result: u8 = if f.classes.byte(0)==82 && cls==82 { 82 } else { value }
+            let bits = xls_class_bits(result)-32
+            if f.min==f.max {
+                e.out.push(33+bits)
+                xls_push_u16(mut e.out,f.index)
+            } else {
+                e.out.push(34+bits)
+                e.out.push(count.to_u8())
+                xls_push_u16(mut e.out,f.index)
+            }
+        } else {
+            // Add-in and newer functions call an external name of the
+            // add-in SUPBOOK, as Excel writes them.
+            if n.args.len()>29 { fail .Limit }
+            let index = if enc.addin_ids.lookup(upper) is .Some(found) { found } else {
+                let next = enc.addins.len()+1
+                enc.addins.push(n.text.clone())
+                enc.addin_ids.insert(upper.clone(),next)
+                next
+            }
+            e.out.push(57)
+            xls_push_u16(mut e.out,xls_xti(mut enc,1,65534,65534))
+            xls_push_u16(mut e.out,index)
+            xls_push_u16(mut e.out,0)
+            for a in n.args { xls_emit(ps,a,value,mut enc,mut e,sheet,name)? }
+            e.out.push(34+xls_class_bits(value)-32)
+            e.out.push((n.args.len()+1).to_u8())
+            xls_push_u16(mut e.out,255)
+        }
+    } else if n.kind==XLS_NEG || n.kind==XLS_PLUS || n.kind==XLS_PERCENT {
+        xls_emit(ps,n.args[0],value,mut enc,mut e,sheet,name)?
+        e.out.push(if n.kind==XLS_NEG { 19 } else if n.kind==XLS_PLUS { 18 } else { 20 })
+    } else if n.kind==XLS_PAREN {
+        xls_emit(ps,n.args[0],cls,mut enc,mut e,sheet,name)?
+        e.out.push(21)
+    } else if n.kind==XLS_BINARY {
+        let ops = ["+","-","*","/","^","&","<","<=","=",">=",">","<>"," ",",",":"]
+        let code: u64 = 0
+        for i in 0..ops.len() { if ops[i]==n.text { code = i+3 } }
+        if code==0 { fail .Unsupported }
+        let operand: u8 = if code>=15 { 82 } else { value }
+        xls_emit(ps,n.args[0],operand,mut enc,mut e,sheet,name)?
+        xls_emit(ps,n.args[1],operand,mut enc,mut e,sheet,name)?
+        e.out.push(code.to_u8())
+    } else if n.kind==XLS_ARRAY {
+        e.out.push(96)
+        for _ in 0..7 { e.out.push(0) }
+        e.extra.push((n.cols-1).to_u8())
+        xls_push_u16(mut e.extra,n.rows-1)
+        for a in n.args {
+            let v = ps.nodes[a]
+            if v.kind==XLS_NUM {
+                e.extra.push(1)
+                e.extra.push_u64_le(std.f64.to_bits(v.number))
+            } else if v.kind==XLS_STR {
+                let (units,wide) = xls_units(v.text)
+                if units.len()>255 { fail .Limit }
+                e.extra.push(2)
+                xls_push_u16(mut e.extra,units.len())
+                e.extra.push(if wide { 1 } else { 0 })
+                xls_push_units(mut e.extra,units,wide)
+            } else {
+                e.extra.push(if v.kind==XLS_BOOL { 4 } else { 16 })
+                e.extra.push(v.number.to_u8())
+                for _ in 0..7 { e.extra.push(0) }
+            }
+        }
+    } else { fail .Unsupported }
+}
+
+// Tokens and trailing data of one formula. `cls` is V for cells, A for
+// array formulas and R for defined names.
+priv fn xls_encode(text: str,cls: u8,mut enc: XlsEncoder,sheet: u64,name: bool) -> (Vec<u8>,Vec<u8>) fails { XlsError } {
+    let ps = xls_parse(text,name)?
+    let e = XlsEmit {}
+    xls_emit(ps,ps.nodes.len()-1,cls,mut enc,mut e,sheet,name)?
+    let tokens: Vec<u8> = if e.volatile { [25,1,0,0] } else { [] }
+    tokens.push_bytes(e.out.view_of())
+    if tokens.len()>1800 { fail .Limit }
+    (tokens,e.extra.clone())
+}
+
+// Drop implicit intersection markers outside strings and brackets.
+priv fn xls_strip_at(text: str) -> str {
+    if !text.contains("@") { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    let sheet = false
+    let depth: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c==34 && !sheet { quoted = !quoted }
+        else if c==39 && !quoted { sheet = !sheet }
+        else if c==91 && !quoted && !sheet { depth += 1 }
+        else if c==93 && !quoted && !sheet && depth>0 { depth -= 1 }
+        if c==64 && !quoted && !sheet && depth==0 { continue }
+        out.push_byte(c)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

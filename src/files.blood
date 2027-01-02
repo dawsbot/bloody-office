@@ -43,6 +43,7 @@ priv fn load_workbook(mut b: Book,path: str) -> bool needs { std.sys.Fs } {
     let pages: Vec<Page> = []
     let session = MacroSession {}
     let queries = WorkbookQueries {}
+    let notes: Vec<str> = []
     if workbook_package_path(lower) {
         let .Ok(sheets) = try unpack(data) else { b.info = "Invalid XLSX"
             return false }
@@ -51,6 +52,21 @@ priv fn load_workbook(mut b: Book,path: str) -> bool needs { std.sys.Fs } {
         session = macro_session(data)
         session.package = !lower.ends_with(".xlsx")
         b.original_xlsx = move data
+    } else if xls_path(lower) {
+        // Excel 97-2003 workbooks open through an equivalent XLSX package.
+        let opened = try xls_to_xlsx(data)
+        if opened is .Err(e) {
+            b.info = xls_error_message(e)
+            return false
+        }
+        let .Ok(converted) = opened else { return false }
+        let .Ok(sheets) = try unpack(converted.xlsx) else { b.info = "Invalid XLS"
+            return false }
+        pages = move sheets
+        session = macro_session(converted.xlsx)
+        session.package = true
+        notes = converted.notes.clone()
+        b.original_xlsx = converted.xlsx.clone()
     } else {
         let .Ok(p) = try delimited(data, lower.ends_with(".tsv")) else { b.info = "Invalid CSV"
             return false }
@@ -78,6 +94,7 @@ priv fn load_workbook(mut b: Book,path: str) -> bool needs { std.sys.Fs } {
     b.print_options.index = 0
     b.info = std.path.file_name(path) ?? "Opened"
     if b.pages[0].data.external_count>0 { b.info = "External links use saved values only. Data may be out of date" }
+    if !notes.is_empty() { b.info = "${b.info}. ${std.text.join(notes,". ")}" }
     remember_book(mut b.recent,path)
     macro_opened(mut b)
     true
@@ -93,7 +110,7 @@ priv fn backup_workbook(path: str) -> str needs { std.sys.Fs } fails { Invalid }
     let opts = std.sys.CopyOptions { overwrite: .FailIfExists }
     // Keep the original package type so a macro-enabled backup still opens.
     let lower = std.text.ascii_lower_str(path)
-    let kind = if workbook_package_path(lower) { lower[lower.len()-4..lower.len()].clone() } else { "xlsx" }
+    let kind = if workbook_package_path(lower) { lower[lower.len()-4..lower.len()].clone() } else if xls_path(lower) { lower[lower.len()-3..lower.len()].clone() } else { "xlsx" }
     for i in 1..=10000 {
         let name = "$path.backup-$i.$kind"
         if (try std.sys.Fs.copy_file_with(path,name,opts)) is .Err(e) {
@@ -120,7 +137,7 @@ priv fn workbook_bytes(b: Book) -> Vec<u8> fails { Invalid } {
 priv fn files(mut b: Book, msg: Msg) needs { std.sys.Fs, ui.desktop.Host } {
     if msg is .Open {
         let path = if std.os.linux() { b.file_path.clone() } else {
-            let .Some(paths) = ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: ["xlsx","xlsm","xltx","xltm","xlam","csv","tsv"] }) ?? .None else { return }
+            let .Some(paths) = ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: ["xlsx","xlsm","xltx","xltm","xlam","xls","xlt","csv","tsv"] }) ?? .None else { return }
             if paths.is_empty() { return }
             paths[0].clone()
         }
@@ -129,6 +146,9 @@ priv fn files(mut b: Book, msg: Msg) needs { std.sys.Fs, ui.desktop.Host } {
     }
     let macro = !(msg is .Csv | .Tsv | .Pdf) && book_has_vba(b)
     let extensions = save_extensions(msg,macro)
+    // A workbook opened from .xls offers that type first.
+    let legacy = !(msg is .Csv | .Tsv | .Pdf | .SaveCopy) && xls_path(std.text.ascii_lower_str(b.path))
+    if legacy { extensions = ["xls",extensions[0].clone(),extensions[1].clone()] }
     let path = if msg is .Pdf && !b.pdf_probe.is_empty() {
         b.pdf_probe.clone()
     } else if msg is .Save && b.saved_here {
@@ -142,11 +162,21 @@ priv fn files(mut b: Book, msg: Msg) needs { std.sys.Fs, ui.desktop.Host } {
         b.file_path.clone()
     } else {
         let name = suggested_filename(b.path,msg)
-        if macro { name = macro_suggested_path(name) }
+        if legacy { name = xls_suggested_path(name) } else if macro { name = macro_suggested_path(name) }
         let .Some(path) = ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some(name), allowed_extensions: extensions }) ?? .None else { return }
         path.clone()
     }
     save_to(mut b,msg,path)
+}
+
+// Excel 97-2003 workbooks and templates (BIFF8).
+priv fn xls_path(lower: str) -> bool {
+    lower.ends_with(".xls") || lower.ends_with(".xlt")
+}
+
+priv fn xls_suggested_path(path: str) -> str {
+    let dot = std.text.rfind(path,".") ?? path.len()
+    "${path[0..dot]}.xls"
 }
 
 priv fn workbook_package_path(lower: str) -> bool {
@@ -158,7 +188,7 @@ priv fn workbook_package_path(lower: str) -> bool {
 // lists the macro-enabled type first so the default keeps its code.
 priv fn save_extensions(msg: Msg,macro: bool) -> Vec<str> {
     if msg is .Csv | .Tsv | .Pdf { return [export_extension(msg)] }
-    if macro { ["xlsm","xlsx"] } else { ["xlsx","xlsm"] }
+    if macro { ["xlsm","xlsx","xls"] } else { ["xlsx","xlsm","xls"] }
 }
 
 priv fn export_extension(msg: Msg) -> str {
@@ -184,7 +214,9 @@ priv fn save_to(mut b: Book, msg: Msg, path: str) needs { std.sys.Fs } {
         macro_drain(mut b)
         return
     }
-    if !(msg is .Csv | .Tsv) && !macro_extension(path) && book_has_vba(b) {
+    // An .xls file keeps its VBA project in the same file.
+    let legacy = xls_path(std.text.ascii_lower_str(path))
+    if !(msg is .Csv | .Tsv) && !legacy && !macro_extension(path) && book_has_vba(b) {
         if msg is .SaveCopy && std.text.upper(path)==std.text.upper(b.path) {
             b.info = "Choose a different name for the copy"
             return
@@ -197,7 +229,9 @@ priv fn save_to(mut b: Book, msg: Msg, path: str) needs { std.sys.Fs } {
 
 priv fn save_package(mut b: Book, msg: Msg, path: str) needs { std.sys.Fs } {
     let macro = macro_extension(path)
-    let ext = if msg is .Csv | .Tsv { export_extension(msg) } else if macro { "xlsm" } else { "xlsx" }
+    let legacy = !(msg is .Csv | .Tsv) && xls_path(std.text.ascii_lower_str(path))
+    let ext = if msg is .Csv | .Tsv { export_extension(msg) } else if legacy { "xls" } else if macro { "xlsm" } else { "xlsx" }
+    let notes: Vec<str> = []
     if msg is .SaveCopy && std.text.upper(path)==std.text.upper(b.path) {
         b.info = "Choose a different name for the copy"
         return
@@ -209,6 +243,24 @@ priv fn save_package(mut b: Book, msg: Msg, path: str) needs { std.sys.Fs } {
             return }
         let bytes = table(p,s,msg is .Tsv)
         std.bytes.Bytes.into_vec(move bytes)
+    } else if legacy {
+        let .Ok(bytes) = try workbook_bytes(b) else { b.info = "Cannot encode XLS"
+            return }
+        let source = if b.macros.edited && book_has_vba(b) {
+            let .Ok(typed) = try macro_package(bytes,true) else { b.info = "Cannot encode XLS"
+                return }
+            let .Ok(project) = try xlsm_write_project(typed,b.macros.sources,macro_project_seed(b.macros.sources,path)) else {
+                b.info = "Cannot save the VBA project. Check the module names and that code uses Windows-1252 characters."
+                return
+            }
+            project
+        } else { bytes }
+        let saved = try xls_save(b.pages,source)
+        if saved is .Err(e) { b.info = xls_save_message(e)
+            return }
+        let .Ok(out) = saved else { return }
+        notes = out.notes.clone()
+        out.data.clone()
     } else {
         if !macro && package_has_macro_sheets(b.original_xlsx) {
             b.info = "Excel 4.0 macro sheets need a macro-enabled workbook. Save as .xlsm"
@@ -245,6 +297,7 @@ priv fn save_package(mut b: Book, msg: Msg, path: str) needs { std.sys.Fs } {
     }
     if msg is .Save | .SaveAs | .SaveCopy { remember_book(mut b.recent,path) }
     b.info = if msg is .SaveCopy { "Saved a copy" } else if backup.is_empty() { "Saved $ext" } else { "Saved. Original: $backup" }
+    if !notes.is_empty() { b.info = "${b.info}. ${std.text.join(notes,". ")}" }
 }
 
 test "csv round trip" {
