@@ -16,12 +16,17 @@ namespace sheets
 // - Deleting data rows or columns inside a table shrinks it; structured
 //   references to deleted columns become #REF!. Deleting the totals row
 //   alone removes it (as turning Total Row off), and [#Totals] references
-//   become #REF!. Deleting every data row of a table without a totals row
-//   keeps one data row: the cells below shift up as usual and the first of
-//   them becomes the table's only row. Excel 16 (build 20729) does both.
-// - Deleting the header row, every column, every data row of a table with
-//   a totals row, or cells that reach outside the table, stays refused:
-//   Excel's result there is not checked.
+//   become #REF!.
+// - Deleting every data row keeps one empty data row, above the totals row
+//   if there is one: B3:E8 with totals becomes B3:E5, B3:E7 without becomes
+//   B3:E4 (Excel 16, build 20729). Sheets deletes all but the first of the
+//   rows and clears the first (table_kept_row), so the cells below move up
+//   one row less than were selected. References to the first row keep
+//   pointing at it, and references to the other deleted rows become #REF!;
+//   the probe checks the table's range, not these references.
+// - Deleting the header row, every column, the only data row, or cells
+//   that reach outside the table, stays refused: Excel's result there is
+//   not checked.
 priv const TABLE_SHIFT_REFUSED: str = "This operation is not allowed. The operation is attempting to shift cells in a table on your worksheet."
 
 priv struct TableCellShift {
@@ -53,15 +58,29 @@ priv fn table_shift_known(def: TableRef,r: Rect,ctx: LineShift) -> bool {
         let last = r.b-def.totals
         if r.b<def.totals || last<first { return false }
         if def.totals==1 && ctx.at==r.b && end==r.b { return true }
-        if ctx.at==first && end==last { return def.totals==0 }
-        ctx.at>=first && end<=last
+        ctx.at>=first && end<=last && !(ctx.at==first && end==last)
     } else {
         if !ctx.remove { return true }
         ctx.at>=r.l && end<=r.r && !(ctx.at==r.l && end==r.r)
     }
 }
 
-priv fn table_cell_shift(b: Book,ctx: LineShift) -> TableCellShift {
+// Whether Delete Cells (shift up) covers every data row of a table, two or
+// more, with all its columns in the band. Excel then keeps one empty data
+// row: shift_cells deletes the rows after the first and clears the first.
+priv fn table_kept_row(b: Book,ctx: LineShift) -> bool {
+    if !ctx.row || !ctx.remove || ctx.count<2 { return false }
+    for def in b.pages[0].data.tables {
+        if def.area.t/1048576!=b.tab || def.headers!=1 { continue }
+        let r = local_area(def.area)
+        if ctx.at==r.t+1 && ctx.at+ctx.count-1==r.b-def.totals && line_in_band(ctx,r.l,r.r) { return true }
+    }
+    false
+}
+
+// `kept` is the first deleted row, when shift_cells keeps it for a table
+// (table_kept_row): its cells in the band are cleared in the same step.
+priv fn table_cell_shift(b: Book,ctx: LineShift,kept: Option<u64>) -> TableCellShift {
     let out = TableCellShift {}
     let p = b.pages[b.tab]
     let involved = false
@@ -107,5 +126,11 @@ priv fn table_cell_shift(b: Book,ctx: LineShift) -> TableCellShift {
     let keys = inserts.keys_view().to_vec()
     keys.sort()
     for k in keys { out.cells.push(Edit { id: k,before: "",after: inserts.get(k) ?? "" }) }
+    if kept is .Some(y) {
+        for x in ctx.band_lo..=ctx.band_hi {
+            let raw = p.data.raw.get(y*16384+x) ?? ""
+            if !raw.is_empty() { out.cells.push(Edit { id: y*16384+x,before: raw,after: "" }) }
+        }
+    }
     out
 }

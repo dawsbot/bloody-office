@@ -47,15 +47,16 @@ try {
     # the table's new range, or refused, its column names when given, and
     # whether it has a totals row. A sixth field starts the table with a
     # totals row (B3:E8) and says whether Sheets keeps it ('on') or removes
-    # it ('off'). Close without saving after.
+    # it ('off'). A seventh puts 'below' in B10 and names the cell Sheets
+    # moves it to. Close without saving after.
     $cases = @(
         @('A1:F2','insert','down','B5:E9',''), @('B1:E1','delete','up','B2:E6',''), @('A3:A7','insert','right','C3:F7',''),
         @('B5:E6','insert','down','B3:E9',''), @('C3:D7','insert','right','B3:G7','Code Column1 Column2 Units Price Total'),
         @('B4:E5','delete','up','B3:E5',''), @('C3:C7','delete','left','B3:D7','Code Price Total'), @('C1','insert','down','refused',''),
         @('B1:C1','delete','up','refused',''), @('A2:A5','insert','right','refused',''), @('C4:C6','insert','right','refused',''),
-        @('B3:E3','delete','up','refused',''), @('B4:E7','delete','up','B3:E4','Code Units Price Total'), @('B2:E4','delete','up','refused',''),
+        @('B3:E3','delete','up','refused',''), @('B4:E7','delete','up','B3:E4','Code Units Price Total','','B7'), @('B2:E4','delete','up','refused',''),
         @('A3:B7','delete','left','refused',''), @('B3:E7','delete','left','refused',''), @('B8:E8','delete','up','B3:E7','Code Units Price Total','off'),
-        @('B4:E7','delete','up','refused','','on'))
+        @('B4:E7','delete','up','B3:E5','Code Units Price Total','on','B7'))
     $failed = 0
     foreach ($case in $cases) {
         if ($tab.ListObjects.Count) { [void]$tab.ListObjects.Item(1).Unlist() }
@@ -72,9 +73,12 @@ try {
         $t = $tab.ListObjects.Add(1,$tab.Range('B3:E7'),$null,1)
         $t.Name = 'Orders'
         $tab.Range('E4:E7').Formula = '=[@Units]*[@Price]'
-        $totals = $case.Count -gt 5
+        $totals = $case.Count -gt 5 -and $case[5] -ne ''
+        $marker = if ($case.Count -gt 6) { $case[6] } else { '' }
+        if ($marker) { $tab.Range('B10').Value2 = 'below' }
         if ($totals) { $t.ShowTotals = $true }
         $expect = $case[3]
+        $expectMarker = if ($marker -and $expect -ne 'refused') { "below at $marker" } else { '' }
         $expectTotals = if ($expect -eq 'refused') { '' } elseif ($totals -and $case[5] -eq 'on') { 'totals on' } else { 'totals off' }
         $shift = switch ($case[2]) { 'down' { -4121 } 'right' { -4161 } 'up' { -4162 } 'left' { -4159 } }
         $got = ''
@@ -84,14 +88,19 @@ try {
         } catch { $got = 'refused' }
         $names = ''
         $gotTotals = ''
+        $gotMarker = ''
         if ($got -ne 'refused') {
             $after = $tab.ListObjects.Item(1)
             $names = (@($after.ListColumns | ForEach-Object { $_.Name }) -join ' ')
             $gotTotals = if ($after.ShowTotals) { 'totals on' } else { 'totals off' }
+            if ($marker) {
+                $found = $tab.Range('B1:B20').Find('below')
+                $gotMarker = if ($found) { "below at $($found.Address(0,0))" } else { 'below gone' }
+            }
         }
         $label = "$($case[0]) $($case[1]) $($case[2])$(if ($totals) { ' (with totals row)' })"
-        if ($got -eq $expect -and ($case[4] -eq '' -or $names -eq $case[4]) -and $gotTotals -eq $expectTotals) { Write-Output "Same: $label -> $got $names $gotTotals" }
-        else { Write-Output "DIFFERENT: $label Excel $got $names $gotTotals, Sheets $expect $($case[4]) $expectTotals"
+        if ($got -eq $expect -and ($case[4] -eq '' -or $names -eq $case[4]) -and $gotTotals -eq $expectTotals -and $gotMarker -eq $expectMarker) { Write-Output "Same: $label -> $got $names $gotTotals $gotMarker" }
+        else { Write-Output "DIFFERENT: $label Excel $got $names $gotTotals $gotMarker, Sheets $expect $($case[4]) $expectTotals $expectMarker"
             $failed++ }
     }
     $book.Close($false)
