@@ -168,80 +168,134 @@ priv fn shift_cells(mut b: Book,kind: str) {
         return }
     let picked = selection(p)
     let r = picked
-    let h = r.b-r.t+1
-    let w = r.r-r.l+1
-    let end = last(p)
-    let bottom = end/16384
-    let right = end%16384
-    let source = r
-    let target = r
     let row = kind=="shiftDown" || kind=="shiftUp"
-    let shift = LineShift { name: std.text.upper(p.name),row,at: if row { r.t } else { r.l },count: if row { h } else { w },
+    let shift = LineShift { name: std.text.upper(p.name),row,at: if row { r.t } else { r.l },count: if row { r.b-r.t+1 } else { r.r-r.l+1 },
         remove: kind=="shiftUp" || kind=="shiftLeft",band_lo: if row { r.l } else { r.t },band_hi: if row { r.r } else { r.b } }
     if !(kind=="shiftDown" || kind=="shiftUp" || kind=="shiftRight" || kind=="shiftLeft") { return }
     // Over every data row of a table, keep the first row and delete the rest.
     let kept: Option<u64> = .None
-    if table_kept_row(b,shift) {
+    let totals: u64 = 0
+    if table_kept_row(b,shift) is .Some(n) {
         kept = .Some(r.t)
+        totals = n
         r.t += 1
-        h -= 1
         shift.at += 1
         shift.count -= 1
     }
+    if totals==0 {
+        let _ = shift_block(mut b,kind,picked,r,shift,kept)
+        return
+    }
+    // With a totals row Excel 16 leaves a blank row under it: the totals
+    // row moves up with the deleted rows, the cells below it one row less.
+    // Sheets inserts that row in the band, and both shifts undo as one.
+    if last(p)/16384==1048575 { b.info = "Cannot shift nonblank cells off the worksheet"
+        return }
+    let starts: Vec<u64> = []
+    for page in b.pages { starts.push(page.undo.len()) }
+    if !shift_block(mut b,kind,picked,r,shift,kept) { return }
+    let gap = Rect { l: r.l,r: r.r,t: picked.t+2,b: picked.t+2 }
+    let down = LineShift { name: shift.name.clone(),row: true,at: gap.t,count: 1,remove: false,band_lo: r.l,band_hi: r.r }
+    let inserted = shift_block(mut b,"shiftDown",picked,gap,down,.None)
+    let error = b.info.clone()
+    join_shift_history(mut b,starts)
+    if inserted { b.info = "Deleted cells"
+        return }
+    let touched: Vec<u64> = []
+    for j in 0..starts.len() { if b.pages[j].undo.len()>starts[j] { touched.push(j) } }
+    let _ = replay_move(mut b,true) || replay(mut b.pages[i],true)
+    recalc_links(mut b.pages,false)
+    for j in touched { b.pages[j].redo.clear() }
+    b.info = error
+}
+
+// Make everything pushed on each sheet since `starts` one undo step, as one
+// workbook move when more than one sheet changed.
+priv fn join_shift_history(mut b: Book,starts: Vec<u64>) {
+    let participants: u64 = 0
+    for j in 0..starts.len() { if b.pages[j].undo.len()>starts[j] { participants += 1 } }
+    let id: u64 = 0
+    if participants>1 {
+        id = std.sync.next_unique_id()
+        if id==0 { id = std.sync.next_unique_id() }
+    }
+    for j in 0..starts.len() {
+        if b.pages[j].undo.len()==starts[j] { continue }
+        b.pages[j].batch += 1
+        let batch = b.pages[j].batch
+        for k in starts[j]..b.pages[j].undo.len() {
+            b.pages[j].undo[k].batch = batch
+            b.pages[j].undo[k].move_id = id
+            b.pages[j].undo[k].participants = if id==0 { 0 } else { participants }
+        }
+    }
+}
+
+// One Insert or Delete Cells move of the block `r` with its reference
+// shift. `kept` is passed to table_cell_shift. False when it was refused.
+priv fn shift_block(mut b: Book,kind: str,picked: Rect,r: Rect,shift: LineShift,kept: Option<u64>) -> bool {
+    let i = b.tab
+    let h = r.b-r.t+1
+    let w = r.r-r.l+1
+    let end = last(b.pages[i])
+    let bottom = end/16384
+    let right = end%16384
+    let source = r
+    let target = r
     let tables = table_cell_shift(b,shift,kept)
     if !tables.error.is_empty() { b.info = tables.error.clone()
-        return }
+        return false }
     let has_tables = !tables.tables.is_empty()
     if kind=="shiftDown" {
         if bottom>=r.t && bottom+h>1048575 { b.info = "Cannot shift nonblank cells off the worksheet"
-            return }
+            return false }
         // Move at least the selected block, even when it and everything below
         // it is blank, so references to those cells still move down.
         let stop = std.num.min(1048575-h,std.num.max(bottom,r.b))
         if stop<r.t { b.info = "Inserted cells"
-            return }
+            return true }
         source = Rect { l: r.l,r: r.r,t: r.t,b: stop }
         target = Rect { l: r.l,r: r.r,t: r.t+h,b: stop+h }
     } else if kind=="shiftRight" {
         if right>=r.l && right+w>16383 { b.info = "Cannot shift nonblank cells off the worksheet"
-            return }
+            return false }
         let stop = std.num.min(16383-w,std.num.max(right,r.r))
         if stop<r.l { b.info = "Inserted cells"
-            return }
+            return true }
         source = Rect { l: r.l,r: stop,t: r.t,b: r.b }
         target = Rect { l: r.l+w,r: stop+w,t: r.t,b: r.b }
     } else if kind=="shiftUp" {
         // Include blank rows so the block always covers the deleted cells.
         let stop = std.num.min(1048575,std.num.max(bottom,r.b+h))
         if r.b==1048575 { clear_area(mut b,r)
-            return }
+            return true }
         source = Rect { l: r.l,r: r.r,t: r.b+1,b: stop }
         target = Rect { l: r.l,r: r.r,t: r.t,b: stop-h }
     } else if kind=="shiftLeft" {
         let stop = std.num.min(16383,std.num.max(right,r.r+w))
         if r.r==16383 { clear_area(mut b,r)
-            return }
+            return true }
         source = Rect { l: r.r+1,r: stop,t: r.t,b: r.b }
         target = Rect { l: r.l,r: stop-w,t: r.t,b: r.b }
-    } else { return }
+    } else { return false }
     b.pages[i].anchor = .Some(source.t*16384+source.l)
     b.pages[i].selected = source.b*16384+source.r
     b.pages[i].walk = .None
     let .Ok(plan) = try copy_plan(b.pages[i]) else {
         restore_selection(mut b,picked)
         b.info = "Shift fewer than 200,000 cells"
-        return
+        return false
     }
     if !cut_allowed(b.pages[i],plan) {
         restore_selection(mut b,picked)
         b.info = "Cannot shift merged or spilled cells"
-        return
+        return false
     }
     let text = copy_text(b.pages[i],plan)
     snapshot_copy(mut b,plan,text,true)
     if b.area_move is .Some(found) {
         let source_move = found.clone()
-        source_move.shift = .Some(move shift)
+        source_move.shift = .Some(shift.clone())
         source_move.table_edits = std.mem.take(mut tables.tables)
         source_move.table_cells = std.mem.take(mut tables.cells)
         source_move.table_fields = std.mem.take(mut tables.fields)
@@ -258,6 +312,7 @@ priv fn shift_cells(mut b: Book,kind: str) {
         b.info = if kind=="shiftUp" || kind=="shiftLeft" { "Deleted cells" } else { "Inserted cells" } }
     if has_tables { recalc(mut b.pages[i])
         recalc_links(mut b.pages,false) }
+    true
 }
 
 priv fn restore_selection(mut b: Book,r: Rect) {

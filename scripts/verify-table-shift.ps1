@@ -56,7 +56,7 @@ try {
         @('B1:C1','delete','up','refused',''), @('A2:A5','insert','right','refused',''), @('C4:C6','insert','right','refused',''),
         @('B3:E3','delete','up','refused',''), @('B4:E7','delete','up','B3:E4','Code Units Price Total','','B7'), @('B2:E4','delete','up','refused',''),
         @('A3:B7','delete','left','refused',''), @('B3:E7','delete','left','refused',''), @('B8:E8','delete','up','B3:E7','Code Units Price Total','off'),
-        @('B4:E7','delete','up','B3:E5','Code Units Price Total','on','B7'))
+        @('B4:E7','delete','up','B3:E5','Code Units Price Total','on','B8'))
     $failed = 0
     foreach ($case in $cases) {
         if ($tab.ListObjects.Count) { [void]$tab.ListObjects.Item(1).Unlist() }
