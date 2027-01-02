@@ -1,0 +1,178 @@
+namespace sheets
+
+// Saving a From Web query the way Excel does, so Excel lists it in Queries &
+// Connections and can refresh it: the M code in a new DataMashup custom XML
+// part (MS-QDEFF), a Power Query connection in xl/connections.xml, and a
+// query table bound to the loaded table. A workbook that already has a
+// DataMashup part keeps it byte for byte, and the new query is saved as
+// values only.
+
+priv const CT_CONNECTIONS: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.connections+xml"
+priv const CT_QUERY_TABLE: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.queryTable+xml"
+priv const CT_ITEM_PROPS: str = "application/vnd.openxmlformats-officedocument.customXmlProperties+xml"
+
+priv fn web_saved_queries(b: Book) -> Vec<WorkbookQuery> {
+    let out: Vec<WorkbookQuery> = []
+    for q in b.queries.items { if q.web && q.created && !q.target.is_empty() && q.load=="Table" { out.push(q.clone()) } }
+    out
+}
+
+priv fn le_u32(mut out: Vec<u8>, n: u64) {
+    out.push((n%256).to_u8())
+    out.push((n/256%256).to_u8())
+    out.push((n/65536%256).to_u8())
+    out.push((n/16777216%256).to_u8())
+}
+
+priv fn utf16le_bom(text: str) -> Vec<u8> {
+    let out: Vec<u8> = [255,254]
+    for c in text.chars() {
+        let units: Vec<u32> = if c>=65536 { [55296+(c-65536)/1024,56320+(c-65536)%1024] } else { [c] }
+        for u in units {
+            out.push((u%256).to_u8())
+            out.push((u/256).to_u8())
+        }
+    }
+    out
+}
+
+priv fn utf8_bom(text: str) -> Vec<u8> {
+    let out: Vec<u8> = [239,187,191]
+    for c in std.bytes.of_str(text) { out.push(c) }
+    out
+}
+
+priv fn mashup_entry(kind: str, value: str) -> str { "<Entry Type=\"$kind\" Value=\"${escaped_attr(value)}\" />" }
+
+// The MS-QDEFF stream: package parts, permissions, metadata and empty
+// permission bindings.
+priv fn mashup_blob(queries: Vec<WorkbookQuery>) -> Vec<u8> fails { Invalid } {
+    let section = "section Section1;\r\n"
+    for q in queries { section.push("\r\nshared ${m_name_literal(q.name)} = ${q.formula.replace("\r\n","\n").replace("\n","\r\n")};") }
+    let opc = zip.Archive.new()
+    store_part(mut opc,"[Content_Types].xml","<?xml version=\"1.0\" encoding=\"utf-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"xml\" ContentType=\"text/xml\" /><Default Extension=\"m\" ContentType=\"application/x-ms-m\" /></Types>")?
+    store_part(mut opc,"Config/Package.xml","<?xml version=\"1.0\" encoding=\"utf-8\"?><Package xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><Version>1.0.0.0</Version><MinVersion>1.0.0.0</MinVersion><Culture>en-US</Culture></Package>")?
+    store_part(mut opc,"Formulas/Section1.m",section)?
+    let package = opc.to_bytes()
+    let permissions = utf8_bom("<?xml version=\"1.0\" encoding=\"utf-8\"?><PermissionList xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\"><CanEvaluateFuturePackages>false</CanEvaluateFuturePackages><FirewallEnabled>true</FirewallEnabled></PermissionList>")
+    let items = "<Item><ItemLocation><ItemType>AllFormulas</ItemType><ItemPath /></ItemLocation><StableEntries /></Item>"
+    for q in queries {
+        let stable = ""
+        for (k,v) in [("IsPrivate","l0"),("ResultType","sTable"),("BufferNextRefresh","l1"),("FillEnabled","l1"),("FillObjectType","sTable"),
+            ("FillToDataModelEnabled","l0"),("FillTarget","s${q.target}"),("FillStatus","sComplete")] { stable.push(mashup_entry(k,v)) }
+        items.push("<Item><ItemLocation><ItemType>Formula</ItemType><ItemPath>Section1/${xml_text(q.name).replace(" ","%20")}</ItemPath></ItemLocation><StableEntries>$stable</StableEntries></Item>")
+    }
+    let metadata_xml = utf8_bom("<?xml version=\"1.0\" encoding=\"utf-8\"?><LocalPackageMetadataFile xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\"><Items>$items</Items></LocalPackageMetadataFile>")
+    let metadata: Vec<u8> = []
+    le_u32(mut metadata,0)
+    le_u32(mut metadata,metadata_xml.len())
+    for c in metadata_xml { metadata.push(c) }
+    le_u32(mut metadata,0)
+    let out: Vec<u8> = []
+    le_u32(mut out,0)
+    le_u32(mut out,package.len())
+    for c in package { out.push(c) }
+    le_u32(mut out,permissions.len())
+    for c in permissions { out.push(c) }
+    le_u32(mut out,metadata.len())
+    for c in metadata { out.push(c) }
+    le_u32(mut out,0)
+    out
+}
+
+priv fn xml_text(s: str) -> str { s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;") }
+
+priv fn free_numbered_part(z: zip.Archive, prefix: str, suffix: str) -> (str,u64) {
+    let n: u64 = 1
+    while z.find("$prefix$n$suffix").is_some() { n += 1 }
+    ("$prefix$n$suffix",n)
+}
+
+priv fn table_part_named(z: zip.Archive, title: str) -> str fails { Invalid } {
+    for e in z.entries() {
+        if !e.path.starts_with("xl/tables/table") || !e.path.ends_with(".xml") || e.path.contains("_rels") { continue }
+        let text = xml_part(z,e.path)?
+        let root = element(text,"table")?
+        if std.text.upper(attr(root.tag,text,"displayName"))==std.text.upper(title) { return e.path.clone() }
+    }
+    ""
+}
+
+// Mark a saved table as a query table: tableType and a query table field per column.
+priv fn bind_query_table(table: str) -> (str,Vec<str>) fails { Invalid } {
+    let root = element(table,"table")?
+    let columns = elements(table,"tableColumn")?
+    let names: Vec<str> = []
+    for e in columns { names.push(xml.decode(attr(e.tag,table,"name"))) }
+    let out = table.clone()
+    let i = columns.len()
+    while i>0 {
+        i -= 1
+        let e = columns[i]
+        if attr(e.tag,table,"queryTableFieldId").is_empty() { out = splice(out,e.tag.name_end,e.tag.name_end," uniqueName=\"${i+1}\" queryTableFieldId=\"${i+1}\"") }
+    }
+    if attr(root.tag,table,"tableType").is_empty() { out = splice(out,root.tag.name_end,root.tag.name_end," tableType=\"queryTable\"") }
+    (out,names)
+}
+
+priv fn save_web_queries(move data: Vec<u8>, b: Book) -> Vec<u8> fails { Invalid } {
+    let queries = web_saved_queries(b)
+    if queries.is_empty() { return data }
+    let .Ok(z) = try zip.Archive.from_bytes_with(data.clone(),xlsx_limits()) else { fail .File }
+    let (existing,_) = find_mashup(z)
+    if !existing.is_empty() { return data }
+    let types = xml_part(z,"[Content_Types].xml")?
+    let extra_types = ""
+    let has_connections = z.find("xl/connections.xml").is_some()
+    let conns = if has_connections { xml_part(z,"xl/connections.xml")? } else { "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<connections xmlns=\"$MAIN_XML\"/>" }
+    let next_id: u64 = 1
+    for e in elements(conns,"connection")? { next_id = std.num.max(next_id,(std.num.parse_u64(attr(e.tag,conns,"id")) ?? 0)+1) }
+    let workbook = xml_part(z,"xl/workbook.xml")?
+    let names = ""
+    let saved: Vec<WorkbookQuery> = []
+    for q in queries {
+        let path = table_part_named(z,q.target)?
+        if path.is_empty() { continue }
+        let (table,columns) = bind_query_table(xml_part(z,path)?)?
+        store_part(mut z,path,table)?
+        let (query_path,n) = free_numbered_part(z,"xl/queryTables/queryTable",".xml")
+        let fields = ""
+        for i in 0..columns.len() { fields.push("<queryTableField id=\"${i+1}\" name=\"${escaped_attr(columns[i])}\" tableColumnId=\"${i+1}\"/>") }
+        let id = next_id
+        next_id += 1
+        store_part(mut z,query_path,"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<queryTable xmlns=\"$MAIN_XML\" name=\"ExternalData_$n\" autoFormatId=\"16\" applyNumberFormats=\"0\" applyBorderFormats=\"0\" applyFontFormats=\"0\" applyPatternFormats=\"0\" applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"0\" connectionId=\"$id\"><queryTableRefresh nextId=\"${columns.len()+1}\"><queryTableFields count=\"${columns.len()}\">$fields</queryTableFields></queryTableRefresh></queryTable>")?
+        add_rel(mut z,path,"queryTable","../queryTables/queryTable$n.xml")?
+        extra_types.push("<Override PartName=\"/$query_path\" ContentType=\"$CT_QUERY_TABLE\"/>")
+        let location = "Provider=Microsoft.Mashup.OleDb.1;Data Source=$$Workbook$$;Location=\"${q.name}\";Extended Properties=\"\""
+        let node = "<connection id=\"$id\" keepAlive=\"1\" name=\"${escaped_attr("Query - ${q.name}")}\" description=\"${escaped_attr("Connection to the '${q.name}' query in the workbook.")}\" type=\"5\" refreshedVersion=\"8\" background=\"1\" saveData=\"1\"><dbPr connection=\"${escaped_attr(location)}\" command=\"${escaped_attr("SELECT * FROM [${q.name}]")}\"/></connection>"
+        conns = append_xml(conns,"connections",node)?
+        for def in b.pages[0].data.tables {
+            if std.text.upper(def.title)!=std.text.upper(q.target) { continue }
+            let tab = def.area.t/1048576
+            if tab<b.pages.len() { names.push("<definedName name=\"ExternalData_$n\" localSheetId=\"$tab\" hidden=\"1\">${xml_text(sheet_qualifier(b.pages[tab].name))}!${absolute_area(local_area(def.area))}</definedName>") }
+        }
+        saved.push(q.clone())
+    }
+    if saved.is_empty() { return data }
+    store_part(mut z,"xl/connections.xml",conns)?
+    if !has_connections {
+        add_rel(mut z,"xl/workbook.xml","connections","connections.xml")?
+        extra_types.push("<Override PartName=\"/xl/connections.xml\" ContentType=\"$CT_CONNECTIONS\"/>")
+    }
+    if !names.is_empty() {
+        if workbook.contains("</definedNames>") { workbook = workbook.replace("</definedNames>","$names</definedNames>") }
+        else if workbook.contains("</externalReferences>") { workbook = workbook.replace("</externalReferences>","</externalReferences><definedNames>$names</definedNames>") }
+        else if workbook.contains("</sheets>") { workbook = workbook.replace("</sheets>","</sheets><definedNames>$names</definedNames>") }
+        store_part(mut z,"xl/workbook.xml",workbook)?
+    }
+    let blob = mashup_blob(saved)?
+    let text = "<?xml version=\"1.0\" encoding=\"utf-16\"?><DataMashup xmlns=\"http://schemas.microsoft.com/DataMashup\">${std.enc.base64_str(blob.view_of(),.Standard)}</DataMashup>"
+    let (item,k) = free_numbered_part(z,"customXml/item",".xml")
+    store_part(mut z,item,utf16le_bom(text))?
+    store_part(mut z,"customXml/itemProps$k.xml","<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\r\n<ds:datastoreItem ds:itemID=\"{6F1D4C2A-9B3E-4A57-8C21-5E0B7D9A3F$k}\" xmlns:ds=\"http://schemas.openxmlformats.org/officeDocument/2006/customXml\"><ds:schemaRefs/></ds:datastoreItem>")?
+    add_rel(mut z,item,"customXmlProps","itemProps$k.xml")?
+    add_rel(mut z,"xl/workbook.xml","customXml","../$item")?
+    extra_types.push("<Override PartName=\"/customXml/itemProps$k.xml\" ContentType=\"$CT_ITEM_PROPS\"/>")
+    store_part(mut z,"[Content_Types].xml",append_xml(types,"Types",extra_types)?)?
+    z.to_bytes()
+}
