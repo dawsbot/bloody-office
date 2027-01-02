@@ -1,0 +1,615 @@
+namespace sheets
+
+// Data → Queries & Connections → Edit Links: the workbook's links to other
+// workbooks (externalReferences), with the source, type and status of
+// each. Change Source points a link at another file; Break Link turns every
+// formula that uses the link into its cached value in one undo step; Open
+// Source opens the linked workbook. Sheets reads no other file, and does
+// not even look whether it exists, until the user allows that file in the
+// same session list Power Query uses (b.queries.access.files).
+
+priv struct ExternalLink {
+    // 1-based, the [n] of formulas.
+    index: u64 = 0,
+    part: str = "",
+    rel_id: str = "",
+    kind: str = "Worksheet",
+    // The externalLinkPath relationship of the part and its Target.
+    path_id: str = "",
+    target: str = "",
+    sheets: Vec<str> = [],
+}
+
+// Session changes to the links, keyed by index, saved over the original
+// package each time.
+priv struct LinkEdits {
+    sources: Map<u64,str> = Map.new(),
+    broken: std.Set<u64> = std.Set.new(),
+    status: Map<u64,str> = Map.new(),
+}
+
+priv struct LinksDialog {
+    links: Vec<ExternalLink> = [],
+    selected: u64 = 0,
+    changing: bool = false,
+    source: str = "",
+    confirm: bool = false,
+    // A file the chosen action wants to read, and the action.
+    pending: str = "",
+    action: str = "",
+    message: str = "",
+}
+
+priv fn read_external_links(data: [u8]) -> Vec<ExternalLink> {
+    if data.is_empty() { return [] }
+    let .Ok(z) = try zip.Archive.from_bytes_with(data,xlsx_limits()) else { return [] }
+    external_links_in(z) ?? []
+}
+
+priv fn external_links_in(z: zip.Archive) -> Vec<ExternalLink> fails { Invalid } {
+    let workbook = xml_part(z,"xl/workbook.xml")?
+    if !workbook.contains("externalReferences") { return [] }
+    let rels = xml_part(z,"xl/_rels/workbook.xml.rels")?
+    let refs = records(workbook,"externalReferences","externalReference")?
+    let out: Vec<ExternalLink> = []
+    for i in 0..std.num.min(refs.len(),128) {
+        let id = attr(element(refs[i],"externalReference")?.tag,refs[i],"id")
+        let link = ExternalLink { index: i+1,rel_id: id.clone() }
+        for rel in elements(rels,"Relationship")? {
+            if attr(rel.tag,rels,"Id")!=id || attr(rel.tag,rels,"Type")!="$DOC_REL/externalLink" { continue }
+            let target = attr(rel.tag,rels,"Target")
+            link.part = if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"xl/$target") }
+        }
+        if link.part.starts_with("xl/externalLinks/") && !link.part.contains("..") && z.find(link.part).is_some() {
+            let text = xml_part(z,link.part)?
+            if text.contains("ddeLink") { link.kind = "DDE" }
+            else if text.contains("oleLink") { link.kind = "OLE" }
+            for book in elements(text,"externalBook")? { link.path_id = attr(book.tag,text,"id") }
+            for name in elements(text,"sheetName")? { link.sheets.push(attr(name.tag,text,"val")) }
+            let dir = std.path.parent_in(.Posix,link.part) ?? ""
+            let file = std.path.file_name_in(.Posix,link.part) ?? ""
+            let rel_path = "$dir/_rels/$file.rels"
+            if z.find(rel_path).is_some() {
+                let links = xml_part(z,rel_path)?
+                for rel in elements(links,"Relationship")? {
+                    if attr(rel.tag,links,"Id")==link.path_id { link.target = attr(rel.tag,links,"Target") }
+                }
+            }
+        }
+        out.push(move link)
+    }
+    out
+}
+
+// Book indexes a formula uses: [2]Sheet!A1 and '[2]Q1 Plan'!A1, but not
+// table references such as Table1[Sales] or [@Qty].
+priv fn external_indexes(formula: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    let n = formula.len()
+    let depth: u64 = 0
+    let quoted = false
+    let after_quote = false
+    while i<n {
+        let c = formula.byte(i)
+        if c==34 && !quoted {
+            i += 1
+            while i<n {
+                if formula.byte(i)==34 {
+                    if i+1<n && formula.byte(i+1)==34 { i += 2
+                        continue }
+                    break
+                }
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        if c==39 {
+            if quoted && i+1<n && formula.byte(i+1)==39 { i += 2
+                continue }
+            quoted = !quoted
+            after_quote = quoted
+            i += 1
+            continue
+        }
+        if c==91 {
+            let prev = if i==0 { 0u8 } else { formula.byte(i-1) }
+            let word = std.text.is_ascii_alpha(prev) || std.text.is_ascii_digit(prev) || prev==95 || prev==46 || prev==92 || prev==93
+            if (quoted && after_quote) || (!quoted && depth==0 && !word) {
+                let j = i+1
+                while j<n && std.text.is_ascii_digit(formula.byte(j)) { j += 1 }
+                if j>i+1 && j<n && formula.byte(j)==93 {
+                    let index = std.num.parse_u64(formula[i+1..j]) ?? 0
+                    if index>0 && !out.contains(index) { out.push(index) }
+                    i = j+1
+                    after_quote = false
+                    continue
+                }
+            }
+            if !quoted { depth += 1 }
+        } else if c==93 && !quoted && depth>0 { depth -= 1 }
+        after_quote = false
+        i += 1
+    }
+    out
+}
+
+priv fn link_used(b: Book,index: u64) -> bool {
+    for p in b.pages {
+        for k in p.formulas.items_view() {
+            if (p.data.raw.get(k) ?? "").contains("[") && external_indexes(p.data.raw.get(k) ?? "").contains(index) { return true }
+        }
+    }
+    if !b.pages.is_empty() {
+        for k in b.pages[0].data.names.keys_view() {
+            let text = b.pages[0].data.names.get(k) ?? ""
+            if text.contains("[") && external_indexes(text).contains(index) { return true }
+        }
+    }
+    false
+}
+
+// Links still in the workbook: a broken link leaves the list once nothing uses it.
+priv fn shown_links(b: Book,links: Vec<ExternalLink>) -> Vec<ExternalLink> {
+    let out: Vec<ExternalLink> = []
+    for l in links {
+        if b.external.broken.contains(l.index) && !link_used(b,l.index) { continue }
+        out.push(l.clone())
+    }
+    out
+}
+
+priv fn link_target(b: Book,l: ExternalLink) -> str { b.external.sources.get(l.index) ?? l.target.clone() }
+
+priv fn percent_decoded(text: str) -> str {
+    if !text.contains("%") { return text.clone() }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i<text.len() {
+        let c = text.byte(i)
+        if c==37 && i+2<text.len() && (std.num.parse_u64_radix(text[i+1..i+3],16) ?? 256)<256 {
+            out.push((std.num.parse_u64_radix(text[i+1..i+3],16) ?? 0).to_u8())
+            i += 3
+            continue
+        }
+        out.push(c)
+        i += 1
+    }
+    std.text.from_utf8(out) ?? text.clone()
+}
+
+// The file a link target names, from the workbook's own folder.
+priv fn link_file(book_path: str,target: str) -> str {
+    let t = percent_decoded(target.trim())
+    if t.starts_with("file:///") { t = t[8..t.len()].clone()
+        if !(t.len()>1 && t.byte(1)==58) { t = "/$t" } }
+    else if t.starts_with("file://") { t = "//${t[7..t.len()]}" }
+    t = t.replace("\\","/")
+    let absolute = t.starts_with("/") || t.len()>1 && t.byte(1)==58
+    if absolute || book_path.is_empty() { return std.path.normalize_in(.Posix,t) }
+    let dir = std.path.parent_in(.Posix,book_path.replace("\\","/")) ?? ""
+    std.path.normalize_in(.Posix,if dir.is_empty() { t } else { "$dir/$t" })
+}
+
+priv fn link_name(b: Book,l: ExternalLink) -> str {
+    let file = link_file(b.path,link_target(b,l))
+    std.path.file_name_in(.Posix,file) ?? file
+}
+
+priv fn link_status(b: Book,l: ExternalLink) -> str {
+    if b.external.sources.contains(l.index) && !b.external.status.contains(l.index) { return "Unknown (source changed)" }
+    b.external.status.get(l.index) ?? "Unknown"
+}
+
+// A value as the text a cell is given when its formula is replaced.
+priv fn frozen_value(a: Atom) -> str {
+    match a {
+        .Text(t) => label_input(t),
+        .Blank => "0",
+        _ => stored_value(a),
+    }
+}
+
+// Every formula that uses the link becomes its cached value, spilled
+// results included, across sheets in one undo step.
+priv fn break_link(mut b: Book,index: u64) -> str {
+    let groups: Vec<Vec<Edit>> = []
+    let total: u64 = 0
+    let participants: u64 = 0
+    let first = b.pages.len()
+    for tab in 0..b.pages.len() {
+        groups.push([])
+        let p = b.pages[tab]
+        let keys: Vec<u64> = []
+        for k in p.formulas.items_view() { keys.push(k) }
+        keys.sort()
+        for k in keys {
+            let raw = p.data.raw.get(k) ?? ""
+            if !raw.contains("[") || !external_indexes(raw).contains(index) { continue }
+            if p.locked { return "Unprotect ${p.name} to break this link" }
+            groups[tab].push(Edit { id: k,before: raw.clone(),after: frozen_value(value_at(p,k)) })
+            if p.data.shapes.lookup(k) is .Some(area) {
+                for y in area.t..=area.b {
+                    for x in area.l..=area.r {
+                        let c = y*16384+x
+                        if c==k { continue }
+                        groups[tab].push(Edit { id: c,before: p.data.raw.get(c) ?? "",after: frozen_value(p.data.spills.get(c) ?? .Blank) })
+                    }
+                }
+            }
+            total += 1
+        }
+        if !groups[tab].is_empty() {
+            participants += 1
+            first = std.num.min(first,tab)
+        }
+    }
+    let _ = b.external.broken.insert(index)
+    if total==0 { return "Link broken" }
+    let id: u64 = 0
+    if participants>1 {
+        id = std.sync.next_unique_id()
+        if id==0 { id = std.sync.next_unique_id() }
+    }
+    for i in 0..groups.len() {
+        if !groups[i].is_empty() { apply_clip_edits(mut b,i,groups[i],id,participants,false) }
+    }
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    if total==1 { "Link broken. 1 formula is now a value" } else { "Link broken. $total formulas are now values" }
+}
+
+priv fn link_allowed(b: Book,file: str) -> bool { b.queries.access.files.contains(file) }
+
+// Check Status and Open Source after the file is allowed.
+priv fn run_link_action(mut b: Book,mut d: LinksDialog,l: ExternalLink,action: str) needs { std.sys.Fs } {
+    let file = link_file(b.path,link_target(b,l))
+    if !link_allowed(b,file) {
+        d.pending = "file:$file"
+        d.action = action.clone()
+        d.message = "Edit Links wants to read $file. Sheets blocks it until you allow it."
+        return
+    }
+    let found = (try std.sys.Fs.lstat(file)).is_ok()
+    b.external.status.insert(l.index,if found { "OK" } else { "Error: Source not found" })
+    d.message = ""
+    if action=="open" {
+        if !found { d.message = "Cannot find $file"
+            return }
+        d.links = []
+        b.links_dialog = .None
+        request_book(mut b,.Open { path: file })
+    }
+}
+
+priv fn links_command(mut b: Book,op: str,mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs } {
+    if !op.starts_with("links:") { return false }
+    let rest = op[6..op.len()].clone()
+    if rest=="open" {
+        let links = read_external_links(b.original_xlsx)
+        b.links_dialog = .Some(LinksDialog { links })
+        return true
+    }
+    let .Some(d) = b.links_dialog.clone() else { return true }
+    if rest=="close" { b.links_dialog = .None
+        cmds.focus(ui.key("root").child("grid"))
+        return true }
+    let shown = shown_links(b,d.links)
+    if d.selected>=shown.len() && !shown.is_empty() { d.selected = shown.len()-1 }
+    if rest.starts_with("pick:") {
+        d.selected = std.num.min(std.num.parse_u64(rest[5..rest.len()]) ?? 0,if shown.is_empty() { 0 } else { shown.len()-1 })
+        d.changing = false
+        d.confirm = false
+        b.links_dialog = .Some(d)
+        return true
+    }
+    if rest=="deny" {
+        d.pending = ""
+        d.message = "Access to the file was denied"
+        b.links_dialog = .Some(d)
+        return true
+    }
+    if shown.is_empty() { b.links_dialog = .Some(d)
+        return true }
+    let l = shown[d.selected]
+    if rest=="change" && l.kind!="Worksheet" {
+        d.message = "Change Source works on links to workbooks, not ${l.kind} links"
+    } else if rest=="change" {
+        d.changing = true
+        d.confirm = false
+        d.source = link_target(b,l)
+    } else if rest=="changeCancel" {
+        d.changing = false
+    } else if rest=="changeOk" {
+        let text = d.source.trim()
+        if text.is_empty() { d.message = "Enter the path of the source workbook" }
+        else {
+            b.external.sources.insert(l.index,text.clone())
+            let _ = b.external.status.remove(l.index)
+            d.changing = false
+            d.message = ""
+            b.dirty = true
+            b.info = "Link now points to ${std.path.file_name_in(.Posix,text.replace("\\","/")) ?? text}"
+        }
+    } else if rest=="break" {
+        d.confirm = true
+        d.changing = false
+    } else if rest=="breakCancel" {
+        d.confirm = false
+    } else if rest=="breakOk" {
+        d.confirm = false
+        b.info = break_link(mut b,l.index)
+        d.message = b.info.clone()
+        let after = shown_links(b,d.links)
+        if d.selected>=after.len() && d.selected>0 { d.selected = after.len()-1 }
+    } else if rest=="status" || rest=="source" {
+        run_link_action(mut b,mut d,l,if rest=="source" { "open" } else { "status" })
+        if b.links_dialog.is_none() { return true }
+    } else if rest=="allow" {
+        if d.pending.starts_with("file:") { let _ = b.queries.access.files.insert(d.pending[5..d.pending.len()].clone()) }
+        d.pending = ""
+        let action = d.action.clone()
+        run_link_action(mut b,mut d,l,action)
+        if b.links_dialog.is_none() { return true }
+    }
+    b.links_dialog = .Some(d)
+    true
+}
+
+priv fn links_setting(mut b: Book,key: str,text: str) -> bool {
+    if key!="linkSource" { return false }
+    let .Some(d) = b.links_dialog.clone() else { return false }
+    b.links_dialog = .Some(LinksDialog { source: text.clone(),..d })
+    true
+}
+
+priv fn links_dialog_view(b: Book,d: LinksDialog,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    let warning = v.style(ui.Style { bg: color(0xfff4ce),color: color(0x3b2f00),pad: ui.Insets.xy(8.0,2.0),font: ui.Font { size_pt: 13.0,align: .Left } })
+    let shown = shown_links(b,d.links)
+    v.key(.Escape,ui.Mods {},.Run { op: if d.changing { "links:changeCancel" } else if d.confirm { "links:breakCancel" } else { "links:close" } })
+    macro_frame(mut v,s,"editLinks",680.0,440.0) { mut v =>
+        v.text_box("title","Edit Links",.Fill,.Fixed(28.0),s.title)
+        v.col("list",ui.Box { h: .Fixed(150.0),style: s.list }) { mut v =>
+            v.row("head",ui.Box { h: .Fixed(24.0) }) { mut v =>
+                v.text_box("source","Source",.Fill,.Fill,s.strong)
+                v.text_box("type","Type",.Fixed(100.0),.Fill,s.strong)
+                v.text_box("update","Update",.Fixed(70.0),.Fill,s.strong)
+                v.text_box("status","Status",.Fixed(190.0),.Fill,s.strong)
+            }
+            if shown.is_empty() { v.text_box("empty","This workbook has no links to other workbooks.",.Fill,.Fixed(24.0),s.muted) }
+            for i in 0..std.num.min(shown.len(),5) {
+                let l = shown[i]
+                let style = if i==d.selected { s.chosen } else { s.row }
+                v.row("link$i",ui.Box { h: .Fixed(24.0) }) { mut v =>
+                    v.button_box("source",link_name(b,l),.Fill,.Fill,style,.Run { op: "links:pick:$i" })
+                    v.button_box("type",l.kind,.Fixed(100.0),.Fill,style,.Run { op: "links:pick:$i" })
+                    v.button_box("update","M",.Fixed(70.0),.Fill,style,.Run { op: "links:pick:$i" })
+                    v.button_box("status",link_status(b,l),.Fixed(190.0),.Fill,style,.Run { op: "links:pick:$i" })
+                }
+            }
+        }
+        let location = if d.selected<shown.len() { link_file(b.path,link_target(b,shown[d.selected])) } else { "" }
+        v.text_box("location","Location: $location",.Fill,.Fixed(22.0),s.muted)
+        v.text_box("update","Update: Manual. Sheets uses the values saved with this workbook.",.Fill,.Fixed(22.0),s.muted)
+        if !d.pending.is_empty() {
+            v.row("access",ui.Box { h: .Fixed(30.0),gap: 8.0 }) { mut v =>
+                v.text_box("why",d.message,.Fill,.Fill,warning)
+                v.button_box("allow","Allow",.Fixed(80.0),.Fill,s.primary,.Run { op: "links:allow" })
+                v.button_box("deny","Deny",.Fixed(80.0),.Fill,s.plain,.Run { op: "links:deny" })
+            }
+        } else if d.confirm {
+            v.row("confirm",ui.Box { h: .Fixed(52.0),gap: 8.0 }) { mut v =>
+                v.text_box("why","Breaking a link converts the formulas that use it to their current values. Undo restores them.",.Fill,.Fill,warning)
+                v.button_box("breakOk","Break Links",.Fixed(110.0),.Fixed(30.0),s.primary,.Run { op: "links:breakOk" })
+                v.button_box("breakCancel","Cancel",.Fixed(80.0),.Fixed(30.0),s.plain,.Run { op: "links:breakCancel" })
+            }
+        } else if d.changing {
+            v.row("change",ui.Box { h: .Fixed(32.0),gap: 8.0 }) { mut v =>
+                v.field("linkSource","Path of the new source workbook",d.source,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "linkSource",text: t } }
+                v.button_box("changeOk","OK",.Fixed(70.0),.Fill,s.primary,.Run { op: "links:changeOk" })
+                v.button_box("changeCancel","Cancel",.Fixed(80.0),.Fill,s.plain,.Run { op: "links:changeCancel" })
+            }
+        } else { v.text_box("message",d.message,.Fill,.Fixed(22.0),s.muted) }
+        let idle = if shown.is_empty() { s.disabled } else { s.plain }
+        v.row("actions",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.button_box("change","Change Source…",.Fixed(140.0),.Fill,idle,.Run { op: "links:change" })
+            v.button_box("source","Open Source",.Fixed(120.0),.Fill,idle,.Run { op: "links:source" })
+            v.button_box("break","Break Link",.Fixed(110.0),.Fill,idle,.Run { op: "links:break" })
+            v.button_box("status","Check Status",.Fixed(120.0),.Fill,idle,.Run { op: "links:status" })
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("close","Close",.Fixed(90.0),.Fill,s.primary,.Run { op: "links:close" })
+        }
+    }
+}
+
+// Save Change Source, and take broken links nothing uses out of the
+// package. Removing a link renumbers the ones after it, so only broken
+// links at the end of the list are removed; earlier ones stay, unused.
+priv fn save_external_links(mut z: zip.Archive,b: Book) fails { Invalid } {
+    if b.external.sources.is_empty() && b.external.broken.is_empty() { return }
+    let links = external_links_in(z)?
+    for l in links {
+        let .Some(target) = b.external.sources.lookup(l.index) else { continue }
+        if l.path_id.is_empty() || l.kind!="Worksheet" { continue }
+        let dir = std.path.parent_in(.Posix,l.part) ?? ""
+        let file = std.path.file_name_in(.Posix,l.part) ?? ""
+        let path = "$dir/_rels/$file.rels"
+        let text = xml_part(z,path)?
+        for rel in elements(text,"Relationship")? {
+            if attr(rel.tag,text,"Id")!=l.path_id { continue }
+            let next = set_text_attr(text,rel.tag,"Target",escaped_attr(target))
+            store_part(mut z,path,next)?
+            break
+        }
+    }
+    let i = links.len()
+    while i>0 {
+        let l = links[i-1]
+        if !b.external.broken.contains(l.index) || link_used(b,l.index) || charts_use_link(z,l.index)? { break }
+        remove_external_link(mut z,l)?
+        i -= 1
+    }
+}
+
+priv fn charts_use_link(z: zip.Archive,index: u64) -> bool fails { Invalid } {
+    for e in z.entries() {
+        if !e.path.starts_with("xl/charts/") || !e.path.ends_with(".xml") || e.path.contains("_rels") { continue }
+        let text = xml_part(z,e.path)?
+        for f in elements(text,"f")? {
+            if f.tag.kind is .StartTag && external_indexes(xml.decode(text[f.tag.end..f.close])).contains(index) { return true }
+        }
+    }
+    false
+}
+
+priv fn remove_external_link(mut z: zip.Archive,l: ExternalLink) fails { Invalid } {
+    let workbook = xml_part(z,"xl/workbook.xml")?
+    let refs = elements(workbook,"externalReference")?
+    if l.index==0 || l.index>refs.len() { fail .File }
+    let next = replace_element(workbook,refs[l.index-1],"")
+    if refs.len()==1 { next = replace_element(next,element(next,"externalReferences")?,"") }
+    store_part(mut z,"xl/workbook.xml",next)?
+    let rels = xml_part(z,"xl/_rels/workbook.xml.rels")?
+    for rel in elements(rels,"Relationship")? {
+        if attr(rel.tag,rels,"Id")==l.rel_id {
+            store_part(mut z,"xl/_rels/workbook.xml.rels",replace_element(rels,rel,""))?
+            break
+        }
+    }
+    let types = xml_part(z,"[Content_Types].xml")?
+    for o in elements(types,"Override")? {
+        if attr(o.tag,types,"PartName")=="/${l.part}" {
+            store_part(mut z,"[Content_Types].xml",replace_element(types,o,""))?
+            break
+        }
+    }
+    let dir = std.path.parent_in(.Posix,l.part) ?? ""
+    let file = std.path.file_name_in(.Posix,l.part) ?? ""
+    for name in [l.part.clone(),"$dir/_rels/$file.rels"] {
+        if z.find(name).is_some() { let _ = z.remove(name) }
+    }
+}
+
+test "External references are found in formulas, not in table references or strings" {
+    assert external_indexes("=[1]Rates!A1+B1")==[1]
+    assert external_indexes("=SUM('[2]Q1 O''Brien'!A1:B1)+[12]!Fee")==[2,12]
+    assert external_indexes("=Table1[Sales]+Table1[[#This Row],[2019]]+[@Qty]")==[]
+    assert external_indexes("=\"[3]Rates!A1\"&[4]Rates!A1")==[4]
+    assert external_indexes("=SUM([1]Rates!A1:A3)*[1]Rates!B1")==[1]
+    assert link_file("/data/books/Report.xlsx","Rates.xlsx")=="/data/books/Rates.xlsx"
+    assert link_file("/data/books/Report.xlsx","../Shared%20Files/Rates.xlsx")=="/data/Shared Files/Rates.xlsx"
+    assert link_file("/data/books/Report.xlsx","file:///C:\\Models\\Rates.xlsx")=="C:/Models/Rates.xlsx"
+    assert link_file("/data/books/Report.xlsx","file:///srv/Rates.xlsx")=="/srv/Rates.xlsx"
+    assert frozen_value(.Text("12"))=="'12" && frozen_value(.Num(8.0))=="8" && frozen_value(.Bool(true))=="TRUE"
+}
+
+// The external cache fixture, opened from a folder.
+priv fn links_sample() -> Book fails { Invalid } {
+    let bytes = external_fixture()?
+    Book { pages: unpack(bytes)?,original_xlsx: bytes,path: "/books/Report.xlsx" }
+}
+
+test "Edit Links lists the link, changes its source and asks before reading the file" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = links_sample()?
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Run { op: "links:open" },mut cmds)
+            let .Some(d) = b.links_dialog else { assert false
+                return }
+            assert d.links.len()==1 && d.links[0].target=="Rates.xlsx" && d.links[0].sheets==["Q1 O'Brien","Rates"] && d.links[0].kind=="Worksheet"
+            assert link_name(b,d.links[0])=="Rates.xlsx" && link_status(b,d.links[0])=="Unknown"
+            on(mut b,.Run { op: "links:status" },mut cmds)
+            assert b.links_dialog is .Some(d2) && d2.pending=="file:/books/Rates.xlsx" && !b.external.status.contains(1)
+            on(mut b,.Run { op: "links:deny" },mut cmds)
+            assert b.links_dialog is .Some(d3) && d3.pending=="" && !b.queries.access.files.contains("/books/Rates.xlsx")
+            on(mut b,.Run { op: "links:change" },mut cmds)
+            on(mut b,.Setting { key: "linkSource",text: "Archive/Rates 2026.xlsx" },mut cmds)
+            on(mut b,.Run { op: "links:changeOk" },mut cmds)
+            assert (b.external.sources.get(1) ?? "")=="Archive/Rates 2026.xlsx" && b.dirty
+            let saved = workbook_bytes(b)?
+            let z = zip.Archive.from_bytes(saved)?
+            assert xml_part(z,"xl/externalLinks/_rels/externalLink1.xml.rels")?.contains("Target='Archive/Rates 2026.xlsx'")
+            assert read_external_links(saved)[0].target=="Archive/Rates 2026.xlsx"
+            // The values still come from the saved cache.
+            assert shown(unpack(saved)?[0],0)=="8"
+        }
+    }
+}
+
+test "Break Link turns its formulas into values in one undo step and drops the link on save" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = links_sample()?
+            b.pages.push(page("Other"))
+            put(mut b.pages[1],0,"=[1]Rates!A2*2")
+            put(mut b.pages[1],1,"=1+1")
+            recalc(mut b.pages[1])
+            recalc_links(mut b.pages,false)
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Run { op: "links:open" },mut cmds)
+            on(mut b,.Run { op: "links:break" },mut cmds)
+            assert b.links_dialog is .Some(d) && d.confirm
+            on(mut b,.Run { op: "links:breakOk" },mut cmds)
+            let p = b.pages[0]
+            assert (p.data.raw.get(0) ?? "")=="8" && (p.data.raw.get(2*16384) ?? "")=="Venus" && (p.data.raw.get(3*16384) ?? "")=="TRUE"
+            assert (p.data.raw.get(9*16384) ?? "")=="=SHEETS()" && (b.pages[1].data.raw.get(0) ?? "")=="16" && (b.pages[1].data.raw.get(1) ?? "")=="=1+1"
+            assert shown(p,0)=="8" && shown(p,2*16384)=="Venus" && !link_used(b,1)
+            assert b.links_dialog is .Some(d2) && shown_links(b,d2.links).is_empty()
+            let saved = workbook_bytes(b)?
+            let z = zip.Archive.from_bytes(saved)?
+            assert z.find("xl/externalLinks/externalLink1.xml").is_none() && !xml_part(z,"xl/workbook.xml")?.contains("externalReference")
+            assert !xml_part(z,"xl/_rels/workbook.xml.rels")?.contains("externalLink") && !xml_part(z,"[Content_Types].xml")?.contains("externalLink")
+            let reopened = unpack(saved)?
+            assert reopened[0].data.external_count==0 && shown(reopened[0],0)=="8" && shown(reopened[1],0)=="16"
+            // One undo on the active sheet brings back every formula and the link.
+            on(mut b,.Undo,mut cmds)
+            assert (b.pages[0].data.raw.get(0) ?? "")=="=[1]Rates!A1+B1" && (b.pages[1].data.raw.get(0) ?? "")=="=[1]Rates!A2*2"
+            assert link_used(b,1) && shown_links(b,read_external_links(b.original_xlsx)).len()==1
+            let kept = zip.Archive.from_bytes(workbook_bytes(b)?)?
+            assert kept.find("xl/externalLinks/externalLink1.xml").is_some()
+        }
+    }
+}
+
+test "Allowing the source checks its status and Open Source opens it" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let dir = std.test.TempDir.with_prefix("sheets-links")?
+            defer dir.close_quiet()
+            let rates = dir.join("Rates.xlsx")?
+            let source = Book { pages: [page("Rates")] }
+            put(mut source.pages[0],0,"5")
+            std.sys.Fs.write_atomic(rates,workbook_bytes(source)?)?
+            let bytes = external_fixture()?
+            let b = Book { pages: unpack(bytes)?,original_xlsx: bytes,path: dir.join("Report.xlsx")? }
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Run { op: "links:open" },mut cmds)
+            on(mut b,.Run { op: "links:status" },mut cmds)
+            assert b.links_dialog is .Some(d) && d.pending=="file:$rates"
+            on(mut b,.Run { op: "links:allow" },mut cmds)
+            assert b.queries.access.files.contains(rates) && (b.external.status.get(1) ?? "")=="OK"
+            on(mut b,.Run { op: "links:change" },mut cmds)
+            on(mut b,.Setting { key: "linkSource",text: "Missing.xlsx" },mut cmds)
+            on(mut b,.Run { op: "links:changeOk" },mut cmds)
+            assert b.links_dialog is .Some(d2) && link_status(b,d2.links[0])=="Unknown (source changed)"
+            on(mut b,.Run { op: "links:status" },mut cmds)
+            on(mut b,.Run { op: "links:allow" },mut cmds)
+            assert b.links_dialog is .Some(d3) && link_status(b,d3.links[0])=="Error: Source not found"
+            on(mut b,.Run { op: "links:change" },mut cmds)
+            on(mut b,.Setting { key: "linkSource",text: "Rates.xlsx" },mut cmds)
+            on(mut b,.Run { op: "links:changeOk" },mut cmds)
+            // The workbook has unsaved changes, so Open Source asks to save first.
+            on(mut b,.Run { op: "links:source" },mut cmds)
+            assert b.links_dialog.is_none() && b.question is .Some(q) && q.next is .Open { path } && path==rates
+            b.question = .None
+            b.dirty = false
+            on(mut b,.Run { op: "links:open" },mut cmds)
+            on(mut b,.Run { op: "links:source" },mut cmds)
+            assert b.path==rates && b.pages[0].name=="Rates" && shown(b.pages[0],0)=="5"
+        }
+    }
+}

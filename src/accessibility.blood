@@ -1,0 +1,435 @@
+namespace sheets
+
+// Review → Accessibility → Check Accessibility: a pane of the workbook's
+// issues grouped as Excel's checker groups them. Errors: objects without
+// alt text and tables without a header row. Warnings: merged cells,
+// default sheet names and text whose colour has too little contrast with
+// its fill (WCAG 2 ratio below 4.5:1, or 3:1 for large text). Clicking an
+// issue selects the object or cell; the quick fixes are Excel's: Add alt
+// text, Mark as decorative, Rename sheet and Unmerge.
+
+priv struct AccessIssue {
+    // 0 error, 1 warning, 2 tip.
+    level: u64 = 0,
+    // alt, header, merge, name or contrast.
+    kind: str = "",
+    what: str = "",
+    tab: u64 = 0,
+    // The shape or chart index for alt issues.
+    object: u64 = 0,
+    chart: bool = false,
+    area: Rect = Rect { l: 0,t: 0,r: 0,b: 0 },
+}
+
+priv struct AccessPane {
+    open: bool = false,
+    picked: u64 = 0,
+    first: u64 = 0,
+}
+
+// The Alt Text dialog for one picture, shape or chart.
+priv struct AltDraft {
+    tab: u64 = 0,
+    object: u64 = 0,
+    chart: bool = false,
+    text: str = "",
+    decorative: bool = false,
+}
+
+priv const ACCESS_ROWS: u64 = 5
+priv const ACCESS_LIMIT: u64 = 1000
+
+priv fn access_title(i: AccessIssue) -> str {
+    match i.kind {
+        "alt" => "Missing alternative text",
+        "header" => "No header row specified",
+        "merge" => "Merged cells",
+        "name" => "Default sheet name",
+        "contrast" => "Hard-to-read text contrast",
+        _ => i.kind.clone(),
+    }
+}
+
+priv fn default_sheet_name(name: str) -> bool {
+    if name.len()<6 || !std.text.eq_ignore_ascii_case(name[0..5],"Sheet") { return false }
+    for i in 5..name.len() { if name.byte(i)<48 || name.byte(i)>57 { return false } }
+    true
+}
+
+// WCAG 2 relative luminance of an sRGB colour.
+priv fn luminance(rgb: u32) -> f64 {
+    let total = 0.0
+    let weights = [0.0722f64,0.7152,0.2126]
+    for i in 0..3 {
+        let c = ((rgb>>(i*8).to_u32())&255).to_f64()/255.0
+        let linear = if c<=0.04045 { c/12.92 } else { std.f64.pow((c+0.055)/1.055,2.4) }
+        total += weights[i]*linear
+    }
+    total
+}
+
+priv fn contrast_ratio(a: u32,b: u32) -> f64 {
+    let x = luminance(a)
+    let y = luminance(b)
+    let hi = if x>y { x } else { y }
+    let lo = if x>y { y } else { x }
+    (hi+0.05)/(lo+0.05)
+}
+
+// Large text (18 pt, or 14 pt bold) needs 3:1; other text 4.5:1.
+priv fn low_contrast(p: Page,k: u64) -> bool {
+    let face = p.fonts.get(k) ?? CellFont {}
+    let ink = face.ink ?? 0x000000
+    let paper = if p.fill.contains(k) { face.paper ?? 0xffedcb } else { 0xffffff }
+    let bold = p.bold.contains(k)
+    let large = face.half_points>=36 || bold && face.half_points>=28
+    contrast_ratio(ink,paper)<(if large { 3.0 } else { 4.5 })
+}
+
+priv fn object_title(s: FloatShape) -> str { if s.name.is_empty() { shape_label(s) } else { s.name.clone() } }
+
+priv fn chart_name(c: ChartDetails,n: u64) -> str {
+    if c.title.is_empty() { "Chart ${n+1}" } else { "Chart ${n+1} (${c.title})" }
+}
+
+priv fn access_issues(b: Book) -> Vec<AccessIssue> {
+    let errors: Vec<AccessIssue> = []
+    let warnings: Vec<AccessIssue> = []
+    for tab in 0..b.pages.len() {
+        let p = b.pages[tab]
+        for i in 0..p.shapes.len() {
+            let s = p.shapes[i]
+            if s.frame.descr.trim().is_empty() && !s.frame.decorative {
+                errors.push(AccessIssue { kind: "alt",what: "${object_title(s)} (${p.name})",tab,object: i,area: s.frame.area })
+            }
+        }
+        for i in 0..p.charts.len() {
+            let c = p.charts[i]
+            if !c.embedded && c.frame.id.is_empty() { continue }
+            if c.frame.descr.trim().is_empty() && !c.frame.decorative {
+                errors.push(AccessIssue { kind: "alt",what: "${chart_name(c,i)} (${p.name})",tab,object: i,chart: true,area: c.frame.area })
+            }
+        }
+        for def in b.pages[0].data.tables {
+            if def.area.t/1048576!=tab || def.headers!=0 { continue }
+            let area = local_area(def.area)
+            errors.push(AccessIssue { kind: "header",what: "${if def.title.is_empty() { def.name.clone() } else { def.title.clone() }} (${p.name}!${area_text(area)})",tab,area })
+        }
+        for m in p.merges {
+            warnings.push(AccessIssue { level: 1,kind: "merge",what: "${p.name}!${area_text(m)}",tab,area: m })
+        }
+        let used = !p.data.raw.is_empty() || !p.shapes.is_empty() || !p.charts.is_empty()
+        if default_sheet_name(p.name) && used {
+            warnings.push(AccessIssue { level: 1,kind: "name",what: p.name.clone(),tab })
+        }
+        // Only cells with a font record or a fill can differ from black on white.
+        let styled: Vec<u64> = []
+        for k in p.fonts.keys_view() { if p.data.raw.contains(k) { styled.push(k) } }
+        for k in p.fill.items_view() { if p.data.raw.contains(k) && !p.fonts.contains(k) { styled.push(k) } }
+        styled.sort()
+        for k in styled {
+            if warnings.len()>=ACCESS_LIMIT { break }
+            if shown(p,k).is_empty() || !low_contrast(p,k) { continue }
+            let y = k/16384
+            let x = k%16384
+            warnings.push(AccessIssue { level: 1,kind: "contrast",what: "${p.name}!${label(k)}",tab,area: Rect { l: x,t: y,r: x,b: y } })
+        }
+    }
+    let out: Vec<AccessIssue> = []
+    for e in errors { if out.len()<ACCESS_LIMIT { out.push(e.clone()) } }
+    for w in warnings { if out.len()<ACCESS_LIMIT { out.push(w.clone()) } }
+    out
+}
+
+priv fn access_counts(issues: Vec<AccessIssue>) -> (u64,u64,u64) {
+    let counts = [0u64,0u64,0u64]
+    for i in issues { counts[std.num.min(i.level,2)] += 1 }
+    (counts[0],counts[1],counts[2])
+}
+
+// Select the issue's object or cells, on its sheet.
+priv fn access_select(mut b: Book,i: AccessIssue) {
+    if i.tab>=b.pages.len() { return }
+    if b.pages[b.tab].editing { return }
+    b.tab = i.tab
+    b.chart_drag = .None
+    b.shape_picks.clear()
+    let tab = i.tab
+    if i.kind=="alt" && !i.chart {
+        pick_shape(mut b,i.object)
+        b.ribbon = "Shape Format"
+        b.ribbon_page = 0
+    } else if i.kind=="alt" {
+        select_design(mut b,i.object)
+        b.ribbon = "Chart Design"
+    }
+    if i.kind=="name" { return }
+    b.pages[tab].selected = i.area.t*16384+i.area.l
+    b.pages[tab].anchor = if i.area.r!=i.area.l || i.area.b!=i.area.t { .Some(i.area.b*16384+i.area.r) } else { .None }
+    b.pages[tab].extra_ranges.clear()
+    b.pages[tab].scroll_row = .None
+    b.pages[tab].wheel = 0.0
+}
+
+priv fn open_alt(mut b: Book,tab: u64,object: u64,chart: bool) {
+    if tab>=b.pages.len() { return }
+    let p = b.pages[tab]
+    if chart && object<p.charts.len() {
+        b.alt_dialog = .Some(AltDraft { tab,object,chart,text: p.charts[object].frame.descr.clone(),decorative: p.charts[object].frame.decorative })
+    } else if !chart && object<p.shapes.len() {
+        b.alt_dialog = .Some(AltDraft { tab,object,text: p.shapes[object].frame.descr.clone(),decorative: p.shapes[object].frame.decorative })
+    }
+}
+
+// Shapes change through commit_shapes, so the change is one undo step.
+priv fn apply_alt(mut b: Book,d: AltDraft) {
+    if d.tab>=b.pages.len() { return }
+    let text = if d.decorative { "" } else { d.text.trim() }
+    if d.chart {
+        if d.object>=b.pages[d.tab].charts.len() { return }
+        b.pages[d.tab].charts[d.object].frame.descr = text
+        b.pages[d.tab].charts[d.object].frame.decorative = d.decorative
+        b.pages[d.tab].charts[d.object].frame.alt_changed = true
+        b.dirty = true
+        b.info = if d.decorative { "Chart marked as decorative" } else { "Alt text saved" }
+        return
+    }
+    if d.object>=b.pages[d.tab].shapes.len() { return }
+    if b.pages[d.tab].locked { b.info = "Protected sheet"
+        return }
+    let before = b.tab
+    b.tab = d.tab
+    let next = b.pages[d.tab].shapes.clone()
+    next[d.object].frame.descr = text
+    next[d.object].frame.decorative = d.decorative
+    next[d.object].frame.alt_changed = true
+    let gone = b.pages[d.tab].deleted_shapes.clone()
+    commit_shapes(mut b,move next,move gone,if d.decorative { "Marked as decorative" } else { "Alt text saved" })
+    b.tab = before
+}
+
+priv fn access_command(mut b: Book,op: str,mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    if op=="alt:open" {
+        // Shape Format and Chart Design → Alt Text.
+        if shape_active(b) { open_alt(mut b,b.tab,b.shape_index,false) }
+        else if b.ribbon=="Chart Design" { open_alt(mut b,b.tab,b.chart_index,true) }
+        else { b.info = "Select a picture, shape or chart" }
+        return true
+    }
+    if op.starts_with("alt:") {
+        let .Some(d) = b.alt_dialog.clone() else { return true }
+        if op=="alt:cancel" { b.alt_dialog = .None }
+        else if op=="alt:decorative" { b.alt_dialog = .Some(AltDraft { decorative: !d.decorative,..d }) }
+        else if op=="alt:ok" {
+            b.alt_dialog = .None
+            apply_alt(mut b,d)
+        }
+        return true
+    }
+    if !op.starts_with("acc:") { return false }
+    let rest = op[4..op.len()].clone()
+    if rest=="open" {
+        b.access.open = !b.access.open
+        b.access.first = 0
+        b.access.picked = 0
+        if b.access.open {
+            let (e,w,_) = access_counts(access_issues(b))
+            b.info = if e+w==0 { "No accessibility issues found" } else { "$e errors and $w warnings" }
+        }
+        return true
+    }
+    if rest=="close" { b.access.open = false
+        return true }
+    let issues = access_issues(b)
+    if rest=="next" {
+        if b.access.first+ACCESS_ROWS<issues.len() { b.access.first += ACCESS_ROWS }
+        return true
+    }
+    if rest=="prev" {
+        b.access.first = if b.access.first>=ACCESS_ROWS { b.access.first-ACCESS_ROWS } else { 0 }
+        return true
+    }
+    let at = rest.find(":") ?? rest.len()
+    let verb = rest[0..at].clone()
+    let n = std.num.parse_u64(if at<rest.len() { rest[at+1..rest.len()].clone() } else { "" }) ?? std.u64.MAX
+    if n>=issues.len() { return true }
+    let i = issues[n]
+    b.access.picked = n
+    if verb=="pick" { access_select(mut b,i) }
+    else if verb=="alt" && i.kind=="alt" {
+        access_select(mut b,i)
+        open_alt(mut b,i.tab,i.object,i.chart)
+    } else if verb=="decorative" && i.kind=="alt" {
+        apply_alt(mut b,AltDraft { tab: i.tab,object: i.object,chart: i.chart,decorative: true })
+    } else if verb=="unmerge" && i.kind=="merge" {
+        access_select(mut b,i)
+        on(mut b,.Decorate { op: "unmerge" },mut cmds)
+    } else if verb=="rename" && i.kind=="name" {
+        access_select(mut b,i)
+        on(mut b,.Ribbon { name: "Rename Sheet" },mut cmds)
+    }
+    let after = access_issues(b).len()
+    if b.access.picked>=after { b.access.picked = if after==0 { 0 } else { after-1 } }
+    if b.access.first>=after { b.access.first = b.access.picked/ACCESS_ROWS*ACCESS_ROWS }
+    true
+}
+
+priv fn access_setting(mut b: Book,key: str,text: str) -> bool {
+    if key!="altText" { return false }
+    let .Some(d) = b.alt_dialog.clone() else { return false }
+    b.alt_dialog = .Some(AltDraft { text: text.clone(),..d })
+    true
+}
+
+priv fn access_height(b: Book) -> f32 {
+    let n = std.num.min(access_issues(b).len(),ACCESS_ROWS)
+    62.0+std.num.max(n,1).to_f32()*26.0
+}
+
+priv fn access_fixes(i: AccessIssue) -> Vec<(str,str)> {
+    match i.kind {
+        "alt" => [("alt","Add alt text"),("decorative","Mark as decorative")],
+        "merge" => [("unmerge","Unmerge")],
+        "name" => [("rename","Rename sheet")],
+        _ => [],
+    }
+}
+
+priv fn access_pane_view(b: Book,mut v: ui.View<Msg>,height: f32) {
+    let base = ui.Style { bg: color(0xf7f9f8),color: color(0x1f2a24),pad: ui.Insets.xy(8.0,2.0),clip_children: true,font: ui.Font { size_pt: 13.0,align: .Left },hover_bg: color(0xe5f1ea) }
+    let normal = v.style(base)
+    let picked = v.style(ui.Style { bg: color(0xd4ecdf),..base })
+    let header = v.style(ui.Style { bg: color(0xf3f5f4),color: color(0x075832),font: ui.Font { size_pt: 13.0,face: ui.FACE_MEDIUM },..base })
+    let fix = v.style(ui.Style { bg: color(0xffffff),border: color(0xb7c6bc),border_w: 1.0,radius: 3.0,font: ui.Font { size_pt: 12.0,align: .Center },..base })
+    let issues = access_issues(b)
+    let (errors,warnings,tips) = access_counts(issues)
+    let first = std.num.min(b.access.first,issues.len())
+    let end = std.num.min(first+ACCESS_ROWS,issues.len())
+    v.col("accessibility",ui.Box { h: .Fixed(height) }) { mut v =>
+        v.row("heading",ui.Box { h: .Fixed(30.0) }) { mut v =>
+            v.text_box("title","Accessibility",.Fixed(120.0),.Fill,header)
+            v.text_box("counts","Errors ($errors)    Warnings ($warnings)    Tips ($tips)",.Fill,.Fill,header)
+            if first>0 { v.button_box("prev","Previous",.Fixed(80.0),.Fill,header,.Run { op: "acc:prev" }) }
+            if end<issues.len() { v.button_box("next","Next",.Fixed(60.0),.Fill,header,.Run { op: "acc:next" }) }
+            v.button_box("close","Close",.Fixed(60.0),.Fill,header,.Run { op: "acc:close" })
+        }
+        if issues.is_empty() { v.text_box("empty","No accessibility issues found. People with disabilities should not have difficulty reading this workbook.",.Fill,.Fixed(26.0),normal) }
+        let level = if first>0 { issues[first-1].level } else { 99 }
+        for n in first..end {
+            let i = issues[n]
+            let group = if i.level==0 { "Errors" } else if i.level==1 { "Warnings" } else { "Tips" }
+            let lead = if i.level!=level { "$group  ›  " } else { "" }
+            level = i.level
+            v.row("issue$n",ui.Box { h: .Fixed(26.0),gap: 4.0 }) { mut v =>
+                v.button_box("pick","$lead${access_title(i)}:  ${i.what}",.Fill,.Fill,if n==b.access.picked { picked } else { normal },.Run { op: "acc:pick:$n" })
+                for (verb,text) in access_fixes(i) {
+                    v.button_box(verb,text,.Fixed(if verb=="decorative" { 138.0 } else { 110.0 }),.Fill,fix,.Run { op: "acc:$verb:$n" })
+                }
+            }
+        }
+        if tips==0 && end==issues.len() && !issues.is_empty() { v.text_box("tips","Tips  ›  none",.Fill,.Fixed(22.0),normal) }
+    }
+}
+
+priv fn alt_dialog_view(b: Book,d: AltDraft,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: if d.decorative { color(0xeef1ef) } else { color(0xffffff) },radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    v.key(.Enter,ui.Mods {},.Run { op: "alt:ok" })
+    v.key(.Escape,ui.Mods {},.Run { op: "alt:cancel" })
+    let name = if d.tab>=b.pages.len() { "" }
+        else if d.chart && d.object<b.pages[d.tab].charts.len() { chart_name(b.pages[d.tab].charts[d.object],d.object) }
+        else if d.object<b.pages[d.tab].shapes.len() { object_title(b.pages[d.tab].shapes[d.object]) } else { "" }
+    macro_frame(mut v,s,"altText",520.0,268.0) { mut v =>
+        v.text_box("title","Alt Text",.Fill,.Fixed(28.0),s.title)
+        v.text_box("about","How would you describe $name to someone who is blind? One or two sentences.",.Fill,.Fixed(40.0),s.muted)
+        v.field("altText","Describe the object",d.text,ui.FieldSpec { style: field,h: .Fixed(32.0) }) { move t => .Setting { key: "altText",text: t } }
+        v.button_box("decorative","${if d.decorative { "☑" } else { "☐" }} Mark as decorative",.Fill,.Fixed(28.0),s.plain,.Run { op: "alt:decorative" })
+        v.text_box("note",if d.decorative { "Decorative objects add visual interest but are not informative. Screen readers skip them." } else { "" },.Fill,.Fixed(22.0),s.muted)
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("ok","OK",.Fixed(96.0),.Fill,s.primary,.Run { op: "alt:ok" })
+            v.button_box("cancel","Cancel",.Fixed(96.0),.Fill,s.plain,.Run { op: "alt:cancel" })
+        }
+    }
+}
+
+// A picture without alt text, a decorative shape, a chart, a table
+// without a header row, a merge, a default name and pale text.
+priv fn access_sample() -> Book {
+    let p = page("Sheet1")
+    put(mut p,0,"Region")
+    put(mut p,1,"Sales")
+    put(mut p,16384,"North")
+    put(mut p,16385,"12")
+    p.shapes.push(FloatShape { kind: "rect",name: "Rectangle 1",frame: ChartFrame { area: Rect { l: 4,t: 1,r: 6,b: 4 },id: "2",drawing: "xl/drawings/drawing1.xml" } })
+    p.shapes.push(FloatShape { kind: "ellipse",name: "Oval 2",frame: ChartFrame { area: Rect { l: 7,t: 1,r: 8,b: 3 },id: "3",drawing: "xl/drawings/drawing1.xml",decorative: true } })
+    p.merges.push(Rect { l: 0,t: 5,r: 2,b: 5 })
+    put(mut p,5*16384,"Notes")
+    put(mut p,7*16384,"faint")
+    p.fonts.insert(7*16384,CellFont { ink: .Some(0xbbbbbb),set_ink: true })
+    put(mut p,8*16384,"dark")
+    p.fonts.insert(8*16384,CellFont { ink: .Some(0x333333),set_ink: true })
+    let q = page("Summary")
+    put(mut q,0,"1")
+    let b = Book { pages: [p,q] }
+    b.pages[0].data.tables.push(TableRef { name: "TABLE1",title: "Table1",area: Rect { l: 0,t: 10,r: 1,b: 12 },headers: 0,totals: 0,columns: Map.new() })
+    b
+}
+
+test "Check Accessibility groups Excel's errors and warnings" {
+    assert contrast_ratio(0x000000,0xffffff)>20.9 && contrast_ratio(0x000000,0xffffff)<21.1
+    assert contrast_ratio(0x767676,0xffffff)>4.5 && contrast_ratio(0x777777,0xffffff)<4.5
+    assert default_sheet_name("Sheet12") && default_sheet_name("sheet1") && !default_sheet_name("Sheet") && !default_sheet_name("Sheet 1") && !default_sheet_name("Sales")
+    let b = access_sample()
+    let issues = access_issues(b)
+    let kinds: Vec<str> = []
+    for i in issues { kinds.push("${i.level}${i.kind} ${i.what}") }
+    assert kinds==["0alt Rectangle 1 (Sheet1)","0header Table1 (Sheet1!A11:B13)","1merge Sheet1!A6:C6","1name Sheet1","1contrast Sheet1!A8"]
+    // Large bold text passes at 3:1.
+    b.pages[0].fonts.insert(7*16384,CellFont { ink: .Some(0x949494),half_points: 28,set_ink: true })
+    assert access_counts(access_issues(b))==(2,3,0)
+    b.pages[0].bold.insert(7*16384)
+    assert access_counts(access_issues(b))==(2,2,0)
+    // A filled cell is checked against its fill.
+    b.pages[0].fill.insert(8*16384)
+    b.pages[0].fonts.insert(8*16384,CellFont { ink: .Some(0xffffff),paper: .Some(0xffff00),set_ink: true })
+    assert access_counts(access_issues(b))==(2,3,0)
+}
+
+test "Accessibility quick fixes add alt text, mark decorative, unmerge and rename" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = access_sample()
+            let cmds = ui.Cmds.new<Msg>()
+            b.tab = 1
+            on(mut b,.Run { op: "acc:open" },mut cmds)
+            assert b.access.open && b.info=="2 errors and 3 warnings"
+            on(mut b,.Run { op: "acc:pick:0" },mut cmds)
+            assert b.tab==0 && shape_active(b) && b.shape_index==0
+            on(mut b,.Run { op: "acc:alt:0" },mut cmds)
+            assert b.alt_dialog is .Some(d) && !d.chart && d.object==0
+            on(mut b,.Setting { key: "altText",text: "Blue box around the totals" },mut cmds)
+            on(mut b,.Run { op: "alt:ok" },mut cmds)
+            assert b.alt_dialog.is_none() && b.pages[0].shapes[0].frame.descr=="Blue box around the totals" && b.pages[0].shapes[0].frame.alt_changed
+            assert access_issues(b)[0].kind=="header"
+            on(mut b,.Undo,mut cmds)
+            assert b.pages[0].shapes[0].frame.descr=="" && access_issues(b)[0].kind=="alt"
+            on(mut b,.Run { op: "acc:decorative:0" },mut cmds)
+            assert b.pages[0].shapes[0].frame.decorative && b.pages[0].shapes[0].frame.descr==""
+            on(mut b,.Run { op: "acc:pick:1" },mut cmds)
+            assert b.pages[0].selected==5*16384 && selection(b.pages[0])==Rect { l: 0,t: 5,r: 2,b: 5 }
+            let issues = access_issues(b)
+            assert issues[1].kind=="merge"
+            on(mut b,.Run { op: "acc:unmerge:1" },mut cmds)
+            assert b.pages[0].merges.is_empty()
+            on(mut b,.Run { op: "acc:rename:1" },mut cmds)
+            assert b.ribbon=="Rename Sheet" && b.sheet_name=="Sheet1"
+            on(mut b,.Setting { key: "sheetName",text: "Sales" },mut cmds)
+            on(mut b,.Locate,mut cmds)
+            assert b.pages[0].name=="Sales"
+            let left: Vec<str> = []
+            for i in access_issues(b) { left.push(i.kind.clone()) }
+            assert left==["header","contrast"]
+        }
+    }
+}
