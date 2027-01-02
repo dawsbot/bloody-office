@@ -21,7 +21,7 @@ try {
         Write-Output "Opened $([IO.Path]::GetFileName($file))"
         if ($book.RepairMode -or $book.Worksheets.Count -ne 2) { throw "Invalid workbook" }
         $sheet = $book.Worksheets.Item(1)
-        $expected = if ($edited) { "'Daily'!C3" } else { "'East & West'!C3" }
+        $expected = if ($edited) { 'Daily!C3' } else { "'East & West'!C3" }
         if ($sheet.Hyperlinks.Count -ne (3-$edited)) { throw "Unexpected link count $($sheet.Hyperlinks.Count)" }
         $first = $sheet.Range('A1').Hyperlinks.Item(1)
         Write-Output "Internal link $($first.SubAddress) tip $($first.ScreenTip)"

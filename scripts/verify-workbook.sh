@@ -6,8 +6,7 @@ if [ -z "$host" ]; then
     echo 'Configure the Windows lab with git config --local sheets.excelHost user@host' >&2
     exit 1
 fi
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+if [ -n "${SHEETS_KEEP_WORK:-}" ]; then work=$SHEETS_KEEP_WORK; mkdir -p "$work"; else work=$(mktemp -d); trap 'rm -rf "$work"' EXIT; fi
 export BLOOD_NO_VERDICT_CACHE=1
 unset SHEETS_PROBE_IN SHEETS_PROBE_OUT SHEETS_EDIT_OUT SHEETS_EDITED
 case ${1:-} in
