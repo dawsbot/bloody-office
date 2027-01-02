@@ -1,0 +1,393 @@
+namespace sheets
+
+// Developer → XML: Source (the XML Source pane), Map Properties, Import,
+// Export and Refresh Data. Files are read or written only after the user
+// picks them in a file dialog; Refresh Data asks before reading the data
+// source a workbook names (the file-access list Power Query uses). No
+// schema or data is ever fetched from a URL.
+
+priv const XML_PANE_HEIGHT: f32 = 196.0
+priv const XML_PANE_ROWS: u64 = 5
+
+priv struct XmlMapDraft {
+    name: str = "",
+    validate: bool = false,
+    save_source: bool = true,
+    auto_fit: bool = true,
+    preserve_sort: bool = true,
+    preserve_format: bool = true,
+    append: bool = false,
+    error: str = "",
+}
+
+priv struct XmlPane {
+    map: u64 = 0,
+    element: u64 = 0,
+    first: u64 = 0,
+    // A read the user has to allow: "file:<path>" of a map's data source.
+    pending: str = "",
+    message: str = "",
+    dialog: Option<XmlMapDraft> = .None,
+    // --verify-ribbon: paths used in place of the open and save dialogs.
+    probe: Vec<str> = [],
+}
+
+priv fn xml_open(mut b: Book) {
+    b.ribbon = "XML Source"
+    b.ribbon_page = 0
+    let n = b.pages[0].xml_maps.maps.len()
+    if b.xml.map>=n { b.xml.map = if n==0 { 0 } else { n-1 } }
+    if n>0 && b.xml.element>=b.pages[0].xml_maps.maps[b.xml.map].tree.len() { b.xml.element = 0 }
+}
+
+priv fn xml_pick(mut b: Book, extensions: Vec<str>, save: str) -> str needs { ui.desktop.Host } {
+    if !b.xml.probe.is_empty() {
+        let path = b.xml.probe[0].clone()
+        let rest: Vec<str> = []
+        for i in 1..b.xml.probe.len() { rest.push(b.xml.probe[i].clone()) }
+        b.xml.probe = move rest
+        return path
+    }
+    if std.os.linux() { return b.file_path.clone() }
+    if !save.is_empty() {
+        let .Some(path) = ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some(save.clone()), allowed_extensions: extensions.clone() }) ?? .None else { return "" }
+        return path.clone()
+    }
+    let .Some(paths) = ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: extensions.clone() }) ?? .None else { return "" }
+    if paths.is_empty() { return "" }
+    paths[0].clone()
+}
+
+// Only a path the user picked or allowed this session is read.
+priv fn xml_read_file(b: Book, path: str) -> str needs { std.sys.Fs } fails { XmlProblem } {
+    if !b.queries.access.files.contains(path) { fail xml_problem("Sheets has not been allowed to read $path") }
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded(path,XML_FILE_LIMIT) else { fail xml_problem("Cannot read $path") }
+    let .Ok(text) = try custom_xml_text(data.view_of()) else { fail xml_problem("$path is not UTF-8 or UTF-16 text") }
+    text
+}
+
+priv fn xml_schema_text(text: str, inferred: bool) -> str fails { XmlProblem } {
+    if inferred { return infer_xsd(text)? }
+    text.clone()
+}
+
+priv fn xml_add_from_path(mut b: Book, path: str) -> str needs { std.sys.Fs } {
+    let _ = b.queries.access.files.insert(path.clone())
+    let r = try xml_read_file(b,path)
+    let .Ok(text) = r else { return if r is .Err(e) { e.message.clone() } else { "" } }
+    let inferred = !std.text.ascii_lower_str(path).ends_with(".xsd")
+    let made = try xml_schema_text(text,inferred)
+    let .Ok(xsd) = made else { return if made is .Err(e) { e.message.clone() } else { "" } }
+    let added = try xml_add_map(mut b,xsd,"")
+    let .Ok(mi) = added else { return if added is .Err(e) { e.message.clone() } else { "" } }
+    b.xml.map = mi
+    b.xml.element = 0
+    b.xml.first = 0
+    let name = b.pages[0].xml_maps.maps[mi].name.clone()
+    if inferred { return "Added XML map $name. The file does not name a schema, so Sheets made one from its data" }
+    "Added XML map $name"
+}
+
+priv fn xml_import_path(mut b: Book, path: str) -> str needs { std.sys.Fs } {
+    let r = try xml_read_file(b,path)
+    let .Ok(text) = r else { return if r is .Err(e) { e.message.clone() } else { "" } }
+    if b.pages[0].xml_maps.maps.is_empty() {
+        // No map yet: infer one and put its list at the active cell.
+        let made = try infer_xsd(text)
+        let .Ok(xsd) = made else { return if made is .Err(e) { e.message.clone() } else { "" } }
+        let added = try xml_add_map(mut b,xsd,"")
+        let .Ok(mi) = added else { return if added is .Err(e) { e.message.clone() } else { "" } }
+        b.xml.map = mi
+        let mapped = xml_map_element(mut b,mi,0)
+        if !mapped.starts_with("Mapped") { return mapped }
+    }
+    let mi = std.num.min(b.xml.map,b.pages[0].xml_maps.maps.len()-1)
+    let done = try xml_import_text(mut b,mi,text,path)
+    if done is .Err(e) { return e.message.clone() }
+    let .Ok(message) = done else { return "" }
+    message
+}
+
+priv fn xml_refresh(mut b: Book) -> str needs { std.sys.Fs } {
+    if b.pages[0].xml_maps.maps.is_empty() { return "This workbook has no XML maps" }
+    let mi = std.num.min(b.xml.map,b.pages[0].xml_maps.maps.len()-1)
+    let m = b.pages[0].xml_maps.maps[mi].clone()
+    if m.source.is_empty() { return "${m.name} has no saved data source. Use Import to read an XML file" }
+    let request = "file:${m.source}"
+    if b.queries.access.denied.contains(request) { return "Blocked: reading ${m.source} was denied" }
+    if !b.queries.access.files.contains(m.source) {
+        b.xml.pending = request
+        xml_open(mut b)
+        return "Refresh Data wants to read ${m.source}. Sheets blocks it until you allow it"
+    }
+    xml_import_path(mut b,m.source)
+}
+
+// Allow or deny the read Refresh Data asked for. Allowing refreshes.
+priv fn xml_answer(mut b: Book, allow: bool) -> str needs { std.sys.Fs } {
+    let request = b.xml.pending.clone()
+    if !request.starts_with("file:") { return "" }
+    b.xml.pending = ""
+    if !allow {
+        let _ = b.queries.access.denied.insert(request)
+        return "Access denied. The XML data was not refreshed"
+    }
+    let _ = b.queries.access.files.insert(request[5..request.len()].clone())
+    xml_refresh(mut b)
+}
+
+priv fn xml_export(mut b: Book) -> str needs { std.sys.Fs, ui.desktop.Host } {
+    if b.pages[0].xml_maps.maps.is_empty() { return "This workbook has no XML maps" }
+    let mi = std.num.min(b.xml.map,b.pages[0].xml_maps.maps.len()-1)
+    let made = try xml_export_text(b,mi)
+    let .Ok(text) = made else { return if made is .Err(e) { e.message.clone() } else { "" } }
+    let root = b.pages[0].xml_maps.maps[mi].root.clone()
+    let path = xml_pick(mut b,["xml"],"$root.xml")
+    if path.is_empty() { return "" }
+    let _ = b.queries.access.files.insert(path.clone())
+    if (try std.sys.Fs.write_atomic(path,text)).is_err() { return "Cannot write $path" }
+    "Exported ${b.pages[0].xml_maps.maps[mi].name} to ${std.path.file_name(path) ?? path}"
+}
+
+priv fn xml_draft(m: XmlMapDef) -> XmlMapDraft {
+    XmlMapDraft { name: m.name.clone(), validate: m.validate, save_source: m.save_source, auto_fit: m.auto_fit,
+        preserve_sort: m.preserve_sort, preserve_format: m.preserve_format, append: m.append }
+}
+
+priv fn xml_apply_draft(mut b: Book, d: XmlMapDraft) -> str {
+    let mi = b.xml.map
+    if mi>=b.pages[0].xml_maps.maps.len() { return "The map no longer exists" }
+    let name = d.name.trim()
+    if name.is_empty() { return "Enter a name for the map" }
+    for i in 0..b.pages[0].xml_maps.maps.len() {
+        if i!=mi && std.text.upper(b.pages[0].xml_maps.maps[i].name)==std.text.upper(name) { return "Another map is named $name" }
+    }
+    let m = b.pages[0].xml_maps.maps[mi].clone()
+    let next = XmlMapDef { name: name.clone(), validate: d.validate, save_source: d.save_source, auto_fit: d.auto_fit,
+        preserve_sort: d.preserve_sort, preserve_format: d.preserve_format, append: d.append, ..m.clone() }
+    if next.save_source!=m.save_source { next.binding_edited = true }
+    let same = next.name==m.name && next.validate==m.validate && next.save_source==m.save_source && next.auto_fit==m.auto_fit &&
+        next.preserve_sort==m.preserve_sort && next.preserve_format==m.preserve_format && next.append==m.append
+    if same { return "" }
+    next.edited = true
+    b.pages[0].xml_maps.maps[mi] = move next
+    b.pages[0].xml_maps.changed = true
+    b.dirty = true
+    ""
+}
+
+priv fn xml_command(mut b: Book, op: str, mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs, ui.desktop.Host } {
+    if !op.starts_with("xml:") { return false }
+    if b.pages[b.tab].editing && !finish_checked_entry(mut b,false,false,.None) { return true }
+    let rest = op[4..op.len()].clone()
+    let message = ""
+    let n = b.pages[0].xml_maps.maps.len()
+    if rest=="source" { xml_open(mut b) }
+    else if rest=="close" { b.ribbon = "Developer" }
+    else if rest=="add" {
+        let path = xml_pick(mut b,["xsd","xml"],"")
+        if !path.is_empty() {
+            message = xml_add_from_path(mut b,path)
+            xml_open(mut b)
+        }
+    } else if rest.starts_with("map:") {
+        let i = std.num.parse_u64(rest[4..rest.len()]) ?? 0
+        if i<n {
+            b.xml.map = i
+            b.xml.element = 0
+            b.xml.first = 0
+        }
+    } else if rest.starts_with("el:") {
+        let i = std.num.parse_u64(rest[3..rest.len()]) ?? 0
+        if n>0 && i<b.pages[0].xml_maps.maps[b.xml.map].tree.len() { b.xml.element = i }
+    } else if rest=="up" { if b.xml.first>0 { b.xml.first -= 1 } }
+    else if rest=="down" { if n>0 && b.xml.first+XML_PANE_ROWS<b.pages[0].xml_maps.maps[b.xml.map].tree.len() { b.xml.first += 1 } }
+    else if rest=="assign" { message = xml_map_element(mut b,b.xml.map,b.xml.element) }
+    else if rest=="unmap" { message = xml_unmap_cell(mut b) }
+    else if rest=="delete" {
+        message = xml_delete_map(mut b,b.xml.map)
+        b.xml.map = 0
+        b.xml.element = 0
+        b.xml.first = 0
+        b.xml.pending = ""
+    } else if rest=="import" {
+        let path = xml_pick(mut b,["xml"],"")
+        if !path.is_empty() {
+            let _ = b.queries.access.files.insert(path.clone())
+            message = xml_import_path(mut b,path)
+        }
+    } else if rest=="export" { message = xml_export(mut b) }
+    else if rest=="refresh" { message = xml_refresh(mut b) }
+    else if rest=="allow" || rest=="deny" { message = xml_answer(mut b,rest=="allow") }
+    else if rest=="properties" {
+        if n==0 {
+            xml_open(mut b)
+            message = "Add an XML map first"
+        } else { b.xml.dialog = .Some(xml_draft(b.pages[0].xml_maps.maps[std.num.min(b.xml.map,n-1)])) }
+    } else if rest.starts_with("prop:") {
+        let .Some(d) = b.xml.dialog.clone() else { return true }
+        let key = rest[5..rest.len()].clone()
+        if key=="validate" { d.validate = !d.validate }
+        if key=="source" { d.save_source = !d.save_source }
+        if key=="fit" { d.auto_fit = !d.auto_fit }
+        if key=="filter" { d.preserve_sort = !d.preserve_sort }
+        if key=="format" { d.preserve_format = !d.preserve_format }
+        if key=="overwrite" { d.append = false }
+        if key=="append" { d.append = true }
+        b.xml.dialog = .Some(d)
+        return true
+    } else if rest=="propsOk" {
+        let .Some(d) = b.xml.dialog.clone() else { return true }
+        let error = xml_apply_draft(mut b,d)
+        if !error.is_empty() {
+            d.error = error
+            b.xml.dialog = .Some(d)
+            return true
+        }
+        b.xml.dialog = .None
+        cmds.focus(ui.key("root").child("grid"))
+        return true
+    } else if rest=="propsCancel" {
+        b.xml.dialog = .None
+        cmds.focus(ui.key("root").child("grid"))
+        return true
+    }
+    if !message.is_empty() {
+        b.xml.message = message.clone()
+        b.info = message
+        b.clip_notice = true
+    }
+    true
+}
+
+priv fn xml_setting(mut b: Book, key: str, text: str) -> bool {
+    if key!="xmlMapName" { return false }
+    let .Some(d) = b.xml.dialog.clone() else { return false }
+    d.name = text.clone()
+    d.error = ""
+    b.xml.dialog = .Some(d)
+    true
+}
+
+priv fn xml_developer_buttons(mut v: ui.View<Msg>, normal: ui.StyleId) {
+    v.button_styled("xmlSource","Source",normal,.Run { op: "xml:source" })
+    v.button_styled("xmlProperties","Map Properties",normal,.Run { op: "xml:properties" })
+    v.button_styled("xmlImport","Import",normal,.Run { op: "xml:import" })
+    v.button_styled("xmlExport","Export",normal,.Run { op: "xml:export" })
+    v.button_styled("xmlRefresh","Refresh Data",normal,.Run { op: "xml:refresh" })
+}
+
+priv fn xml_source_buttons(b: Book, mut strip: RibbonStrip, normal: ui.StyleId, accent: ui.StyleId) {
+    let none = b.pages[0].xml_maps.maps.is_empty()
+    if !b.xml.pending.is_empty() {
+        ribbon_button(mut strip,"xmlAllow","Allow ${access_label(b.xml.pending)}",accent,.Run { op: "xml:allow" })
+        ribbon_button(mut strip,"xmlDeny","Deny",normal,.Run { op: "xml:deny" })
+    }
+    ribbon_button(mut strip,"xmlAddMap","Add Map…",if none { accent } else { normal },.Run { op: "xml:add" })
+    if !none {
+        ribbon_button(mut strip,"xmlMapCell","Map to ${label(b.pages[b.tab].selected)}",accent,.Run { op: "xml:assign" })
+        ribbon_button(mut strip,"xmlUnmap","Remove Mapping",normal,.Run { op: "xml:unmap" })
+        ribbon_button(mut strip,"xmlProperties","Map Properties…",normal,.Run { op: "xml:properties" })
+        ribbon_button(mut strip,"xmlImport","Import…",normal,.Run { op: "xml:import" })
+        ribbon_button(mut strip,"xmlExport","Export…",normal,.Run { op: "xml:export" })
+        ribbon_button(mut strip,"xmlRefresh","Refresh Data",normal,.Run { op: "xml:refresh" })
+        ribbon_button(mut strip,"xmlDeleteMap","Delete Map",normal,.Run { op: "xml:delete" })
+    } else {
+        ribbon_button(mut strip,"xmlImport","Import…",normal,.Run { op: "xml:import" })
+    }
+    ribbon_button(mut strip,"xmlClose","Close",normal,.Run { op: "xml:close" })
+}
+
+priv fn xml_element_label(b: Book, m: XmlMapDef, i: u64, binds: Vec<XmlBinding>) -> str {
+    let d = m.tree[i]
+    let indent = ""
+    for _ in 0..std.num.min(d.depth,12) { indent.push("    ") }
+    let name = if d.attribute { "@${d.name}" } else { d.name.clone() }
+    let marks = ""
+    if d.repeats && !d.attribute { marks.push("  (repeating)") }
+    if d.required && i>0 { marks.push("  *") }
+    if i<binds.len() && binds[i].kind!=0 { marks.push("  → ${xml_binding_text(b,binds[i])}") }
+    "$indent$name$marks"
+}
+
+priv fn xml_pane(b: Book, mut v: ui.View<Msg>) {
+    let s = b.pages[0].xml_maps
+    let base = ui.Style { bg: color(0xf3f5f4),color: color(0x222222),pad: ui.Insets.xy(8.0,2.0),clip_children: true,font: ui.Font { size_pt: 13.0,align: .Left },hover_bg: color(0xe5f6ed) }
+    let normal = v.style(base)
+    let active = v.style(ui.Style { bg: color(0xd4ecdf),color: color(0x075832),..base })
+    let heading = v.style(ui.Style { font: ui.Font { face: ui.FACE_SEMIBOLD,size_pt: 13.0,align: .Left },..base })
+    let warning = v.style(ui.Style { bg: color(0xfff4ce),color: color(0x3b2f00),..base })
+    let count = s.maps.len()
+    let mi = if count==0 { 0 } else { std.num.min(b.xml.map,count-1) }
+    v.col("xmlSource",ui.Box { h: .Fixed(XML_PANE_HEIGHT) }) { mut v =>
+        v.row("heading",ui.Box { h: .Fixed(28.0),align: .Center }) { mut v =>
+            let title = if count==0 { "XML Source" } else { "XML Source    Map: ${s.maps[mi].name}    (${mi+1} of $count)" }
+            v.text_box("title",title,.Fill,.Fill,heading)
+            if count>1 && mi>0 { v.button_box("previousMap","Previous",.Fixed(85.0),.Fill,normal,.Run { op: "xml:map:${mi-1}" }) }
+            if mi+1<count { v.button_box("nextMap","Next",.Fixed(60.0),.Fill,normal,.Run { op: "xml:map:${mi+1}" }) }
+        }
+        if !b.xml.pending.is_empty() {
+            v.text_box("access","Refresh Data wants to read ${access_label(b.xml.pending)}. Sheets blocks it until you allow it.",.Fill,.Fixed(26.0),warning)
+        }
+        if s.blocked {
+            v.text_box("blocked","The workbook's XML maps could not be read. They are saved as they are.",.Fill,.Fixed(28.0),normal)
+            return
+        }
+        if count==0 {
+            v.text_box("empty","This workbook has no XML maps. Add Map… reads an XML Schema (.xsd) or makes one from a sample XML file.",.Fill,.Fixed(28.0),normal)
+            if !b.xml.message.is_empty() { v.text_box("message",b.xml.message,.Fill,.Fixed(24.0),normal) }
+            return
+        }
+        let m = s.maps[mi]
+        if m.opaque {
+            v.text_box("opaque","Sheets cannot read the schema of ${m.name}. The map is saved as it is.",.Fill,.Fixed(28.0),normal)
+            return
+        }
+        let binds = xml_bindings(b,mi)
+        v.row("body",ui.Box { h: .Fill,gap: 4.0 }) { mut v =>
+            v.col("tree",ui.Box { w: .Fill }) { mut v =>
+                let first = std.num.min(b.xml.first,m.tree.len())
+                for i in first..std.num.min(first+XML_PANE_ROWS,m.tree.len()) {
+                    let text = xml_element_label(b,m,i,binds)
+                    v.button_box("el$i",if i==b.xml.element { "▸ $text" } else { "  $text" },.Fill,.Fixed(24.0),if i==b.xml.element { active } else { normal },.Run { op: "xml:el:$i" })
+                }
+            }
+            v.col("scroll",ui.Box { w: .Fixed(36.0) }) { mut v =>
+                if b.xml.first>0 { v.button_box("up","▲",.Fill,.Fixed(24.0),normal,.Run { op: "xml:up" }) }
+                if b.xml.first+XML_PANE_ROWS<m.tree.len() { v.button_box("down","▼",.Fill,.Fixed(24.0),normal,.Run { op: "xml:down" }) }
+            }
+        }
+        v.text_box("message",if b.xml.message.is_empty() { "Select an element, then a cell, and choose Map to map it there. * marks a required element." } else { b.xml.message.clone() },.Fill,.Fixed(24.0),normal)
+    }
+}
+
+priv fn xml_properties_view(d: XmlMapDraft, mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    v.key(.Escape,ui.Mods {},.Run { op: "xml:propsCancel" })
+    macro_frame(mut v,s,"xmlMapProperties",600.0,580.0) { mut v =>
+        v.text_box("title","XML Map Properties",.Fill,.Fixed(30.0),s.title)
+        v.row("name",ui.Box { h: .Fixed(32.0),gap: 8.0 }) { mut v =>
+            v.text_box("label","Name:",.Fixed(80.0),.Fill,s.text)
+            v.field("xmlMapName","Name",d.name,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "xmlMapName",text: t } }
+        }
+        v.text_box("schemaHeading","XML schema validation",.Fill,.Fixed(24.0),s.strong)
+        v.button_box("validate","${check_mark(d.validate)} Validate data against schema for import and export",.Fill,.Fixed(28.0),s.plain,.Run { op: "xml:prop:validate" })
+        v.text_box("sourceHeading","Data source",.Fill,.Fixed(24.0),s.strong)
+        v.button_box("source","${check_mark(d.save_source)} Save data source definition in workbook",.Fill,.Fixed(28.0),s.plain,.Run { op: "xml:prop:source" })
+        v.text_box("layoutHeading","Data formatting and layout",.Fill,.Fixed(24.0),s.strong)
+        v.button_box("fit","${check_mark(d.auto_fit)} Adjust column width",.Fill,.Fixed(28.0),s.plain,.Run { op: "xml:prop:fit" })
+        v.button_box("filter","${check_mark(d.preserve_sort)} Preserve column filter",.Fill,.Fixed(28.0),s.plain,.Run { op: "xml:prop:filter" })
+        v.button_box("format","${check_mark(d.preserve_format)} Preserve number formatting",.Fill,.Fixed(28.0),s.plain,.Run { op: "xml:prop:format" })
+        v.text_box("refreshHeading","When refreshing or importing data:",.Fill,.Fixed(24.0),s.strong)
+        v.button_box("overwrite","${radio_mark(!d.append)} Overwrite existing data with new data",.Fill,.Fixed(28.0),s.plain,.Run { op: "xml:prop:overwrite" })
+        v.button_box("append","${radio_mark(d.append)} Append new data to existing XML tables",.Fill,.Fixed(28.0),s.plain,.Run { op: "xml:prop:append" })
+        v.text_box("error",d.error,.Fill,.Fixed(22.0),s.muted)
+        v.spacer("room",.Fill,.Fill)
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("ok","OK",.Fixed(90.0),.Fill,s.primary,.Run { op: "xml:propsOk" })
+            v.button_box("cancel","Cancel",.Fixed(90.0),.Fill,s.plain,.Run { op: "xml:propsCancel" })
+        }
+    }
+}

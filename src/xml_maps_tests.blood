@@ -1,0 +1,273 @@
+namespace sheets
+
+// Tests for Developer → XML (xml_maps.blood, xml_data.blood, xml_source.blood).
+
+priv fn xml_test_data() -> str {
+    "<?xml version=\"1.0\"?>\n<Orders><Customer>Contoso</Customer><Placed>2026-03-01</Placed>\n<Order rush=\"true\"><ID>1</ID><Item>Bolts</Item><Qty>40</Qty></Order>\n<Order><ID>2</ID><Item>Nuts &amp; washers</Item><Qty>15</Qty></Order>\n</Orders>"
+}
+
+priv fn xml_part_text(bytes: [u8], path: str) -> str fails { Invalid } {
+    let .Ok(z) = try zip.Archive.from_bytes(bytes) else { fail .File }
+    xml_part(z,path)?
+}
+
+priv fn xml_replace_part(bytes: [u8], path: str, text: str) -> Vec<u8> fails { Invalid } {
+    let .Ok(z) = try zip.Archive.from_bytes(bytes) else { fail .File }
+    store_part(mut z,path,text)?
+    z.to_bytes()
+}
+
+test "an XSD reads into the element tree the XML Source pane lists" {
+    let tree = xsd_tree(xml_orders_xsd(),"","")?
+    let paths: Vec<str> = []
+    for d in tree { paths.push(d.path.clone()) }
+    assert std.text.join(paths,",")=="/Orders,/Orders/Customer,/Orders/Placed,/Orders/Order,/Orders/Order/@rush,/Orders/Order/ID,/Orders/Order/Item,/Orders/Order/Qty"
+    assert tree[3].repeats && !tree[1].repeats && tree[4].attribute && tree[4].kind=="boolean"
+    assert tree[7].kind=="positiveInteger" && tree[2].kind=="date" && tree[1].required && !tree[2].required
+    assert tree[0].kind=="" && tree[5].depth==2
+}
+
+test "a target namespace gives qualified paths and SelectionNamespaces" {
+    let xsd = "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:orders\" xmlns:o=\"urn:orders\" elementFormDefault=\"qualified\"><xs:element name=\"Orders\"><xs:complexType><xs:sequence><xs:element ref=\"o:Customer\"/><xs:element name=\"Line\" type=\"o:LineType\" maxOccurs=\"unbounded\"/></xs:sequence></xs:complexType></xs:element><xs:element name=\"Customer\" type=\"xs:string\"/><xs:complexType name=\"LineType\"><xs:sequence><xs:element name=\"Sku\" type=\"xs:string\"/></xs:sequence><xs:attribute name=\"n\" type=\"xs:int\"/></xs:complexType></xs:schema>"
+    let b = Book { pages: [page("Sheet1")] }
+    let mi = xml_add_map(mut b,xsd,"")?
+    let m = b.pages[0].xml_maps.maps[mi]
+    assert m.tree[0].path=="/ns1:Orders" && m.tree[1].path=="/ns1:Orders/ns1:Customer" && m.tree[3].path=="/ns1:Orders/ns1:Line/@n"
+    assert m.tree[4].path=="/ns1:Orders/ns1:Line/ns1:Sku" && m.tree[2].repeats
+    assert selection_text(b.pages[0].xml_maps.prefixes)=="xmlns:ns1='urn:orders'"
+    b.pages[0].selected = 0
+    assert xml_map_element(mut b,mi,1)=="Mapped Customer to A1"
+    b.pages[0].selected = 2
+    assert xml_map_element(mut b,mi,2).starts_with("Mapped 2 elements to XML table Table1")
+    let data = "<Orders xmlns=\"urn:orders\"><Customer>Ann</Customer><Line n=\"1\"><Sku>A-1</Sku></Line><Line n=\"2\"><Sku>B-2</Sku></Line></Orders>"
+    assert xml_import_text(mut b,mi,data,"")?=="Imported 2 rows and 1 cell"
+    assert shown(b.pages[0],0)=="Ann" && shown(b.pages[0],16384*2+3)=="B-2" && shown(b.pages[0],16384+2)=="1"
+    let out = xml_export_text(b,mi)?
+    assert out.contains("<ns1:Orders xmlns:ns1=\"urn:orders\"><ns1:Customer>Ann</ns1:Customer><ns1:Line n=\"1\"><ns1:Sku>A-1</ns1:Sku></ns1:Line>")
+}
+
+test "schemas that import others are refused and nothing is fetched" {
+    let xsd = "<xsd:schema xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\"><xsd:import namespace=\"urn:x\" schemaLocation=\"https://example.com/x.xsd\"/><xsd:element name=\"A\" type=\"xsd:string\"/></xsd:schema>"
+    let b = Book { pages: [page("Sheet1")] }
+    let r = try xml_add_map(mut b,xsd,"")
+    assert r is .Err(e) && e.message.contains("never fetches") && e.message.contains("https://example.com/x.xsd")
+    assert b.pages[0].xml_maps.maps.is_empty()
+    let doctype = try xml_nodes("<!DOCTYPE a [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><a>&x;</a>")
+    assert doctype.is_err()
+}
+
+test "a sample file with no schema infers one the way Excel does" {
+    let xsd = infer_xsd(xml_test_data())?
+    assert xsd.starts_with("<xsd:schema xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xmlns=\"\"><xsd:element nillable=\"true\" name=\"Orders\"><xsd:complexType><xsd:sequence minOccurs=\"0\">")
+    assert xsd.contains("<xsd:element minOccurs=\"0\" nillable=\"true\" type=\"xsd:string\" name=\"Customer\" form=\"unqualified\"/>")
+    assert xsd.contains("<xsd:element minOccurs=\"0\" nillable=\"true\" type=\"xsd:date\" name=\"Placed\" form=\"unqualified\"/>")
+    assert xsd.contains("<xsd:element minOccurs=\"0\" maxOccurs=\"unbounded\" nillable=\"true\" name=\"Order\" form=\"unqualified\"><xsd:complexType><xsd:sequence minOccurs=\"0\">")
+    assert xsd.contains("<xsd:element minOccurs=\"0\" nillable=\"true\" type=\"xsd:integer\" name=\"Qty\" form=\"unqualified\"/></xsd:sequence><xsd:attribute name=\"rush\" form=\"unqualified\" type=\"xsd:string\"/></xsd:complexType></xsd:element>")
+    let tree = xsd_tree(xsd,"","")?
+    assert tree.len()==8 && tree[3].name=="Order" && tree[3].repeats && tree[4].attribute && tree[7].kind=="integer"
+}
+
+test "mapping, importing with overwrite and append, and exporting" {
+    let b = xml_orders_book()
+    let mi: u64 = 0
+    assert xml_import_text(mut b,mi,xml_test_data(),"")?=="Imported 2 rows and 2 cells"
+    let p = b.pages[0]
+    assert shown(p,1)=="Contoso" && formatted(p,16385)=="2026-03-01"
+    assert shown(p,4*16384)=="TRUE" && shown(p,4*16384+1)=="1" && shown(p,5*16384+2)=="Nuts & washers" && shown(p,5*16384+3)=="15"
+    assert local_area(b.pages[0].data.tables[0].area)==Rect { l: 0, t: 3, r: 3, b: 5 }
+    let expected = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<Orders><Customer>Contoso</Customer><Placed>2026-03-01</Placed><Order rush=\"true\"><ID>1</ID><Item>Bolts</Item><Qty>40</Qty></Order><Order><ID>2</ID><Item>Nuts &amp; washers</Item><Qty>15</Qty></Order></Orders>\r\n"
+    assert xml_export_text(b,mi)?==expected
+    // Export then import reproduces the same cells.
+    let again = xml_orders_book()
+    assert xml_import_text(mut again,mi,expected,"")?=="Imported 2 rows and 2 cells"
+    for id in [1u64,16385,4*16384,4*16384+1,5*16384+2,5*16384+3] { assert shown(again.pages[0],id)==shown(b.pages[0],id) }
+    b.pages[0].xml_maps.maps[mi].append = true
+    assert xml_import_text(mut b,mi,xml_test_data(),"")?=="Imported 2 rows and 2 cells"
+    assert local_area(b.pages[0].data.tables[0].area).b==7 && shown(b.pages[0],7*16384+2)=="Nuts & washers" && shown(b.pages[0],4*16384+2)=="Bolts"
+    b.pages[0].xml_maps.maps[mi].append = false
+    assert xml_import_text(mut b,mi,"<Orders><Customer>Fabrikam</Customer></Orders>","")?=="Imported 0 rows and 2 cells"
+    assert local_area(b.pages[0].data.tables[0].area).b==4 && shown(b.pages[0],4*16384+2)=="" && shown(b.pages[0],1)=="Fabrikam"
+    let wrong = try xml_import_text(mut b,mi,"<Invoices/>","")
+    assert wrong is .Err(e) && e.message.contains("does not match the map's root")
+}
+
+test "validation reports bad values on import and refuses them on export" {
+    let b = xml_orders_book()
+    b.pages[0].xml_maps.maps[0].validate = true
+    let data = "<Orders><Customer>Contoso</Customer><Order><ID>x1</ID><Item>Bolts</Item><Qty>-4</Qty></Order><Extra/></Orders>"
+    let done = xml_import_text(mut b,0,data,"")?
+    assert done.starts_with("Imported 1 row and 2 cells. 3 validation errors")
+    assert shown(b.pages[0],4*16384+1)=="x1"
+    let r = try xml_export_text(b,0)
+    assert r is .Err(e) && e.message.contains("not a valid integer")
+    b.pages[0].xml_maps.maps[0].validate = false
+    assert xml_export_text(b,0)?.contains("<ID>x1</ID>")
+}
+
+test "mapping rules: one element once, a column beside its table, single cells outside tables" {
+    let b = xml_orders_book()
+    b.pages[0].selected = 10
+    assert xml_map_element(mut b,0,1).starts_with("Customer is already mapped to Orders!B1")
+    b.pages[0].selected = 16385
+    assert xml_unmap_cell(mut b)=="Removed the mapping of /Orders/Placed from B2"
+    b.pages[0].selected = 4*16384+1
+    assert xml_map_element(mut b,0,2)=="B5 is in a table. Map single elements outside tables"
+    // Unmap Qty, then map it again beside the table.
+    b.pages[0].selected = 3*16384+3
+    assert xml_unmap_cell(mut b)=="Removed the mapping of /Orders/Order/Qty from Table1"
+    put(mut b.pages[0],3*16384+3,"")
+    b.pages[0].data.tables[0].area.r = 2
+    let _ = b.pages[0].data.tables[0].columns.remove("QTY")
+    b.pages[0].selected = 3*16384+3
+    assert xml_map_element(mut b,0,7)=="Mapped Qty to a new column of Table1"
+    assert b.pages[0].data.tables[0].area.r==3 && b.pages[0].xml_maps.tables[0].columns.len()==4
+    b.pages[0].selected = 1
+    assert xml_unmap_cell(mut b)=="Removed the mapping of /Orders/Customer from B1"
+    assert b.pages[0].xml_cells.items.is_empty()
+}
+
+test "saving writes xmlMaps.xml, tableSingleCells and xmlColumnPr, and they load back" {
+    let b = xml_orders_book()
+    let _ = xml_import_text(mut b,0,xml_test_data(),"")?
+    let bytes = workbook_bytes(b)?
+    let maps = xml_part_text(bytes,"xl/xmlMaps.xml")?
+    assert maps.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<MapInfo xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" SelectionNamespaces=\"\"><Schema ID=\"Schema1\"><xs:schema xmlns:xs=")
+    assert maps.ends_with("</xs:schema></Schema><Map ID=\"1\" Name=\"Orders_Map\" RootElement=\"Orders\" SchemaID=\"Schema1\" ShowImportExportValidationErrors=\"false\" AutoFit=\"true\" Append=\"false\" PreserveSortAFLayout=\"true\" PreserveFormat=\"true\"/></MapInfo>")
+    let cells = xml_part_text(bytes,"xl/tables/tableSingleCells1.xml")?
+    assert cells.contains("<singleXmlCell id=\"1\" r=\"B1\" connectionId=\"0\"><xmlCellPr id=\"1\" uniqueName=\"Customer\"><xmlPr mapId=\"1\" xpath=\"/Orders/Customer\" xmlDataType=\"string\"/></xmlCellPr></singleXmlCell>")
+    assert cells.contains("<singleXmlCell id=\"2\" r=\"B2\" connectionId=\"0\">")
+    let table = xml_part_text(bytes,"xl/tables/table1.xml")?
+    assert table.contains("tableType=\"xml\"") && table.contains("<xmlColumnPr mapId=\"1\" xpath=\"/Orders/Order/@rush\" xmlDataType=\"boolean\"/>")
+    assert table.contains("uniqueName=\"Qty\"") && table.contains("xpath=\"/Orders/Order/Qty\" xmlDataType=\"positiveInteger\"")
+    assert xml_part_text(bytes,"[Content_Types].xml")?.contains("/xl/tables/tableSingleCells1.xml")
+    assert xml_part_text(bytes,"xl/_rels/workbook.xml.rels")?.contains("relationships/xmlMaps\" Target=\"xmlMaps.xml\"")
+    assert xml_part_text(bytes,"xl/worksheets/_rels/sheet1.xml.rels")?.contains("relationships/tableSingleCells\" Target=\"../tables/tableSingleCells1.xml\"")
+    let back = Book { pages: unpack(bytes)?, original_xlsx: bytes.clone() }
+    let s = back.pages[0].xml_maps
+    assert s.maps.len()==1 && s.maps[0].name=="Orders_Map" && s.maps[0].tree.len()==8 && !s.maps[0].opaque
+    assert s.tables.len()==1 && s.tables[0].columns.len()==4 && back.pages[0].xml_cells.items.len()==2
+    assert xml_export_text(back,0)?==xml_export_text(b,0)?
+    // Unchanged, the package is saved as it was.
+    assert workbook_bytes(back)?==bytes
+}
+
+test "edited maps keep unknown XML, attribute order and untouched parts" {
+    let b = xml_orders_book()
+    let bytes = workbook_bytes(b)?
+    let maps = xml_part_text(bytes,"xl/xmlMaps.xml")?
+    maps = maps.replace("SelectionNamespaces=\"\">","SelectionNamespaces=\"\" xmlns:x=\"urn:x\" x:note=\"keep\"><x:extra a=\"1\"/>")
+    maps = maps.replace("PreserveFormat=\"true\"/>","PreserveFormat=\"true\" x:tag=\"t\"/>")
+    bytes = xml_replace_part(bytes,"xl/xmlMaps.xml",maps)?
+    let cells = xml_part_text(bytes,"xl/tables/tableSingleCells1.xml")?
+    cells = cells.replace("</xmlCellPr></singleXmlCell><singleXmlCell id=\"2\"","</xmlCellPr><extLst><ext uri=\"{00000000-0000-0000-0000-000000000001}\"/></extLst></singleXmlCell><singleXmlCell id=\"2\"")
+    bytes = xml_replace_part(bytes,"xl/tables/tableSingleCells1.xml",cells)?
+    let back = Book { pages: unpack(bytes)?, original_xlsx: bytes.clone() }
+    back.xml.dialog = .Some(xml_draft(back.pages[0].xml_maps.maps[0]))
+    assert xml_apply_draft(mut back,XmlMapDraft { auto_fit: false, name: "Orders map", ..xml_draft(back.pages[0].xml_maps.maps[0]) })==""
+    let saved = workbook_bytes(back)?
+    let out = xml_part_text(saved,"xl/xmlMaps.xml")?
+    assert out.contains("SelectionNamespaces=\"\" xmlns:x=\"urn:x\" x:note=\"keep\"><x:extra a=\"1\"/><Schema ID=\"Schema1\">")
+    assert out.contains("<Map ID=\"1\" Name=\"Orders map\" RootElement=\"Orders\" SchemaID=\"Schema1\" ShowImportExportValidationErrors=\"false\" AutoFit=\"false\" Append=\"false\" PreserveSortAFLayout=\"true\" PreserveFormat=\"true\" x:tag=\"t\"/>")
+    let moved = xml_part_text(saved,"xl/tables/tableSingleCells1.xml")?
+    assert moved.contains("<singleXmlCell id=\"1\" r=\"B1\" connectionId=\"0\">") && moved.contains("<extLst><ext uri=\"{00000000-0000-0000-0000-000000000001}\"/></extLst></singleXmlCell>")
+    assert moved.contains("<singleXmlCell id=\"2\" r=\"B2\" connectionId=\"0\">")
+    // Deleting the map removes its parts and the table's mapping.
+    let gone = Book { pages: unpack(bytes)?, original_xlsx: bytes.clone() }
+    assert xml_delete_map(mut gone,0)=="Deleted XML map Orders_Map"
+    let cleared = workbook_bytes(gone)?
+    let .Ok(z) = try zip.Archive.from_bytes(cleared) else { assert false
+        return }
+    assert z.find("xl/xmlMaps.xml").is_none() && z.find("xl/tables/tableSingleCells1.xml").is_none()
+    let table = xml_part(z,"xl/tables/table1.xml")?
+    assert !table.contains("xmlColumnPr") && !table.contains("tableType")
+    assert !xml_part(z,"xl/_rels/workbook.xml.rels")?.contains("xmlMaps")
+}
+
+test "mapped single cells follow inserted rows, save there and undo" {
+    let b = Book { pages: [page("Orders")] }
+    let _ = xml_add_map(mut b,xml_orders_xsd(),"")?
+    b.pages[0].selected = 1
+    assert xml_map_element(mut b,0,1)=="Mapped Customer to B1"
+    b.pages[0].selected = 16385
+    assert xml_map_element(mut b,0,2)=="Mapped Placed to B2"
+    let bytes = workbook_bytes(b)?
+    let back = Book { pages: unpack(bytes)?, original_xlsx: bytes.clone() }
+    navigate(mut back,"A1")
+    grid_tool(mut back,.InsertRow)
+    assert back.pages[0].xml_cells.items[0].cell==16385 && back.pages[0].xml_cells.items[1].cell==2*16384+1
+    let moved = xml_part_text(workbook_bytes(back)?,"xl/tables/tableSingleCells1.xml")?
+    assert moved.contains("<singleXmlCell id=\"1\" r=\"B2\" connectionId=\"0\">") && moved.contains("<singleXmlCell id=\"2\" r=\"B3\" connectionId=\"0\">")
+    assert replay(mut back.pages[0],true) && back.pages[0].xml_cells.items[0].cell==1
+    navigate(mut back,"A2")
+    grid_tool(mut back,.RemoveRow)
+    assert back.pages[0].xml_cells.items.len()==1 && back.pages[0].xml_cells.items[0].cell==1
+}
+
+test "a saved data source becomes a DataBinding with a connection" {
+    let b = xml_orders_book()
+    let _ = xml_import_text(mut b,0,xml_test_data(),"/data/orders.xml")?
+    let bytes = workbook_bytes(b)?
+    assert xml_part_text(bytes,"xl/xmlMaps.xml")?.contains("PreserveFormat=\"true\"><DataBinding FileBinding=\"true\" ConnectionID=\"1\" DataBindingLoadMode=\"1\"/></Map>")
+    let c = xml_part_text(bytes,"xl/connections.xml")?
+    assert c.contains("<connection id=\"1\" name=\"orders\" type=\"4\" refreshedVersion=\"8\" background=\"1\"><webPr xml=\"1\" sourceData=\"1\" url=\"/data/orders.xml\" htmlTables=\"1\" htmlFormat=\"all\"/></connection>")
+    assert xml_part_text(bytes,"xl/tables/table1.xml")?.contains("connectionId=\"1\"")
+    assert xml_part_text(bytes,"xl/tables/tableSingleCells1.xml")?.contains("r=\"B1\" connectionId=\"1\"")
+    let back = Book { pages: unpack(bytes)?, original_xlsx: bytes.clone() }
+    assert back.pages[0].xml_maps.maps[0].source=="/data/orders.xml" && back.pages[0].xml_maps.maps[0].connection==1
+    // Turning Save data source definition off drops the binding and connection.
+    assert xml_apply_draft(mut back,XmlMapDraft { save_source: false, ..xml_draft(back.pages[0].xml_maps.maps[0]) })==""
+    let off = workbook_bytes(back)?
+    assert !xml_part_text(off,"xl/xmlMaps.xml")?.contains("DataBinding")
+    let .Ok(z) = try zip.Archive.from_bytes(off) else { assert false
+        return }
+    assert z.find("xl/connections.xml").is_none() && !xml_part(z,"xl/tables/table1.xml")?.contains("connectionId")
+}
+
+test "Refresh Data asks before reading the saved data source" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/data")?
+        std.sys.Fs.write_atomic("/data/orders.xml",xml_test_data())?
+        let b = xml_orders_book()
+        b.pages[0].xml_maps.maps[0].source = "/data/orders.xml"
+        assert xml_refresh(mut b)=="Refresh Data wants to read /data/orders.xml. Sheets blocks it until you allow it"
+        assert b.xml.pending=="file:/data/orders.xml" && b.ribbon=="XML Source" && shown(b.pages[0],1)==""
+        assert xml_answer(mut b,false)=="Access denied. The XML data was not refreshed"
+        assert b.xml.pending=="" && xml_refresh(mut b)=="Blocked: reading /data/orders.xml was denied" && shown(b.pages[0],1)==""
+        let c = xml_orders_book()
+        c.pages[0].xml_maps.maps[0].source = "/data/orders.xml"
+        let _ = xml_refresh(mut c)
+        assert xml_answer(mut c,true)=="Imported 2 rows and 2 cells" && shown(c.pages[0],1)=="Contoso"
+        assert c.queries.access.files.contains("/data/orders.xml")
+        // A file nobody picked or allowed is never read.
+        let d = xml_orders_book()
+        let r = try xml_read_file(d,"/data/orders.xml")
+        assert r is .Err(e) && e.message.contains("has not been allowed")
+    }
+}
+
+test "Import with no map infers one and maps its list at the active cell" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/orders.xml",xml_test_data())?
+        let b = Book { pages: [page("Sheet1")] }
+        let _ = b.queries.access.files.insert("/orders.xml")
+        assert xml_import_path(mut b,"/orders.xml")=="Imported 2 rows"
+        let m = b.pages[0].xml_maps.maps[0]
+        assert m.name=="Orders_Map" && m.source=="/orders.xml" && b.pages[0].xml_maps.tables[0].columns.len()==4
+        assert shown(b.pages[0],0)=="rush" && shown(b.pages[0],16384*2+2)=="Nuts & washers"
+        assert xml_add_from_path(mut b,"/orders.xml").starts_with("Added XML map Orders_Map1. The file does not name a schema")
+    }
+}
+
+// Orders!B1 Customer, B2 Placed, and the Order list as a table at A4:D5.
+priv fn xml_orders_book() -> Book {
+    let b = Book { pages: [page("Orders")] }
+    let mi = try xml_add_map(mut b,xml_orders_xsd(),"")
+    assert mi is .Ok(0)
+    b.pages[0].selected = 1
+    assert xml_map_element(mut b,0,1)=="Mapped Customer to B1"
+    b.pages[0].selected = 16385
+    assert xml_map_element(mut b,0,2)=="Mapped Placed to B2"
+    b.pages[0].selected = 3*16384
+    assert xml_map_element(mut b,0,3).starts_with("Mapped")
+    b
+}
