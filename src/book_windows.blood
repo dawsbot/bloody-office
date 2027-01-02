@@ -1,0 +1,608 @@
+namespace sheets
+
+// View → Window: New Window, Arrange All, Hide and Unhide, View Side by
+// Side (Synchronous Scrolling, Reset Window Position) and Switch Windows.
+//
+// The desktop runner can open several native windows, but it cannot place
+// them (Arrange All) and the update loop cannot tell which window a
+// message came from, so Sheets keeps every workbook window inside its one
+// native window. The active window owns the grid; Arrange All and View
+// Side by Side show the other visible windows as read-only panes beside or
+// below it, and a click in a pane makes that window active.
+//
+// Each window keeps its own active sheet and gridlines (BookWindow), and
+// for every sheet its own selection, scroll, zoom, frozen panes and view
+// mode (WindowSheet, kept on each Page so it moves with the sheet). The
+// active window's values live in the Book and its Pages as usual. The
+// list sits on the first page with the other workbook metadata and is
+// saved as one <workbookView> per window and one <sheetView
+// workbookViewId=…> per window on every sheet (book_windows_xml.blood).
+
+@derive(Copy,Eq)
+priv enum WindowArrange { Free, Tiled, Horizontal, Vertical, Cascade }
+
+// One sheet as one window shows it.
+@derive(Eq)
+priv struct WindowSheet {
+    selected: u64 = 0,
+    anchor: Option<u64> = .None,
+    scroll_row: Option<u64> = .None,
+    wheel: f32 = 0.0,
+    zoom: u64 = 100,
+    frozen: u64 = 0,
+    split: u64 = 0,
+    split_origin: u64 = 0,
+    layout_view: bool = false,
+    break_view: bool = false,
+    // showGridLines as read; the window's own setting is BookWindow.gridlines.
+    gridlines: bool = true,
+}
+
+priv struct BookWindow {
+    tab: u64 = 0,
+    visible: bool = true,
+    gridlines: bool = true,
+    // showGridLines as read, so an unchanged window keeps its XML.
+    gridlines_read: bool = true,
+    // xWindow, yWindow, windowWidth and windowHeight in twips; placed is
+    // false when the file gave none.
+    x: i64 = 0,
+    y: i64 = 0,
+    w: i64 = 0,
+    h: i64 = 0,
+    placed: bool = false,
+}
+
+priv struct BookWindows {
+    // Empty while the workbook has one window.
+    list: Vec<BookWindow> = [],
+    active: u64 = 0,
+    arrange: WindowArrange = .Free,
+    // The Arrange Windows choice and its "Windows of active workbook" box.
+    pick: WindowArrange = .Tiled,
+    only_active: bool = true,
+    // View Side by Side with `partner`; Arrange All sets `moved` until
+    // Reset Window Position.
+    side: bool = false,
+    partner: u64 = 0,
+    sync: bool = true,
+    moved: bool = false,
+    changed: bool = false,
+}
+
+priv fn window_count(b: Book) -> u64 {
+    let n = b.pages[0].book_windows.list.len()
+    if n==0 { 1 } else { n }
+}
+
+priv fn book_base_name(b: Book) -> str {
+    let name = std.path.file_name(b.path) ?? ""
+    if name.is_empty() { "Book1" } else { name }
+}
+
+// "Book.xlsx" with one window, "Book.xlsx:2" with several.
+priv fn window_caption(b: Book,w: u64) -> str {
+    let name = book_base_name(b)
+    if b.pages[0].book_windows.list.len()<2 { name } else { "$name:${w+1}" }
+}
+
+priv fn live_sheet(p: Page) -> WindowSheet {
+    WindowSheet { selected: p.selected,anchor: p.anchor,scroll_row: p.scroll_row,wheel: p.wheel,zoom: p.zoom,
+        frozen: p.frozen,split: p.split,split_origin: p.split_origin,layout_view: p.setup.layout_view,break_view: p.setup.break_view }
+}
+
+priv fn window_sheet(p: Page,w: u64) -> WindowSheet {
+    if w<p.window_views.len() { return p.window_views[w].clone() }
+    WindowSheet {}
+}
+
+priv fn put_window_sheet(mut p: Page,w: u64,s: WindowSheet) {
+    while p.window_views.len()<=w { p.window_views.push(WindowSheet {}) }
+    p.window_views[w] = s.clone()
+}
+
+priv fn show_window_sheet(mut p: Page,s: WindowSheet) {
+    p.selected = std.num.min(s.selected,1048575*16384+16383)
+    p.anchor = s.anchor
+    p.scroll_row = s.scroll_row
+    p.wheel = s.wheel
+    p.zoom = std.num.clamp(s.zoom,60,200)
+    p.frozen = s.frozen
+    p.split = s.split
+    p.split_origin = s.split_origin
+    p.setup.layout_view = s.layout_view
+    p.setup.break_view = s.break_view
+    p.editing = false
+    p.entry = .None
+    p.highlights.clear()
+    p.extra_ranges.clear()
+    p.walk = .None
+}
+
+// A visible sheet for a window whose tab was removed or hidden.
+priv fn window_tab(b: Book,tab: u64) -> u64 {
+    if tab<b.pages.len() && b.pages[tab].state is .Visible { return tab }
+    for i in 0..b.pages.len() { if b.pages[i].state is .Visible { return i } }
+    0
+}
+
+// Store what the active window shows into its record.
+priv fn capture_window(mut b: Book) {
+    let w = b.pages[0].book_windows.active
+    if w>=b.pages[0].book_windows.list.len() { return }
+    b.pages[0].book_windows.list[w].tab = b.tab
+    b.pages[0].book_windows.list[w].gridlines = b.gridlines
+    for i in 0..b.pages.len() { put_window_sheet(mut b.pages[i],w,live_sheet(b.pages[i])) }
+}
+
+// Show window w; the caller has captured the one it leaves.
+priv fn show_window(mut b: Book,w: u64) {
+    if w>=b.pages[0].book_windows.list.len() { return }
+    let win = b.pages[0].book_windows.list[w].clone()
+    b.tab = window_tab(b,win.tab)
+    b.gridlines = win.gridlines
+    for i in 0..b.pages.len() { show_window_sheet(mut b.pages[i],window_sheet(b.pages[i],w)) }
+    b.pages[0].book_windows.active = w
+    b.gesture = .None
+    b.context_menu = false
+    b.picker = ""
+}
+
+priv fn activate_window(mut b: Book,w: u64) -> bool {
+    let list = b.pages[0].book_windows.list
+    if w>=list.len() || !list[w].visible { return false }
+    if w==b.pages[0].book_windows.active { return true }
+    capture_window(mut b)
+    show_window(mut b,w)
+    true
+}
+
+priv fn visible_windows(b: Book) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let list = b.pages[0].book_windows.list
+    for w in 0..list.len() { if list[w].visible { out.push(w) } }
+    out
+}
+
+priv fn hidden_windows(b: Book) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let list = b.pages[0].book_windows.list
+    for w in 0..list.len() { if !list[w].visible { out.push(w) } }
+    out
+}
+
+// View → New Window: a second view of the same workbook with the active
+// window's sheet, selection, scroll, zoom and gridlines.
+priv fn new_window(mut b: Book) {
+    if b.pages[0].book_windows.list.len()>=64 { b.info = "Close a window first"
+        return }
+    if b.pages[0].book_windows.list.is_empty() {
+        b.pages[0].book_windows.list.push(BookWindow { tab: b.tab,gridlines: b.gridlines })
+        b.pages[0].book_windows.active = 0
+    }
+    capture_window(mut b)
+    let from = b.pages[0].book_windows.active
+    let copy = b.pages[0].book_windows.list[from].clone()
+    copy.visible = true
+    copy.gridlines_read = true
+    let n = b.pages[0].book_windows.list.len()
+    if copy.placed {
+        copy.x += 360
+        copy.y += 360
+    }
+    b.pages[0].book_windows.list.push(copy)
+    for i in 0..b.pages.len() { put_window_sheet(mut b.pages[i],n,window_sheet(b.pages[i],from)) }
+    b.pages[0].book_windows.active = n
+    b.pages[0].book_windows.changed = true
+    b.dirty = true
+    b.info = "Opened ${window_caption(b,n)}"
+}
+
+// Leave window w: the caller has made sure another window is visible.
+priv fn remove_window(mut b: Book,w: u64) {
+    let list: Vec<BookWindow> = []
+    let old = b.pages[0].book_windows.list
+    for i in 0..old.len() { if i!=w { list.push(old[i].clone()) } }
+    for i in 0..b.pages.len() {
+        let views: Vec<WindowSheet> = []
+        for j in 0..b.pages[i].window_views.len() { if j!=w { views.push(b.pages[i].window_views[j].clone()) } }
+        b.pages[i].window_views = move views
+    }
+    let bw = b.pages[0].book_windows.clone()
+    if bw.partner>w { b.pages[0].book_windows.partner = bw.partner-1 }
+    if bw.active>w { b.pages[0].book_windows.active = bw.active-1 }
+    b.pages[0].book_windows.list = move list
+}
+
+priv fn next_visible(b: Book,w: u64) -> Option<u64> {
+    let list = b.pages[0].book_windows.list
+    for n in 1..list.len() {
+        let i = (w+n)%list.len()
+        if list[i].visible { return .Some(i) }
+    }
+    .None
+}
+
+// A single window left: forget the records and keep what it shows.
+priv fn single_window(mut b: Book) {
+    if b.pages[0].book_windows.list.len()!=1 { return }
+    let win = b.pages[0].book_windows.list[0]
+    if !win.visible { return }
+    b.pages[0].book_windows.list.clear()
+    b.pages[0].book_windows.active = 0
+    b.pages[0].book_windows.side = false
+    b.pages[0].book_windows.arrange = .Free
+    for i in 0..b.pages.len() { b.pages[i].window_views.clear() }
+}
+
+// Ctrl+W and File → Close with several windows close the active window.
+priv fn close_window(mut b: Book) -> bool {
+    if b.pages[0].book_windows.list.len()<2 { return false }
+    let w = b.pages[0].book_windows.active
+    let .Some(next) = next_visible(b,w) else { return false }
+    let caption = window_caption(b,w)
+    show_window(mut b,next)
+    remove_window(mut b,w)
+    end_side(mut b,w)
+    single_window(mut b)
+    b.pages[0].book_windows.changed = true
+    b.dirty = true
+    b.info = "Closed $caption"
+    true
+}
+
+priv fn end_side(mut b: Book,w: u64) {
+    let bw = b.pages[0].book_windows
+    if !bw.side { return }
+    let list = bw.list
+    if bw.partner>=list.len() || !list[bw.partner].visible || bw.partner==bw.active || w==bw.partner {
+        b.pages[0].book_windows.side = false
+    }
+}
+
+priv fn hide_window(mut b: Book) {
+    let list = b.pages[0].book_windows.list
+    let w = b.pages[0].book_windows.active
+    let next: Option<u64> = if list.len()<2 { Option.None } else { next_visible(b,w) }
+    let .Some(other) = next else { b.info = "Sheets keeps one window visible: open another with New Window first"
+        return }
+    let caption = window_caption(b,w)
+    capture_window(mut b)
+    b.pages[0].book_windows.list[w].visible = false
+    show_window(mut b,other)
+    if b.pages[0].book_windows.side { b.pages[0].book_windows.side = false }
+    b.pages[0].book_windows.changed = true
+    b.dirty = true
+    b.info = "Hid $caption"
+}
+
+priv fn unhide_window(mut b: Book,w: u64) {
+    let list = b.pages[0].book_windows.list
+    if w>=list.len() || list[w].visible { return }
+    b.pages[0].book_windows.list[w].visible = true
+    let _ = activate_window(mut b,w)
+    b.pages[0].book_windows.changed = true
+    b.dirty = true
+    b.ribbon = "View"
+    b.ribbon_page = 0
+    b.info = "Unhid ${window_caption(b,w)}"
+}
+
+priv fn start_side(mut b: Book,partner: u64) {
+    let bw = b.pages[0].book_windows.clone()
+    if partner>=bw.list.len() || partner==bw.active || !bw.list[partner].visible { return }
+    b.pages[0].book_windows.side = true
+    b.pages[0].book_windows.partner = partner
+    b.pages[0].book_windows.sync = true
+    b.pages[0].book_windows.moved = false
+    b.ribbon = "View"
+    b.ribbon_page = 0
+    b.info = "Comparing ${window_caption(b,bw.active)} with ${window_caption(b,partner)}"
+}
+
+priv fn arrange_name(a: WindowArrange) -> str {
+    match a { .Free => "", .Tiled => "tiled", .Horizontal => "horizontal", .Vertical => "vertical", .Cascade => "cascade" }
+}
+
+priv fn arrange_of(name: str) -> WindowArrange {
+    match name { "tiled" => .Tiled, "horizontal" => .Horizontal, "vertical" => .Vertical, "cascade" => .Cascade, _ => .Free }
+}
+
+priv fn window_number(text: str) -> u64 { std.num.parse_u64(text) ?? 999999 }
+
+priv fn window_command(mut b: Book,op: str) -> bool {
+    if !op.starts_with("win:") { return false }
+    let rest = op[4..op.len()].clone()
+    if rest=="new" { new_window(mut b) }
+    else if rest=="arrange" {
+        b.pages[0].book_windows.pick = if b.pages[0].book_windows.arrange is .Free { .Tiled } else { b.pages[0].book_windows.arrange }
+        b.ribbon = "Arrange Windows"
+        b.ribbon_page = 0
+    }
+    else if rest.starts_with("pick:") { b.pages[0].book_windows.pick = arrange_of(rest[5..rest.len()]) }
+    else if rest=="only" { b.pages[0].book_windows.only_active = !b.pages[0].book_windows.only_active }
+    else if rest=="arrangeOk" {
+        let pick = b.pages[0].book_windows.pick
+        b.pages[0].book_windows.arrange = pick
+        if b.pages[0].book_windows.side { b.pages[0].book_windows.moved = true }
+        arrange_geometry(mut b.pages[0].book_windows)
+        b.pages[0].book_windows.changed = true
+        b.ribbon = "View"
+        b.ribbon_page = 0
+        b.info = if window_count(b)<2 { "Arranged the only window" } else { "Arranged windows: ${arrange_name(pick)}" }
+    }
+    else if rest=="arrangeCancel" || rest=="cancel" { b.ribbon = "View"
+        b.ribbon_page = 0 }
+    else if rest=="hide" { hide_window(mut b) }
+    else if rest=="unhide" {
+        if hidden_windows(b).is_empty() { b.info = "No hidden windows" }
+        else { b.ribbon = "Unhide Window"
+            b.ribbon_page = 0 }
+    }
+    else if rest.starts_with("unhide:") { unhide_window(mut b,window_number(rest[7..rest.len()])) }
+    else if rest=="side" {
+        if b.pages[0].book_windows.side { b.pages[0].book_windows.side = false
+            b.info = "Ended side by side"
+            return true }
+        let others: Vec<u64> = []
+        for w in visible_windows(b) { if w!=b.pages[0].book_windows.active { others.push(w) } }
+        if others.is_empty() { b.info = "Open a second window with New Window to compare side by side" }
+        else if others.len()==1 { start_side(mut b,others[0]) }
+        else { b.ribbon = "Compare Side by Side"
+            b.ribbon_page = 0 }
+    }
+    else if rest.starts_with("compare:") { start_side(mut b,window_number(rest[8..rest.len()])) }
+    else if rest=="sync" {
+        if !b.pages[0].book_windows.side { b.info = "Turn on View Side by Side first"
+            return true }
+        b.pages[0].book_windows.sync = !b.pages[0].book_windows.sync
+        b.info = if b.pages[0].book_windows.sync { "Synchronous Scrolling on" } else { "Synchronous Scrolling off" }
+    }
+    else if rest=="reset" {
+        if !b.pages[0].book_windows.side { b.info = "Turn on View Side by Side first"
+            return true }
+        b.pages[0].book_windows.moved = false
+        b.info = "Reset window position"
+    }
+    else if rest=="switch" { b.ribbon = "Switch Windows"
+        b.ribbon_page = 0 }
+    else if rest.starts_with("go:") {
+        let w = window_number(rest[3..rest.len()])
+        if activate_window(mut b,w) { b.info = window_caption(b,w) }
+        b.ribbon = "View"
+        b.ribbon_page = 0
+    }
+    else if rest.starts_with("cell:") {
+        let tail = rest[5..rest.len()].clone()
+        let parts = tail.split(":")
+        if parts.len()==2 && activate_window(mut b,window_number(parts[0])) {
+            let k = window_number(parts[1])
+            let i = b.tab
+            if k<1048576*16384 {
+                b.pages[i].selected = k
+                b.pages[i].anchor = .None
+            }
+        }
+    }
+    else if rest=="close" { if !close_window(mut b) { b.info = "This is the only window" } }
+    else { return false }
+    true
+}
+
+// Arrange All places the windows in the area the first placed window
+// covers (or a 1920 x 1080 pixel screen), as Excel does on the screen.
+priv fn arrange_geometry(mut bw: BookWindows) {
+    let shown: Vec<u64> = []
+    for w in 0..bw.list.len() { if bw.list[w].visible { shown.push(w) } }
+    if shown.len()<2 { return }
+    let x: i64 = 0
+    let y: i64 = 0
+    let w: i64 = 28800
+    let h: i64 = 15600
+    for i in shown { if bw.list[i].placed {
+        x = bw.list[i].x
+        y = bw.list[i].y
+        w = std.num.max(bw.list[i].w,2400)
+        h = std.num.max(bw.list[i].h,2400)
+        break
+    } }
+    let n = shown.len().to_i64()
+    let cols: i64 = match bw.arrange { .Vertical => n, .Horizontal => 1, .Tiled => { let c: i64 = 1
+        while c*c<n { c += 1 }
+        c }, _ => 1 }
+    let rows: i64 = (n+cols-1)/cols
+    for j in 0..shown.len() {
+        let k = j.to_i64()
+        let i = shown[j]
+        bw.list[i].placed = true
+        if bw.arrange is .Cascade {
+            bw.list[i].x = x+k*360
+            bw.list[i].y = y+k*360
+            bw.list[i].w = w*3/4
+            bw.list[i].h = h*3/4
+        } else {
+            bw.list[i].x = x+(k%cols)*(w/cols)
+            bw.list[i].y = y+(k/cols)*(h/rows)
+            bw.list[i].w = w/cols
+            bw.list[i].h = h/rows
+        }
+    }
+}
+
+// What the grid area shows next to the active window.
+priv struct WindowPanes {
+    // true: a column on the right; false: a row below the grid.
+    beside: bool = true,
+    size: f32 = 0.0,
+    windows: Vec<u64> = [],
+}
+
+priv fn window_panes(b: Book,width: f32,height: f32) -> WindowPanes {
+    let bw = b.pages[0].book_windows
+    if bw.list.len()<2 || b.file_menu || pivot_pane_open(b) { return WindowPanes {} }
+    let others: Vec<u64> = []
+    let arrange = bw.arrange
+    let beside = true
+    if bw.side && !bw.moved {
+        if bw.partner<bw.list.len() && bw.list[bw.partner].visible && bw.partner!=bw.active { others.push(bw.partner) }
+        beside = false
+    } else {
+        if arrange is .Free | .Cascade { return WindowPanes {} }
+        for w in visible_windows(b) { if w!=bw.active && others.len()<3 { others.push(w) } }
+        beside = !(arrange is .Horizontal)
+    }
+    if others.is_empty() { return WindowPanes {} }
+    if beside {
+        let size = std.num.max(220.0,width*(if others.len()==1 && arrange is .Vertical { 0.5 } else { 0.42 }))
+        if width-size<320.0 { return WindowPanes {} }
+        return WindowPanes { beside,size,windows: others }
+    }
+    let size = std.num.max(120.0,height*0.5)
+    if height-size<110.0 { return WindowPanes {} }
+    WindowPanes { beside,size,windows: others }
+}
+
+// The first row and column a window shows on its sheet.
+priv fn pane_origin(s: WindowSheet,rows: u64,cols: u64) -> (u64,u64) {
+    let row = s.selected/16384
+    let col = s.selected%16384
+    let top = s.scroll_row ?? (row/std.num.max(rows,1)*std.num.max(rows,1))
+    (top,col/std.num.max(cols,1)*std.num.max(cols,1))
+}
+
+// One window drawn read-only: its caption and the cells it shows.
+priv fn window_pane(mut v: ui.View<Msg>,b: Book,w: u64,width: f32,height: f32) {
+    let list = b.pages[0].book_windows.list
+    let win = list[w]
+    let tab = window_tab(b,win.tab)
+    let p = b.pages[tab]
+    let s = window_sheet(p,w)
+    let scale = std.num.clamp(s.zoom,60,200).to_f32()/100.0
+    let base = ui.Style { color: color(0x282833),pad: ui.Insets.xy(4.0,0.0),clip_children: true,font: ui.Font { size_pt: 12.0*scale,align: .Left } }
+    let title = v.style(ui.Style { bg: color(0xe0f2e7),color: color(0x075832),pad: ui.Insets.xy(8.0,0.0),font: ui.Font { face: ui.FACE_SEMIBOLD,size_pt: 12.0,align: .Left },hover_bg: color(0xc9e8d5) })
+    let head = v.style(ui.Style { bg: color(0xf3f4f6),color: color(0x5f6368),font: ui.Font { size_pt: 11.0*scale } })
+    let cell = v.style(ui.Style { bg: color(0xffffff),hover_bg: color(0xf2faf6),..base })
+    let picked = v.style(ui.Style { bg: color(0xffffff),border: color(0x107c41),border_w: 2.0,..base })
+    let lines = v.style(ui.Style { clip_children: true,bg: if win.gridlines { color(0xdfe1e8) } else { color(0xffffff) } })
+    let row_h = 22.0*scale
+    let col_w = 90.0*scale
+    let rows = std.num.clamp(((height-56.0)/(row_h+1.0)).to_u64(),1,40)
+    let cols = std.num.clamp(((width-40.0)/(col_w+1.0)).to_u64(),1,20)
+    let (top,left) = pane_origin(s,rows,cols)
+    v.col("win$w",ui.Box { w: .Fixed(width),h: .Fixed(height),gap: 1.0,style: lines }) { mut v =>
+        v.button_box("caption","${window_caption(b,w)}  ·  ${p.name}",.Fill,.Fixed(28.0),title,.Run { op: "win:go:$w" })
+        v.row("heads",ui.Box { h: .Fixed(20.0),gap: 1.0 }) { mut v =>
+            v.text_box("corner","",.Fixed(36.0),.Fill,head)
+            for c in left..std.num.min(left+cols,16384) { v.text_box("h$c",column(c),.Fixed(col_w),.Fill,head) }
+        }
+        for r in top..std.num.min(top+rows,1048576) {
+            v.row("r$r",ui.Box { h: .Fixed(row_h),gap: 1.0 }) { mut v =>
+                v.text_box("n","${r+1}",.Fixed(36.0),.Fill,head)
+                for c in left..std.num.min(left+cols,16384) {
+                    let k = r*16384+c
+                    v.button_box("c$c",grid_value(p,k,b.show_formulas),.Fixed(col_w),.Fill,if k==s.selected { picked } else { cell },.Run { op: "win:cell:$w:$k" })
+                }
+            }
+        }
+    }
+}
+
+priv fn window_pane_area(mut v: ui.View<Msg>,b: Book,panes: WindowPanes) {
+    let n = panes.windows.len()
+    if n==0 { return }
+    if panes.beside {
+        let each = std.num.max(80.0,(v.height()-(n-1).to_f32()*4.0)/n.to_f32())
+        v.col("windows",ui.Box { w: .Fixed(panes.size),h: .Fill,gap: 4.0 }) { mut v =>
+            for w in panes.windows { window_pane(mut v,b,w,panes.size,each) }
+        }
+        return
+    }
+    let each = std.num.max(160.0,(v.width()-(n-1).to_f32()*4.0)/n.to_f32())
+    v.row("windows",ui.Box { w: .Fill,h: .Fixed(panes.size),gap: 4.0 }) { mut v =>
+        for w in panes.windows { window_pane(mut v,b,w,each,panes.size) }
+    }
+}
+
+// Synchronous Scrolling: the wheel moves the compared window's rows too.
+priv fn sync_scroll(mut b: Book,dy: f32) {
+    let bw = b.pages[0].book_windows
+    if !bw.side || !bw.sync || bw.partner>=bw.list.len() || bw.partner==bw.active { return }
+    let w = bw.partner
+    let tab = window_tab(b,bw.list[w].tab)
+    let kept = live_sheet(b.pages[tab])
+    let s = window_sheet(b.pages[tab],w)
+    b.pages[tab].frozen = s.frozen
+    b.pages[tab].split = s.split
+    b.pages[tab].split_origin = s.split_origin
+    b.pages[tab].wheel = s.wheel
+    b.pages[tab].zoom = std.num.clamp(s.zoom,60,200)
+    scroll_grid(mut b.pages[tab],s.scroll_row ?? (s.selected/16384),dy)
+    s.scroll_row = b.pages[tab].scroll_row
+    s.wheel = b.pages[tab].wheel
+    put_window_sheet(mut b.pages[tab],w,s)
+    b.pages[tab].scroll_row = kept.scroll_row
+    b.pages[tab].wheel = kept.wheel
+    b.pages[tab].frozen = kept.frozen
+    b.pages[tab].split = kept.split
+    b.pages[tab].split_origin = kept.split_origin
+    b.pages[tab].zoom = kept.zoom
+}
+
+// Messages for the Window group; false lets the usual handling go on.
+priv fn window_message(mut b: Book,msg: Msg) -> bool {
+    if msg is .Run { op } { return window_command(mut b,op) }
+    if msg is .CloseBook && !b.file_menu && close_window(mut b) { return true }
+    if msg is .CloseBook && b.file_menu && b.pages[0].book_windows.list.len()>=2 {
+        b.file_menu = false
+        return close_window(mut b)
+    }
+    if msg is .Wheel { dy, .. } { sync_scroll(mut b,dy) }
+    false
+}
+
+priv fn window_buttons(b: Book,mut strip: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId,accent: ui.StyleId) {
+    let bw = b.pages[0].book_windows
+    if b.ribbon=="Arrange Windows" {
+        for name in ["tiled","horizontal","vertical","cascade"] {
+            let label = match name { "tiled" => "Tiled", "horizontal" => "Horizontal", "vertical" => "Vertical", _ => "Cascade" }
+            ribbon_button(mut strip,"arrange_$name",label,if arrange_name(bw.pick)==name { marked } else { normal },.Run { op: "win:pick:$name" })
+        }
+        // Sheets opens one workbook per process, so every window belongs
+        // to the active workbook.
+        ribbon_button(mut strip,"arrangeActive","Windows of active workbook",if bw.only_active { marked } else { normal },.Run { op: "win:only" })
+        ribbon_button(mut strip,"arrangeOk","OK",accent,.Run { op: "win:arrangeOk" })
+        ribbon_button(mut strip,"arrangeCancel","Cancel",normal,.Run { op: "win:arrangeCancel" })
+        return
+    }
+    if b.ribbon=="Unhide Window" {
+        for w in hidden_windows(b) { ribbon_button(mut strip,"unhide$w",window_caption(b,w),normal,.Run { op: "win:unhide:$w" }) }
+        ribbon_button(mut strip,"unhideCancel","Cancel",normal,.Run { op: "win:cancel" })
+        return
+    }
+    if b.ribbon=="Compare Side by Side" {
+        for w in visible_windows(b) {
+            if w!=bw.active { ribbon_button(mut strip,"compare$w",window_caption(b,w),normal,.Run { op: "win:compare:$w" }) }
+        }
+        ribbon_button(mut strip,"compareCancel","Cancel",normal,.Run { op: "win:cancel" })
+        return
+    }
+    // Switch Windows: every visible window, the active one marked.
+    if bw.list.is_empty() { ribbon_button(mut strip,"window0",window_caption(b,0),marked,.Run { op: "win:go:0" }) }
+    for w in visible_windows(b) {
+        ribbon_button(mut strip,"window$w","${w+1} ${window_caption(b,w)}",if w==bw.active { marked } else { normal },.Run { op: "win:go:$w" })
+    }
+    ribbon_button(mut strip,"switchCancel","Cancel",normal,.Run { op: "win:cancel" })
+}
+
+// The Window group on View, after Split.
+priv fn window_group(b: Book,mut strip: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId) {
+    let bw = b.pages[0].book_windows
+    ribbon_button(mut strip,"newWindow","New Window",normal,.Run { op: "win:new" })
+    ribbon_button(mut strip,"arrangeAll","Arrange All",if bw.arrange is .Free { normal } else { marked },.Run { op: "win:arrange" })
+    ribbon_button(mut strip,"hideWindow","Hide",normal,.Run { op: "win:hide" })
+    ribbon_button(mut strip,"unhideWindow","Unhide",normal,.Run { op: "win:unhide" })
+    ribbon_button(mut strip,"sideBySide","View Side by Side",if bw.side { marked } else { normal },.Run { op: "win:side" })
+    ribbon_button(mut strip,"syncScroll","Synchronous Scrolling",if bw.side && bw.sync { marked } else { normal },.Run { op: "win:sync" })
+    ribbon_button(mut strip,"resetPosition","Reset Window Position",normal,.Run { op: "win:reset" })
+    ribbon_button(mut strip,"switchWindows","Switch Windows",normal,.Run { op: "win:switch" })
+}

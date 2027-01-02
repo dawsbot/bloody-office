@@ -1,0 +1,346 @@
+namespace sheets
+
+// Workbook windows in the file (ECMA-376 Part 1, 18.2.1 bookViews, 18.2.30
+// workbookView, 18.3.1.88 sheetViews, 18.3.1.87 sheetView). bookViews holds
+// one workbookView per window, in window order: activeTab, visibility and
+// the window's place in twips (xWindow, yWindow, windowWidth,
+// windowHeight). Every worksheet's sheetViews holds one sheetView per
+// window, tied to it by workbookViewId (the zero-based workbookView
+// index), with that window's tabSelected, showGridLines, zoomScale, view,
+// topLeftCell, pane and selection. Attributes Sheets does not model and
+// the XML of windows nothing changed stay as they were.
+
+// The window state one sheetView element holds.
+priv fn read_window_sheet(node: str) -> WindowSheet fails { Invalid } {
+    let t = element(node,"sheetView")?.tag
+    let s = WindowSheet {}
+    let zoom = attr(t,node,"zoomScale")
+    if !zoom.is_empty() { s.zoom = std.num.clamp(std.num.parse_u64(zoom) ?? 100,10,400) }
+    let mode = attr(t,node,"view")
+    s.layout_view = mode=="pageLayout"
+    s.break_view = mode=="pageBreakPreview"
+    s.gridlines = xml_flag(attr(t,node,"showGridLines"),true)
+    if (try address(attr(t,node,"topLeftCell"))) is .Ok(id) && id/16384>0 { s.scroll_row = .Some(id/16384) }
+    let panes = elements(node,"pane")?
+    if !panes.is_empty() && attr(panes[0].tag,node,"state").starts_with("frozen") {
+        let x = std.num.parse_u64(attr(panes[0].tag,node,"xSplit")) ?? 0
+        let y = std.num.parse_u64(attr(panes[0].tag,node,"ySplit")) ?? 0
+        if x<16384 && y<1048576 { s.frozen = y*16384+x }
+        s.scroll_row = .None
+        if (try address(attr(panes[0].tag,node,"topLeftCell"))) is .Ok(id) && id/16384>y { s.scroll_row = .Some(id/16384) }
+    }
+    let picks = elements(node,"selection")?
+    if !picks.is_empty() {
+        let last = picks[picks.len()-1].tag
+        if (try address(attr(last,node,"activeCell"))) is .Ok(id) { s.selected = id }
+        let sqref = attr(last,node,"sqref")
+        let first = sqref.split(" ")[0].split(":")
+        if first.len()==2 && (try address(first[0])) is .Ok(a) && (try address(first[1])) is .Ok(z) {
+            s.anchor = .Some(if a==s.selected { z } else { a })
+        }
+    }
+    s
+}
+
+// Each sheetView of a worksheet, by workbookViewId.
+priv fn read_window_views(mut p: Page,frame: str) {
+    p.window_read.clear()
+    let .Ok(views) = try elements(frame,"sheetView") else { return }
+    if views.len()<2 { return }
+    for e in views {
+        let id = std.num.parse_u64(attr(e.tag,frame,"workbookViewId")) ?? 0
+        if id>=64 { continue }
+        let .Ok(s) = try read_window_sheet(frame[e.tag.start..e.end].clone()) else { continue }
+        while p.window_read.len()<=id { p.window_read.push(WindowSheet {}) }
+        p.window_read[id] = s
+    }
+}
+
+priv fn twips(t: xml.Token,text: str,name: str) -> Option<i64> {
+    let value = attr(t,text,name)
+    if value.is_empty() { return .None }
+    let n: Option<i64> = try std.num.parse_i64(value)
+    n
+}
+
+// The workbook's windows. One window keeps the single-window state.
+priv fn read_book_windows(mut pages: Vec<Page>,workbook: str) {
+    let .Ok(views) = try elements(workbook,"workbookView") else { return }
+    if views.len()<2 || views.len()>64 || pages.is_empty() {
+        for i in 0..pages.len() { pages[i].window_read.clear() }
+        return
+    }
+    let list: Vec<BookWindow> = []
+    for e in views {
+        let t = e.tag
+        let shown = attr(t,workbook,"visibility")
+        let win = BookWindow { tab: std.num.parse_u64(attr(t,workbook,"activeTab")) ?? 0,visible: shown!="hidden" && shown!="veryHidden" }
+        if twips(t,workbook,"xWindow") is .Some(x) && twips(t,workbook,"yWindow") is .Some(y) && twips(t,workbook,"windowWidth") is .Some(w) && twips(t,workbook,"windowHeight") is .Some(h) {
+            win.x = x
+            win.y = y
+            win.w = w
+            win.h = h
+            win.placed = true
+        }
+        list.push(move win)
+    }
+    for w in 0..list.len() {
+        if list[w].tab>=pages.len() { list[w].tab = 0 }
+        let tab = list[w].tab
+        if w<pages[tab].window_read.len() {
+            list[w].gridlines = pages[tab].window_read[w].gridlines
+            list[w].gridlines_read = list[w].gridlines
+        }
+    }
+    let active = for w in 0..list.len() { if list[w].visible { break w } } else { 0 }
+    // Sheets shows a window; a file whose windows are all hidden opens its first.
+    list[active].visible = true
+    pages[0].book_windows = BookWindows { list: move list,active }
+    for i in 0..pages.len() {
+        let views: Vec<WindowSheet> = []
+        for w in 0..pages[0].book_windows.list.len() {
+            let s = if w<pages[i].window_read.len() { pages[i].window_read[w].clone() } else { WindowSheet {} }
+            s.zoom = std.num.clamp(s.zoom,60,200)
+            views.push(move s)
+        }
+        pages[i].window_views = move views
+        // The pages show the active window.
+        let s = pages[i].window_views[active].clone()
+        show_window_sheet(mut pages[i],s)
+    }
+    pages[0].opening_tab = pages[0].book_windows.list[active].tab
+}
+
+// After a workbook opens: the active window's sheet and gridlines.
+priv fn opened_windows(mut b: Book) {
+    let bw = b.pages[0].book_windows.clone()
+    if bw.list.len()<2 || bw.active>=bw.list.len() { return }
+    b.tab = window_tab(b,bw.list[bw.active].tab)
+    b.gridlines = bw.list[bw.active].gridlines
+}
+
+// A copy of the book showing its first window, the one the existing
+// writers save as workbookViewId 0.
+priv fn first_window_book(b: Book) -> Book {
+    let c = b.clone()
+    capture_window(mut c)
+    show_window(mut c,0)
+    c
+}
+
+priv fn other_window_shown(b: Book) -> bool {
+    !b.pages.is_empty() && b.pages[0].book_windows.list.len()>=2 && b.pages[0].book_windows.active!=0
+}
+
+priv fn same_selection(a: WindowSheet,b: WindowSheet) -> bool { a.selected==b.selected && a.anchor==b.anchor }
+
+priv fn same_window_sheet(a: WindowSheet,b: WindowSheet) -> bool {
+    same_selection(a,b) && a.scroll_row==b.scroll_row && a.zoom==b.zoom && a.frozen==b.frozen && a.layout_view==b.layout_view && a.break_view==b.break_view
+}
+
+priv fn window_mode(s: WindowSheet) -> str {
+    if s.layout_view { "pageLayout" } else if s.break_view { "pageBreakPreview" } else { "" }
+}
+
+// The pane (when frozen) and selection children of a sheetView.
+priv fn window_children(s: WindowSheet) -> str {
+    let area = selection(Page { selected: s.selected,anchor: s.anchor,..page("") })
+    let cell = label(s.selected)
+    let sqref = if area.l==area.r && area.t==area.b { cell.clone() } else { area_text(area) }
+    if s.frozen==0 {
+        if s.selected==0 && s.anchor.is_none() { return "" }
+        return "<selection activeCell=\"$cell\" sqref=\"$sqref\"/>"
+    }
+    let x = s.frozen%16384
+    let y = s.frozen/16384
+    let side = if x==0 { "bottomLeft" } else if y==0 { "topRight" } else { "bottomRight" }
+    let top = std.num.max(s.scroll_row ?? y,y)
+    let out = "<pane"
+    if x>0 { out.push(" xSplit=\"$x\"") }
+    if y>0 { out.push(" ySplit=\"$y\"") }
+    out.push(" topLeftCell=\"${label(top*16384+x)}\" activePane=\"$side\" state=\"frozen\"/>")
+    out.push("<selection pane=\"$side\" activeCell=\"$cell\" sqref=\"$sqref\"/>")
+    out
+}
+
+priv fn new_window_node(s: WindowSheet,w: u64,selected: bool,gridlines: bool) -> str {
+    let out = "<sheetView"
+    if selected { out.push(" tabSelected=\"1\"") }
+    if !gridlines { out.push(" showGridLines=\"0\"") }
+    if s.zoom!=100 { out.push(" zoomScale=\"${s.zoom}\"") }
+    let mode = window_mode(s)
+    if !mode.is_empty() { out.push(" view=\"$mode\"") }
+    if s.frozen==0 && s.scroll_row is .Some(row) { out.push(" topLeftCell=\"A${row+1}\"") }
+    out.push(" workbookViewId=\"$w\"")
+    let children = window_children(s)
+    if children.is_empty() { out.push("/>") } else { out.push(">$children</sheetView>") }
+    out
+}
+
+priv fn set_first_attr(node: str,name: str,value: str) -> str fails { Invalid } {
+    let t = element(node,"sheetView")?.tag
+    if attr(t,node,name)==value { return node.clone() }
+    if value.is_empty() {
+        let .Some(a) = t.attr_qualified(node,name) else { return node.clone() }
+        // Drop the attribute with the space before it.
+        let start = if a.name_start>0 && node[a.name_start-1..a.name_start]==" " { a.name_start-1 } else { a.name_start }
+        return splice(node,start,a.value_end+1,"")
+    }
+    print_attribute(node,name,value)?
+}
+
+// One existing sheetView brought to the window's state. Values equal to
+// what was read keep their XML.
+priv fn patch_window_node(node: str,s: WindowSheet,read: Option<WindowSheet>,selected: bool,gridlines: Option<bool>) -> str fails { Invalid } {
+    let out = node.clone()
+    let was = read ?? WindowSheet { selected: 999999999999 }
+    let fresh = read.is_none()
+    if fresh || s.frozen!=was.frozen || !same_selection(s,was) || s.frozen!=0 && s.scroll_row!=was.scroll_row {
+        let panes = elements(out,"pane")?
+        let split = !panes.is_empty() && !attr(panes[0].tag,out,"state").starts_with("frozen")
+        if split && s.frozen==0 {
+            // A split Sheets does not model keeps its pane; only the
+            // active cell moves.
+            let picks = elements(out,"selection")?
+            if !picks.is_empty() {
+                let last = picks[picks.len()-1]
+                let one = out[last.tag.start..last.end].clone()
+                let area = selection(Page { selected: s.selected,anchor: s.anchor,..page("") })
+                one = print_attribute(one,"activeCell",label(s.selected))?
+                one = print_attribute(one,"sqref",if area.l==area.r && area.t==area.b { label(s.selected) } else { area_text(area) })?
+                out = replace_element(out,last,one)
+            }
+        } else {
+            for tag in ["selection","pane"] {
+                let items = elements(out,tag)?
+                for i in 0..items.len() { out = replace_element(out,items[items.len()-1-i],"") }
+            }
+            let children = window_children(s)
+            let head = element(out,"sheetView")?.tag
+            if !children.is_empty() {
+                if head.kind is .EmptyTag { out = append_xml(out,"sheetView",children)? }
+                else { out = splice(out,head.end,head.end,children) }
+            }
+        }
+    }
+    let t = element(out,"sheetView")?.tag
+    if xml_flag(attr(t,out,"tabSelected"),false)!=selected { out = set_first_attr(out,"tabSelected",if selected { "1" } else { "" })? }
+    if gridlines is .Some(on) { out = set_first_attr(out,"showGridLines",if on { "" } else { "0" })? }
+    if fresh || s.zoom!=was.zoom { out = set_first_attr(out,"zoomScale",if s.zoom==100 { "" } else { "${s.zoom}" })? }
+    if fresh || s.layout_view!=was.layout_view || s.break_view!=was.break_view { out = set_first_attr(out,"view",window_mode(s))? }
+    if s.frozen==0 && (fresh || s.scroll_row!=was.scroll_row) {
+        out = set_first_attr(out,"topLeftCell",if s.scroll_row is .Some(row) { "A${row+1}" } else { "" })?
+    }
+    out
+}
+
+// The sheetViews of sheet i for `count` windows.
+priv fn patch_window_sheets(text: str,pages: Vec<Page>,i: u64,count: u64) -> str fails { Invalid } {
+    let p = pages[i]
+    let bw = pages[0].book_windows
+    let single = bw.list.len()<2
+    let out = text.clone()
+    let views = elements(out,"sheetView")?
+    let seen: std.Set<u64> = std.Set.new()
+    for n in 0..views.len() {
+        let e = views[views.len()-1-n]
+        let id = std.num.parse_u64(attr(e.tag,out,"workbookViewId")) ?? 0
+        if id>=count || seen.contains(id) { out = replace_element(out,e,"")
+            continue }
+        let _ = seen.insert(id)
+        if single { continue }
+        let win = bw.list[id]
+        let s = if id==bw.active { live_sheet(p) } else { window_sheet(p,id) }
+        let read: Option<WindowSheet> = if id<p.window_read.len() { .Some(p.window_read[id].clone()) } else { .None }
+        let node = out[e.tag.start..e.end].clone()
+        let kept = read is .Some(r) && same_window_sheet(s,r)
+        let grid: Option<bool> = if win.gridlines!=win.gridlines_read { .Some(win.gridlines) } else { .None }
+        let next = if kept {
+            let t = element(node,"sheetView")?.tag
+            let patched = node.clone()
+            if xml_flag(attr(t,node,"tabSelected"),false)!=(win.tab==i) { patched = set_first_attr(patched,"tabSelected",if win.tab==i { "1" } else { "" })? }
+            if grid is .Some(on) { patched = set_first_attr(patched,"showGridLines",if on { "" } else { "0" })? }
+            patched
+        } else { patch_window_node(node,s,read,win.tab==i,grid)? }
+        if next!=node { out = replace_element(out,e,next) }
+    }
+    if single { return out }
+    for w in 0..count {
+        if seen.contains(w) { continue }
+        let win = bw.list[w]
+        let s = if w==bw.active { live_sheet(p) } else { window_sheet(p,w) }
+        let node = new_window_node(s,w,win.tab==i,win.gridlines)
+        if elements(out,"sheetViews")?.is_empty() {
+            out = insert_xml(out,"worksheet",["sheetFormatPr","cols","sheetData"],"<sheetViews>$node</sheetViews>")?
+        } else { out = insert_xml(out,"sheetViews",["extLst"],node)? }
+    }
+    out
+}
+
+priv fn window_book_node(win: BookWindow) -> str {
+    let out = "<workbookView"
+    if !win.visible { out.push(" visibility=\"hidden\"") }
+    if win.placed { out.push(" xWindow=\"${win.x}\" yWindow=\"${win.y}\" windowWidth=\"${win.w}\" windowHeight=\"${win.h}\"") }
+    if win.tab!=0 { out.push(" activeTab=\"${win.tab}\"") }
+    out.push("/>")
+    out
+}
+
+priv fn patch_book_view(text: str,e: Element,win: BookWindow,placed: bool) -> str fails { Invalid } {
+    let node = text[e.tag.start..e.end].clone()
+    let out = node.clone()
+    let t = element(out,"workbookView")?.tag
+    if (std.num.parse_u64(attr(t,out,"activeTab")) ?? 0)!=win.tab { out = print_attribute(out,"activeTab",if win.tab==0 { "" } else { "${win.tab}" })? }
+    let hidden = attr(element(out,"workbookView")?.tag,out,"visibility")
+    if win.visible && (hidden=="hidden" || hidden=="veryHidden") { out = print_attribute(out,"visibility","")? }
+    if !win.visible && hidden!="hidden" && hidden!="veryHidden" { out = print_attribute(out,"visibility","hidden")? }
+    if placed && win.placed {
+        out = print_attribute(out,"xWindow","${win.x}")?
+        out = print_attribute(out,"yWindow","${win.y}")?
+        out = print_attribute(out,"windowWidth","${win.w}")?
+        out = print_attribute(out,"windowHeight","${win.h}")?
+    }
+    if out==node { return text.clone() }
+    replace_element(text,e,out)
+}
+
+// Run last, after the writers that handle window 0 (sheet states, freeze
+// panes, view modes), on a book that shows its first window.
+priv fn save_book_windows(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
+    if pages.is_empty() { return }
+    let bw = pages[0].book_windows
+    let n = bw.list.len()
+    if n<2 && !bw.changed { return }
+    let count = if n<2 { 1 } else { n }
+    let text = xml_part(z,"xl/workbook.xml")?
+    let views = elements(text,"workbookView")?
+    for k in 0..views.len() {
+        let w = views.len()-1-k
+        if w>=count { text = replace_element(text,views[w],"")
+            continue }
+        if n>=2 { text = patch_book_view(text,views[w],bw.list[w],bw.changed)? }
+        else if views.len()>1 && w==0 {
+            // Back to one window: it is shown.
+            let t = views[0].tag
+            let hidden = attr(t,text,"visibility")
+            if hidden=="hidden" || hidden=="veryHidden" {
+                let node = print_attribute(text[t.start..views[0].end].clone(),"visibility","")?
+                text = replace_element(text,views[0],node)
+            }
+        }
+    }
+    if n>=2 && views.len()<n {
+        let extra = ""
+        for w in views.len()..n { extra.push(window_book_node(bw.list[w])) }
+        if elements(text,"bookViews")?.is_empty() {
+            text = insert_xml(text,"workbook",["sheets"],"<bookViews>$extra</bookViews>")?
+        } else { text = append_xml(text,"bookViews",extra)? }
+    }
+    store_part(mut z,"xl/workbook.xml",text)?
+    for i in 0..pages.len() {
+        if i>=paths.len() || paths[i].is_empty() { continue }
+        let sheet = xml_part(z,paths[i])?
+        let out = patch_window_sheets(sheet,pages,i,count)?
+        if out!=sheet { store_part(mut z,paths[i],out)? }
+    }
+}
