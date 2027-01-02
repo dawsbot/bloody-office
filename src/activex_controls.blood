@@ -1,0 +1,939 @@
+namespace sheets
+
+// ActiveX controls on worksheets (Developer > Controls). Excel keeps each
+// as a worksheet <control shapeId r:id name> entry (inside
+// mc:AlternateContent, with a fallback copy), an xl/activeX/activeXN.xml
+// part naming the class and its persistence, a .bin with the persisted
+// properties, and a picture in the sheet's legacy VML drawing. Sheets reads
+// and draws the Forms 2.0 controls from their persisted properties
+// (activex_forms.blood); it never creates a native ActiveX or COM object.
+// Controls nothing changed keep every part byte for byte.
+//
+// Outside Design Mode the controls are live: a click runs the sheet
+// module's event procedure (CommandButton1_Click) in the macro sandbox, but
+// only when the workbook's macros are enabled under the Trust Center rules;
+// otherwise nothing runs. Check boxes, option buttons, toggle buttons,
+// scroll bars, spin buttons and lists write their LinkedCell as in Excel.
+
+priv const AX_CONTROL_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/control"
+priv const AX_BINARY_REL: str = "http://schemas.microsoft.com/office/2006/relationships/activeXControlBinary"
+priv const AX_NS: str = "http://schemas.microsoft.com/office/2006/activeX"
+priv const AX_XML_TYPE: str = "application/vnd.ms-office.activeX+xml"
+priv const AX_BIN_TYPE: str = "application/vnd.ms-office.activeX"
+priv const DIALOG_SHEET_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/dialogsheet"
+// The floating-layer index of ActiveX control n is ACTIVEX_BASE plus n.
+priv const ACTIVEX_BASE: u64 = 3298534883328
+priv const ACTIVEX_LIMIT: u64 = 512
+
+priv struct AxControl {
+    name: str = "",
+    props: AxProps = AxProps {},
+    classid: str = "",
+    // persistStreamInit, persistStream, persistStorage or persistPropertyBag.
+    persistence: str = "persistStreamInit",
+    part: str = "",
+    bin: str = "",
+    // The .bin starts with the class id, as OleSaveToStream writes it.
+    prefixed: bool = true,
+    // False for classes Sheets does not know and unreadable properties:
+    // those are drawn as a named box and never rewritten.
+    readable: bool = true,
+    link: str = "",
+    range: str = "",
+    frame: ChartFrame = ChartFrame {},
+    shape_id: u64 = 0,
+    visible: bool = true,
+    added: bool = false,
+    edited: bool = false,
+    // The name in the file, when the Properties window renamed it.
+    saved_name: str = "",
+    // A stable id for VBA objects (vba_excel_activex.blood); not saved.
+    uid: u64 = 0,
+}
+
+// The Properties window's fields while it is open.
+priv struct AxDraft {
+    name: str = "",
+    caption: str = "",
+    value: str = "",
+    link: str = "",
+    range: str = "",
+    back: str = "",
+    fore: str = "",
+    font: str = "",
+    size: str = "",
+    left: str = "",
+    top: str = "",
+    width: str = "",
+    height: str = "",
+    enabled: bool = true,
+    visible: bool = true,
+}
+
+// A Design Mode move or resize in progress: the pointer where it started,
+// in EMU from A1, and the controls before it.
+priv struct AxDrag { n: u64,x: u64,y: u64,resize: bool,before: Vec<AxControl> }
+
+priv fn ax_label(kind: str) -> str {
+    match kind {
+        "CommandButton" => "Command Button", "CheckBox" => "Check Box", "OptionButton" => "Option Button",
+        "ToggleButton" => "Toggle Button", "TextBox" => "Text Box", "ComboBox" => "Combo Box", "ListBox" => "List Box",
+        "ScrollBar" => "Scroll Bar", "SpinButton" => "Spin Button", _ => kind.clone(),
+    }
+}
+
+// The event View Code opens, as Excel picks it for each control.
+priv fn ax_default_event(kind: str) -> str {
+    match kind { "TextBox" | "ComboBox" | "ScrollBar" | "SpinButton" => "Change", _ => "Click" }
+}
+
+// ---------------------------------------------------------------------------
+// Reading.
+
+priv fn ax_inner(node: str,name: str) -> Option<str> fails { Invalid } {
+    let found = elements(node,name)?
+    if found.is_empty() { return .None }
+    .Some(inner_text(node,found[0]))
+}
+
+priv fn ax_point(node: str) -> Option<(u64,u64,u64,u64)> fails { Invalid } {
+    let .Some(col) = ax_inner(node,"col")? else { return .None }
+    let .Some(row) = ax_inner(node,"row")? else { return .None }
+    let c = std.num.parse_u64(col) ?? 99999
+    let r = std.num.parse_u64(row) ?? 9999999
+    if c>16383 || r>1048575 { return .None }
+    .Some((c,std.num.parse_u64(ax_inner(node,"colOff")? ?? "0") ?? 0,r,std.num.parse_u64(ax_inner(node,"rowOff")? ?? "0") ?? 0))
+}
+
+// The <anchor><from>…<to> of a controlPr, in cells and EMU offsets.
+priv fn ax_anchor(inner: str) -> Option<ChartFrame> fails { Invalid } {
+    let froms = elements(inner,"from")?
+    let tos = elements(inner,"to")?
+    if froms.len()!=1 || tos.len()!=1 { return .None }
+    let .Some((l,left,t,top)) = ax_point(inner[froms[0].tag.start..froms[0].end])? else { return .None }
+    let .Some((r,right,b,bottom)) = ax_point(inner[tos[0].tag.start..tos[0].end])? else { return .None }
+    .Some(ChartFrame { area: Rect { l,t,r,b },left,top,right,bottom })
+}
+
+// The class, persistence and properties of one activeX part.
+priv fn ax_read_part(z: zip.Archive,mut c: AxControl) fails { Invalid } {
+    let ocx = xml_part(z,c.part)?
+    let root = element(ocx,"ocx")?
+    c.classid = std.text.upper(attr(root.tag,ocx,"classid"))
+    c.persistence = attr(root.tag,ocx,"persistence")
+    let kind = ax_kind_of(c.classid)
+    c.props = ax_default_props(kind)
+    c.readable = !kind.is_empty()
+    let rid = attr(root.tag,ocx,"id")
+    if !rid.is_empty() {
+        let dir = std.path.parent_in(.Posix,c.part) ?? ""
+        let file = std.path.file_name_in(.Posix,c.part) ?? ""
+        let rel_path = "$dir/_rels/$file.rels"
+        if z.find(rel_path).is_some() {
+            let rels = xml_part(z,rel_path)?
+            for rel in elements(rels,"Relationship")? {
+                if attr(rel.tag,rels,"Id")!=rid || attr(rel.tag,rels,"TargetMode")=="External" { continue }
+                let target = attr(rel.tag,rels,"Target")
+                let bin = if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"$dir/$target") }
+                if bin.starts_with("xl/") && !bin.contains("..") && z.find(bin).is_some() { c.bin = bin }
+            }
+        }
+    }
+    if !c.readable { return }
+    if c.persistence=="persistPropertyBag" {
+        c.props = ax_read_bag(kind,ocx)?
+        return
+    }
+    if c.bin.is_empty() {
+        c.readable = false
+        return
+    }
+    let data = part(z,c.bin)?
+    let stream: Vec<u8> = data.clone()
+    if c.persistence=="persistStorage" {
+        let got: Option<Vec<u8>> = try ax_storage_contents(data)
+        let .Some(s) = got else {
+            c.readable = false
+            return
+        }
+        stream = s
+    }
+    let read: Option<AxProps> = try ax_read_stream(kind,stream)
+    let .Some(props) = read else {
+        c.readable = false
+        return
+    }
+    c.prefixed = stream.len()>=16 && stream.slice(0,16)==ax_guid_bytes(c.classid)
+    c.props = props
+}
+
+priv fn ax_storage_contents(data: Vec<u8>) -> Vec<u8> fails { VbaImportError } {
+    let cf = vba_container(data)?
+    vba_stream(mut cf,data,"contents")?
+}
+
+priv fn ax_vml_style_hidden(node: str,e: Element) -> bool {
+    std.text.ascii_lower_str(attr(e.tag,node,"style")).replace(" ","").contains("visibility:hidden")
+}
+
+priv fn read_page_activex(z: zip.Archive,mut p: Page,sheet: str) fails { Invalid } {
+    if !sheet.contains("control") { return }
+    let dir = std.path.parent_in(.Posix,p.worksheet_path) ?? ""
+    let file = std.path.file_name_in(.Posix,p.worksheet_path) ?? ""
+    let rel_path = "$dir/_rels/$file.rels"
+    if z.find(rel_path).is_none() { return }
+    let rels = xml_part(z,rel_path)?
+    let targets: Map<str,str> = Map.new()
+    for rel in elements(rels,"Relationship")? {
+        if attr(rel.tag,rels,"Type")!=AX_CONTROL_REL || attr(rel.tag,rels,"TargetMode")=="External" { continue }
+        let target = attr(rel.tag,rels,"Target")
+        let path = if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"$dir/$target") }
+        if path.starts_with("xl/") && !path.contains("..") && z.find(path).is_some() { targets.insert(attr(rel.tag,rels,"Id"),path) }
+    }
+    if targets.is_empty() { return }
+    // VML shapes give the anchor when the entry has none, and visibility.
+    let shapes: Map<u64,(Option<ChartFrame>,bool)> = Map.new()
+    if sheet.contains("legacyDrawing") {
+        let parts = note_parts(z,p.worksheet_path,sheet)?
+        if !parts.vml.is_empty() {
+            let vml = xml_part(z,parts.vml)?
+            for shape in elements(vml,"shape")? {
+                let node = vml[shape.tag.start..shape.end]
+                let heads = elements(node,"shape")?
+                if heads.is_empty() { continue }
+                let id = vml_shape_id(node,heads[0])
+                if id>0 { shapes.insert(id,(vml_anchor(node)?,ax_vml_style_hidden(node,heads[0]))) }
+            }
+        }
+    }
+    let out: Vec<AxControl> = []
+    let seen = std.Set.new()
+    for e in elements(sheet,"control")? {
+        let id = std.num.parse_u64(attr(e.tag,sheet,"shapeId")) ?? 0
+        let .Some(target) = targets.lookup(attr(e.tag,sheet,"id")) else { continue }
+        if id==0 || seen.contains(id) { continue }
+        let _ = seen.insert(id)
+        let c = AxControl { name: xml.decode(attr(e.tag,sheet,"name")),shape_id: id,part: target.clone() }
+        let anchored = false
+        if e.tag.kind is .StartTag {
+            let inner = sheet[e.tag.start..e.end]
+            for pr in elements(inner,"controlPr")? {
+                c.link = xml.decode(attr(pr.tag,inner,"linkedCell"))
+                c.range = xml.decode(attr(pr.tag,inner,"listFillRange"))
+            }
+            if ax_anchor(inner)? is .Some(f) {
+                c.frame = f
+                anchored = true
+            }
+        }
+        if shapes.lookup(id) is .Some((f,hidden)) {
+            if !anchored && f is .Some(frame) {
+                c.frame = frame
+                anchored = true
+            }
+            c.visible = !hidden
+        }
+        if !anchored { continue }
+        ax_read_part(z,mut c)?
+        if c.name.is_empty() { c.name = "${c.props.kind}${out.len()+1}" }
+        out.push(move c)
+        if out.len()>=ACTIVEX_LIMIT { break }
+    }
+    p.activex = move out
+}
+
+// Unreadable markup keeps every part as it is and the controls undrawn.
+priv fn read_activex(z: zip.Archive,mut p: Page,sheet: str) {
+    if (try read_page_activex(z,mut p,sheet)).is_err() {
+        p.activex.clear()
+        p.activex_blocked = true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State. The linked cell drives the control, as in Excel.
+
+priv fn ax_bar(kind: str) -> bool { kind=="ScrollBar" || kind=="SpinButton" }
+
+// The control's Value as text: "1" or "0" for the check controls, the
+// position of a scroll bar or spin button, the text of the others.
+priv fn ax_value(pages: Vec<Page>,tab: u64,c: AxControl) -> str {
+    let kind = c.props.kind
+    if !c.link.is_empty() && control_cell(pages,tab,c.link) is .Some((t,k)) {
+        let a = value_at(pages[t],k)
+        if ax_checked_kind(kind) {
+            return match a { .Bool(on) => if on { "1" } else { "0" }, .Num(x) => if x!=0.0 { "1" } else { "0" }, .Blank => "0", _ => "" }
+        }
+        if ax_bar(kind) { return "${ax_clamp(c,atom_whole(a) ?? c.props.position)}" }
+        return formatted(pages[t],k)
+    }
+    if ax_bar(kind) { return "${c.props.position}" }
+    c.props.value.clone()
+}
+
+priv fn ax_clamp(c: AxControl,v: i64) -> i64 {
+    std.num.clamp(v,std.num.min(c.props.min,c.props.max),std.num.max(c.props.min,c.props.max))
+}
+
+// The list a ListBox or ComboBox shows, from its ListFillRange.
+priv fn ax_items(pages: Vec<Page>,tab: u64,c: AxControl) -> Vec<str> {
+    control_items(pages,tab,FormControl { range: c.range.clone() })
+}
+
+// The text the linked cell gets for a value.
+priv fn ax_cell_text(c: AxControl,value: str) -> str {
+    if ax_checked_kind(c.props.kind) { return if value=="1" { "TRUE" } else if value=="0" { "FALSE" } else { "#N/A" } }
+    value.clone()
+}
+
+// The controls with the values their linked cells give them, for saving.
+priv fn settled_activex(pages: Vec<Page>,tab: u64) -> Vec<AxControl> {
+    let out = pages[tab].activex.clone()
+    for n in 0..out.len() {
+        if out[n].link.is_empty() || !out[n].readable { continue }
+        let v = ax_value(pages,tab,out[n])
+        if ax_bar(out[n].props.kind) {
+            let pos = (try std.num.parse_i64(v)).ok() ?? out[n].props.position
+            if pos!=out[n].props.position {
+                out[n].props.position = pos
+                out[n].edited = true
+            }
+        } else if v!=out[n].props.value {
+            out[n].props.value = v
+            out[n].edited = true
+        }
+    }
+    out
+}
+
+priv fn ax_box_emu(p: Page,c: AxControl) -> (u64,u64,u64,u64) {
+    let f = c.frame
+    (emu_span(p,true,0,0,f.area.l,f.left),emu_span(p,false,0,0,f.area.t,f.top),shape_width_emu(p,f),shape_height_emu(p,f))
+}
+
+// ---------------------------------------------------------------------------
+// Changes. Each is one undo step holding the controls and the cells their
+// links name.
+
+priv fn replay_activex(mut p: Page,before: Vec<AxControl>,after: Vec<AxControl>,undo: bool) {
+    p.activex = if undo { before.clone() } else { after.clone() }
+    p.activex_changed = true
+}
+
+priv fn ax_commit(mut b: Book,move next: Vec<AxControl>,writes: Vec<(str,str)>,info: str) -> bool {
+    let tab = b.tab
+    let cells: Vec<(u64,u64,str)> = []
+    for (link,text) in writes {
+        let .Some((t,k)) = control_cell(b.pages,tab,link) else { continue }
+        if !can_edit(b.pages[t],k) {
+            b.info = "The cell or chart you're trying to change is on a protected sheet"
+            return false
+        }
+        cells.push((t,k,text.clone()))
+    }
+    let before = b.pages[tab].activex.clone()
+    let batch = b.pages[tab].batch+1
+    b.pages[tab].batch = batch
+    for (t,k,text) in cells {
+        let was = b.pages[t].data.raw.get(k) ?? ""
+        if was==text { continue }
+        if t==tab { b.pages[t].undo.push(Edit { id: k,before: was,after: text.clone(),batch }) }
+        else {
+            let other = b.pages[t].batch+1
+            b.pages[t].batch = other
+            b.pages[t].undo.push(Edit { id: k,before: was,after: text.clone(),batch: other })
+            b.pages[t].redo.clear()
+        }
+        put(mut b.pages[t],k,text)
+        recalc_edit(mut b.pages[t],k)
+    }
+    b.pages[tab].activex = next.clone()
+    b.pages[tab].activex_changed = true
+    b.pages[tab].undo.push(Edit { id: b.pages[tab].selected,before: "",after: "",batch,layout: boxed_layout(.ActiveXChange { before,after: move next }) })
+    b.pages[tab].redo.clear()
+    if !cells.is_empty() { recalc_links(mut b.pages,false) }
+    b.dirty = true
+    b.info = info.clone()
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Events. They run only when the workbook's macros are enabled (the Trust
+// Center setting or Enable Content); otherwise nothing runs. As in Excel,
+// Application.EnableEvents does not stop control events.
+
+priv fn ax_events_ready(b: Book) -> bool {
+    b.macros.enabled && b.macros.run.is_none() && macro_has_project(b.macros) && macro_blocked(b).is_empty()
+}
+
+// Queue Sheet1.CommandButton1_Click if the sheet's module has it. Returns
+// whether it was queued.
+priv fn ax_queue_event(mut b: Book,tab: u64,name: str,event: str) -> bool {
+    if !macro_has_project(b.macros) { return false }
+    let index = macro_events(mut b)
+    if tab>=index.sheets.len() { return false }
+    let module = index.sheets[tab].clone()
+    let proc = "${name}_$event"
+    if !macro_has_handler(index,module,proc) { return false }
+    if !ax_events_ready(b) {
+        b.info = "Macros are disabled in this workbook, so $module.$proc did not run"
+        return false
+    }
+    b.macros.queue.push(MacroJob { name: "$module.$proc",target: "$module.$proc",event: true,sheet: .Some(tab),caller: name.clone() })
+    true
+}
+
+priv fn ax_fire(mut b: Book,tab: u64,events: Vec<(str,str)>) {
+    let queued = false
+    for (name,event) in events { if ax_queue_event(mut b,tab,name,event) { queued = true } }
+    if queued { macro_pump(mut b) }
+}
+
+// ---------------------------------------------------------------------------
+// Live clicks, outside Design Mode.
+
+// The option buttons that share control n's group: the same GroupName,
+// or none (the sheet), as Excel groups them on a worksheet.
+priv fn ax_option_group(p: Page,n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let want = std.text.upper(p.activex[n].props.group)
+    for i in 0..p.activex.len() {
+        let c = p.activex[i]
+        if c.props.kind=="OptionButton" && std.text.upper(c.props.group)==want { out.push(i) }
+    }
+    out
+}
+
+// Set control n's value as a click would: the controls after it, the cells
+// to write and the events that fire (Change for each changed control,
+// then the click's own event).
+priv fn ax_set_value(mut b: Book,n: u64,value: str,click: bool) {
+    let tab = b.tab
+    let p = b.pages[tab]
+    let next = p.activex.clone()
+    let c = next[n].clone()
+    let writes: Vec<(str,str)> = []
+    let events: Vec<(str,str)> = []
+    let changed: Vec<u64> = [n]
+    if c.props.kind=="OptionButton" && value=="1" {
+        for i in ax_option_group(p,n) {
+            if i==n || ax_value(b.pages,tab,next[i])=="0" { continue }
+            next[i].props.value = "0"
+            next[i].edited = true
+            changed.push(i)
+        }
+    }
+    let old = ax_value(b.pages,tab,c)
+    if ax_bar(c.props.kind) { next[n].props.position = (try std.num.parse_i64(value)).ok() ?? c.props.position }
+    else { next[n].props.value = value.clone() }
+    next[n].edited = true
+    for i in changed {
+        let now = if ax_bar(next[i].props.kind) { "${next[i].props.position}" } else { next[i].props.value.clone() }
+        if !next[i].link.is_empty() { writes.push((next[i].link.clone(),ax_cell_text(next[i],now))) }
+        if i!=n || old!=now { events.push((next[i].name.clone(),"Change")) }
+    }
+    if click { events.push((c.name.clone(),"Click")) }
+    let info = "${c.name}: ${ax_value_text(c.props.kind,if ax_bar(c.props.kind) { "${next[n].props.position}" } else { value.clone() })}"
+    if !ax_commit(mut b,move next,writes,info) { return }
+    ax_fire(mut b,tab,events)
+}
+
+// True and False for the check controls, as VBA shows their Value.
+priv fn ax_value_text(kind: str,value: str) -> str {
+    if !ax_checked_kind(kind) { return value.clone() }
+    if value=="1" { "True" } else if value=="0" { "False" } else { "Null" }
+}
+
+// A click at (px, py) in control n drawn w by h pixels.
+priv fn ax_press(mut b: Book,n: u64,px: f32,py: f32,w: f32,h: f32) {
+    let tab = b.tab
+    if n>=b.pages[tab].activex.len() || b.pages[tab].editing { return }
+    let c = b.pages[tab].activex[n].clone()
+    if !c.readable || !c.visible { return }
+    if !c.props.enabled {
+        b.info = "${c.name} is disabled"
+        return
+    }
+    let value = ax_value(b.pages,tab,c)
+    match c.props.kind {
+        "CommandButton" | "Label" => {
+            b.info = c.name.clone()
+            ax_fire(mut b,tab,[(c.name.clone(),"Click")])
+        },
+        "CheckBox" | "ToggleButton" => ax_set_value(mut b,n,if value=="1" { "0" } else { "1" },true),
+        "OptionButton" => {
+            if value=="1" { ax_fire(mut b,tab,[(c.name.clone(),"Click")]) } else { ax_set_value(mut b,n,"1",true) }
+        },
+        "ScrollBar" | "SpinButton" => {
+            let horiz = if c.props.orientation==-1 { w>h } else { c.props.orientation==1 }
+            let along = if horiz { px } else { py }
+            let length = if horiz { w } else { h }
+            let pos = (try std.num.parse_i64(value)).ok() ?? c.props.position
+            let step: i64 = 0
+            if c.props.kind=="SpinButton" {
+                let up = if horiz { along>=length/2.0 } else { along<length/2.0 }
+                step = if up { c.props.small } else { 0-c.props.small }
+                if !horiz { step = 0-step }
+            } else {
+                let arrow = std.num.min(if horiz { h } else { w },length/3.0)
+                step = if along<arrow { 0-c.props.small } else if along>=length-arrow { c.props.small } else if along<length/2.0 { 0-c.props.large } else { c.props.large }
+            }
+            // A spin button's up arrow lowers Value in Excel only when Min
+            // is above Max; the usual up arrow raises it.
+            if c.props.kind=="SpinButton" && !horiz { step = 0-step }
+            let now = ax_clamp(c,pos+step)
+            if now!=pos { ax_set_value(mut b,n,"$now",false) }
+        },
+        "ListBox" => {
+            let items = ax_items(b.pages,tab,c)
+            let row = (py/(16.0*magnification(b.pages[tab]))).to_u64()
+            if row<items.len() { ax_set_value(mut b,n,items[row],true) }
+        },
+        "ComboBox" => {
+            // The drop-down steps to the next item of its list.
+            let items = ax_items(b.pages,tab,c)
+            if items.is_empty() { return }
+            let at = items.len()
+            for i in 0..items.len() { if items[i]==value { at = i } }
+            ax_set_value(mut b,n,items[if at+1<items.len() { at+1 } else { 0 }],false)
+        },
+        "TextBox" => {
+            b.info = "${c.name}: type into its linked cell, or set Value in Design Mode > Properties"
+        },
+        _ => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Design Mode: select, move, resize and the Properties window.
+
+priv fn ax_selected(b: Book) -> Option<u64> {
+    if b.ax_index<0 { return .None }
+    let n = b.ax_index.to_u64()
+    if n>=b.pages[b.tab].activex.len() { return .None }
+    .Some(n)
+}
+
+priv fn ax_toggle_design(mut b: Book) {
+    b.ax_design = !b.ax_design
+    b.ax_drag = .None
+    if !b.ax_design {
+        b.ax_index = -1
+        if b.ribbon=="ActiveX Properties" { b.ribbon = "Developer" }
+    }
+    b.info = if b.ax_design { "Design Mode: click a control to select it, drag to move it, drag its corner to resize it" } else { "Design Mode is off" }
+}
+
+priv fn ax_pointer_emu(p: Page,cell: u64,dx: u64,dy: u64) -> (u64,u64) {
+    (emu_span(p,true,0,0,cell%16384,0)+dx,emu_span(p,false,0,0,cell/16384,0)+dy)
+}
+
+// A press on control n in Design Mode selects it and starts a move, or a
+// resize from its bottom-right corner.
+priv fn ax_grab(mut b: Book,n: u64,cell: u64,dx: u64,dy: u64,resize: bool) {
+    let tab = b.tab
+    if n>=b.pages[tab].activex.len() { return }
+    b.ax_index = n.to_i64()
+    if b.ribbon=="ActiveX Properties" { ax_open_properties(mut b) }
+    b.info = b.pages[tab].activex[n].name.clone()
+    if b.pages[tab].locked || b.pages[tab].activex_blocked { return }
+    let (x,y) = ax_pointer_emu(b.pages[tab],cell,dx,dy)
+    b.ax_drag = .Some(AxDrag { n,x,y,resize,before: b.pages[tab].activex.clone() })
+}
+
+priv fn ax_drag_to(mut b: Book,cell: u64,dx: u64,dy: u64,commit: bool) {
+    let .Some(held) = b.ax_drag else { return }
+    let d = held.clone()
+    let tab = b.tab
+    if d.n>=d.before.len() || d.n>=b.pages[tab].activex.len() {
+        b.ax_drag = .None
+        return
+    }
+    let p = b.pages[tab]
+    let (px,py) = ax_pointer_emu(p,cell,dx,dy)
+    let (x,y,w,h) = ax_box_emu(p,d.before[d.n])
+    let mx = px.to_i64()-d.x.to_i64()
+    let my = py.to_i64()-d.y.to_i64()
+    let min: i64 = 6*9525
+    let frame = if d.resize { control_frame_emu(p,x,y,std.num.max(w.to_i64()+mx,min).to_u64(),std.num.max(h.to_i64()+my,min).to_u64()) }
+        else { control_frame_emu(p,std.num.max(x.to_i64()+mx,0).to_u64(),std.num.max(y.to_i64()+my,0).to_u64(),w,h) }
+    b.pages[tab].activex[d.n].frame = frame
+    if !commit { return }
+    b.ax_drag = .None
+    let moved = b.pages[tab].activex.clone()
+    if mx==0 && my==0 {
+        b.pages[tab].activex = d.before.clone()
+        return
+    }
+    moved[d.n].edited = true
+    b.pages[tab].activex = d.before.clone()
+    let name = moved[d.n].name.clone()
+    let _ = ax_commit(mut b,move moved,[],"$name ${if d.resize { "resized" } else { "moved" }}")
+    if b.ribbon=="ActiveX Properties" { ax_open_properties(mut b) }
+}
+
+priv fn ax_points_text(emu: u64) -> str {
+    let hundredths = (emu.to_f64()/127.0+0.5).to_u64()
+    let frac = hundredths%100
+    "${hundredths/100}${if frac==0 { "" } else if frac<10 { ".0$frac" } else if frac%10==0 { ".${frac/10}" } else { ".$frac" }}"
+}
+
+priv fn ax_font_size_text(size: f64) -> str {
+    let tenths = std.f64.floor(size*10.0+0.5).to_i64()
+    if tenths%10==0 { "${tenths/10}" } else { "${tenths/10}.${tenths%10}" }
+}
+
+// Developer > Properties for the selected control; it turns Design Mode
+// on, as Excel does.
+priv fn ax_open_properties(mut b: Book) {
+    let tab = b.tab
+    if b.pages[tab].activex.is_empty() {
+        b.info = "This sheet has no ActiveX controls. Insert one from Developer > Insert > ActiveX Controls"
+        return
+    }
+    b.ax_design = true
+    if ax_selected(b).is_none() { b.ax_index = 0 }
+    let .Some(n) = ax_selected(b) else { return }
+    let p = b.pages[tab]
+    let c = p.activex[n]
+    let (x,y,w,h) = ax_box_emu(p,c)
+    let value = if c.readable { ax_value_text(c.props.kind,ax_value(b.pages,tab,c)) } else { "" }
+    b.ax_draft = AxDraft { name: c.name.clone(),caption: c.props.caption.clone(),value,link: c.link.clone(),range: c.range.clone(),
+        back: ax_color_text(c.props.back),fore: ax_color_text(c.props.fore),font: c.props.font.clone(),size: ax_font_size_text(c.props.size),
+        left: ax_points_text(x),top: ax_points_text(y),width: ax_points_text(w),height: ax_points_text(h),enabled: c.props.enabled,visible: c.visible }
+    b.ribbon = "ActiveX Properties"
+    b.ribbon_page = 0
+    b.info = "${c.name} (${ax_prog_id(c.props.kind)})"
+}
+
+priv fn ax_valid_name(name: str) -> bool {
+    if name.is_empty() || name.len()>40 || !std.text.is_ascii_alpha(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let ch = name.byte(i)
+        if !std.text.is_ascii_alnum(ch) && ch!=95 { return false }
+    }
+    vbe_keyword_case(name).is_empty()
+}
+
+priv fn ax_name_taken(p: Page,name: str,except: u64) -> bool {
+    let want = std.text.upper(name)
+    for i in 0..p.activex.len() { if i!=except && std.text.upper(p.activex[i].name)==want { return true } }
+    for c in p.controls { if std.text.upper(c.name)==want { return true } }
+    false
+}
+
+priv fn ax_points_parse(text: str) -> Option<u64> {
+    let got: Option<f64> = try std.num.parse_f64(text.trim())
+    let .Some(v) = got else { return .None }
+    if !(v>=0.0) || v>169000.0 { return .None }
+    .Some((v*12700.0+0.5).to_u64())
+}
+
+// Properties > Apply: every field of the window, checked first.
+priv fn ax_apply_properties(mut b: Book) {
+    let tab = b.tab
+    let .Some(n) = ax_selected(b) else { return }
+    if b.pages[tab].locked { b.info = "Protected sheet"
+        return }
+    let d = b.ax_draft.clone()
+    let p = b.pages[tab]
+    let c = p.activex[n].clone()
+    if !c.readable { b.info = "Sheets cannot change the properties of ${c.name}"
+        return }
+    let name = d.name.trim()
+    if !ax_valid_name(name) { b.info = "Could not set the Name property. Invalid property value."
+        return }
+    if ax_name_taken(p,name,n) { b.info = "Could not set the Name property. Ambiguous name."
+        return }
+    if !d.link.trim().is_empty() && control_cell(b.pages,tab,d.link).is_none() { b.info = "Could not set the LinkedCell property. Invalid property value."
+        return }
+    if !d.range.trim().is_empty() && control_area(b.pages,tab,d.range).is_none() { b.info = "Could not set the ListFillRange property. Invalid property value."
+        return }
+    let .Some(back) = ax_color_parse(d.back) else { b.info = "Could not set the BackColor property. Invalid property value."
+        return }
+    let .Some(fore) = ax_color_parse(d.fore) else { b.info = "Could not set the ForeColor property. Invalid property value."
+        return }
+    let got: Option<f64> = try std.num.parse_f64(d.size.trim())
+    let size = got ?? 0.0
+    if !(size>=1.0) || size>409.0 { b.info = "Could not set the Size property. Invalid property value."
+        return }
+    let (x0,y0,w0,h0) = ax_box_emu(p,c)
+    let x = ax_points_parse(d.left) ?? std.u64.MAX
+    let y = ax_points_parse(d.top) ?? std.u64.MAX
+    let w = ax_points_parse(d.width) ?? std.u64.MAX
+    let h = ax_points_parse(d.height) ?? std.u64.MAX
+    if x==std.u64.MAX || y==std.u64.MAX || w==std.u64.MAX || h==std.u64.MAX || w==0 || h==0 { b.info = "Invalid property value: Left, Top, Width and Height are points"
+        return }
+    let next = p.activex.clone()
+    let e = next[n].clone()
+    if e.saved_name.is_empty() && name!=e.name && !e.added { e.saved_name = e.name.clone() }
+    e.name = name.clone()
+    e.link = ax_ref_text(d.link)
+    e.range = ax_ref_text(d.range)
+    e.props.caption = d.caption.clone()
+    e.props.back = back
+    e.props.fore = fore
+    if !d.font.trim().is_empty() { e.props.font = d.font.trim().clone() }
+    e.props.size = size
+    e.props.enabled = d.enabled
+    e.visible = d.visible
+    if x!=x0 || y!=y0 || w!=w0 || h!=h0 {
+        e.frame = control_frame_emu(p,x,y,w,h)
+        e.props.cx = ax_himetric(w)
+        e.props.cy = ax_himetric(h)
+    }
+    let writes: Vec<(str,str)> = []
+    let value = ax_draft_value(e,d.value)
+    let old = ax_value(b.pages,tab,c)
+    if ax_bar(e.props.kind) { e.props.position = ax_clamp(e,(try std.num.parse_i64(value)).ok() ?? e.props.position) }
+    else { e.props.value = value.clone() }
+    let now = if ax_bar(e.props.kind) { "${e.props.position}" } else { e.props.value.clone() }
+    if now!=old && !e.link.is_empty() { writes.push((e.link.clone(),ax_cell_text(e,now))) }
+    e.edited = true
+    next[n] = e.clone()
+    if !ax_commit(mut b,move next,writes,"${e.name} updated") { return }
+    ax_open_properties(mut b)
+}
+
+// The Value field as the control stores it: True or False become 1 or 0.
+priv fn ax_draft_value(c: AxControl,text: str) -> str {
+    if !ax_checked_kind(c.props.kind) { return text.clone() }
+    let t = std.text.upper(text.trim())
+    if t=="TRUE" || t=="1" || t=="-1" { "1" } else if t=="FALSE" || t=="0" || t.is_empty() { "0" } else { "" }
+}
+
+// LinkedCell and ListFillRange as typed, without a leading =.
+priv fn ax_ref_text(text: str) -> str {
+    let t = text.trim()
+    if t.starts_with("=") { return t[1..t.len()].trim().clone() }
+    t.clone()
+}
+
+priv fn ax_delete(mut b: Book) {
+    let tab = b.tab
+    let .Some(n) = ax_selected(b) else { return }
+    if b.pages[tab].locked { b.info = "Protected sheet"
+        return }
+    let next = b.pages[tab].activex.clone()
+    let gone = next[n].clone()
+    if (try next.remove(n)).is_err() { return }
+    if !gone.added { b.pages[tab].deleted_activex.push(gone.shape_id) }
+    let _ = ax_commit(mut b,move next,[],"${gone.name} deleted")
+    b.ax_index = -1
+    if b.ribbon=="ActiveX Properties" { b.ribbon = "Developer" }
+}
+
+// ---------------------------------------------------------------------------
+// Insert > ActiveX Controls.
+
+priv fn ax_default_size(kind: str) -> (u64,u64) {
+    match kind {
+        "CommandButton" | "ToggleButton" => (72,24),
+        "CheckBox" | "OptionButton" => (96,18),
+        "ListBox" => (72,54),
+        "ScrollBar" => (15,54),
+        "SpinButton" => (15,27),
+        _ => (72,18),
+    }
+}
+
+priv fn ax_next_name(p: Page,kind: str) -> str {
+    let n: u64 = 1
+    while ax_name_taken(p,"$kind$n",std.u64.MAX) { n += 1 }
+    "$kind$n"
+}
+
+priv fn ax_new(p: Page,kind: str,x: u64,y: u64) -> AxControl {
+    let (w,h) = ax_default_size(kind)
+    let name = ax_next_name(p,kind)
+    let props = ax_default_props(kind)
+    if kind=="CommandButton" || ax_checked_kind(kind) || kind=="Label" { props.caption = name.clone() }
+    props.cx = ax_himetric(w*12700)
+    props.cy = ax_himetric(h*12700)
+    AxControl { name,props,classid: ax_clsid(kind),frame: control_frame_emu(p,x,y,w*12700,h*12700),shape_id: next_control_id(p),added: true,edited: true }
+}
+
+priv fn ax_insert(mut b: Book,kind: str) {
+    let tab = b.tab
+    let p = b.pages[tab]
+    if ax_clsid(kind).is_empty() { return }
+    if p.locked { b.info = "Protected sheet"
+        return }
+    if p.activex_blocked || p.controls_blocked { b.info = "This sheet's controls could not be read, so new ones cannot be added"
+        return }
+    if p.activex.len()>=ACTIVEX_LIMIT { b.info = "This sheet has too many controls"
+        return }
+    let x = emu_span(p,true,0,0,p.selected%16384,0)
+    let y = emu_span(p,false,0,0,p.selected/16384,0)
+    let c = ax_new(p,kind,x,y)
+    let next = p.activex.clone()
+    next.push(c.clone())
+    if !ax_commit(mut b,move next,[],"${c.name} inserted. Design Mode is on") { return }
+    b.ax_design = true
+    b.ax_index = (b.pages[tab].activex.len()-1).to_i64()
+    b.ribbon = "Developer"
+}
+
+// ---------------------------------------------------------------------------
+// View Code: the sheet's module in the Visual Basic editor, at the
+// selected control's default event procedure, added when missing.
+
+priv fn ax_find_sub(lines: Vec<str>,proc: str) -> Option<u64> {
+    let want = std.text.upper(proc)
+    for i in 0..lines.len() {
+        let t = std.text.upper(lines[i].trim())
+        for head in ["SUB ","PRIVATE SUB ","PUBLIC SUB "] {
+            if !t.starts_with(head) { continue }
+            let rest = t[head.len()..t.len()].trim()
+            if rest.starts_with(want) && (rest.len()==want.len() || rest.byte(want.len())==40 || rest.byte(want.len())==32) { return .Some(i+1) }
+        }
+    }
+    .None
+}
+
+priv fn ax_view_code(mut b: Book) needs { std.sys.Fs, ui.desktop.Host } {
+    let tab = b.tab
+    let target: Option<AxControl> = if b.ax_design && ax_selected(b) is .Some(n) { .Some(b.pages[tab].activex[n].clone()) } else { .None }
+    if b.inspector is .Some(open) && !open.workbook { b.inspector = .None }
+    if b.inspector.is_none() {
+        vba_inspector_action(mut b,.Open)
+    }
+    let .Some(state) = std.mem.take(mut b.inspector) else {
+        b.info = "The Visual Basic editor could not open this workbook's project"
+        return
+    }
+    if !state.workbook {
+        b.inspector = .Some(move state)
+        return
+    }
+    let index = macro_events(mut b)
+    let module = if tab<index.sheets.len() { index.sheets[tab].clone() } else { "Sheet${tab+1}" }
+    let found = state.project.modules.len()
+    for i in 0..state.project.modules.len() { if std.text.upper(state.project.modules[i].name)==std.text.upper(module) { found = i } }
+    if found==state.project.modules.len() {
+        b.inspector = .Some(move state)
+        b.info = "The project has no $module module"
+        return
+    }
+    if state.module!=found { vba_show_module(mut state,found) }
+    let .Some(c) = target else {
+        b.inspector = .Some(move state)
+        return
+    }
+    let proc = "${c.name}_${ax_default_event(c.props.kind)}"
+    let line = ax_find_sub(state.lines,proc)
+    if line.is_none() {
+        vbe_ensure_caret(mut state)
+        vbe_remember(mut state,0)
+        let stub: Vec<str> = []
+        let last = state.lines.len()
+        let blank_end = last>0 && state.lines[last-1].trim().is_empty()
+        if !blank_end && last>vbe_header_lines(state.lines) { stub.push("") }
+        stub.push("Private Sub $proc()")
+        stub.push("")
+        stub.push("End Sub")
+        if blank_end { let _ = try state.lines.pop() }
+        for row in stub { state.lines.push(row.clone()) }
+        vbe_reparse(mut state)
+        b.inspector = .Some(move state)
+        vbe_sync(mut b)
+        b.info = "Added $proc to $module"
+        let .Some(again) = std.mem.take(mut b.inspector) else { return }
+        state = again
+    }
+    let at = ax_find_sub(state.lines,proc) ?? 1
+    vba_jump(mut state,std.num.min(at+1,state.lines.len()),1)
+    if at<state.lines.len() && state.lines[at].trim().is_empty() {
+        state.lines[at] = "    "
+        state.column = 5
+    }
+    b.inspector = .Some(move state)
+}
+
+// ---------------------------------------------------------------------------
+// Run Dialog: Excel 5 dialog sheets. Sheets keeps them as they are but
+// cannot show or run them.
+
+priv fn dialog_sheet_names(b: Book) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.original_xlsx.is_empty() { return out }
+    let opened: Option<zip.Archive> = try zip.Archive.from_bytes_with(b.original_xlsx,xlsx_limits())
+    let .Some(z) = opened else { return out }
+    let rels = xml_part(z,"xl/_rels/workbook.xml.rels") ?? ""
+    let book = xml_part(z,"xl/workbook.xml") ?? ""
+    let ids = std.Set.new()
+    for rel in elements(rels,"Relationship") ?? [] {
+        if std.text.ascii_lower_str(attr(rel.tag,rels,"Type")).ends_with("/dialogsheet") { let _ = ids.insert(attr(rel.tag,rels,"Id")) }
+    }
+    if ids.is_empty() { return out }
+    for e in elements(book,"sheet") ?? [] {
+        if ids.contains(attr(e.tag,book,"id")) { out.push(xml.decode(attr(e.tag,book,"name"))) }
+    }
+    out
+}
+
+priv fn ax_run_dialog(mut b: Book) {
+    let names = dialog_sheet_names(b)
+    if names.is_empty() {
+        b.info = "Run Dialog runs Excel 5 dialog sheets, and this workbook has none"
+        return
+    }
+    b.info = "Sheets cannot run Excel 5 dialog sheets (${std.text.join(names,", ")}). They are kept unchanged when the workbook is saved"
+}
+
+// ---------------------------------------------------------------------------
+// Commands.
+
+priv fn ax_part_num(parts: Vec<str>,i: u64) -> u64 { if i<parts.len() { std.num.parse_u64(parts[i]) ?? std.u64.MAX } else { std.u64.MAX } }
+
+priv fn activex_command(mut b: Book,op: str) -> bool needs { std.sys.Fs, ui.desktop.Host } {
+    if !op.starts_with("ax:") { return false }
+    let parts = op.split(":")
+    let verb = if parts.len()>1 { parts[1].clone() } else { "" }
+    if verb=="design" { ax_toggle_design(mut b) }
+    else if verb=="insert" && parts.len()==3 { ax_insert(mut b,parts[2]) }
+    else if verb=="props" { ax_open_properties(mut b) }
+    else if verb=="apply" { ax_apply_properties(mut b) }
+    else if verb=="enabled" { b.ax_draft.enabled = !b.ax_draft.enabled }
+    else if verb=="visible" { b.ax_draft.visible = !b.ax_draft.visible }
+    else if verb=="delete" { ax_delete(mut b) }
+    else if verb=="close" {
+        b.ribbon = "Developer"
+        b.ribbon_page = 0
+    }
+    else if verb=="code" { ax_view_code(mut b) }
+    else if verb=="dialog" { ax_run_dialog(mut b) }
+    else if verb=="select" && parts.len()==3 {
+        let n = ax_part_num(parts,2)
+        if n<b.pages[b.tab].activex.len() {
+            b.ax_index = n.to_i64()
+            if b.ribbon=="ActiveX Properties" { ax_open_properties(mut b) }
+        }
+    }
+    else if verb=="grab" && parts.len()==7 { ax_grab(mut b,ax_part_num(parts,2),ax_part_num(parts,3),ax_part_num(parts,4),ax_part_num(parts,5),parts[6]=="1") }
+    else if verb=="drag" && parts.len()==6 { ax_drag_to(mut b,ax_part_num(parts,2),ax_part_num(parts,3),ax_part_num(parts,4),parts[5]=="1") }
+    else if verb=="press" && parts.len()==7 {
+        ax_press(mut b,ax_part_num(parts,2),ax_part_num(parts,3).to_f32(),ax_part_num(parts,4).to_f32(),ax_part_num(parts,5).to_f32(),ax_part_num(parts,6).to_f32())
+    }
+    true
+}
+
+priv fn activex_setting(mut b: Book,key: str,text: str) -> bool {
+    match key {
+        "axName" => b.ax_draft.name = text.clone(),
+        "axCaption" => b.ax_draft.caption = text.clone(),
+        "axValue" => b.ax_draft.value = text.clone(),
+        "axLink" => b.ax_draft.link = text.clone(),
+        "axRange" => b.ax_draft.range = text.clone(),
+        "axBack" => b.ax_draft.back = text.clone(),
+        "axFore" => b.ax_draft.fore = text.clone(),
+        "axFont" => b.ax_draft.font = text.clone(),
+        "axSize" => b.ax_draft.size = text.clone(),
+        "axLeft" => b.ax_draft.left = text.clone(),
+        "axTop" => b.ax_draft.top = text.clone(),
+        "axWidth" => b.ax_draft.width = text.clone(),
+        "axHeight" => b.ax_draft.height = text.clone(),
+        _ => return false,
+    }
+    true
+}

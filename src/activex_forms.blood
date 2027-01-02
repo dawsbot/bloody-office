@@ -1,0 +1,382 @@
+namespace sheets
+
+// The persisted properties of the Forms 2.0 controls Excel places on
+// worksheets as ActiveX controls (MS-OFORMS 2.2): CommandButton and Label
+// (their own layouts), the MorphData controls (TextBox, ListBox, ComboBox,
+// CheckBox, OptionButton, ToggleButton), ScrollBar and SpinButton. The
+// readers and writers share FmReader and FmWriter with the UserForm
+// designer code (vba_forms.blood). Sheets only reads and writes these
+// bytes; it never creates the native control.
+
+priv struct AxProps {
+    kind: str = "",
+    caption: str = "",
+    // MorphData Value: the text of a TextBox or the selected list item,
+    // "1", "0" or "" for the check controls.
+    value: str = "",
+    group: str = "",
+    // OLE_COLOR: 0x80000000 plus a system colour index, or 0x00BBGGRR.
+    fore: u64 = 2147483666,
+    back: u64 = 2147483663,
+    enabled: bool = true,
+    font: str = "Calibri",
+    size: f64 = 11.0,
+    bold: bool = false,
+    italic: bool = false,
+    underline: bool = false,
+    // HIMETRIC (1/100 mm), as stored.
+    cx: i64 = 0,
+    cy: i64 = 0,
+    // ScrollBar and SpinButton.
+    min: i64 = 0,
+    max: i64 = 32767,
+    position: i64 = 0,
+    small: i64 = 1,
+    large: i64 = 1,
+    orientation: i64 = -1,
+    // ComboBox: 0 drop-down combo, 2 drop-down list.
+    style: u64 = 0,
+}
+
+priv fn ax_kinds() -> Vec<str> {
+    ["CommandButton","CheckBox","OptionButton","ToggleButton","TextBox","ComboBox","ListBox","Label","ScrollBar","SpinButton"]
+}
+
+// The Forms 2.0 class ids (MS-OFORMS 2.6.1).
+priv fn ax_clsid(kind: str) -> str {
+    match kind {
+        "CommandButton" => "{D7053240-CE69-11CD-A777-00DD01143C57}",
+        "CheckBox" => "{8BD21D40-EC42-11CE-9E0D-00AA006002F3}",
+        "OptionButton" => "{8BD21D50-EC42-11CE-9E0D-00AA006002F3}",
+        "ToggleButton" => "{8BD21D60-EC42-11CE-9E0D-00AA006002F3}",
+        "TextBox" => "{8BD21D10-EC42-11CE-9E0D-00AA006002F3}",
+        "ListBox" => "{8BD21D20-EC42-11CE-9E0D-00AA006002F3}",
+        "ComboBox" => "{8BD21D30-EC42-11CE-9E0D-00AA006002F3}",
+        "Label" => "{978C9E23-D4B0-11CE-BF2D-00AA003F40D0}",
+        "ScrollBar" => "{DFD181E0-5E2F-11CE-A449-00AA004A803D}",
+        "SpinButton" => "{79176FB0-B7F2-11CE-97EF-00AA006D2776}",
+        _ => "",
+    }
+}
+
+priv fn ax_kind_of(clsid: str) -> str {
+    let want = std.text.upper(clsid)
+    for k in ax_kinds() { if ax_clsid(k)==want { return k.clone() } }
+    ""
+}
+
+priv fn ax_prog_id(kind: str) -> str { if kind.is_empty() { "" } else { "Forms.$kind.1" } }
+
+priv fn ax_morph(kind: str) -> bool {
+    kind=="CheckBox" || kind=="OptionButton" || kind=="ToggleButton" || kind=="TextBox" || kind=="ComboBox" || kind=="ListBox"
+}
+
+priv fn ax_checked_kind(kind: str) -> bool { kind=="CheckBox" || kind=="OptionButton" || kind=="ToggleButton" }
+
+// Excel's defaults for a new control of each kind.
+priv fn ax_default_props(kind: str) -> AxProps {
+    let p = AxProps { kind: kind.clone() }
+    if ax_morph(kind) {
+        p.back = 2147483653
+        p.fore = 2147483656
+    }
+    if ax_checked_kind(kind) { p.value = "0" }
+    if kind=="Label" { p.back = 2147483663 }
+    if kind=="SpinButton" { p.max = 100 }
+    p
+}
+
+// The RGB colour an OLE_COLOR shows, with the Windows system colours.
+priv fn ax_rgb(c: u64) -> u32 {
+    if c>=2147483648 {
+        return match c%256 {
+            5 => 0xffffff, 8 | 7 | 18 | 6 => 0x000000, 15 | 4 => 0xf0f0f0, 13 => 0x0078d7, 14 | 20 => 0xffffff,
+            16 => 0xa0a0a0, 17 => 0x6d6d6d, 1 => 0x000000, 24 => 0xffffe1, _ => 0xf0f0f0,
+        }
+    }
+    let v = c%16777216
+    ((v%256)*65536+(v/256%256)*256+v/65536).to_u32()
+}
+
+// &H8000000F& as Excel's Properties window writes colours.
+priv fn ax_color_text(c: u64) -> str { "&H${std.text.upper(fm_hex(c,8))}&" }
+
+// &H8000000F&, &HFF&, #RRGGBB or a decimal number.
+priv fn ax_color_parse(text: str) -> Option<u64> {
+    let t = std.text.upper(text.trim())
+    if t.starts_with("#") && t.len()==7 {
+        let v: u64 = 0
+        for i in 1..7 {
+            let .Some(d) = std.enc.hex_nibble(t.byte(i)) else { return .None }
+            v = v*16+d.to_u64()
+        }
+        return .Some(v%256*65536+v/256%256*256+v/65536)
+    }
+    if t.starts_with("&H") {
+        let body = t[2..t.len()].clone().replace("&","")
+        if body.is_empty() || body.len()>8 { return .None }
+        let v: u64 = 0
+        for i in 0..body.len() {
+            let .Some(d) = std.enc.hex_nibble(body.byte(i)) else { return .None }
+            v = v*16+d.to_u64()
+        }
+        return .Some(v)
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(t)
+    let .Some(n) = parsed else { return .None }
+    if n<0 { return .Some((n+4294967296).to_u64()) }
+    .Some(n.to_u64())
+}
+
+priv fn ax_himetric(emu: u64) -> i64 { (emu.to_f64()/360.0+0.5).to_i64() }
+priv fn ax_emu(himetric: i64) -> u64 { if himetric<=0 { 0 } else { (himetric*360).to_u64() } }
+
+// The 16-byte binary form of a {GUID}.
+priv fn ax_guid_bytes(guid: str) -> Vec<u8> {
+    let w = FmWriter {}
+    fw_guid(mut w,guid)
+    w.out
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+priv fn ax_from_form(c: VbaFormControl,kind: str) -> AxProps {
+    AxProps { kind: kind.clone(),caption: c.caption.clone(),value: c.value.clone(),group: c.group_name.clone(),fore: c.fore_color,back: c.back_color,
+        enabled: c.enabled,font: c.font_name.clone(),size: c.font_size,bold: c.bold,italic: c.italic,underline: c.underline,cx: c.width,cy: c.height,style: c.style }
+}
+
+// ScrollBarControl (2.2.7) and SpinButtonControl (2.2.8).
+priv fn ax_read_bar(mut r: FmReader,mut p: AxProps,scroll: bool) fails { VbaImportError } {
+    let end = fm_header(mut r,0,2)?
+    let mask = fm_raw(mut r,4)?
+    r.base = r.pos
+    p.fore = 2147483666
+    p.back = 2147483663
+    p.max = if scroll { 32767 } else { 100 }
+    let various: u64 = 27
+    if vba_fm_bit(mask,0) { p.fore = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,1) { p.back = fm_get(mut r,4)? }
+    if vba_fm_bit(mask,2) { various = fm_get(mut r,4)? }
+    if scroll {
+        if vba_fm_bit(mask,4) { let _ = fm_get(mut r,1)? }
+        if vba_fm_bit(mask,5) { p.min = fm_signed(fm_get(mut r,4)?) }
+        if vba_fm_bit(mask,6) { p.max = fm_signed(fm_get(mut r,4)?) }
+        if vba_fm_bit(mask,7) { p.position = fm_signed(fm_get(mut r,4)?) }
+        if vba_fm_bit(mask,9) { let _ = fm_get(mut r,4)? }
+        if vba_fm_bit(mask,10) { let _ = fm_get(mut r,4)? }
+        if vba_fm_bit(mask,11) { p.small = fm_signed(fm_get(mut r,4)?) }
+        if vba_fm_bit(mask,12) { p.large = fm_signed(fm_get(mut r,4)?) }
+        if vba_fm_bit(mask,13) { p.orientation = fm_signed(fm_get(mut r,4)?) }
+        if vba_fm_bit(mask,14) { let _ = fm_get(mut r,2)? }
+        if vba_fm_bit(mask,15) { let _ = fm_get(mut r,4)? }
+        if vba_fm_bit(mask,16) { let _ = fm_get(mut r,2)? }
+    } else {
+        if vba_fm_bit(mask,5) { p.min = fm_signed(fm_get(mut r,4)?) }
+        if vba_fm_bit(mask,6) { p.max = fm_signed(fm_get(mut r,4)?) }
+        if vba_fm_bit(mask,7) { p.position = fm_signed(fm_get(mut r,4)?) }
+        if vba_fm_bit(mask,8) { let _ = fm_get(mut r,4)? }
+        if vba_fm_bit(mask,9) { let _ = fm_get(mut r,4)? }
+        if vba_fm_bit(mask,10) { p.small = fm_signed(fm_get(mut r,4)?) }
+        if vba_fm_bit(mask,11) { p.orientation = fm_signed(fm_get(mut r,4)?) }
+        if vba_fm_bit(mask,12) { let _ = fm_get(mut r,4)? }
+        if vba_fm_bit(mask,13) { let _ = fm_get(mut r,2)? }
+        if vba_fm_bit(mask,14) { let _ = fm_get(mut r,1)? }
+    }
+    fm_align(mut r,4)
+    if vba_fm_bit(mask,3) {
+        p.cx = fm_signed(fm_get(mut r,4)?)
+        p.cy = fm_signed(fm_get(mut r,4)?)
+    }
+    p.enabled = vba_fm_bit(various,1)
+    r.pos = end
+}
+
+// The control stream of a persistStreamInit or persistStream .bin, with
+// or without the class id OleSaveToStream writes before it.
+priv fn ax_read_stream(kind: str,data: Vec<u8>) -> AxProps fails { VbaImportError } {
+    if data.len()>4194304 { fail .Limit }
+    let start: u64 = 0
+    let id = ax_guid_bytes(ax_clsid(kind))
+    if data.len()>=20 && data.slice(0,16)==id { start = 16 }
+    let r = FmReader { data: data.clone(),pos: start,end: data.len() }
+    if kind=="CommandButton" || kind=="Label" {
+        let c = VbaFormControl { kind: kind.clone() }
+        fm_button_or_label(mut r,mut c,kind=="Label")?
+        return ax_from_form(c,kind)
+    }
+    if ax_morph(kind) {
+        let c = VbaFormControl { kind: kind.clone() }
+        fm_morph(mut r,mut c)?
+        return ax_from_form(c,kind)
+    }
+    if kind=="ScrollBar" || kind=="SpinButton" {
+        let p = AxProps { kind: kind.clone() }
+        ax_read_bar(mut r,mut p,kind=="ScrollBar")?
+        return p
+    }
+    fail .Unsupported
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+priv fn ax_to_form(p: AxProps) -> VbaFormControl {
+    VbaFormControl { kind: p.kind.clone(),caption: p.caption.clone(),value: p.value.clone(),group_name: p.group.clone(),fore_color: p.fore,back_color: p.back,
+        enabled: p.enabled,font_name: p.font.clone(),font_size: p.size,bold: p.bold,italic: p.italic,underline: p.underline,width: p.cx,height: p.cy,style: p.style }
+}
+
+// The control stream, without the class id.
+priv fn ax_write_stream(p: AxProps) -> Vec<u8> {
+    let w = FmWriter {}
+    let body = FmWriter {}
+    let c = ax_to_form(p)
+    if p.kind=="CommandButton" || p.kind=="Label" {
+        // ForeColor, BackColor, VariousPropertyBits, Caption and Size.
+        let mask: u64 = 1+2+4+8+32
+        fw_put(mut body,p.fore,4)
+        fw_put(mut body,p.back,4)
+        fw_put(mut body,fw_various(c,if p.kind=="Label" { 8388635 } else { 27 }),4)
+        fw_put(mut body,fw_count(p.caption),4)
+        fw_align(mut body,4)
+        fw_text(mut body,p.caption)
+        fw_put(mut body,fw_signed(p.cx),4)
+        fw_put(mut body,fw_signed(p.cy),4)
+        fw_control_header(mut w,body,mask,4)
+        fw_text_props(mut w,c)
+        return w.out
+    }
+    if ax_morph(p.kind) {
+        // VariousPropertyBits, BackColor, ForeColor, DisplayStyle, Size,
+        // Value, Caption and GroupName.
+        let mask: u64 = 1+2+4+64+256+4194304+8388608
+        if !p.group.is_empty() { mask += 4294967296 }
+        fw_put(mut body,fw_various(c,746588187),4)
+        fw_put(mut body,p.back,4)
+        fw_put(mut body,p.fore,4)
+        fw_put(mut body,vba_fm_display(p.kind,p.style),1)
+        fw_put(mut body,fw_count(p.value),4)
+        fw_put(mut body,fw_count(p.caption),4)
+        if !p.group.is_empty() { fw_put(mut body,fw_count(p.group),4) }
+        fw_align(mut body,4)
+        fw_put(mut body,fw_signed(p.cx),4)
+        fw_put(mut body,fw_signed(p.cy),4)
+        fw_text(mut body,p.value)
+        fw_text(mut body,p.caption)
+        fw_text(mut body,p.group)
+        fw_control_header(mut w,body,mask,8)
+        fw_text_props(mut w,c)
+        return w.out
+    }
+    // ScrollBar and SpinButton: colours, VariousPropertyBits, Size, Min,
+    // Max, Position, SmallChange, LargeChange (scroll bars) and Orientation.
+    let scroll = p.kind=="ScrollBar"
+    let mask: u64 = 1+2+4+8+32+64+128
+    mask += if scroll { 2048+4096 } else { 1024 }
+    if p.orientation!=-1 { mask += if scroll { 8192 } else { 2048 } }
+    fw_put(mut body,p.fore,4)
+    fw_put(mut body,p.back,4)
+    fw_put(mut body,fw_various(c,27),4)
+    fw_put(mut body,fw_signed(p.min),4)
+    fw_put(mut body,fw_signed(p.max),4)
+    fw_put(mut body,fw_signed(p.position),4)
+    fw_put(mut body,fw_signed(p.small),4)
+    if scroll { fw_put(mut body,fw_signed(p.large),4) }
+    if p.orientation!=-1 { fw_put(mut body,fw_signed(p.orientation),4) }
+    fw_align(mut body,4)
+    fw_put(mut body,fw_signed(p.cx),4)
+    fw_put(mut body,fw_signed(p.cy),4)
+    fw_control_header(mut w,body,mask,4)
+    w.out
+}
+
+// A persistStreamInit .bin: the class id, then the control stream.
+priv fn ax_write_bin(p: AxProps,prefixed: bool) -> Vec<u8> {
+    let out: Vec<u8> = if prefixed { ax_guid_bytes(ax_clsid(p.kind)) } else { [] }
+    out.push_bytes(ax_write_stream(p).view_of())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// persistPropertyBag: <ax:ocxPr ax:name="Caption" ax:value="Go"/> entries,
+// with the font in <ax:font>.
+
+priv fn ax_bag_number(v: str) -> i64 {
+    let n: Option<i64> = try std.num.parse_i64(v.trim())
+    n ?? 0
+}
+
+priv fn ax_read_bag(kind: str,ocx: str) -> AxProps fails { Invalid } {
+    let p = ax_default_props(kind)
+    p.font = "Calibri"
+    for e in elements(ocx,"ocxPr")? {
+        let name = std.text.upper(xml.decode(attr(e.tag,ocx,"name")))
+        let v = xml.decode(attr(e.tag,ocx,"value"))
+        match name {
+            "CAPTION" => p.caption = v,
+            "VALUE" => if kind=="ScrollBar" || kind=="SpinButton" { p.position = ax_bag_number(v) } else { p.value = v },
+            "POSITION" => p.position = ax_bag_number(v),
+            "GROUPNAME" => p.group = v,
+            "BACKCOLOR" => p.back = ax_color_parse(v) ?? p.back,
+            "FORECOLOR" => p.fore = ax_color_parse(v) ?? p.fore,
+            "ENABLED" => p.enabled = std.text.upper(v)!="FALSE" && v!="0",
+            "VARIOUSPROPERTYBITS" => p.enabled = vba_fm_bit(ax_bag_number(v).to_u64(),1),
+            "SIZE" => {
+                let parts = v.split(";")
+                if parts.len()==2 {
+                    p.cx = ax_bag_number(parts[0])
+                    p.cy = ax_bag_number(parts[1])
+                }
+            },
+            "FONTNAME" | "NAME" => p.font = v,
+            "FONTHEIGHT" => p.size = ax_bag_number(v).to_f64()/20.0,
+            "FONTEFFECTS" => {
+                let f = ax_bag_number(v).to_u64()
+                p.bold = vba_fm_bit(f,0)
+                p.italic = vba_fm_bit(f,1)
+                p.underline = vba_fm_bit(f,2)
+            },
+            "MIN" => p.min = ax_bag_number(v),
+            "MAX" => p.max = ax_bag_number(v),
+            "SMALLCHANGE" => p.small = ax_bag_number(v),
+            "LARGECHANGE" => p.large = ax_bag_number(v),
+            "ORIENTATION" => p.orientation = ax_bag_number(v),
+            _ => {},
+        }
+    }
+    p
+}
+
+// The bag's values after an edit. Entries keep their order; the ones the
+// control did not have are added.
+priv fn ax_write_bag(ocx: str,p: AxProps) -> str fails { Invalid } {
+    let values: Vec<(str,str)> = [("Caption",p.caption.clone()),("BackColor","${p.back}"),("ForeColor","${p.fore}"),("Size","${p.cx};${p.cy}"),("FontName",p.font.clone()),("FontHeight","${std.f64.floor(p.size*20.0+0.5).to_i64()}")]
+    if p.kind=="ScrollBar" || p.kind=="SpinButton" {
+        values.push(("Min","${p.min}"))
+        values.push(("Max","${p.max}"))
+        values.push(("Position","${p.position}"))
+        values.push(("SmallChange","${p.small}"))
+    } else if ax_morph(p.kind) { values.push(("Value",p.value.clone())) }
+    let out = ocx.clone()
+    let missing = ""
+    let prefix = "ax:"
+    for (name,v) in values {
+        let found = false
+        for e in elements(out,"ocxPr")? {
+            if std.text.upper(xml.decode(attr(e.tag,out,"name")))!=std.text.upper(name) { continue }
+            let t = e.tag
+            prefix = out[t.name_start..t.local_start].clone()
+            let key = "${prefix}value"
+            if t.attr_qualified(out,key) is .Some(a) { out = splice(out,a.value_start,a.value_end,xml_attr_text(v)) }
+            found = true
+            break
+        }
+        if !found && (name!="Caption" || p.kind=="CommandButton" || p.kind=="Label" || ax_checked_kind(p.kind)) {
+            missing.push("<${prefix}ocxPr ${prefix}name=\"$name\" ${prefix}value=\"${xml_attr_text(v)}\"/>")
+        }
+    }
+    if missing.is_empty() { return out }
+    let root = element(out,"ocx")?
+    if root.tag.kind is .EmptyTag { return splice(out,root.close,root.end,">$missing</${out[root.tag.name_start..root.tag.name_end]}>") }
+    splice(out,root.close,root.close,missing)
+}
