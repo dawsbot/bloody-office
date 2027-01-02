@@ -220,7 +220,7 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Function Library | AutoSum | yes | |
 | Function Library | Recently Used, Financial, Logical, Text, Date & Time, Lookup, Math, More | yes | New. **Formulas → Function Library** opens Insert Function at that category |
 | Defined Names | Name Manager, Define Name | yes | Workbook and sheet scope |
-| Defined Names | Use in Formula | partial | Names appear in completion |
+| Defined Names | Use in Formula | yes | New. **Formulas → Use in Formula** lists the names the active sheet can use, sorted, with its own sheet-scoped names in place of workbook names of the same name. A name starts `=Name` in the active cell, or goes in at the cursor while a formula is edited. **Paste Names: Paste List** writes each name and what it refers to from the active cell down, in one undo step. Names also appear in completion |
 | Defined Names | Create from Selection | yes | Top row, left column, bottom row and right column labels; spaces and symbols become _, names that look like numbers or cell references get a _; workbook scope; one undo step |
 | Formula Auditing | Trace Precedents, Trace Dependents, Remove Arrows | yes | |
 | Formula Auditing | Show Formulas | yes | |
