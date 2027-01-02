@@ -1,0 +1,193 @@
+namespace sheets
+
+// Saving new signature lines and embedded objects. Existing ones are never
+// rewritten: their VML shapes, preview pictures and embedding parts stay
+// byte for byte. Deleted ones lose their VML shape and worksheet entry.
+
+priv const OLE_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject"
+priv const IMAGE_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+priv const OLE_TYPE: str = "application/vnd.openxmlformats-officedocument.oleObject"
+
+priv fn legacy_style(p: Page,o: LegacyObject,z: u64) -> str {
+    let f = o.frame
+    let x = emu_span(p,true,0,0,f.area.l,f.left)
+    let y = emu_span(p,false,0,0,f.area.t,f.top)
+    "position:absolute;margin-left:${control_points(x)};margin-top:${control_points(y)};width:${control_points(shape_width_emu(p,f))};height:${control_points(shape_height_emu(p,f))};z-index:$z"
+}
+
+priv fn legacy_client(o: LegacyObject) -> str {
+    "<x:ClientData ObjectType='Pict'><x:SizeWithCells/><x:Anchor>${control_anchor(FormControl { frame: o.frame.clone() })}</x:Anchor><x:CF>Pict</x:CF><x:AutoPict/></x:ClientData>"
+}
+
+priv fn tf(on: bool) -> str { if on { "t" } else { "f" } }
+
+// A new object's VML picture, as Excel writes one.
+priv fn legacy_shape_xml(p: Page,o: LegacyObject,id: u64,image_rid: str,z: u64) -> str {
+    let head = "<v:shape $NOTE_NS id='_x0000_s$id' type='#_x0000_t75' style='${legacy_style(p,o,z)}' filled='t' fillcolor='window [65]' stroked='t' strokecolor='windowText [64]' o:insetmode='auto'><v:fill color2='window [65]'/>"
+    if o.kind=="signature" {
+        let sig = "<o:signatureline v:ext='edit' id='${o.guid}' provid='{00000000-0000-0000-0000-000000000000}' o:suggestedsigner='${xml_attr_text(o.signer)}' o:suggestedsigner2='${xml_attr_text(o.signer_title)}' o:suggestedsigneremail='${xml_attr_text(o.email)}'"
+        if !o.instructions.is_empty() { sig.push(" o:signinginstructions='${xml_attr_text(o.instructions)}' signinginstructionsset='t'") }
+        if o.comments { sig.push(" allowcomments='t'") }
+        if !o.show_date { sig.push(" showsigndate='f'") }
+        sig.push(" issignatureline='t'/>")
+        return "$head<v:imagedata o:relid='$image_rid' o:title=''/><o:lock v:ext='edit' ungrouping='t' rotation='t' cropping='t' verticies='t' text='t' grouping='t'/>$sig${legacy_client(o)}</v:shape>"
+    }
+    "$head<v:imagedata o:relid='$image_rid' o:title='${xml_attr_text(o.label)}'/>${legacy_client(o)}</v:shape>"
+}
+
+priv fn legacy_picture(o: LegacyObject) -> Vec<u8> {
+    if o.kind=="signature" { signature_emf(o.signer,o.signer_title) } else { package_icon_emf(o.label) }
+}
+
+// The worksheet entry that ties the shape to its embedding and preview.
+priv fn ole_entry_xml(o: LegacyObject,id: u64,rid: str,pic: str) -> str {
+    let aspect = if o.icon { " dvAspect=\"DVASPECT_ICON\"" } else { "" }
+    let head = "oleObject xmlns:r=\"$DOC_REL\" progId=\"${xml_attr_text(o.prog_id)}\"$aspect shapeId=\"$id\" r:id=\"$rid\""
+    "<mc:AlternateContent xmlns:mc=\"$MC_NS\" xmlns:x14=\"$FC_X14_NS\" xmlns:xdr=\"$XDR_NS\"><mc:Choice Requires=\"x14\"><$head><objectPr defaultSize=\"0\" autoPict=\"0\" r:id=\"$pic\">${control_anchor_xml(FormControl { frame: o.frame.clone() })}</objectPr></oleObject></mc:Choice><mc:Fallback><$head/></mc:Fallback></mc:AlternateContent>"
+}
+
+priv fn free_media(z: zip.Archive,types: str,stem: str,ext: str) -> str fails { Invalid } {
+    let n: u64 = 1
+    loop {
+        let path = "$stem$n.$ext"
+        if !z.find(path).is_some() && !types.contains("/$path") { return path }
+        n += 1
+        if n>65535 { fail .File }
+    }
+}
+
+priv fn vml_max_id(vml: str) -> u64 {
+    let n: u64 = 1024
+    let from: u64 = 0
+    loop {
+        let .Ok(at) = try vml.find_from("_x0000_s",from) else { break }
+        let end = at+8
+        while end<vml.len() && vml.byte(end)>=48 && vml.byte(end)<=57 { end += 1 }
+        let id = std.num.parse_u64(vml[at+8..end]) ?? 0
+        if id>n && id<1000000 { n = id }
+        from = end
+    }
+    n
+}
+
+// The worksheet span of an <oleObject> entry, with the mc:AlternateContent
+// that wraps only it.
+priv fn ole_span(sheet: str,e: Element) -> (u64,u64) {
+    let opening = "<mc:AlternateContent"
+    let closing = "</mc:AlternateContent>"
+    let .Ok(open) = try std.text.rfind(sheet[0..e.tag.start],opening) else { return (e.tag.start,e.end) }
+    let .Ok(close) = try sheet.find_from(closing,e.end) else { return (e.tag.start,e.end) }
+    let block = sheet[open..close]
+    if block.contains("<oleObjects") || block.contains("</oleObjects") { return (e.tag.start,e.end) }
+    (open,close+closing.len())
+}
+
+priv fn save_page_legacy(mut z: zip.Archive,p: Page,path: str) fails { Invalid } {
+    let sheet = xml_part(z,path)?
+    let parts = note_parts(z,path,sheet)?
+    let keep = std.Set.new()
+    let adding = false
+    for o in p.legacy.items {
+        if o.added { adding = true } else { let _ = keep.insert(o.shape_id) }
+    }
+    // Objects read from the file and since deleted.
+    let gone = std.Set.new()
+    if !parts.vml.is_empty() {
+        let vml = xml_part(z,parts.vml)?
+        for o in legacy_in(z,path,sheet)? { if !keep.contains(o.shape_id) { let _ = gone.insert(o.shape_id) } }
+        if !gone.is_empty() {
+            let out = ""
+            let offset: u64 = 0
+            for shape in elements(vml,"shape")? {
+                let node = vml[shape.tag.start..shape.end]
+                let heads = elements(node,"shape")?
+                if heads.is_empty() || !gone.contains(vml_shape_id(node,heads[0])) { continue }
+                out.push(vml[offset..shape.tag.start])
+                offset = shape.end
+            }
+            out.push(vml[offset..vml.len()])
+            store_part(mut z,parts.vml,out)?
+            let cut = true
+            while cut {
+                cut = false
+                for e in elements(sheet,"oleObject")? {
+                    if !gone.contains(std.num.parse_u64(attr(e.tag,sheet,"shapeId")) ?? 0) { continue }
+                    let (a,b2) = ole_span(sheet,e)
+                    sheet = splice(sheet,a,b2,"")
+                    cut = true
+                    break
+                }
+            }
+            if elements(sheet,"oleObject")?.is_empty() {
+                for e in elements(sheet,"oleObjects")? {
+                    sheet = splice(sheet,e.tag.start,e.end,"")
+                    break
+                }
+            }
+        }
+    }
+    if adding {
+        if parts.vml.is_empty() {
+            let id = attach_note_part(mut z,mut parts,"vmlDrawing")?
+            let node = "<legacyDrawing xmlns:r='$DOC_REL' r:id='$id'/>"
+            sheet = insert_xml(sheet,"worksheet",["legacyDrawingHF","picture","oleObjects","controls","webPublishItems","tableParts","extLst"],node)?
+            store_part(mut z,parts.vml,note_vml_root())?
+        }
+        let vml = xml_part(z,parts.vml)?
+        let types = xml_part(z,"[Content_Types].xml")?
+        let next_id = vml_max_id(vml)+1
+        let z_index = elements(vml,"shape")?.len()+1
+        let extra = ""
+        let entries = ""
+        for o in p.legacy.items {
+            if !o.added { continue }
+            let id = next_id
+            next_id += 1
+            let media = free_media(z,types,"xl/media/image","emf")?
+            store_part(mut z,media,legacy_picture(o))?
+            types = append_xml(types,"Types","<Override PartName=\"/$media\" ContentType=\"image/x-emf\"/>")?
+            let image_rid = link_part(mut z,parts.vml,IMAGE_REL,media)?
+            extra.push(legacy_shape_xml(p,o,id,image_rid,z_index))
+            z_index += 1
+            if o.kind!="ole" { continue }
+            let bin = free_media(z,types,"xl/embeddings/oleObject","bin")?
+            store_part(mut z,bin,o.data.view_of())?
+            types = append_xml(types,"Types","<Override PartName=\"/$bin\" ContentType=\"$OLE_TYPE\"/>")?
+            let rid = free_rel(parts.rels)?
+            parts.rels = append_xml(parts.rels,"Relationships","<Relationship Id=\"$rid\" Type=\"$OLE_REL\" Target=\"/$bin\"/>")?
+            let pic = free_rel(parts.rels)?
+            parts.rels = append_xml(parts.rels,"Relationships","<Relationship Id=\"$pic\" Type=\"$IMAGE_REL\" Target=\"/$media\"/>")?
+            entries.push(ole_entry_xml(o,id,rid,pic))
+        }
+        store_part(mut z,"[Content_Types].xml",types)?
+        let vml_now = xml_part(z,parts.vml)?
+        let typed = false
+        for t in elements(vml_now,"shapetype")? { if attr(t.tag,vml_now,"id")=="_x0000_t75" { typed = true } }
+        if !typed { extra = "<v:shapetype $NOTE_NS id='_x0000_t75' coordsize='21600,21600' o:spt='75' o:preferrelative='t' path='m@4@5l@4@11@9@11@9@5xe' filled='f' stroked='f'><v:stroke joinstyle='miter'/><v:formulas><v:f eqn='if lineDrawn pixelLineWidth 0'/><v:f eqn='sum @0 1 0'/><v:f eqn='sum 0 0 @1'/><v:f eqn='prod @2 1 2'/><v:f eqn='prod @3 21600 pixelWidth'/><v:f eqn='prod @3 21600 pixelHeight'/><v:f eqn='sum @0 0 1'/><v:f eqn='prod @6 1 2'/><v:f eqn='prod @7 21600 pixelWidth'/><v:f eqn='sum @8 21600 0'/><v:f eqn='prod @7 21600 pixelHeight'/><v:f eqn='sum @10 21600 0'/></v:formulas><v:path o:extrusionok='f' gradientshapeok='t' o:connecttype='rect'/><o:lock v:ext='edit' aspectratio='t'/></v:shapetype>$extra" }
+        store_part(mut z,parts.vml,append_xml(vml_now,"xml",extra)?)?
+        if !entries.is_empty() {
+            if elements(sheet,"oleObjects")?.len()==1 { sheet = append_xml(sheet,"oleObjects",entries)? }
+            else {
+                let block = "<oleObjects>$entries</oleObjects>"
+                // oleObjects come before the controls, which Excel wraps in
+                // mc:AlternateContent where insert_xml cannot see them.
+                let at = try sheet.find("<controls")
+                let placed = false
+                if at is .Ok(c) && (try std.text.rfind(sheet[0..c],"<mc:AlternateContent")) is .Ok(open) && !sheet[open..c].contains("</") {
+                    sheet = splice(sheet,open,open,block)
+                    placed = true
+                }
+                if !placed { sheet = insert_xml(sheet,"worksheet",["controls","webPublishItems","tableParts","extLst"],block)? }
+            }
+        }
+        store_part(mut z,parts.rel_path,parts.rels)?
+    }
+    if sheet!=xml_part(z,path)? { store_part(mut z,path,sheet)? }
+}
+
+priv fn save_legacy_objects(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
+    for i in 0..pages.len() {
+        if !pages[i].legacy.changed || i>=paths.len() || pages[i].controls_blocked { continue }
+        save_page_legacy(mut z,pages[i],paths[i])?
+    }
+}

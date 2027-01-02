@@ -1,0 +1,692 @@
+namespace sheets
+
+// Insert → Equation: Office Math in a text box. An equation is a tree in
+// an arena (MathTree). It is built from linear format (the UnicodeMath
+// Excel shows in Linear mode: x^2+y^2=r^2, a/b, √(x), \sqrt(x), \pi),
+// written as OMML inside a14:m with a plain-text fallback, and read back
+// from the OMML Excel writes. equation_view.blood lays it out and draws it.
+
+// kind: row, run (italic letters, digits), word (upright text such as
+// sin), op (an operator), frac (text "bar" or "nobar"; kids numerator,
+// denominator), sup, sub (kids base, script), subsup (base, sub, sup), rad
+// (degree, body), delim (text opening, close closing; kid body), nary (text
+// the operator; kids sub, sup, body) and func (name, argument).
+priv struct MathNode {
+    kind: str = "row",
+    text: str = "",
+    close: str = "",
+    kids: Vec<u64> = [],
+}
+
+priv struct MathTree {
+    nodes: Vec<MathNode> = [],
+    root: u64 = 0,
+}
+
+priv struct MathParse {
+    chars: Vec<str> = [],
+    pos: u64 = 0,
+    depth: u64 = 0,
+}
+
+priv const MATH_NS: str = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+priv const MATH_DEPTH: u64 = 40
+
+priv fn math_add(mut t: MathTree,kind: str,text: str,kids: Vec<u64>) -> u64 {
+    t.nodes.push(MathNode { kind: kind.clone(),text: text.clone(),kids: kids.clone() })
+    t.nodes.len()-1
+}
+
+priv fn math_empty(mut t: MathTree) -> u64 { math_add(mut t,"row","",[]) }
+
+// Control words, as Excel's Math AutoCorrect list names them.
+priv fn math_word(name: str) -> str {
+    match name {
+        "alpha" => "α", "beta" => "β", "gamma" => "γ", "delta" => "δ", "epsilon" => "ε", "varepsilon" => "ε", "zeta" => "ζ", "eta" => "η", "theta" => "θ",
+        "iota" => "ι", "kappa" => "κ", "lambda" => "λ", "mu" => "μ", "nu" => "ν", "xi" => "ξ", "pi" => "π", "rho" => "ρ", "sigma" => "σ", "tau" => "τ",
+        "upsilon" => "υ", "phi" => "φ", "varphi" => "φ", "chi" => "χ", "psi" => "ψ", "omega" => "ω",
+        "Gamma" => "Γ", "Delta" => "Δ", "Theta" => "Θ", "Lambda" => "Λ", "Xi" => "Ξ", "Pi" => "Π", "Sigma" => "Σ", "Phi" => "Φ", "Psi" => "Ψ", "Omega" => "Ω",
+        "pm" => "±", "mp" => "∓", "times" => "×", "div" => "÷", "cdot" => "⋅", "le" => "≤", "leq" => "≤", "ge" => "≥", "geq" => "≥", "ne" => "≠", "neq" => "≠",
+        "approx" => "≈", "equiv" => "≡", "propto" => "∝", "infty" => "∞", "sqrt" => "√", "cbrt" => "∛", "qdrt" => "∜", "sum" => "∑", "prod" => "∏", "int" => "∫",
+        "iint" => "∬", "oint" => "∮", "partial" => "∂", "nabla" => "∇", "to" => "→", "rightarrow" => "→", "leftarrow" => "←", "cdots" => "⋯", "ldots" => "…",
+        "dots" => "…", "in" => "∈", "notin" => "∉", "subset" => "⊂", "supset" => "⊃", "cup" => "∪", "cap" => "∩", "forall" => "∀", "exists" => "∃",
+        "degree" => "°", "angle" => "∠", "atop" => "¦", "emptyset" => "∅", "prime" => "′", "ast" => "∗", "neg" => "¬", "wedge" => "∧", "vee" => "∨",
+        _ => "",
+    }
+}
+
+// The characters of a linear-format string, with control words replaced.
+priv fn math_chars(linear: str) -> Vec<str> {
+    let all: Vec<str> = []
+    for c in linear.chars() {
+        all.push(std.text.from_scalar(c))
+        if all.len()>=2000 { break }
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i<all.len() {
+        if all[i]=="\\" {
+            let j = i+1
+            let name = ""
+            while j<all.len() && math_letter(all[j]) && all[j].len()==1 {
+                name.push(all[j])
+                j += 1
+            }
+            let symbol = math_word(name)
+            if !symbol.is_empty() {
+                out.push(symbol)
+                i = j
+                // A space ends the control word, as in Excel.
+                if i<all.len() && all[i]==" " { i += 1 }
+                continue
+            }
+        }
+        out.push(all[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn math_letter(c: str) -> bool {
+    if c.len()==1 {
+        let b = c.byte(0)
+        return b>=65 && b<=90 || b>=97 && b<=122
+    }
+    let v = std.text.decode_char(c,0).c.to_u64()
+    v>=0x391 && v<=0x3C9
+}
+
+priv fn math_digit(c: str) -> bool { c.len()==1 && c.byte(0)>=48 && c.byte(0)<=57 }
+
+priv fn math_operator(c: str) -> bool {
+    let ops: Vec<str> = ["+","-","−","=","±","∓","<",">","≤","≥","≠","≈","≡","×","÷","⋅","·",",",";",":","→","←","↔","∈","∉","⊂","⊃","∪","∩","∀","∃","∝","∼","∗","∧","∨","¬","|"]
+    ops.contains(c)
+}
+
+priv fn math_nary(c: str) -> bool {
+    let ops: Vec<str> = ["∑","∏","∐","∫","∬","∭","∮","⋃","⋂"]
+    ops.contains(c)
+}
+
+priv fn math_shut(c: str) -> bool { c==")" || c=="]" || c=="}" }
+
+priv fn math_closer(c: str) -> str {
+    match c { "(" => ")", "[" => "]", "{" => "}", "⟨" => "⟩", "⌈" => "⌉", "⌊" => "⌋", _ => "" }
+}
+
+priv fn math_functions() -> Vec<str> {
+    ["sinh","cosh","tanh","sin","cos","tan","sec","csc","cot","log","ln","exp","lim","max","min","det","arg","gcd"]
+}
+
+priv fn math_parse(linear: str) -> MathTree {
+    let t = MathTree {}
+    let ps = MathParse { chars: math_chars(linear) }
+    t.root = parse_math_row(mut t,mut ps,[])
+    merge_math_runs(mut t)
+    t
+}
+
+priv fn math_at(ps: MathParse) -> str { if ps.pos<ps.chars.len() { ps.chars[ps.pos].clone() } else { "" } }
+
+priv fn math_unwrap(t: MathTree,n: u64) -> u64 {
+    let node = t.nodes[n]
+    if node.kind=="delim" && node.text=="(" && node.close==")" && node.kids.len()==1 { return node.kids[0] }
+    n
+}
+
+// Operators and operands until one of `stop` (or the end).
+priv fn parse_math_row(mut t: MathTree,mut ps: MathParse,stop: Vec<str>) -> u64 {
+    let items: Vec<u64> = []
+    let guard: u64 = 0
+    while ps.pos<ps.chars.len() && guard<4000 {
+        guard += 1
+        let c = math_at(ps)
+        if stop.contains(c) { break }
+        if c==" " { ps.pos += 1
+            continue }
+        if math_operator(c) || c=="/" || c=="¦" || c=="&" || math_closer(c).is_empty() && math_shut(c) {
+            ps.pos += 1
+            items.push(math_add(mut t,"op",if c=="-" { "−" } else { c.clone() },[]))
+            continue
+        }
+        let operand = parse_math_operand(mut t,mut ps,stop)
+        while math_at(ps)=="/" || math_at(ps)=="¦" {
+            let bar = math_at(ps)=="/"
+            ps.pos += 1
+            let den = parse_math_operand(mut t,mut ps,stop)
+            let num = math_unwrap(t,operand)
+            let bottom = math_unwrap(t,den)
+            operand = math_add(mut t,"frac",if bar { "bar" } else { "nobar" },[num,bottom])
+        }
+        items.push(operand)
+    }
+    if items.len()==1 && t.nodes[items[0]].kind=="row" { return items[0] }
+    math_add(mut t,"row","",items)
+}
+
+// Factors up to the next operator, space or fraction bar: 2a and x^2 are
+// operands, so (−b±√(b^2−4ac))/2a puts 2a in the denominator.
+priv fn parse_math_operand(mut t: MathTree,mut ps: MathParse,stop: Vec<str>) -> u64 {
+    let factors: Vec<u64> = []
+    while ps.pos<ps.chars.len() && factors.len()<400 {
+        let c = math_at(ps)
+        if c==" " || c=="/" || c=="¦" || c=="&" || math_operator(c) || stop.contains(c) || math_shut(c) { break }
+        factors.push(parse_math_factor(mut t,mut ps))
+    }
+    if factors.is_empty() { return math_empty(mut t) }
+    if factors.len()==1 { return factors[0] }
+    math_add(mut t,"row","",factors)
+}
+
+priv fn parse_math_factor(mut t: MathTree,mut ps: MathParse) -> u64 {
+    let base = parse_math_primary(mut t,mut ps)
+    let sub: Option<u64> = .None
+    let sup: Option<u64> = .None
+    loop {
+        let c = math_at(ps)
+        if c=="_" && sub.is_none() {
+            ps.pos += 1
+            sub = .Some(parse_math_script(mut t,mut ps))
+        } else if c=="^" && sup.is_none() {
+            ps.pos += 1
+            sup = .Some(parse_math_script(mut t,mut ps))
+        } else { break }
+    }
+    if sub is .Some(b) && sup is .Some(p) { return math_add(mut t,"subsup","",[base,b,p]) }
+    if sub is .Some(b) { return math_add(mut t,"sub","",[base,b]) }
+    if sup is .Some(p) { return math_add(mut t,"sup","",[base,p]) }
+    base
+}
+
+// A script is one primary, with an optional sign (e^-x).
+priv fn parse_math_script(mut t: MathTree,mut ps: MathParse) -> u64 {
+    let c = math_at(ps)
+    if c.is_empty() || c==" " { return math_empty(mut t) }
+    if c=="-" || c=="+" || c=="−" {
+        ps.pos += 1
+        let sign = math_add(mut t,"op",if c=="+" { "+" } else { "−" },[])
+        if math_at(ps).is_empty() || math_at(ps)==" " { return sign }
+        let rest = math_unwrap(t,parse_math_primary(mut t,mut ps))
+        return math_add(mut t,"row","",[sign,rest])
+    }
+    math_unwrap(t,parse_math_primary(mut t,mut ps))
+}
+
+priv fn parse_math_primary(mut t: MathTree,mut ps: MathParse) -> u64 {
+    let c = math_at(ps)
+    if c.is_empty() { return math_empty(mut t) }
+    let closer = math_closer(c)
+    if !closer.is_empty() {
+        ps.pos += 1
+        if ps.depth>=MATH_DEPTH { return math_add(mut t,"run",c,[]) }
+        ps.depth += 1
+        let body = parse_math_row(mut t,mut ps,[closer.clone()])
+        ps.depth -= 1
+        let shut = if math_at(ps)==closer { ps.pos += 1
+            closer.clone() } else { "" }
+        let n = math_add(mut t,"delim",c,[body])
+        t.nodes[n].close = shut
+        return n
+    }
+    if c=="√" || c=="∛" || c=="∜" {
+        ps.pos += 1
+        let deg = if c=="∛" { math_add(mut t,"run","3",[]) } else if c=="∜" { math_add(mut t,"run","4",[]) } else { math_empty(mut t) }
+        if ps.depth>=MATH_DEPTH { return math_add(mut t,"rad","",[deg,math_empty(mut t)]) }
+        ps.depth += 1
+        let body = 0u64
+        if math_at(ps)=="(" {
+            ps.pos += 1
+            let first = parse_math_row(mut t,mut ps,[")","&"])
+            if math_at(ps)=="&" {
+                ps.pos += 1
+                deg = first
+                body = parse_math_row(mut t,mut ps,[")"])
+            } else { body = first }
+            if math_at(ps)==")" { ps.pos += 1 }
+        } else { body = parse_math_factor(mut t,mut ps) }
+        ps.depth -= 1
+        return math_add(mut t,"rad","",[deg,body])
+    }
+    if math_nary(c) {
+        ps.pos += 1
+        let sub = math_empty(mut t)
+        let sup = math_empty(mut t)
+        let seen_sub = false
+        let seen_sup = false
+        loop {
+            if math_at(ps)=="_" && !seen_sub { ps.pos += 1
+                sub = parse_math_script(mut t,mut ps)
+                seen_sub = true }
+            else if math_at(ps)=="^" && !seen_sup { ps.pos += 1
+                sup = parse_math_script(mut t,mut ps)
+                seen_sup = true }
+            else { break }
+        }
+        while math_at(ps)==" " || math_at(ps)=="▒" { ps.pos += 1 }
+        let next = math_at(ps)
+        let body = if next.is_empty() || math_operator(next) || math_shut(next) || ps.depth>=MATH_DEPTH { math_empty(mut t) } else {
+            ps.depth += 1
+            let inner = parse_math_factor(mut t,mut ps)
+            ps.depth -= 1
+            inner
+        }
+        return math_add(mut t,"nary",c,[sub,sup,body])
+    }
+    if math_digit(c) || c=="." {
+        let text = ""
+        while math_digit(math_at(ps)) || math_at(ps)=="." && text.len()<60 {
+            text.push(math_at(ps))
+            ps.pos += 1
+        }
+        return math_add(mut t,"run",text,[])
+    }
+    if math_letter(c) {
+        for name in math_functions() {
+            let n = name.len()
+            if ps.pos+n>ps.chars.len() { continue }
+            let word = ""
+            for k in 0..n { word.push(ps.chars[ps.pos+k]) }
+            let after = if ps.pos+n<ps.chars.len() { ps.chars[ps.pos+n].clone() } else { "" }
+            if word==name && !(math_letter(after) && after.len()==1) {
+                ps.pos += n
+                return math_add(mut t,"word",word,[])
+            }
+        }
+        ps.pos += 1
+        return math_add(mut t,"run",c,[])
+    }
+    ps.pos += 1
+    math_add(mut t,"run",c,[])
+}
+
+// One canonical tree: rows inside rows are flattened, a row of one item
+// is that item, and neighbouring runs become one run, as Excel writes them.
+priv fn merge_math_runs(mut t: MathTree) {
+    if t.nodes.is_empty() { return }
+    let out = MathTree {}
+    out.root = math_copy(t,t.root,mut out,0)
+    t = move out
+}
+
+priv fn math_flat(t: MathTree,n: u64,mut into: Vec<u64>,depth: u64) {
+    for k in t.nodes[n].kids {
+        if t.nodes[k].kind=="row" && depth<MATH_DEPTH { math_flat(t,k,mut into,depth+1) } else { into.push(k) }
+    }
+}
+
+priv fn math_copy(t: MathTree,n: u64,mut out: MathTree,depth: u64) -> u64 {
+    let node = t.nodes[n]
+    if node.kind!="row" || depth>MATH_DEPTH*3 {
+        let kids: Vec<u64> = []
+        for k in node.kids { kids.push(math_copy(t,k,mut out,depth+1)) }
+        let c = math_add(mut out,node.kind,node.text,kids)
+        out.nodes[c].close = node.close.clone()
+        return c
+    }
+    let flat: Vec<u64> = []
+    math_flat(t,n,mut flat,0)
+    let kids: Vec<u64> = []
+    for k in flat {
+        let c = math_copy(t,k,mut out,depth+1)
+        if kids.len()>0 && out.nodes[c].kind=="run" && out.nodes[kids[kids.len()-1]].kind=="run" {
+            let last = kids[kids.len()-1]
+            let text = out.nodes[c].text.clone()
+            out.nodes[last].text.push(text)
+            continue
+        }
+        kids.push(c)
+    }
+    if kids.len()==1 { return kids[0] }
+    math_add(mut out,"row","",kids)
+}
+
+// ---------------------------------------------------------------------------
+// Linear format: what the editor shows for an equation.
+
+priv fn math_empty_node(t: MathTree,n: u64) -> bool { t.nodes[n].kind=="row" && t.nodes[n].kids.is_empty() }
+
+// True when the node reads back as one operand without parentheses.
+priv fn math_simple(t: MathTree,n: u64) -> bool {
+    let node = t.nodes[n]
+    match node.kind {
+        "run" | "word" => !node.text.contains(" "),
+        "delim" | "rad" | "sup" | "sub" | "subsup" => true,
+        "row" => {
+            for k in node.kids {
+                let kind = t.nodes[k].kind
+                if kind=="op" || kind=="frac" || kind=="nary" || kind=="func" || kind=="word" { return false }
+            }
+            !node.kids.is_empty()
+        },
+        _ => false,
+    }
+}
+
+// A script or radical degree: one primary, or parentheses.
+priv fn math_script_text(t: MathTree,n: u64) -> str {
+    let node = t.nodes[n]
+    let bare = node.kind=="delim" || node.kind=="rad" || node.kind=="run" && (math_char_count(node.text)==1 || math_digits(node.text))
+    if bare { return math_linear_node(t,n) }
+    "(${math_linear_node(t,n)})"
+}
+
+priv fn math_char_count(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+priv fn math_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() { if !(text.byte(i)>=48 && text.byte(i)<=57 || text.byte(i)==46) { return false } }
+    true
+}
+
+priv fn math_operand_text(t: MathTree,n: u64) -> str {
+    if math_simple(t,n) { return math_linear_node(t,n) }
+    "(${math_linear_node(t,n)})"
+}
+
+priv fn math_linear_node(t: MathTree,n: u64) -> str {
+    let node = t.nodes[n]
+    match node.kind {
+        "run" => math_plain_text(node.text),
+        "word" => node.text.clone(),
+        "op" => if node.text=="−" { "-" } else { node.text.clone() },
+        "frac" => "${math_operand_text(t,node.kids[0])}${if node.text=="nobar" { "¦" } else { "/" }}${math_operand_text(t,node.kids[1])}",
+        "sup" => "${math_script_text(t,node.kids[0])}^${math_script_text(t,node.kids[1])}",
+        "sub" => "${math_script_text(t,node.kids[0])}_${math_script_text(t,node.kids[1])}",
+        "subsup" => "${math_script_text(t,node.kids[0])}_${math_script_text(t,node.kids[1])}^${math_script_text(t,node.kids[2])}",
+        "rad" => if math_empty_node(t,node.kids[0]) { "√(${math_linear_node(t,node.kids[1])})" } else { "√(${math_linear_node(t,node.kids[0])}&${math_linear_node(t,node.kids[1])})" },
+        "delim" => "${node.text}${math_linear_node(t,node.kids[0])}${node.close}",
+        "nary" => {
+            let out = node.text.clone()
+            if !math_empty_node(t,node.kids[0]) { out.push("_${math_script_text(t,node.kids[0])}") }
+            if !math_empty_node(t,node.kids[1]) { out.push("^${math_script_text(t,node.kids[1])}") }
+            if !math_empty_node(t,node.kids[2]) { out.push(" ${math_linear_node(t,node.kids[2])}") }
+            out
+        },
+        "func" => "${math_linear_node(t,node.kids[0])} ${math_linear_node(t,node.kids[1])}",
+        _ => {
+            let out = ""
+            for i in 0..node.kids.len() {
+                let k = node.kids[i]
+                if i>0 {
+                    let prev = t.nodes[node.kids[i-1]].kind
+                    let kind = t.nodes[k].kind
+                    // Keep neighbours apart so they read back the same.
+                    if (prev=="frac" || prev=="nary" || prev=="word" || prev=="func") && kind!="op" { out.push(" ") }
+                    else if kind=="frac" && prev!="op" { out.push(" ") }
+                }
+                out.push(math_linear_node(t,k))
+            }
+            out
+        },
+    }
+}
+
+priv fn math_linear(t: MathTree) -> str {
+    if t.nodes.is_empty() { return "" }
+    math_linear_node(t,t.root)
+}
+
+// ---------------------------------------------------------------------------
+// Mathematical italic letters, which Excel writes in m:t and the fallback.
+
+priv fn math_italic(c: u32) -> u32 {
+    if c>=65 && c<=90 { return 0x1D434+c-65 }
+    if c==104 { return 0x210E }
+    if c>=97 && c<=122 { return 0x1D44E+c-97 }
+    if c>=0x391 && c<=0x3A9 { return 0x1D6E2+c-0x391 }
+    if c>=0x3B1 && c<=0x3C9 { return 0x1D6FC+c-0x3B1 }
+    c
+}
+
+priv fn math_upright(c: u32) -> u32 {
+    if c>=0x1D434 && c<=0x1D44D { return c-0x1D434+65 }
+    if c==0x210E { return 104 }
+    if c>=0x1D44E && c<=0x1D467 { return c-0x1D44E+97 }
+    if c>=0x1D6E2 && c<=0x1D6FA { return c-0x1D6E2+0x391 }
+    if c>=0x1D6FC && c<=0x1D714 { return c-0x1D6FC+0x3B1 }
+    // Bold and bold italic letters read as plain letters too.
+    if c>=0x1D400 && c<=0x1D433 { return if c<0x1D41A { c-0x1D400+65 } else { c-0x1D41A+97 } }
+    if c>=0x1D468 && c<=0x1D49B { return if c<0x1D482 { c-0x1D468+65 } else { c-0x1D482+97 } }
+    c
+}
+
+priv fn math_italic_text(text: str) -> str {
+    let out = ""
+    for c in text.chars() { out.push(std.text.from_scalar(math_italic(c))) }
+    out
+}
+
+priv fn math_plain_text(text: str) -> str {
+    let out = ""
+    for c in text.chars() { out.push(std.text.from_scalar(math_upright(c))) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// OMML.
+
+priv fn math_run_xml(text: str,upright: bool,size: u64) -> str {
+    let sty = if upright { "<m:rPr><m:sty m:val=\"p\"/></m:rPr>" } else { "" }
+    let shown = if upright { text.clone() } else { math_italic_text(text) }
+    "<m:r>$sty<a:rPr lang=\"en-US\" sz=\"$size\" b=\"0\" i=\"${if upright { "0" } else { "1" }}\"><a:latin typeface=\"Cambria Math\" panose=\"02040503050406030204\" pitchFamily=\"18\" charset=\"0\"/></a:rPr><m:t>${note_text_xml(shown)}</m:t></m:r>"
+}
+
+priv fn math_xml_node(t: MathTree,n: u64,size: u64) -> str {
+    let node = t.nodes[n]
+    match node.kind {
+        "run" => math_run_xml(node.text,false,size),
+        "op" => math_run_xml(node.text,false,size),
+        "word" => math_run_xml(node.text,true,size),
+        "frac" => "<m:f>${if node.text=="nobar" { "<m:fPr><m:type m:val=\"noBar\"/></m:fPr>" } else { "" }}<m:num>${math_xml_node(t,node.kids[0],size)}</m:num><m:den>${math_xml_node(t,node.kids[1],size)}</m:den></m:f>",
+        "sup" => "<m:sSup><m:e>${math_xml_node(t,node.kids[0],size)}</m:e><m:sup>${math_xml_node(t,node.kids[1],size)}</m:sup></m:sSup>",
+        "sub" => "<m:sSub><m:e>${math_xml_node(t,node.kids[0],size)}</m:e><m:sub>${math_xml_node(t,node.kids[1],size)}</m:sub></m:sSub>",
+        "subsup" => "<m:sSubSup><m:e>${math_xml_node(t,node.kids[0],size)}</m:e><m:sub>${math_xml_node(t,node.kids[1],size)}</m:sub><m:sup>${math_xml_node(t,node.kids[2],size)}</m:sup></m:sSubSup>",
+        "rad" => if math_empty_node(t,node.kids[0]) { "<m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg/><m:e>${math_xml_node(t,node.kids[1],size)}</m:e></m:rad>" } else { "<m:rad><m:deg>${math_xml_node(t,node.kids[0],size)}</m:deg><m:e>${math_xml_node(t,node.kids[1],size)}</m:e></m:rad>" },
+        "delim" => {
+            let pr = if node.text=="(" && node.close==")" { "" } else { "<m:dPr><m:begChr m:val=\"${escaped_attr(node.text)}\"/><m:endChr m:val=\"${escaped_attr(node.close)}\"/></m:dPr>" }
+            "<m:d>$pr<m:e>${math_xml_node(t,node.kids[0],size)}</m:e></m:d>"
+        },
+        "nary" => {
+            let loc = if node.text=="∑" || node.text=="∏" || node.text=="∐" || node.text=="⋃" || node.text=="⋂" { "undOvr" } else { "subSup" }
+            let hide = ""
+            if math_empty_node(t,node.kids[0]) { hide.push("<m:subHide m:val=\"1\"/>") }
+            if math_empty_node(t,node.kids[1]) { hide.push("<m:supHide m:val=\"1\"/>") }
+            "<m:nary><m:naryPr><m:chr m:val=\"${node.text}\"/><m:limLoc m:val=\"$loc\"/>$hide</m:naryPr><m:sub>${math_xml_node(t,node.kids[0],size)}</m:sub><m:sup>${math_xml_node(t,node.kids[1],size)}</m:sup><m:e>${math_xml_node(t,node.kids[2],size)}</m:e></m:nary>"
+        },
+        "func" => "<m:func><m:fName>${math_xml_node(t,node.kids[0],size)}</m:fName><m:e>${math_xml_node(t,node.kids[1],size)}</m:e></m:func>",
+        _ => {
+            let out = ""
+            for k in node.kids { out.push(math_xml_node(t,k,size)) }
+            out
+        },
+    }
+}
+
+// The a14:m paragraph content Excel writes for a display equation.
+priv fn math_para_xml(t: MathTree,size: u64) -> str {
+    let body = if t.nodes.is_empty() { "" } else { math_xml_node(t,t.root,size) }
+    "<a14:m><m:oMathPara xmlns:m=\"$MATH_NS\"><m:oMathParaPr><m:jc m:val=\"centerGroup\"/></m:oMathParaPr><m:oMath xmlns:m=\"$MATH_NS\">$body</m:oMath></m:oMathPara></a14:m>"
+}
+
+// The fallback shows the linear format in Cambria Math, as Excel's does.
+priv fn math_fallback_text(t: MathTree) -> str { math_italic_text(math_linear(t)) }
+
+// A minimal DOM of the OMML, for reading.
+priv struct OmNode { name: str = "", val: str = "", text: str = "", kids: Vec<u64> = [] }
+
+priv fn om_nodes(source: str) -> Vec<OmNode> fails { Invalid } {
+    let sc = xml.Scanner.new()
+    sc.push(source)
+    sc.finish()
+    let nodes: Vec<OmNode> = []
+    let stack: Vec<u64> = []
+    loop {
+        let .Ok(step) = try sc.next() else { fail .File }
+        let .Token { token: t } = step else { break }
+        let buf = sc.buffer()
+        if t.kind is .StartTag | .EmptyTag {
+            let name = std.text.from_utf8_slice(t.local(buf)) ?? ""
+            nodes.push(OmNode { name,val: attr(t,buf,"val") })
+            let n = nodes.len()-1
+            if nodes.len()>20000 { fail .File }
+            if !stack.is_empty() { nodes[stack[stack.len()-1]].kids.push(n) }
+            if t.kind is .StartTag { stack.push(n) }
+            if stack.len()>200 { fail .File }
+        } else if t.kind is .EndTag {
+            if stack.is_empty() { fail .File }
+            if (try stack.pop()).is_err() { fail .File }
+        } else if t.kind is .Text | .Cdata && !stack.is_empty() {
+            let top = stack[stack.len()-1]
+            if nodes[top].name=="t" {
+                let raw = t.content(buf)
+                let text = if t.kind is .Cdata { std.text.from_utf8_slice(raw) ?? "" } else { xml.decode(raw) }
+                nodes[top].text.push(text)
+            }
+        }
+    }
+    nodes
+}
+
+priv fn om_child(dom: Vec<OmNode>,n: u64,name: str) -> Option<u64> {
+    for k in dom[n].kids { if dom[k].name==name { return .Some(k) } }
+    .None
+}
+
+// The m:val of a property such as m:fPr/m:type.
+priv fn om_prop(dom: Vec<OmNode>,n: u64,props: str,name: str) -> Option<str> {
+    let .Some(p) = om_child(dom,n,props) else { return .None }
+    let .Some(k) = om_child(dom,p,name) else { return .None }
+    .Some(dom[k].val.clone())
+}
+
+priv fn om_on(value: Option<str>) -> bool {
+    let .Some(v) = value else { return false }
+    v.is_empty() || v=="1" || v=="on" || v=="true"
+}
+
+priv fn om_row(dom: Vec<OmNode>,n: Option<u64>,mut t: MathTree,depth: u64) -> u64 {
+    let .Some(i) = n else { return math_empty(mut t) }
+    let kids: Vec<u64> = []
+    for k in dom[i].kids {
+        let .Some(m) = om_math(dom,k,mut t,depth+1) else { continue }
+        kids.push(m)
+    }
+    if kids.len()==1 && t.nodes[kids[0]].kind=="row" { return kids[0] }
+    math_add(mut t,"row","",kids)
+}
+
+priv fn om_math(dom: Vec<OmNode>,n: u64,mut t: MathTree,depth: u64) -> Option<u64> {
+    let node = dom[n]
+    if depth>MATH_DEPTH*3 { return .None }
+    let name = node.name
+    if name.ends_with("Pr") || name=="ctrlPr" { return .None }
+    match name {
+        "r" => {
+            let text = ""
+            for k in node.kids { if dom[k].name=="t" { text.push(dom[k].text) } }
+            let plain = math_plain_text(text)
+            let upright = om_prop(dom,n,"rPr","sty") is .Some(s) && s=="p"
+            let kind = if math_char_count(plain)==1 && (math_operator(plain) || plain=="/") { "op" } else if upright { "word" } else { "run" }
+            return .Some(math_add(mut t,kind,plain,[]))
+        },
+        "f" => {
+            let bar = om_prop(dom,n,"fPr","type") ?? "bar"
+            let num = om_row(dom,om_child(dom,n,"num"),mut t,depth)
+            let den = om_row(dom,om_child(dom,n,"den"),mut t,depth)
+            return .Some(math_add(mut t,"frac",if bar=="noBar" { "nobar" } else { "bar" },[num,den]))
+        },
+        "sSup" => {
+            let e = om_row(dom,om_child(dom,n,"e"),mut t,depth)
+            let p = om_row(dom,om_child(dom,n,"sup"),mut t,depth)
+            return .Some(math_add(mut t,"sup","",[e,p]))
+        },
+        "sSub" => {
+            let e = om_row(dom,om_child(dom,n,"e"),mut t,depth)
+            let b = om_row(dom,om_child(dom,n,"sub"),mut t,depth)
+            return .Some(math_add(mut t,"sub","",[e,b]))
+        },
+        "sSubSup" => {
+            let e = om_row(dom,om_child(dom,n,"e"),mut t,depth)
+            let b = om_row(dom,om_child(dom,n,"sub"),mut t,depth)
+            let p = om_row(dom,om_child(dom,n,"sup"),mut t,depth)
+            return .Some(math_add(mut t,"subsup","",[e,b,p]))
+        },
+        "rad" => {
+            let hidden = om_on(om_prop(dom,n,"radPr","degHide"))
+            let deg = if hidden { math_empty(mut t) } else { om_row(dom,om_child(dom,n,"deg"),mut t,depth) }
+            let e = om_row(dom,om_child(dom,n,"e"),mut t,depth)
+            return .Some(math_add(mut t,"rad","",[deg,e]))
+        },
+        "d" => {
+            let open = om_prop(dom,n,"dPr","begChr") ?? "("
+            let close = om_prop(dom,n,"dPr","endChr") ?? ")"
+            let sep = om_prop(dom,n,"dPr","sepChr") ?? "|"
+            let parts: Vec<u64> = []
+            for k in node.kids {
+                if dom[k].name!="e" { continue }
+                if !parts.is_empty() { parts.push(math_add(mut t,"op",sep,[])) }
+                parts.push(om_row(dom,.Some(k),mut t,depth))
+            }
+            let body = if parts.len()==1 { parts[0] } else { math_add(mut t,"row","",parts) }
+            let d = math_add(mut t,"delim",open,[body])
+            t.nodes[d].close = close
+            return .Some(d)
+        },
+        "nary" => {
+            let chr = om_prop(dom,n,"naryPr","chr") ?? "∫"
+            let sub = if om_on(om_prop(dom,n,"naryPr","subHide")) { math_empty(mut t) } else { om_row(dom,om_child(dom,n,"sub"),mut t,depth) }
+            let sup = if om_on(om_prop(dom,n,"naryPr","supHide")) { math_empty(mut t) } else { om_row(dom,om_child(dom,n,"sup"),mut t,depth) }
+            let e = om_row(dom,om_child(dom,n,"e"),mut t,depth)
+            return .Some(math_add(mut t,"nary",if chr.is_empty() { "∫" } else { chr },[sub,sup,e]))
+        },
+        "func" => {
+            let f = om_row(dom,om_child(dom,n,"fName"),mut t,depth)
+            let e = om_row(dom,om_child(dom,n,"e"),mut t,depth)
+            return .Some(math_add(mut t,"func","",[f,e]))
+        },
+        "t" => return .Some(math_add(mut t,"run",math_plain_text(node.text),[])),
+        _ => {},
+    }
+    // Accents, bars, boxes, limits, arrays and matrices show their parts in a row.
+    .Some(om_row(dom,.Some(n),mut t,depth))
+}
+
+// The equation in OMML source (an m:oMathPara or m:oMath, or any text
+// holding one).
+priv fn math_from_omml(source: str) -> MathTree fails { Invalid } {
+    let dom = om_nodes(source)?
+    let t = MathTree {}
+    let roots: Vec<u64> = []
+    for i in 0..dom.len() {
+        if dom[i].name=="oMath" { roots.push(i) }
+    }
+    if roots.is_empty() { fail .File }
+    let parts: Vec<u64> = []
+    for r in roots { parts.push(om_row(dom,.Some(r),mut t,0)) }
+    t.root = if parts.len()==1 { parts[0] } else { math_add(mut t,"row","",parts) }
+    merge_math_runs(mut t)
+    t
+}
+
+// ---------------------------------------------------------------------------
+// The equation gallery (Insert → Equation), in linear format.
+
+priv struct GalleryEquation { key: str, name: str, linear: str }
+
+priv fn equation_gallery() -> Vec<GalleryEquation> {
+    [
+        GalleryEquation { key: "area",name: "Area of Circle",linear: "A=πr^2" },
+        GalleryEquation { key: "binomial",name: "Binomial Theorem",linear: "(x+a)^n=∑_(k=0)^n (n¦k)x^k a^(n-k)" },
+        GalleryEquation { key: "expansion",name: "Expansion of a Sum",linear: "(1+x)^n=1+nx/1!+(n(n-1)x^2)/2!+⋯" },
+        GalleryEquation { key: "fourier",name: "Fourier Series",linear: "f(x)=a_0+∑_(n=1)^∞ (a_n cos nπx/L+b_n sin nπx/L)" },
+        GalleryEquation { key: "pythagorean",name: "Pythagorean Theorem",linear: "a^2+b^2=c^2" },
+        GalleryEquation { key: "quadratic",name: "Quadratic Formula",linear: "x=(-b±√(b^2-4ac))/2a" },
+        GalleryEquation { key: "taylor",name: "Taylor Expansion",linear: "e^x=1+x/1!+x^2/2!+x^3/3!+⋯,  -∞<x<∞" },
+        GalleryEquation { key: "trig1",name: "Trig Identity 1",linear: "sin α±sin β=2 sin 1/2(α±β)cos 1/2(α∓β)" },
+        GalleryEquation { key: "trig2",name: "Trig Identity 2",linear: "cos α+cos β=2 cos 1/2(α+β)cos 1/2(α-β)" },
+    ]
+}

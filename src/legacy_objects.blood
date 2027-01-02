@@ -1,0 +1,467 @@
+namespace sheets
+
+// Insert → Signature Line and Insert → Object. Excel keeps both as
+// pictures in the sheet's legacy VML drawing: a signature line is a VML
+// picture with o:signatureline settings, and an embedded object is a VML
+// picture (its preview) that a worksheet <oleObject> entry ties to a part
+// under xl/embeddings. Sheets reads and draws them, keeps the parts of
+// existing ones as they are, and adds new ones. It never signs, and it
+// never opens or runs an embedded object.
+
+priv struct LegacyObject {
+    // "signature" or "ole".
+    kind: str = "signature",
+    frame: ChartFrame = ChartFrame {},
+    // The VML shape id (_x0000_s1025 is 1025); 0 until a new one is saved.
+    shape_id: u64 = 0,
+    added: bool = false,
+    // Signature Setup.
+    signer: str = "",
+    signer_title: str = "",
+    email: str = "",
+    instructions: str = "",
+    comments: bool = false,
+    show_date: bool = true,
+    guid: str = "",
+    // Objects: the OLE class (Package for a packaged file), the label under
+    // the icon, whether it shows as an icon, and for new ones the compound
+    // file that embeds it.
+    prog_id: str = "",
+    label: str = "",
+    icon: bool = true,
+    data: Vec<u8> = [],
+}
+
+priv struct LegacyObjects {
+    items: Vec<LegacyObject> = [],
+    changed: bool = false,
+}
+
+// The Signature Setup and Object dialogs while they are open.
+priv struct SignatureDraft {
+    signer: str = "",
+    signer_title: str = "",
+    email: str = "",
+    instructions: str = "",
+    comments: bool = false,
+    show_date: bool = true,
+}
+
+priv struct ObjectDraft {
+    path: str = "",
+    error: str = "",
+}
+
+// The floating-layer index of legacy object n is LEGACY_BASE plus n.
+priv const LEGACY_BASE: u64 = 2199023255552
+priv const LEGACY_LIMIT: u64 = 256
+priv const SIGNATURE_W: u64 = 1828800
+priv const SIGNATURE_H: u64 = 914400
+
+// ---------------------------------------------------------------------------
+// Reading.
+
+priv fn vml_shape_id(node: str,e: Element) -> u64 {
+    for key in ["id","spid"] {
+        let id = attr(e.tag,node,key)
+        if id.starts_with("_x0000_s") {
+            let n = std.num.parse_u64(id[8..id.len()]) ?? 0
+            if n>0 { return n }
+        }
+    }
+    0
+}
+
+priv fn vml_anchor(node: str) -> Option<ChartFrame> fails { Invalid } {
+    let .Some(anchor) = client_value(node,"Anchor")? else { return .None }
+    let nums: Vec<u64> = []
+    for part in anchor.split(",") { nums.push(std.num.parse_u64(part.trim()) ?? 0) }
+    if nums.len()!=8 || nums[0]>16383 || nums[4]>16383 || nums[2]>1048575 || nums[6]>1048575 { return .None }
+    .Some(ChartFrame { area: Rect { l: nums[0],t: nums[2],r: nums[4],b: nums[6] },left: nums[1]*9525,top: nums[3]*9525,right: nums[5]*9525,bottom: nums[7]*9525 })
+}
+
+priv fn vml_flag(node: str,e: Element,key: str,fallback: bool) -> bool {
+    let v = std.text.ascii_lower_str(attr(e.tag,node,key))
+    if v.is_empty() { return fallback }
+    v=="t" || v=="true" || v=="1"
+}
+
+// The progId and display aspect of each worksheet <oleObject>, by shape id.
+priv fn ole_entries(sheet: str) -> Map<u64,(str,bool)> fails { Invalid } {
+    let out: Map<u64,(str,bool)> = Map.new()
+    if !sheet.contains("oleObject") { return out }
+    for e in elements(sheet,"oleObject")? {
+        let id = std.num.parse_u64(attr(e.tag,sheet,"shapeId")) ?? 0
+        if id==0 || out.contains(id) { continue }
+        out.insert(id,(xml.decode(attr(e.tag,sheet,"progId")),attr(e.tag,sheet,"dvAspect")=="DVASPECT_ICON"))
+    }
+    out
+}
+
+priv fn legacy_in(z: zip.Archive,path: str,sheet: str) -> Vec<LegacyObject> fails { Invalid } {
+    let out: Vec<LegacyObject> = []
+    if !sheet.contains("legacyDrawing") { return out }
+    let parts = note_parts(z,path,sheet)?
+    if parts.vml.is_empty() { return out }
+    let vml = xml_part(z,parts.vml)?
+    if !vml.contains("Pict") { return out }
+    let ole = ole_entries(sheet)?
+    for shape in elements(vml,"shape")? {
+        let node = vml[shape.tag.start..shape.end]
+        let clients = elements(node,"ClientData")?
+        if clients.len()!=1 || attr(clients[0].tag,node,"ObjectType")!="Pict" { continue }
+        let heads = elements(node,"shape")?
+        if heads.is_empty() { continue }
+        let id = vml_shape_id(node,heads[0])
+        let .Some(frame) = vml_anchor(node)? else { continue }
+        let sig = elements(node,"signatureline")?
+        if !sig.is_empty() && vml_flag(node,sig[0],"issignatureline",false) {
+            let e = sig[0]
+            out.push(LegacyObject { kind: "signature",frame,shape_id: id,signer: xml.decode(attr(e.tag,node,"suggestedsigner")),
+                signer_title: xml.decode(attr(e.tag,node,"suggestedsigner2")),email: xml.decode(attr(e.tag,node,"suggestedsigneremail")),
+                instructions: xml.decode(attr(e.tag,node,"signinginstructions")),comments: vml_flag(node,e,"allowcomments",false),
+                show_date: vml_flag(node,e,"showsigndate",true),guid: attr(e.tag,node,"id") })
+        } else if ole.lookup(id) is .Some((prog,icon)) {
+            let label = ""
+            for img in elements(node,"imagedata")? { label = xml.decode(attr(img.tag,node,"title")) }
+            out.push(LegacyObject { kind: "ole",frame,shape_id: id,prog_id: prog,icon,label })
+        }
+        if out.len()>=LEGACY_LIMIT { break }
+    }
+    out
+}
+
+// Unreadable markup leaves the objects undrawn; their parts stay as they are.
+priv fn read_legacy_objects(z: zip.Archive,mut p: Page,sheet: str) {
+    p.legacy.items = legacy_in(z,p.worksheet_path,sheet) ?? []
+}
+
+// ---------------------------------------------------------------------------
+// Inserting.
+
+priv fn legacy_frame(p: Page,cx: u64,cy: u64) -> ChartFrame {
+    let l = std.num.min(p.selected%16384,16380)
+    let t = std.num.min(p.selected/16384,1048568)
+    let (r,right) = emu_walk(p,true,l,0,cx)
+    let (bottom_row,bottom) = emu_walk(p,false,t,0,cy)
+    ChartFrame { area: Rect { l,t,r,b: bottom_row },right,bottom,changed: true }
+}
+
+priv fn replay_legacy(mut p: Page,before: Vec<LegacyObject>,after: Vec<LegacyObject>,undo: bool) {
+    p.legacy.items = if undo { before.clone() } else { after.clone() }
+    p.legacy.changed = true
+}
+
+priv fn commit_legacy(mut b: Book,move next: Vec<LegacyObject>,info: str) {
+    let tab = b.tab
+    let before = b.pages[tab].legacy.items.clone()
+    let batch = b.pages[tab].batch+1
+    b.pages[tab].batch = batch
+    let selected = b.pages[tab].selected
+    b.pages[tab].legacy.items = next.clone()
+    b.pages[tab].legacy.changed = true
+    b.pages[tab].undo.push(Edit { id: selected,before: "",after: "",batch,layout: boxed_layout(.LegacyChange { before,after: move next }) })
+    b.pages[tab].redo.clear()
+    b.dirty = true
+    b.info = info.clone()
+}
+
+priv fn legacy_blocked(mut b: Book) -> bool {
+    let p = b.pages[b.tab]
+    if p.locked { b.info = "Protected sheet"
+        return true }
+    if p.controls_blocked || p.notes.blocked { b.info = "This sheet's drawing could not be read, so objects cannot be added"
+        return true }
+    if p.legacy.items.len()>=LEGACY_LIMIT { b.info = "This sheet has too many objects"
+        return true }
+    false
+}
+
+priv fn legacy_guid(p: Page) -> str {
+    let used = std.Set.new()
+    for o in p.legacy.items { let _ = used.insert(o.guid.clone()) }
+    thread_guid(p.selected*31+p.legacy.items.len()+0x5167,used)
+}
+
+priv fn insert_signature(mut b: Book,d: SignatureDraft) {
+    if legacy_blocked(mut b) { return }
+    let p = b.pages[b.tab]
+    let o = LegacyObject { kind: "signature",frame: legacy_frame(p,SIGNATURE_W,SIGNATURE_H),added: true,signer: d.signer.trim().clone(),
+        signer_title: d.signer_title.trim().clone(),email: d.email.trim().clone(),instructions: d.instructions.clone(),comments: d.comments,
+        show_date: d.show_date,guid: legacy_guid(p) }
+    let next = p.legacy.items.clone()
+    next.push(move o)
+    commit_legacy(mut b,move next,"Signature line inserted. Sheets keeps it for signing in Excel; it cannot sign")
+}
+
+priv fn file_label(path: str) -> str {
+    let name = std.path.file_name_in(.Posix,path) ?? ""
+    if name.contains("\\") {
+        let parts = name.split("\\")
+        name = parts[parts.len()-1].clone()
+    }
+    if name.is_empty() { "Object" } else { name.clone() }
+}
+
+// Create from File: the file is copied into the workbook as a Package
+// object shown as an icon. Nothing runs or opens it.
+priv fn insert_package(mut b: Book,path: str,data: [u8]) -> bool {
+    if legacy_blocked(mut b) { return false }
+    let label = file_label(path)
+    let .Ok(bin) = try package_object(label,data) else { b.info = "The file is too large to embed (4 MB at most)"
+        return false }
+    let count = std.num.min(math_char_count(label),40)
+    let w = std.num.max(96,count*7+8)
+    let p = b.pages[b.tab]
+    let o = LegacyObject { kind: "ole",frame: legacy_frame(p,w*9525,76*9525),added: true,prog_id: "Package",label: label.clone(),icon: true,data: bin }
+    let next = p.legacy.items.clone()
+    next.push(move o)
+    commit_legacy(mut b,move next,"$label embedded as a package. Sheets never opens embedded objects")
+    true
+}
+
+priv fn delete_legacy(mut b: Book,n: u64) {
+    let p = b.pages[b.tab]
+    if n>=p.legacy.items.len() { return }
+    if p.locked { b.info = "Protected sheet"
+        return }
+    let next: Vec<LegacyObject> = []
+    for i in 0..p.legacy.items.len() { if i!=n { next.push(p.legacy.items[i].clone()) } }
+    commit_legacy(mut b,move next,"Object deleted")
+}
+
+priv fn legacy_about(o: LegacyObject) -> str {
+    if o.kind=="signature" {
+        let who = if o.signer.is_empty() { "no suggested signer" } else { "suggested signer ${o.signer}" }
+        return "Signature line ($who). Sign it in Excel; Sheets keeps it but cannot sign"
+    }
+    let what = if o.prog_id=="Package" { "Package" } else if o.prog_id.is_empty() { "Embedded" } else { o.prog_id.clone() }
+    "$what object${if o.label.is_empty() { "" } else { " ${o.label}" }}. Sheets never opens or runs embedded objects"
+}
+
+priv fn read_object_file(mut b: Book,path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded(path,PACKAGE_LIMIT) else {
+        b.object_dialog = .Some(ObjectDraft { path: path.clone(),error: "Cannot read that file, or it is larger than 4 MB" })
+        return false
+    }
+    if insert_package(mut b,path,data.view_of()) {
+        b.object_dialog = .None
+        return true
+    }
+    b.object_dialog = .Some(ObjectDraft { path: path.clone(),error: b.info.clone() })
+    false
+}
+
+priv fn legacy_command(mut b: Book,op: str) -> bool needs { std.sys.Fs, ui.desktop.Host } {
+    if op=="sig:open" {
+        if !legacy_blocked(mut b) { b.signature_dialog = .Some(SignatureDraft {}) }
+        return true
+    }
+    if op=="ole:open" {
+        if !legacy_blocked(mut b) { b.object_dialog = .Some(ObjectDraft {}) }
+        return true
+    }
+    if op.starts_with("legacy:pick:") {
+        let n = std.num.parse_u64(op[12..op.len()]) ?? 0
+        if n<b.pages[b.tab].legacy.items.len() {
+            b.legacy_index = n.to_i64()
+            b.info = legacy_about(b.pages[b.tab].legacy.items[n])
+        }
+        return true
+    }
+    if op=="legacy:delete" {
+        if b.legacy_index>=0 { delete_legacy(mut b,b.legacy_index.to_u64()) }
+        b.legacy_index = -1
+        return true
+    }
+    if op.starts_with("sig:") {
+        let .Some(d) = b.signature_dialog.clone() else { return true }
+        if op=="sig:cancel" { b.signature_dialog = .None }
+        else if op=="sig:comments" {
+            d.comments = !d.comments
+            b.signature_dialog = .Some(d)
+        } else if op=="sig:date" {
+            d.show_date = !d.show_date
+            b.signature_dialog = .Some(d)
+        } else if op=="sig:ok" {
+            b.signature_dialog = .None
+            insert_signature(mut b,d)
+        }
+        return true
+    }
+    if op.starts_with("ole:") {
+        let .Some(d) = b.object_dialog.clone() else { return true }
+        if op=="ole:cancel" { b.object_dialog = .None }
+        else if op=="ole:browse" {
+            let path = if !b.picture_probe.is_empty() { b.picture_probe.clone() } else if std.os.linux() { d.path.clone() } else {
+                let .Some(paths) = ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: [] }) ?? .None else { return true }
+                if paths.is_empty() { return true }
+                paths[0].clone()
+            }
+            if !path.is_empty() { let _ = read_object_file(mut b,path) }
+        } else if op=="ole:ok" {
+            if d.path.trim().is_empty() { b.object_dialog = .Some(ObjectDraft { error: "Choose a file to embed" })
+                return true }
+            let _ = read_object_file(mut b,d.path.trim())
+        }
+        return true
+    }
+    false
+}
+
+priv fn legacy_setting(mut b: Book,key: str,text: str) -> bool {
+    if key=="olePath" {
+        if b.object_dialog.clone() is .Some(found) {
+            let d = found.clone()
+            d.path = text.clone()
+            d.error = ""
+            b.object_dialog = .Some(d)
+        }
+        return true
+    }
+    if !key.starts_with("sig") { return false }
+    let .Some(d) = b.signature_dialog.clone() else { return false }
+    match key {
+        "sigSigner" => d.signer = text.clone(),
+        "sigTitle" => d.signer_title = text.clone(),
+        "sigEmail" => d.email = text.clone(),
+        "sigInstructions" => d.instructions = text.clone(),
+        _ => return false,
+    }
+    b.signature_dialog = .Some(d)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Drawing.
+
+priv fn legacy_boxes(b: Book,xs: Vec<Edge>,ys: Vec<Edge>,width: f32,height: f32) -> Vec<ChartBox> {
+    let p = b.pages[b.tab]
+    let boxes: Vec<ChartBox> = []
+    let zoom = magnification(p)
+    for n in 0..p.legacy.items.len() {
+        let o = p.legacy.items[n]
+        let r = shape_rect(xs,ys,o.frame.area,o.frame,zoom)
+        if r.x>=width || r.y>=height || r.w<2.0 || r.h<2.0 { continue }
+        r.w = std.num.min(r.w,width-r.x)
+        r.h = std.num.min(r.h,height-r.y)
+        boxes.push(ChartBox { index: LEGACY_BASE+n,rect: r })
+    }
+    boxes
+}
+
+priv fn legacy_text(mut v: ui.View<Msg>,key: str,text: str,x: f32,y: f32,w: f32,h: f32,size: f32,center: bool) {
+    if text.is_empty() || w<2.0 || h<2.0 { return }
+    let words = v.style(ui.Style { color: color(0x000000),clip_children: true,font: ui.Font { size_pt: size } })
+    v.row(key,ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { left: x,top: y,specified: true } }) { mut v =>
+        v.row("cell",ui.Box { w: .Fixed(w),h: .Fixed(h),align: .Center,justify: if center { .Center } else { .Start },style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.text("label",text,words)
+        }
+    }
+}
+
+// Excel's unsigned signature line: an X, the line, then the suggested
+// signer and title under it.
+priv fn signature_content(mut v: ui.View<Msg>,o: LegacyObject,w: f32,h: f32) {
+    let k = std.num.min(w/192.0,h/96.0)
+    control_fill(mut v,0.0,0.0,w,h,0xffffff,0.0)
+    legacy_text(mut v,"mark","X",8.0*k,18.0*k,30.0*k,40.0*k,22.0*k,false)
+    control_fill(mut v,6.0*k,62.0*k,std.num.max(w-12.0*k,1.0),std.num.max(k,1.0),0x000000,0.0)
+    legacy_text(mut v,"signer",o.signer,8.0*k,64.0*k,w-16.0*k,16.0*k,10.0*k,false)
+    legacy_text(mut v,"role",o.signer_title,8.0*k,79.0*k,w-16.0*k,14.0*k,8.5*k,false)
+}
+
+// An embedded object: the Packager icon and label, or for other objects a
+// frame naming the class. Excel's preview pictures are metafiles, which
+// Sheets does not paint.
+priv fn ole_content(mut v: ui.View<Msg>,o: LegacyObject,w: f32,h: f32) {
+    control_fill(mut v,0.0,0.0,w,h,0xffffff,0.0)
+    if !o.icon {
+        control_frame(mut v,0.0,0.0,w,h,0xffffff,0xa0a8a4,0.0)
+        legacy_text(mut v,"what",if o.prog_id.is_empty() { "Embedded object" } else { o.prog_id.clone() },4.0,0.0,w-8.0,h,11.0,true)
+        return
+    }
+    let k = std.num.min(h/76.0,2.0)
+    let x = w/2.0-14.0*k
+    control_frame(mut v,x,4.0*k,28.0*k,38.0*k,0xf4f7f5,0x5f6b66,0.0)
+    control_fill(mut v,x+18.0*k,4.0*k,10.0*k,10.0*k,0xffffff,0.0)
+    v.canvas_static("fold",ui.Size { w,h }) { mut ctx =>
+        let st = ui.canvas.StrokeStyle { width: 1.0,ink: ui.Color.from_rgb(0x5f6b66,1.0) }
+        ctx.line(ui.canvas.Pt { x: x+18.0*k,y: 4.0*k },ui.canvas.Pt { x: x+28.0*k,y: 14.0*k },st)
+        ctx.line(ui.canvas.Pt { x: x+18.0*k,y: 4.0*k },ui.canvas.Pt { x: x+18.0*k,y: 14.0*k },st)
+        ctx.line(ui.canvas.Pt { x: x+18.0*k,y: 14.0*k },ui.canvas.Pt { x: x+28.0*k,y: 14.0*k },st)
+        let rows: Vec<(f32,f32)> = [(22.0,16.0),(28.0,16.0),(34.0,12.0)]
+        for (y,len) in rows { ctx.line(ui.canvas.Pt { x: x+6.0*k,y: y*k },ui.canvas.Pt { x: x+(6.0+len)*k,y: y*k },st) }
+    }
+    legacy_text(mut v,"label",if o.label.is_empty() { o.prog_id.clone() } else { o.label.clone() },2.0,46.0*k,w-4.0,20.0*k,9.0*k,true)
+}
+
+priv fn floating_legacy(mut v: ui.View<Msg>,b: Book,item: ChartBox) {
+    let n = item.index-LEGACY_BASE
+    let p = b.pages[b.tab]
+    if n>=p.legacy.items.len() { return }
+    let o = p.legacy.items[n]
+    let r = item.rect
+    v.row("legacy$n",ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { left: std.num.max(0.0,r.x),top: std.num.max(0.0,r.y),specified: true } }) { mut v =>
+        v.stack("object",ui.Box { w: .Fixed(r.w),h: .Fixed(r.h),style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            if o.kind=="signature" { signature_content(mut v,o,r.w,r.h) } else { ole_content(mut v,o,r.w,r.h) }
+            if b.legacy_index==n.to_i64() {
+                selection_marks(mut v,false)
+                v.key(.Delete,ui.Mods {},.Run { op: "legacy:delete" })
+                v.key(.Backspace,ui.Mods {},.Run { op: "legacy:delete" })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dialogs.
+
+priv fn signature_dialog_view(d: SignatureDraft,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    v.key(.Enter,ui.Mods {},.Run { op: "sig:ok" })
+    v.key(.Escape,ui.Mods {},.Run { op: "sig:cancel" })
+    macro_frame(mut v,s,"signature",520.0,520.0) { mut v =>
+        v.text_box("title","Signature Setup",.Fill,.Fixed(28.0),s.title)
+        v.text_box("about","Excel lets the signer sign this line. Sheets keeps the line and its settings but cannot sign.",.Fill,.Fixed(40.0),s.muted)
+        v.text_box("signerLabel","Suggested signer (for example, John Doe):",.Fill,.Fixed(22.0),s.text)
+        v.field("sigSigner","",d.signer,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "sigSigner",text: t } }
+        v.text_box("titleLabel","Suggested signer's title (for example, Manager):",.Fill,.Fixed(22.0),s.text)
+        v.field("sigTitle","",d.signer_title,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "sigTitle",text: t } }
+        v.text_box("emailLabel","Suggested signer's e-mail address:",.Fill,.Fixed(22.0),s.text)
+        v.field("sigEmail","",d.email,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "sigEmail",text: t } }
+        v.text_box("instructionsLabel","Instructions to the signer:",.Fill,.Fixed(22.0),s.text)
+        v.field("sigInstructions","",d.instructions,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "sigInstructions",text: t } }
+        v.button_box("comments","${if d.comments { "☑" } else { "☐" }} Allow the signer to add comments in the Sign dialog",.Fill,.Fixed(28.0),s.plain,.Run { op: "sig:comments" })
+        v.button_box("date","${if d.show_date { "☑" } else { "☐" }} Show sign date in signature line",.Fill,.Fixed(28.0),s.plain,.Run { op: "sig:date" })
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("ok","OK",.Fixed(96.0),.Fill,s.primary,.Run { op: "sig:ok" })
+            v.button_box("cancel","Cancel",.Fixed(96.0),.Fill,s.plain,.Run { op: "sig:cancel" })
+        }
+    }
+}
+
+priv fn object_dialog_view(d: ObjectDraft,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    v.key(.Enter,ui.Mods {},.Run { op: "ole:ok" })
+    v.key(.Escape,ui.Mods {},.Run { op: "ole:cancel" })
+    macro_frame(mut v,s,"object",560.0,340.0) { mut v =>
+        v.text_box("title","Object: Create from File",.Fill,.Fixed(28.0),s.title)
+        v.text_box("about","Sheets embeds a copy of the file in the workbook as a package, shown as an icon. Excel opens it only when someone double-clicks the icon. Sheets never opens or runs embedded objects, and cannot create new ones from other programs.",.Fill,.Fixed(80.0),s.muted)
+        v.text_box("pathLabel","File name:",.Fill,.Fixed(22.0),s.text)
+        v.row("pick",ui.Box { h: .Fixed(32.0),gap: 8.0 }) { mut v =>
+            v.field("olePath","Path of the file to embed",d.path,ui.FieldSpec { style: field,h: .Fixed(32.0) }) { move t => .Setting { key: "olePath",text: t } }
+            v.button_box("browse","Browse…",.Fixed(96.0),.Fill,s.plain,.Run { op: "ole:browse" })
+        }
+        v.text_box("icon","☑ Display as icon",.Fill,.Fixed(24.0),s.text)
+        v.text_box("error",d.error,.Fill,.Fixed(24.0),s.muted)
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("ok","OK",.Fixed(96.0),.Fill,s.primary,.Run { op: "ole:ok" })
+            v.button_box("cancel","Cancel",.Fixed(96.0),.Fill,s.plain,.Run { op: "ole:cancel" })
+        }
+    }
+}
