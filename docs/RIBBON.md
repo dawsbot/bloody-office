@@ -21,9 +21,15 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 87 | 60 | 15 |
+| Ribbon commands (below) | 90 | 57 | 15 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
+
+Insert gained Comment, Home → Cells gained Insert Sheet Rows, Insert
+Sheet Columns and Insert Sheet, Formulas gained Use in Formula and Review
+gained Protect Workbook, so those four rows are now yes. Insert Cells went
+back to partial: it refuses to shift cells of a table, where Excel moves a
+whole table. Before it the ribbon counts were 87 / 60 / 15.
 
 View gained the Sheet View group (Keep, Exit, New, Options). Before it
 the ribbon counts were 87 / 59 / 16.
