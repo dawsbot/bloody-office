@@ -1,0 +1,135 @@
+namespace sheets
+
+priv fn styles_part(data: Vec<u8>) -> str fails { Invalid, zip.Error } {
+    xml_part(zip.Archive.from_bytes_with(data,xlsx_limits())?,"xl/styles.xml")?
+}
+
+priv fn dialog_name(b: Book) -> str {
+    if b.style_dialog is .Some(d) { d.modify.clone() } else { "" }
+}
+
+// The cellXfs entry a saved cell uses.
+priv fn saved_cell_xf(data: Vec<u8>,k: u64) -> str fails { Invalid, zip.Error } {
+    let pages = unpack(data)?
+    let id = pages[0].style_ids.get(k) ?? 0
+    let xfs = records(styles_part(data)?,"cellXfs","xf")?
+    if id<xfs.len() { xfs[id].clone() } else { "" }
+}
+
+test "Cell Styles apply a named style the cells inherit from, save, reopen and undo" {
+    let b = Book { pages: [sample()] }
+    b.pages[0].selected = 0
+    assert decorate(mut b,"cellStyle:Good")
+    let p = b.pages[0]
+    assert p.cell_styles.get(0)?=="Good" && p.fill.contains(0) && p.fonts.get(0)?.ink==.Some(0x006100)
+    b.pages[0].selected = 1
+    assert decorate(mut b,"cellStyle:Heading 1") && b.pages[0].bold.contains(1) && b.pages[0].fonts.get(1)?.half_points==30
+    assert b.pages[0].edges.get(1)?.visible==375
+    let data = workbook_bytes(b)?
+    let styles = styles_part(data)?
+    assert styles.contains("<cellStyle name=\"Good\" xfId=\"1\" builtinId=\"26\"/>") && styles.contains("<cellStyle name=\"Heading 1\" xfId=\"2\" builtinId=\"16\"/>")
+    assert styles.contains("<cellStyleXfs count=\"3\">")
+    // Good leaves out number, alignment, border and protection.
+    let good = records(styles,"cellStyleXfs","xf")?[1].clone()
+    assert good.contains("applyNumberFormat=\"0\"") && good.contains("applyBorder=\"0\"") && !good.contains("applyFill=\"0\"")
+    let cell = saved_cell_xf(data,0)?
+    assert cell.contains("xfId=\"1\"") && cell.contains("applyFill=\"0\"") && cell.contains("applyFont=\"0\"")
+    let copy = Book { pages: unpack(data)?,original_xlsx: data.clone() }
+    assert copy.pages[0].cell_styles.get(0)?=="Good" && copy.pages[0].cell_styles.get(1)?=="Heading 1"
+    assert copy.pages[0].fill.contains(0) && copy.pages[0].fonts.get(0)?.ink==.Some(0x006100)
+    let i = (find_style(copy.pages[0].named_styles,"Good") ?? 999)
+    assert copy.pages[0].named_styles.list[i].parts==STYLE_FONT+STYLE_FILL && copy.pages[0].named_styles.list[i].builtin==.Some(26)
+    assert workbook_bytes(copy)?==data
+    copy.pages[0].selected = 0
+    assert decorate(mut copy,"cellStyle:Normal") && copy.pages[0].cell_styles.lookup(0).is_none() && !copy.pages[0].fill.contains(0)
+    let again = unpack(workbook_bytes(copy)?)?
+    assert again[0].cell_styles.lookup(0).is_none() && again[0].cell_styles.get(1)?=="Heading 1"
+    assert replay(mut copy.pages[0],true) && copy.pages[0].cell_styles.get(0)?=="Good"
+}
+
+test "The built-in gallery matches Excel's names, builtinIds and theme colours" {
+    let names = builtin_names()
+    assert names.len()==4+8+6+24+5
+    assert (style_preset("20% - Accent1") is .Some(x) && x.builtin==30) && (style_preset("Accent6") is .Some(x) && x.builtin==49) && (style_preset("60% - Accent6") is .Some(x) && x.builtin==52)
+    assert (style_preset("Comma [0]") is .Some(x) && x.builtin==6) && (style_preset("Currency") is .Some(x) && x.number==44) && (style_preset("Linked Cell") is .Some(x) && x.builtin==24)
+    let b = Book { pages: [sample()] }
+    assert decorate(mut b,"cellStyle:40% - Accent2")
+    let face = b.pages[0].fonts.get(0)?
+    assert face.paper_theme==.Some(ThemeColor { slot: 5,tint: 0.59999389629810485 }) && b.pages[0].fill.contains(0)
+    b.pages[0].selected = 1
+    assert decorate(mut b,"cellStyle:Currency") && b.pages[0].formats.get(1)?==built_in_formats()[44]
+    let styles = styles_part(workbook_bytes(b)?)?
+    assert styles.contains("theme='5' tint='0.59999389629810485'") && styles.contains("builtinId=\"36\"") && styles.contains("numFmtId=\"44\"")
+    assert !decorate(mut b,"cellStyle:No Such Style")
+}
+
+test "New Cell Style, Modify, Duplicate and Delete" {
+    let b = Book { pages: [sample()] }
+    b.pages[0].selected = 0
+    b.pages[0].bold.insert(0)
+    let _ = b.pages[0].bold_edits.insert(0)
+    assert cell_style_command(mut b,"cs:new") && b.style_dialog.is_some()
+    assert cell_style_setting(mut b,"csName","Sheets Accent") && cell_style_setting(mut b,"csFill","#DDEBF7") && cell_style_setting(mut b,"csInk","#1F4E78")
+    assert cell_style_command(mut b,"cs:part:1") && cell_style_command(mut b,"cs:part:32")
+    assert cell_style_command(mut b,"cs:ok") && b.style_dialog.is_none()
+    let i = (find_style(b.pages[0].named_styles,"Sheets Accent") ?? 999)
+    assert b.pages[0].named_styles.list[i].parts==STYLE_ALIGNMENT+STYLE_FONT+STYLE_BORDER+STYLE_FILL
+    assert b.pages[0].cell_styles.get(0)?=="Sheets Accent" && b.pages[0].fonts.get(0)?.paper==.Some(0xddebf7) && b.pages[0].bold.contains(0)
+    b.pages[0].selected = 2
+    assert decorate(mut b,"cellStyle:Sheets Accent")
+    // A cell that sets its own font colour keeps it when the style changes.
+    b.pages[0].fonts.insert(2,CellFont { ink: .Some(0xff0000),set_ink: true,..b.pages[0].fonts.get(2)? })
+    b.pages[0].selected = 0
+    assert cell_style_command(mut b,"cs:modify") && dialog_name(b)=="Sheets Accent"
+    assert cell_style_setting(mut b,"csFill","#FFE699") && cell_style_setting(mut b,"csInk","#000080") && cell_style_command(mut b,"cs:ok")
+    assert b.pages[0].fonts.get(0)?.paper==.Some(0xffe699) && b.pages[0].fonts.get(2)?.paper==.Some(0xffe699)
+    assert b.pages[0].fonts.get(0)?.ink==.Some(0x000080) && b.pages[0].fonts.get(2)?.ink==.Some(0xff0000)
+    let data = workbook_bytes(b)?
+    let styles = styles_part(data)?
+    assert styles.contains("<cellStyle name=\"Sheets Accent\" xfId=\"1\"/>") && styles.contains("FFFFE699")
+    let cell = saved_cell_xf(data,2)?
+    assert cell.contains("xfId=\"1\"") && cell.contains("applyFill=\"0\"") && cell.contains("applyFont=\"1\"")
+    let copy = Book { pages: unpack(data)?,original_xlsx: data.clone() }
+    let j = (find_style(copy.pages[0].named_styles,"Sheets Accent") ?? 999)
+    assert copy.pages[0].named_styles.list[j].look.face.paper==.Some(0xffe699) && copy.pages[0].named_styles.list[j].builtin.is_none()
+    assert copy.pages[0].cell_styles.get(2)?=="Sheets Accent" && copy.pages[0].fonts.get(2)?.ink==.Some(0xff0000)
+    // Modify a style the file saved, then reopen: the file's xf is replaced.
+    copy.pages[0].selected = 0
+    assert cell_style_command(mut copy,"cs:modify") && cell_style_setting(mut copy,"csFill","#C6E0B4") && cell_style_command(mut copy,"cs:ok")
+    let second = workbook_bytes(copy)?
+    let reopened = unpack(second)?
+    assert reopened[0].fonts.get(2)?.paper==.Some(0xc6e0b4) && reopened[0].named_styles.list[(find_style(reopened[0].named_styles,"Sheets Accent") ?? 999)].look.face.paper==.Some(0xc6e0b4)
+    // Duplicate opens Modify on the copy; Delete returns cells to Normal.
+    assert cell_style_command(mut copy,"cs:duplicate") && dialog_name(copy)=="Sheets Accent 1"
+    assert cell_style_command(mut copy,"cs:cancel") && find_style(copy.pages[0].named_styles,"Sheets Accent 1").is_some()
+    assert cell_style_command(mut copy,"cs:delete") && find_style(copy.pages[0].named_styles,"Sheets Accent").is_none()
+    assert copy.pages[0].cell_styles.lookup(0).is_none() && !copy.pages[0].fill.contains(0)
+    let third = styles_part(workbook_bytes(copy)?)?
+    assert !third.contains("name=\"Sheets Accent\"") && third.contains("name=\"Sheets Accent 1\"") && third.contains("name=\"Normal\"")
+}
+
+test "Custom and modified built-in styles from a file round-trip with their applyX flags" {
+    let b = Book { pages: [sample()] }
+    let data = workbook_bytes(b)?
+    let z = zip.Archive.from_bytes_with(data,xlsx_limits())?
+    let styles = xml_part(z,"xl/styles.xml")?
+    styles = styles.replace("<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>",
+        "<cellStyleXfs count=\"3\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"0\" applyNumberFormat=\"0\" applyAlignment=\"0\" applyProtection=\"0\"/><xf numFmtId=\"10\" fontId=\"0\" fillId=\"0\" borderId=\"0\" applyFont=\"0\" applyFill=\"0\" applyBorder=\"0\" applyAlignment=\"0\" applyProtection=\"0\"/></cellStyleXfs>")
+    styles = styles.replace("<cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/>",
+        "<cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/><cellStyle name=\"Mine\" xfId=\"1\"/><cellStyle name=\"Percent\" xfId=\"2\" builtinId=\"5\" customBuiltin=\"1\"/>")
+    styles = styles.replace("<cellStyles count=\"1\">","<cellStyles count=\"3\">")
+    store_part(mut z,"xl/styles.xml",styles)?
+    let file = z.to_bytes()
+    let opened = Book { pages: unpack(file)?,original_xlsx: file.clone() }
+    let reg = opened.pages[0].named_styles
+    let mine = reg.list[(find_style(reg,"Mine") ?? 999)]
+    assert mine.parts==STYLE_FONT+STYLE_BORDER+STYLE_FILL && mine.look.bold && mine.look.fill && mine.look.face.paper==.Some(0xffedcb)
+    let percent = reg.list[(find_style(reg,"Percent") ?? 999)]
+    assert percent.parts==STYLE_NUMBER && percent.custom_builtin && percent.look.mask=="0.00%"
+    opened.pages[0].selected = 3
+    assert decorate(mut opened,"cellStyle:Mine") && opened.pages[0].bold.contains(3)
+    let saved = styles_part(workbook_bytes(opened)?)?
+    assert saved.contains("<cellStyle name=\"Mine\" xfId=\"1\"/>") && saved.contains("<cellStyle name=\"Percent\" xfId=\"2\" builtinId=\"5\" customBuiltin=\"1\"/>")
+    assert saved.contains("<xf numFmtId=\"10\" fontId=\"0\" fillId=\"0\" borderId=\"0\" applyFont=\"0\" applyFill=\"0\" applyBorder=\"0\" applyAlignment=\"0\" applyProtection=\"0\"/>")
+    assert opened.pages[0].cell_styles.get(3)?=="Mine"
+}
