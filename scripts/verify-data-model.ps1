@@ -41,12 +41,16 @@ try {
         $pivot = $sheet.PivotTables(1)
         Write-Output "PivotTable $($pivot.Name) OLAP $($pivot.PivotCache().OLAP)"
         $grand = 0
+        # GETPIVOTDATA through Evaluate gives #REF! here, so read the laid-out rows instead.
+        $shown = @{}
+        $table = $pivot.TableRange1
+        for ($row = 1; $row -le $table.Rows.Count; $row++) { $shown[[string]$table.Cells.Item($row,1).Text] = $table.Cells.Item($row,2).Value2 }
         foreach ($region in $expected.Keys) {
-            $value = $sheet.Evaluate("GETPIVOTDATA(""Sum of Amount"",A3,""Region"",""$region"")")
+            $value = $shown[$region]
             Write-Output "$region $value"
             if ($value -ne $expected[$region]) { throw "Excel shows $value for $region, Sheets $($expected[$region])" }
         }
-        $grand = $sheet.Evaluate('GETPIVOTDATA("Sum of Amount",A3)')
+        $grand = $shown['Grand Total']
         Write-Output "Grand Total $grand"
         if ($grand -ne 288) { throw "Excel shows a grand total of $grand, Sheets 288" }
         [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($pivot)
