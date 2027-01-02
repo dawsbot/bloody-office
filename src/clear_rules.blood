@@ -1,0 +1,197 @@
+namespace sheets
+
+// Clear All and Clear Formats take conditional formatting off the cleared
+// cells, as Excel does: every rule's range loses those cells, so an sqref
+// such as A1:A10 becomes A1:A4 A6:A10, and a rule left with no cells is
+// deleted. This covers Sheets' own rules, imported rules Sheets draws
+// (main namespace and x14 extension, data bars, icon sets and color scales
+// included) and x14 blocks. A rule whose first cell is cleared keeps its
+// formulas pointing at the same cells. Rules Sheets cannot read keep their
+// ranges.
+
+// `areas` without the cells in `cuts`. Each range is replaced by what is
+// left of it, top to bottom and left to right, so the first cell of the
+// first range stays first while it is kept.
+priv fn trimmed_areas(areas: Vec<Rect>,cuts: Vec<Rect>) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    for a in areas {
+        let pieces: Vec<Rect> = [a]
+        for cut in cuts {
+            let next: Vec<Rect> = []
+            for r in pieces { validation_remainder(r,cut,mut next) }
+            pieces = move next
+        }
+        pieces.sort_by { x,y => if x.t!=y.t { x.t.cmp(y.t) } else { x.l.cmp(y.l) } }
+        for r in pieces { out.push(r) }
+    }
+    out
+}
+
+priv fn areas_touch(areas: Vec<Rect>,cuts: Vec<Rect>) -> bool {
+    for a in areas { for c in cuts { if intersects(a,c) { return true } } }
+    false
+}
+
+priv fn shifted_formulas(formulas: Vec<str>,from: u64,to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in formulas { out.push(validation_shift(f,from,to)) }
+    out
+}
+
+// Trim every rule on the page by `cuts` and record one undo entry in the
+// current batch. Returns whether any rule changed.
+priv fn clear_rule_cells(mut p: Page,cuts: Vec<Rect>) -> bool {
+    let hit = for rule in p.rules { if areas_touch(rule_rects(rule),cuts) { break true } } else { false }
+    if !hit { hit = for rule in p.shown_rules.rules { if rule.x14==0 && areas_touch(rule.areas,cuts) { break true } } else { false } }
+    if !hit { hit = for x in p.x14_rules.blocks { if !x.opaque && areas_touch(x.areas,cuts) { break true } } else { false } }
+    if !hit { return false }
+    let before = imported_state(p)
+    let rules: Vec<Rule> = []
+    for old in p.rules {
+        let areas = rule_rects(old)
+        if !areas_touch(areas,cuts) { rules.push(old.clone())
+            continue }
+        let left = trimmed_areas(areas,cuts)
+        if left.is_empty() {
+            if !old.fresh { let _ = p.removed_rules.insert(area_text(old.original_area ?? old.area)) }
+            continue
+        }
+        let rule = old.clone()
+        rule.formula = validation_shift(old.formula,line_anchor(old.area),line_anchor(left[0]))
+        rule.area = left[0]
+        rule.more = left[1..left.len()].to_vec()
+        if !rule.fresh { rule.original_area = .Some(old.original_area ?? old.area) }
+        rules.push(move rule)
+    }
+    p.rules = move rules
+    for i in 0..p.shown_rules.rules.len() {
+        let old = p.shown_rules.rules[i]
+        if old.x14>0 || !areas_touch(old.areas,cuts) { continue }
+        let left = trimmed_areas(old.areas,cuts)
+        let formulas = if left.is_empty() { old.formulas.clone() } else { shifted_formulas(old.formulas,line_anchor(old.areas[0]),line_anchor(left[0])) }
+        p.shown_rules.rules[i].areas = left
+        p.shown_rules.rules[i].formulas = formulas
+        p.shown_rules.rules[i].resized = true
+    }
+    let x14 = false
+    for i in 0..p.x14_rules.blocks.len() {
+        let old = p.x14_rules.blocks[i]
+        if old.opaque || !areas_touch(old.areas,cuts) { continue }
+        let left = trimmed_areas(old.areas,cuts)
+        if !left.is_empty() {
+            let from = line_anchor(old.areas[0])
+            let to = line_anchor(left[0])
+            p.x14_rules.blocks[i].formulas = shifted_formulas(old.formulas,from,to)
+        }
+        p.x14_rules.blocks[i].areas = left
+        x14 = true
+    }
+    if x14 {
+        p.x14_rules.changed = true
+        sync_x14_shown(mut p)
+        // A block with no cells left draws nothing; saving drops it.
+        for x in p.x14_rules.blocks {
+            if !x.areas.is_empty() { continue }
+            for k in x.shown { if k<p.shown_rules.rules.len() { p.shown_rules.rules[k].areas = [] } }
+        }
+    }
+    p.rules_changed = true
+    let after = imported_state(p)
+    p.undo.push(Edit { id: p.selected,before: "",after: "",batch: p.batch,layout: boxed_layout(.RuleChange { before: move before,after: move after }) })
+    true
+}
+
+// Tag each resized imported rule's cfRule with its index before saving
+// moves or removes any cfRule, so write_shown_areas can find it after.
+priv fn mark_shown_areas(source: str,p: Page) -> str fails { Invalid } {
+    let marks: Vec<u64> = []
+    for i in 0..p.shown_rules.rules.len() {
+        let rule = p.shown_rules.rules[i]
+        if rule.resized && rule.x14==0 { marks.push(i) }
+    }
+    if marks.is_empty() { return source.clone() }
+    marks.sort_by { a,b => p.shown_rules.rules[b].source.cmp(p.shown_rules.rules[a].source) }
+    let all = elements(source,"cfRule")?
+    let text = source.clone()
+    for i in marks {
+        let n = p.shown_rules.rules[i].source
+        if n==0 || n>all.len() { fail .File }
+        text = set_text_attr(text,all[n-1].tag,"sheetsArea","$i")
+    }
+    text
+}
+
+// The cfRule without its mark, its formulas moved from the block's first
+// cell to the first cell of its new ranges.
+priv fn resized_rule_node(node: str,mark: u64,from: u64,to: u64) -> str fails { Invalid } {
+    let text = node.replace(" sheetsArea=\"$mark\"","")
+    if from==to { return text }
+    let list = elements(text,"formula")?
+    for j in 0..list.len() {
+        let e = list[list.len()-1-j]
+        if e.tag.kind is .EmptyTag { continue }
+        let f = workbook_formula(xml.decode(text[e.tag.end..e.close]),false)
+        text = splice(text,e.tag.end,e.close,escaped_attr(workbook_formula(validation_shift(f,from,to),true)))
+    }
+    text
+}
+
+// Give marked rules their trimmed ranges. When every rule of a block has
+// the same new ranges the block's sqref changes (or the block goes);
+// otherwise each marked rule moves to a block of its own after it.
+priv fn write_shown_areas(source: str,p: Page) -> str fails { Invalid } {
+    if !source.contains(" sheetsArea=") { return source.clone() }
+    let text = source.clone()
+    let blocks = elements(text,"conditionalFormatting")?
+    for j in 0..blocks.len() {
+        let block = blocks[blocks.len()-1-j]
+        if block.tag.local_start!=block.tag.name_start { continue }
+        let node = text[block.tag.start..block.end].clone()
+        if !node.contains(" sheetsArea=") { continue }
+        let tag = text[block.tag.start..block.tag.end].clone()
+        let old = rule_areas(attr(block.tag,text,"sqref"))
+        let from = if old.is_empty() { 0 } else { line_anchor(old[0]) }
+        let rules = elements(node,"cfRule")?
+        let marks: Vec<u64> = []
+        for e in rules {
+            let m = std.num.parse_u64(attr(e.tag,node,"sheetsArea")) ?? std.u64.MAX
+            if m!=std.u64.MAX && m>=p.shown_rules.rules.len() { fail .File }
+            marks.push(m)
+        }
+        let first = marks[0]
+        let shared = first!=std.u64.MAX && for m in marks {
+            if m==std.u64.MAX || p.shown_rules.rules[m].areas!=p.shown_rules.rules[first].areas { break false }
+        } else { true }
+        let out = ""
+        if shared {
+            let areas = p.shown_rules.rules[first].areas
+            if !areas.is_empty() {
+                let kept = node.clone()
+                for k in 0..rules.len() {
+                    let n = rules.len()-1-k
+                    let e = rules[n]
+                    kept = replace_element(kept,e,resized_rule_node(node[e.tag.start..e.end].clone(),marks[n],from,line_anchor(areas[0]))?)
+                }
+                out = set_text_attr(kept,element(kept,"conditionalFormatting")?.tag,"sqref",x14_areas_text(areas))
+            }
+        } else {
+            let kept = node.clone()
+            let extra = ""
+            for k in 0..rules.len() {
+                let n = rules.len()-1-k
+                if marks[n]==std.u64.MAX { continue }
+                let e = rules[n]
+                let areas = p.shown_rules.rules[marks[n]].areas
+                kept = replace_element(kept,e,"")
+                if areas.is_empty() { continue }
+                let one = resized_rule_node(node[e.tag.start..e.end].clone(),marks[n],from,line_anchor(areas[0]))?
+                let copy = "$tag$one</conditionalFormatting>"
+                extra = "${set_text_attr(copy,element(copy,"conditionalFormatting")?.tag,"sqref",x14_areas_text(areas))}$extra"
+            }
+            if elements(kept,"cfRule")?.is_empty() { kept = "" }
+            out = "$kept$extra"
+        }
+        text = replace_element(text,block,out)
+    }
+    text
+}

@@ -1,0 +1,180 @@
+namespace sheets
+
+// A1:D10 hold 1 to 10 in each column.
+priv fn clear_rule_book() -> Book {
+    let p = page("Rules")
+    for y in 0..10u64 { for x in 0..4u64 { put(mut p,y*16384+x,"${y+1}") } }
+    recalc(mut p)
+    Book { pages: [p] }
+}
+
+priv fn add_sample_rule(mut b: Book,at: str,op: str,threshold: str) {
+    navigate(mut b,at)
+    b.threshold = threshold.clone()
+    assert decorate(mut b,op)
+}
+
+priv fn clear_formats_at(mut b: Book,at: str) {
+    navigate(mut b,at)
+    assert decorate(mut b,"resetStyle")
+}
+
+priv fn painted_rows(p: Page,x: u64) -> str {
+    let rows: Vec<u64> = []
+    for y in 0..10u64 { rows.push(y) }
+    let marks = visible_rules(p,rows,[x])
+    let out = ""
+    for y in 0..10u64 {
+        let v = marks.get(y*16384+x) ?? Visual {}
+        out.push(if v.painted || v.bar>0.0 || v.icon>0 { "1" } else { "0" })
+    }
+    out
+}
+
+priv fn first_sheet_xml(bytes: [u8]) -> str fails { Invalid, zip.Error } {
+    xml_part(zip.Archive.from_bytes(bytes)?,"xl/worksheets/sheet1.xml")?
+}
+
+test "Clear Formats trims a Sheets rule to the cells left, in one undo step" {
+    let b = clear_rule_book()
+    add_sample_rule(mut b,"A1:A10","greaterThan","0")
+    b.pages[0].bold.insert(4*16384)
+    clear_formats_at(mut b,"A5")
+    let p = b.pages[0]
+    assert p.rules.len()==1 && rule_sqref(p.rules[0])=="A1:A4 A6:A10" && !p.bold.contains(4*16384)
+    assert painted_rows(p,0)=="1111011111"
+    assert replay(mut b.pages[0],true) && rule_sqref(b.pages[0].rules[0])=="A1:A10" && b.pages[0].bold.contains(4*16384)
+    assert replay(mut b.pages[0],false) && rule_sqref(b.pages[0].rules[0])=="A1:A4 A6:A10"
+    // The rule's ranges save as one sqref; a later Clear takes the rest.
+    let saved = workbook_bytes(b)?
+    assert first_sheet_xml(saved)?.contains("<conditionalFormatting sqref='A1:A4 A6:A10'>")
+    let pages = unpack(saved)?
+    assert pages[0].shown_rules.rules.len()==1 && x14_areas_text(pages[0].shown_rules.rules[0].areas)=="A1:A4 A6:A10"
+    clear_formats_at(mut b,"A1:A10")
+    assert b.pages[0].rules.is_empty()
+    assert !first_sheet_xml(workbook_bytes(b)?)?.contains("conditionalFormatting")
+}
+
+test "Clear Formats keeps a rule formula on the same cells when its first cell goes" {
+    let b = clear_rule_book()
+    b.threshold = "=A1>5"
+    navigate(mut b,"A1:A10")
+    assert decorate(mut b,"expression")
+    clear_formats_at(mut b,"A1:A2")
+    let rule = b.pages[0].rules[0]
+    assert rule_sqref(rule)=="A3:A10" && rule.formula=="A3>5" && painted_rows(b.pages[0],0)=="0000011111"
+}
+
+test "Clear All trims color scales, data bars and icon sets, and one Undo restores them" {
+    let b = clear_rule_book()
+    add_sample_rule(mut b,"B1:B10","colorScale","")
+    add_sample_rule(mut b,"C1:C10","dataBar","")
+    add_sample_rule(mut b,"D1:D10","iconSet","")
+    navigate(mut b,"B4:D6")
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } { run_clear(mut b,.Run { op: "clear:all" }) }
+    }
+    let p = b.pages[0]
+    assert b.info=="Cleared all" && !occupied(p,4*16384+2)
+    for i in 0..3u64 { assert rule_sqref(p.rules[i])=="${column(i+1)}1:${column(i+1)}3 ${column(i+1)}7:${column(i+1)}10" }
+    assert painted_rows(p,1)=="1110001111" && painted_rows(p,2)=="1110001111" && painted_rows(p,3)=="1110001111"
+    assert replay(mut b.pages[0],true)
+    for i in 0..3u64 { assert rule_sqref(b.pages[0].rules[i])=="${column(i+1)}1:${column(i+1)}10" }
+    assert shown(b.pages[0],4*16384+2)=="5"
+}
+
+test "Clear Formats trims imported and x14 rules and saves their new ranges" {
+    let b = x14_book()?
+    clear_formats_at(mut b,"A4:B4")
+    let p = b.pages[0]
+    assert rule_sqref(p.rules[0])=="B2:B3 B5:B6" && x14_summary(p)=="B2:B3 B5:B6 $$A$$2 | A2:A3 A5:A6 0 $$C$$4 67"
+    assert x14_icon_area(p)=="A2:A3 A5:A6"
+    let saved = workbook_bytes(b)?
+    let sheet = first_sheet_xml(saved)?
+    assert sheet.contains("sqref=\"B2:B3 B5:B6\"") && sheet.contains("<xm:sqref>B2:B3 B5:B6</xm:sqref>") && sheet.contains("<xm:sqref>A2:A3 A5:A6</xm:sqref>")
+    let pages = unpack(saved)?
+    assert x14_summary(pages[0])=="B2:B3 B5:B6 $$A$$2 | A2:A3 A5:A6 0 $$C$$4 67" && x14_icon_area(pages[0])=="A2:A3 A5:A6"
+    // Clearing all of a block's cells deletes the rule and its extension.
+    clear_formats_at(mut b,"A1:A10")
+    let gone = first_sheet_xml(workbook_bytes(b)?)?
+    assert !gone.contains("3Stars") && gone.contains("dataBar") && !gone.contains("sheetsArea")
+    assert replay(mut b.pages[0],true) && x14_icon_area(b.pages[0])=="A2:A3 A5:A6"
+    assert replay(mut b.pages[0],true) && x14_icon_area(b.pages[0])=="A2:A6" && rule_sqref(b.pages[0].rules[0])=="B2:B6"
+}
+
+// rule_probe_workbook with a block holding a rule Sheets edits (greater
+// than 1) and one it only draws (between 2 and 3) on E1:E5.
+priv fn shared_rule_workbook() -> Vec<u8> fails { Invalid, zip.Error } {
+    let z = zip.Archive.from_bytes(rule_probe_workbook()?)?
+    let pair = "<conditionalFormatting sqref=\"E1:E5\"><cfRule type=\"cellIs\" dxfId=\"0\" priority=\"5\" operator=\"greaterThan\"><formula>1</formula></cfRule><cfRule type=\"cellIs\" dxfId=\"0\" priority=\"6\" operator=\"between\"><formula>2</formula><formula>3</formula></cfRule></conditionalFormatting>"
+    let sheet = xml_part(z,"xl/worksheets/sheet1.xml")?.replace("</conditionalFormatting><conditionalFormatting sqref=\"A1:A5\">","</conditionalFormatting>$pair<conditionalFormatting sqref=\"A1:A5\">")
+    store_part(mut z,"xl/worksheets/sheet1.xml",sheet)?
+    z.to_bytes()
+}
+
+test "Clear Formats trims imported shown rules, moving formulas with the first cell" {
+    let data = shared_rule_workbook()?
+    let b = Book { pages: unpack(data)?,original_xlsx: data }
+    for y in 0..5u64 { put(mut b.pages[0],y*16384+4,"${y+1}") }
+    recalc(mut b.pages[0])
+    assert b.pages[0].shown_rules.rules.len()==4
+    clear_formats_at(mut b,"A1:B2")
+    clear_formats_at(mut b,"E1")
+    clear_formats_at(mut b,"D1:D3")
+    let p = b.pages[0]
+    let text = p.shown_rules.rules[find_shown(p,"containsText")]
+    assert x14_areas_text(text.areas)=="B3:B5" && text.formulas[0].contains("B3")
+    let colors = rule_probe_colors(p)
+    assert colors.contains("A3=") && !colors.contains("A2=") && !colors.contains("B1=") && colors.contains("B3=") && !colors.contains("D1=")
+    let saved = workbook_bytes(b)?
+    let sheet = first_sheet_xml(saved)?
+    assert sheet.contains("<conditionalFormatting sqref=\"A3:A5\">") && sheet.contains("<conditionalFormatting sqref=\"B3:B5\">") && sheet.contains(",B3)))")
+    assert !sheet.contains("colorScale") && !sheet.contains("sheetsArea") && sheet.contains("<conditionalFormatting sqref=\"E2:E5\"><cfRule type=\"cellIs\" dxfId=\"0\" priority=\"6\"")
+    let pages = unpack(saved)?
+    let q = pages[0]
+    assert q.shown_rules.rules.len()==3 && rule_probe_colors(q)==colors
+    let kept = for r in q.rules { if r.priority==5 { break rule_sqref(r) } } else { "" }
+    assert kept=="E2:E5"
+}
+
+// The x14 data bar and icon set workbook with Sheets rules on D1:D10
+// (greater than 0), E1:E10 (color scale) and F1:F10 (=F1>5), each column
+// holding 1 to 10, after Clear Formats on D5, A4:B4, E1:E3 and F1:F2.
+priv fn clear_rules_probe() -> Book fails { Invalid, zip.Error } {
+    let b = x14_book()?
+    for y in 0..10u64 { for x in 3..6u64 { put(mut b.pages[0],y*16384+x,"${y+1}") } }
+    recalc(mut b.pages[0])
+    add_sample_rule(mut b,"D1:D10","greaterThan","0")
+    add_sample_rule(mut b,"E1:E10","colorScale","")
+    b.threshold = "=F1>5"
+    navigate(mut b,"F1:F10")
+    assert decorate(mut b,"expression")
+    for at in ["D5","A4:B4","E1:E3","F1:F2"] { clear_formats_at(mut b,at) }
+    b
+}
+
+// Every rule's kind and ranges, in priority order.
+priv fn clear_rules_summary(p: Page) -> str {
+    let items: Vec<(u64,str)> = []
+    for r in p.rules { items.push((r.priority,"${r.op} ${rule_sqref(r)}")) }
+    for r in p.shown_rules.rules { items.push((r.priority,"${r.kind} ${x14_areas_text(r.areas)}")) }
+    items.sort_by { a,b => a.0.cmp(b.0) }
+    let out: Vec<str> = []
+    for (_,text) in items { out.push(text.clone()) }
+    std.text.join(out,"; ")
+}
+
+test "Excel cleared conditional formats round trip" {
+    let b = clear_rules_probe()?
+    assert clear_rules_summary(b.pages[0])=="dataBar B2:B3 B5:B6; iconSet A2:A3 A5:A6; greaterThan D1:D4 D6:D10; colorScale E4:E10; expression F3:F10"
+    assert b.pages[0].rules[3].formula=="F3>5"
+    let saved = workbook_bytes(b)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,saved)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { saved = std.sys.Fs.read(path)? }
+    }
+    let pages = unpack(saved)?
+    assert x14_summary(pages[0])=="B2:B3 B5:B6 $$A$$2 | A2:A3 A5:A6 0 $$C$$4 67"
+    assert clear_rules_summary(pages[0]).contains("D1:D4 D6:D10") && clear_rules_summary(pages[0]).contains("E4:E10") && clear_rules_summary(pages[0]).contains("F3:F10")
+    assert painted_rows(pages[0],5)=="0000011111" && painted_rows(pages[0],3)=="1111011111"
+}
