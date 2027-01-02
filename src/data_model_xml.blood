@@ -1,0 +1,71 @@
+namespace sheets
+
+// Reads the Data Model from workbook.xml's extLst: x15:modelTables and
+// x15:modelRelationships, under Excel's extension or the one Sheets writes.
+// Relationships Excel saves here are its active ones; inactive ones live
+// only in xl/model/item.data, which Sheets keeps but cannot read.
+priv fn read_data_model(data: [u8]) -> DataModel {
+    let model = DataModel {}
+    let .Ok(z) = try zip.Archive.from_bytes_with(data,xlsx_limits()) else { return model }
+    model.excel = z.find("xl/model/item.data").is_some()
+    let .Ok(workbook) = try xml_part(z,"xl/workbook.xml") else { return model }
+    if !workbook.contains("modelTable") && !workbook.contains("modelRelationship") { return model }
+    let .Ok(tables) = try elements(workbook,"modelTable") else { return model }
+    for e in tables {
+        let name = attr(e.tag,workbook,"name")
+        if !name.is_empty() { model.tables.push(name) }
+    }
+    let .Ok(rels) = try elements(workbook,"modelRelationship") else { return model }
+    for e in rels {
+        let active = !(e.tag.attr_qualified(workbook,"sheets:active") is .Some(a) && a.value(workbook)=="0")
+        model.relationships.push(ModelRelationship { table: attr(e.tag,workbook,"fromTable"),column: attr(e.tag,workbook,"fromColumn"),
+            related_table: attr(e.tag,workbook,"toTable"),related_column: attr(e.tag,workbook,"toColumn"),active })
+    }
+    model
+}
+
+priv fn model_ext_xml(m: DataModel) -> str {
+    let tables = ""
+    for t in m.tables {
+        let clean = t.replace(" ","_")
+        tables.push("<x15:modelTable id=\"${escaped_attr(clean)}\" name=\"${escaped_attr(t)}\" connection=\"${escaped_attr("WorksheetConnection_$t")}\"/>")
+    }
+    let rels = ""
+    for r in m.relationships {
+        let flag = if r.active { "" } else { " sheets:active=\"0\"" }
+        rels.push("<x15:modelRelationship fromTable=\"${escaped_attr(r.table)}\" fromColumn=\"${escaped_attr(r.column)}\" toTable=\"${escaped_attr(r.related_table)}\" toColumn=\"${escaped_attr(r.related_column)}\"$flag/>")
+    }
+    let body = "<x15:modelTables>$tables</x15:modelTables>"
+    if !rels.is_empty() { body.push("<x15:modelRelationships>$rels</x15:modelRelationships>") }
+    "<ext uri=\"$SHEETS_MODEL_URI\" xmlns:x15=\"$X15_XML\" xmlns:sheets=\"urn:bloody-office:sheets:data-model\"><x15:dataModel>$body</x15:dataModel></ext>"
+}
+
+// Writes a Data Model Sheets made. An Excel model (item.data present) is
+// left exactly as the package has it. Sheets' own extension replaces the
+// previous one, so saving twice writes it once.
+priv fn save_data_model(move data: Vec<u8>, b: Book) -> Vec<u8> fails { Invalid } {
+    if b.model.excel { return data }
+    if b.model.tables.is_empty() && !b.model.changed { return data }
+    let .Ok(z) = try zip.Archive.from_bytes_with(data.clone(),xlsx_limits()) else { fail .File }
+    let workbook = xml_part(z,"xl/workbook.xml")?
+    for e in elements(workbook,"ext")? {
+        if attr(e.tag,workbook,"uri")==SHEETS_MODEL_URI {
+            workbook = splice(workbook,e.tag.start,e.end,"")
+            break
+        }
+    }
+    if !b.model.tables.is_empty() {
+        let ext = model_ext_xml(b.model)
+        let lists = elements(workbook,"extLst")?
+        let last: Option<Element> = .None
+        for l in lists { last = .Some(l.clone()) }
+        if last is .Some(l) && !(l.tag.kind is .EmptyTag) { workbook = splice(workbook,l.close,l.close,ext) }
+        else if last is .Some(e) { workbook = splice(workbook,e.tag.start,e.end,"<extLst>$ext</extLst>") }
+        else {
+            let root = element(workbook,"workbook")?
+            workbook = splice(workbook,root.close,root.close,"<extLst>$ext</extLst>")
+        }
+    }
+    store_part(mut z,"xl/workbook.xml",workbook)?
+    z.to_bytes()
+}

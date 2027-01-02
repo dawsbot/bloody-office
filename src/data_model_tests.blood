@@ -1,0 +1,216 @@
+namespace sheets
+
+// Sales (RegionID, Amount) on Sales!A1:B8, Regions (RegionID, Region) on
+// Regions!A1:B4 and Stores (Store, RegionID) on Stores!A1:B4, where the
+// store RegionID repeats. Region 4 has no Regions row.
+priv fn model_sample() -> Book {
+    let b = Book { pages: [page("Sales"),page("Regions"),page("Stores")] }
+    let sales = ["RegionID,Amount","1,100","2,50","1,25","3,70","2,30","3,5","4,8"]
+    let regions = ["RegionID,Region","1,East","2,West","3,North"]
+    let stores = ["Store,RegionID","Lima,1","Oslo,1","Pune,2"]
+    let sheets: Vec<Vec<str>> = [sales.to_vec(),regions.to_vec(),stores.to_vec()]
+    for t in 0..sheets.len() {
+        for y in 0..sheets[t].len() {
+            let cells = sheets[t][y].split(",")
+            for x in 0..cells.len() { put(mut b.pages[t],y*16384+x,cells[x]) }
+        }
+        recalc(mut b.pages[t])
+    }
+    let names = ["Sales","Regions","Stores"]
+    for t in 0..3 {
+        let area = Rect { l: 0,t: 0,r: 1,b: sheets[t].len()-1 }
+        let columns = table_columns(b.pages[t],area) ?? Map.new()
+        b.pages[0].data.tables.push(TableRef { name: std.text.upper(names[t]),title: names[t].clone(),area: table_bounds(t,area),headers: 1,totals: 0,columns,edited: true })
+    }
+    b
+}
+
+priv fn model_draft(table: str, column: str, related: str, related_column: str) -> ModelRelationship {
+    ModelRelationship { table: table.clone(),column: column.clone(),related_table: related.clone(),related_column: related_column.clone() }
+}
+
+// Row label → value for the rows of a PivotTable under its header row.
+priv fn pivot_totals(p: Page, top: u64) -> Map<str,str> {
+    let out: Map<str,str> = Map.new()
+    let y = top
+    while !shown(p,y*16384).is_empty() {
+        out.insert(shown(p,y*16384),shown(p,y*16384+1))
+        y += 1
+    }
+    out
+}
+
+test "Create Relationship checks unique keys, types, duplicates and cycles like Excel" {
+    let b = model_sample()
+    assert model_save_relationship(mut b,model_draft("Sales","RegionID","Regions","RegionID"),-1)==""
+    assert b.model.relationships.len()==1 && b.model.tables.len()==2 && b.model.relationships[0].active
+    // Duplicate, either way round.
+    assert model_save_relationship(mut b,model_draft("Sales","RegionID","Regions","RegionID"),-1).contains("already exists")
+    assert model_save_relationship(mut b,model_draft("Regions","RegionID","Sales","RegionID"),-1).contains("already exists")
+    // Neither column unique.
+    assert model_save_relationship(mut b,model_draft("Sales","RegionID","Stores","RegionID"),-1).contains("duplicate values")
+    // Types differ: numbers against region names.
+    assert model_save_relationship(mut b,model_draft("Sales","RegionID","Regions","Region"),-1).contains("different data types")
+    // Same table.
+    assert model_save_relationship(mut b,model_draft("Sales","RegionID","Sales","Amount"),-1).contains("same table")
+    // Only the first column is unique: Excel swaps the sides.
+    assert model_save_relationship(mut b,model_draft("Regions","RegionID","Stores","RegionID"),-1)==""
+    let swapped = b.model.relationships[1]
+    assert swapped.table=="Stores" && swapped.related_table=="Regions" && swapped.active
+    // Regions → Stores would close a loop Stores → Regions.
+    let cyc = check_relationship(b,model_draft("Regions","Region","Stores","Store"),-1)
+    assert cyc is .Err(m) && m.contains("circular")
+    // Deactivate, edit and delete.
+    assert model_toggle(mut b,1)=="" && !b.model.relationships[1].active
+    assert model_toggle(mut b,1)=="" && b.model.relationships[1].active
+    assert model_delete(mut b,1)=="" && b.model.relationships.len()==1
+    assert model_save_relationship(mut b,model_draft("Sales","RegionID","Regions","RegionID"),0)==""
+    assert b.model.relationships.len()==1
+}
+
+test "A Data Model PivotTable of Regions[Region] by Sales[Amount] matches a lookup PivotTable" {
+    let b = model_sample()
+    assert model_save_relationship(mut b,model_draft("Sales","RegionID","Regions","RegionID"),-1)==""
+    assert insert_model_pivot(mut b,ModelPivotSpec { row_table: "Regions",row_column: "Region",value_table: "Sales",value_column: "Amount" })==""
+    let pivot = b.pages[b.pages.len()-1]
+    assert pivot.model_pivot.is_some() && pivot.native_pivots.len()==1
+    assert shown(pivot,2*16384)=="Row Labels" && shown(pivot,2*16384+1)=="Sum of Amount"
+    let model = pivot_totals(pivot,3)
+    // The same totals from a lookup column (VLOOKUP into Regions) and a
+    // single-table PivotTable over it.
+    let look = page("Lookup")
+    put(mut look,0,"Region")
+    put(mut look,1,"Amount")
+    let regions: Map<str,str> = Map.new()
+    for y in 1..4 { regions.insert(shown(b.pages[1],y*16384),shown(b.pages[1],y*16384+1)) }
+    for y in 1..8 {
+        put(mut look,y*16384,regions.get(shown(b.pages[0],y*16384)) ?? "(blank)")
+        put(mut look,y*16384+1,shown(b.pages[0],y*16384+1))
+    }
+    recalc(mut look)
+    let flat = report_page(look,Report { tab: 0,range: Rect { l: 0,t: 0,r: 1,b: 7 },chart: false },"Flat")?
+    let lookup = pivot_totals(flat,1)
+    for (k,v) in lookup.entries() { assert (model.get(k) ?? "")==v }
+    assert model.len()==lookup.len()
+    assert (model.get("East") ?? "")=="125" && (model.get("West") ?? "")=="80" && (model.get("North") ?? "")=="75" && (model.get("(blank)") ?? "")=="8" && (model.get("Grand Total") ?? "")=="288"
+    // Refresh follows a changed amount.
+    put(mut b.pages[0],16384+1,"200")
+    recalc(mut b.pages[0])
+    refresh_report(mut b)
+    assert (pivot_totals(b.pages[b.tab],3).get("East") ?? "")=="225"
+}
+
+test "Data Model PivotTables follow chains and report unrelated tables" {
+    let b = model_sample()
+    // Without a relationship, Excel says relationships may be needed.
+    assert model_command(mut b,"dm:manage")
+    model_add_table(mut b,"Sales")
+    model_add_table(mut b,"Regions")
+    assert insert_model_pivot(mut b,ModelPivotSpec { row_table: "Regions",row_column: "Region",value_table: "Sales",value_column: "Amount" }).contains("Relationships between tables may be needed")
+    // Stores → Regions, then the Stores count by Region through the chain.
+    assert model_save_relationship(mut b,model_draft("Stores","RegionID","Regions","RegionID"),-1)==""
+    let flat = model_flat_page(b,ModelPivotSpec { row_table: "Regions",row_column: "Region",value_table: "Stores",value_column: "RegionID" })
+    assert flat is .Ok(p) && shown(p,16384)=="East" && shown(p,3*16384)=="West"
+}
+
+test "Relationships and Manage Data Model commands edit the model" {
+    let b = model_sample()
+    assert model_command(mut b,"dm:relationships") && b.model_dialog is .Some(_)
+    for op in ["dm:new","dm:table:Sales","dm:column:RegionID","dm:rtable:Regions","dm:rcolumn:RegionID","dm:ok"] { assert model_command(mut b,op) }
+    assert b.model.relationships.len()==1 && b.model_dialog is .Some(d) && d.mode=="relationships"
+    for op in ["dm:new","dm:table:Sales","dm:column:RegionID","dm:rtable:Regions","dm:rcolumn:RegionID","dm:ok"] { assert model_command(mut b,op) }
+    assert b.model_dialog is .Some(e) && e.mode=="edit" && e.message.contains("already exists")
+    for op in ["dm:cancel","dm:pick:0","dm:toggle"] { assert model_command(mut b,op) }
+    assert !b.model.relationships[0].active
+    assert model_command(mut b,"dm:toggle") && model_command(mut b,"dm:manage") && model_command(mut b,"dm:add:Stores")
+    assert b.model.tables.len()==3
+    for op in ["dm:pivot","dm:row:Regions[Region]","dm:value:Sales[Amount]","dm:create"] { assert model_command(mut b,op) }
+    assert b.model_dialog.is_none() && b.pages.len()==4 && b.pages[3].model_pivot.is_some()
+    b.tab = 0
+    b.pages[0].selected = 16384
+    assert model_command(mut b,"dm:addsel") && b.info=="Added Sales to the Data Model"
+}
+
+test "Sheets writes its Data Model to workbook.xml and reads it back" {
+    let b = model_sample()
+    assert model_save_relationship(mut b,model_draft("Sales","RegionID","Regions","RegionID"),-1)==""
+    assert model_save_relationship(mut b,model_draft("Stores","RegionID","Regions","RegionID"),-1)==""
+    assert model_toggle(mut b,1)==""
+    assert insert_model_pivot(mut b,ModelPivotSpec { row_table: "Regions",row_column: "Region",value_table: "Sales",value_column: "Amount" })==""
+    let bytes = workbook_bytes(b)?
+    let z = zip.Archive.from_bytes(bytes.clone())?
+    let workbook = xml_part(z,"xl/workbook.xml")?
+    assert workbook.contains("<x15:modelTable id=\"Sales\" name=\"Sales\"") && workbook.contains("<x15:modelRelationship fromTable=\"Sales\" fromColumn=\"RegionID\" toTable=\"Regions\" toColumn=\"RegionID\"/>")
+    assert workbook.contains(SHEETS_MODEL_URI) && !workbook.contains(MODEL_EXT_URI) && z.find("xl/model/item.data").is_none()
+    // The PivotTable is a regular cache of the merged rows, not refreshed on open.
+    let cache = xml_part(z,"xl/pivotCache/pivotCacheDefinition1.xml")?
+    assert cache.contains("refreshOnLoad=\"0\"") && cache.contains("cacheField name=\"Region\"")
+    assert xml_part(z,"xl/pivotCache/pivotCacheRecords1.xml")?.contains("<r>")
+    let m = read_data_model(bytes)
+    assert !m.excel && m.tables.len()==3 && m.relationships.len()==2 && m.relationships[0].active && !m.relationships[1].active
+    assert m.relationships[1].table=="Stores"
+    // Saving the reopened file keeps one copy of the extension.
+    let again = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone(),model: m }
+    again.model.changed = true
+    put(mut again.pages[0],16384+1,"101")
+    let twice = xml_part(zip.Archive.from_bytes(workbook_bytes(again)?)?,"xl/workbook.xml")?
+    assert twice.split(SHEETS_MODEL_URI).len()==2
+}
+
+// An Excel package with a Data Model: item.data, the model connection and
+// x15:dataModel in workbook.xml's extLst.
+priv fn excel_model_bytes() -> Vec<u8> fails { Invalid } {
+    let b = model_sample()
+    let z = zip.Archive.from_bytes_with(workbook_bytes(b)?,xlsx_limits()) ?? { fail .File }
+    let blob: Vec<u8> = []
+    for i in 0..600 { blob.push((i*37%251).to_u8()) }
+    store_part(mut z,"xl/model/item.data",blob.view_of())?
+    let workbook = xml_part(z,"xl/workbook.xml")?
+    let ext = "<extLst><ext uri=\"$MODEL_EXT_URI\" xmlns:x15=\"$X15_XML\"><x15:dataModel><x15:modelTables><x15:modelTable id=\"Sales_1\" name=\"Sales\" connection=\"WorksheetConnection_Book1!Sales\"/><x15:modelTable id=\"Regions_2\" name=\"Regions\" connection=\"WorksheetConnection_Book1!Regions\"/></x15:modelTables><x15:modelRelationships><x15:modelRelationship fromTable=\"Sales\" fromColumn=\"RegionID\" toTable=\"Regions\" toColumn=\"RegionID\"/></x15:modelRelationships></x15:dataModel></ext></extLst>"
+    let root = element(workbook,"workbook")?
+    store_part(mut z,"xl/workbook.xml",splice(workbook,root.close,root.close,ext))?
+    store_part(mut z,"xl/connections.xml","<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<connections xmlns=\"$MAIN_XML\"><connection id=\"1\" keepAlive=\"1\" name=\"ThisWorkbookDataModel\" description=\"Data Model\" type=\"5\" refreshedVersion=\"8\" minRefreshableVersion=\"5\" background=\"1\"><dbPr connection=\"Data Model Connection\" command=\"Model\" commandType=\"1\"/><olapPr sendLocale=\"1\" rowDrillCount=\"1000\"/></connection></connections>")?
+    z.to_bytes()
+}
+
+test "Workbooks with an Excel Data Model keep item.data byte for byte and show its relationships" {
+    let data = excel_model_bytes()?
+    let b = Book { pages: unpack(data)?,original_xlsx: data.clone(),model: read_data_model(data) }
+    assert b.model.excel && b.model.tables.len()==2 && b.model.relationships.len()==1
+    assert relationship_text(b.model.relationships[0])=="Sales (RegionID) → Regions (RegionID)"
+    assert model_save_relationship(mut b,model_draft("Stores","RegionID","Regions","RegionID"),-1).contains("saved by Excel")
+    assert model_delete(mut b,0).contains("saved by Excel") && b.model.relationships.len()==1
+    put(mut b.pages[0],16384+1,"999")
+    let saved = zip.Archive.from_bytes(workbook_bytes(b)?)?
+    let before = zip.Archive.from_bytes(data.clone())?
+    let a = part(before,"xl/model/item.data")?
+    let c = part(saved,"xl/model/item.data")?
+    assert a.len()==600 && a.len()==c.len()
+    for i in 0..a.len() { assert a[i]==c[i] }
+    assert xml_part(saved,"xl/connections.xml")?==xml_part(before,"xl/connections.xml")?
+    let wb = xml_part(saved,"xl/workbook.xml")?
+    assert wb.contains(MODEL_EXT_URI) && !wb.contains(SHEETS_MODEL_URI)
+}
+
+test "Excel Data Model round trip" {
+    let b = model_sample()
+    assert model_save_relationship(mut b,model_draft("Sales","RegionID","Regions","RegionID"),-1)==""
+    assert insert_model_pivot(mut b,ModelPivotSpec { row_table: "Regions",row_column: "Region",value_table: "Sales",value_column: "Amount" })==""
+    let bytes = workbook_bytes(b)?
+    let imported = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) {
+            bytes = std.sys.Fs.read(path)?
+            imported = true
+        }
+    }
+    let pages = unpack(bytes)?
+    let pivot = pages[pages.len()-1]
+    let totals = pivot_totals(pivot,3)
+    assert (totals.get("East") ?? "")=="125" && (totals.get("Grand Total") ?? "")=="288"
+    let m = read_data_model(bytes)
+    // Excel drops extensions it does not know, so a file Excel saved may
+    // have lost Sheets' model; Sheets then shows an empty model.
+    if !imported { assert m.relationships.len()==1 }
+}

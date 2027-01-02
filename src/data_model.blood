@@ -1,0 +1,473 @@
+namespace sheets
+
+// Data → Data Tools → Relationships and Manage Data Model. The Data Model
+// is a list of workbook tables and the relationships between them, as in
+// Power Pivot: `table[column]` looks up `related_table[related_column]`,
+// whose values must be unique. There is no DAX engine: a multi-table
+// PivotTable is computed by following active relationships from the fact
+// table (the table of the value field) to the table of the row field, the
+// single-direction filtering Power Pivot uses by default.
+priv struct ModelRelationship { table: str, column: str, related_table: str, related_column: str, active: bool = true }
+
+// `excel` is true when the package has xl/model/item.data: Excel's model
+// is kept byte for byte and shown read-only, since Sheets cannot rewrite
+// the VertiPaq backup. `changed` marks a model Sheets must write.
+priv struct DataModel {
+    tables: Vec<str> = [],
+    relationships: Vec<ModelRelationship> = [],
+    excel: bool = false,
+    changed: bool = false,
+}
+
+// The Relationships list, the Create/Edit Relationship editor, the Manage
+// Data Model window and its PivotTable picker. `index` is the relationship
+// being edited, or -1 for a new one.
+priv struct ModelDialog {
+    mode: str = "relationships",
+    selected: u64 = 0,
+    index: i64 = -1,
+    draft: ModelRelationship = ModelRelationship { table: "", column: "", related_table: "", related_column: "" },
+    view: u64 = 0,
+    row_field: str = "",
+    value_field: str = "",
+    message: str = "",
+}
+
+// A PivotTable made from the Data Model; Refresh rebuilds it from the model.
+priv struct ModelPivotSpec { row_table: str, row_column: str, value_table: str, value_column: str, func: str = "sum" }
+
+priv const MODEL_EXT_URI: str = "{FCE2AD5D-F65C-4FA6-A056-5C36A1767C68}"
+// Sheets writes its own models under this extension URI, which Excel skips.
+priv const SHEETS_MODEL_URI: str = "{6B2E3F1A-5D8C-4E7B-9A41-2C0D7E5F3B18}"
+priv const X15_XML: str = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"
+
+priv fn model_table(b: Book, name: str) -> Option<TableRef> {
+    if b.pages.is_empty() { return .None }
+    for t in b.pages[0].data.tables { if std.text.upper(t.title)==std.text.upper(name) || t.name==std.text.upper(name) { return .Some(t.clone()) } }
+    .None
+}
+
+priv fn workbook_table_names(b: Book) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.pages.is_empty() { return out }
+    for t in b.pages[0].data.tables { out.push(if t.title.is_empty() { t.name.clone() } else { t.title.clone() }) }
+    out
+}
+
+// Header names of a table, left to right.
+priv fn model_columns(b: Book, t: TableRef) -> Vec<str> {
+    let tab = t.area.t/1048576
+    let out: Vec<str> = []
+    if tab>=b.pages.len() { return out }
+    let a = local_area(t.area)
+    for x in a.l..=a.r { out.push(shown(b.pages[tab],a.t*16384+x).trim()) }
+    out
+}
+
+// Cell atoms of one column's data rows (no header, no totals row).
+priv fn model_column_values(b: Book, t: TableRef, column: str) -> Option<Vec<Atom>> {
+    let tab = t.area.t/1048576
+    if tab>=b.pages.len() { return .None }
+    let a = local_area(t.area)
+    let names = model_columns(b,t)
+    let at: Option<u64> = .None
+    for i in 0..names.len() { if std.text.upper(names[i])==std.text.upper(column) { at = .Some(i) } }
+    let .Some(x) = at else { return .None }
+    let out: Vec<Atom> = []
+    let last = if a.b>=t.totals { a.b-t.totals } else { a.b }
+    for y in a.t+t.headers..=last { out.push(value_at(b.pages[tab],y*16384+a.l+x)) }
+    .Some(out)
+}
+
+priv fn model_key(a: Atom) -> str {
+    match a {
+        .Num(n) => "n:${display(.Num(n))}",
+        .Blank => "",
+        _ => "s:${std.text.upper(display(a))}",
+    }
+}
+
+// number, text or blank (a column with only blanks matches either).
+priv fn model_column_type(values: Vec<Atom>) -> str {
+    let kind = ""
+    for v in values {
+        let k = match v { .Blank => "", .Num(_) => "number", .Bool(_) => "logical", _ => "text" }
+        if k.is_empty() { continue }
+        if kind.is_empty() { kind = k.clone() } else if kind!=k { return "text" }
+    }
+    kind
+}
+
+priv fn model_unique(values: Vec<Atom>) -> bool {
+    let seen = std.Set.new()
+    for v in values {
+        let k = model_key(v)
+        if k.is_empty() { continue }
+        if seen.contains(k) { return false }
+        let _ = seen.insert(k)
+    }
+    true
+}
+
+priv fn same_name(a: str, b: str) -> bool { std.text.upper(a)==std.text.upper(b) }
+
+// True when `to` is reachable from `from` along active relationships.
+priv fn model_reaches(rels: Vec<ModelRelationship>, from: str, to: str) -> bool {
+    let seen = std.Set.new()
+    let todo: Vec<str> = [std.text.upper(from)]
+    while !todo.is_empty() {
+        let at = todo.pop() ?? ""
+        if at==std.text.upper(to) { return true }
+        if seen.contains(at) { continue }
+        let _ = seen.insert(at.clone())
+        for r in rels { if r.active && std.text.upper(r.table)==at { todo.push(std.text.upper(r.related_table)) } }
+    }
+    false
+}
+
+// Checks a relationship as Excel's Create Relationship dialog does and
+// returns it ready to store (swapped when only the first column is
+// unique, inactive when the two tables are already joined), or a message.
+priv fn check_relationship(b: Book, draft: ModelRelationship, editing: i64) -> Result<ModelRelationship,str> {
+    let r = draft.clone()
+    if r.table.is_empty() || r.column.is_empty() || r.related_table.is_empty() || r.related_column.is_empty() {
+        return .Err("Choose a table, a column, a related table and a related column.")
+    }
+    if same_name(r.table,r.related_table) { return .Err("The relationship cannot be created because the two columns are in the same table.") }
+    let .Some(t) = model_table(b,r.table) else { return .Err("The table ${r.table} is not in this workbook.") }
+    let .Some(rt) = model_table(b,r.related_table) else { return .Err("The table ${r.related_table} is not in this workbook.") }
+    let .Some(values) = model_column_values(b,t,r.column) else { return .Err("The column ${r.column} is not in ${r.table}.") }
+    let .Some(related) = model_column_values(b,rt,r.related_column) else { return .Err("The column ${r.related_column} is not in ${r.related_table}.") }
+    let kind = model_column_type(values)
+    let related_kind = model_column_type(related)
+    if !kind.is_empty() && !related_kind.is_empty() && kind!=related_kind {
+        return .Err("The relationship cannot be created because the columns ${r.table}[${r.column}] and ${r.related_table}[${r.related_column}] have different data types.")
+    }
+    if !model_unique(related) {
+        if !model_unique(values) { return .Err("The relationship cannot be created because each column contains duplicate values. Select at least one column that contains only unique values.") }
+        r = ModelRelationship { table: r.related_table.clone(),column: r.related_column.clone(),related_table: r.table.clone(),related_column: r.column.clone(),active: r.active }
+    }
+    let others: Vec<ModelRelationship> = []
+    for i in 0..b.model.relationships.len() { if i.to_i64()!=editing { others.push(b.model.relationships[i].clone()) } }
+    for o in others {
+        let same = same_name(o.table,r.table) && same_name(o.column,r.column) && same_name(o.related_table,r.related_table) && same_name(o.related_column,r.related_column)
+        let reverse = same_name(o.table,r.related_table) && same_name(o.column,r.related_column) && same_name(o.related_table,r.table) && same_name(o.related_column,r.column)
+        if same || reverse { return .Err("A relationship between ${r.table}[${r.column}] and ${r.related_table}[${r.related_column}] already exists.") }
+    }
+    if r.active && model_reaches(others,r.related_table,r.table) {
+        return .Err("The relationship cannot be created because it would create a circular chain of relationships between ${r.table} and ${r.related_table}.")
+    }
+    // Only one active path may join two tables; Excel adds the next one inactive.
+    if r.active && model_reaches(others,r.table,r.related_table) { r.active = false }
+    .Ok(r)
+}
+
+priv fn model_add_table(mut b: Book, name: str) {
+    for t in b.model.tables { if same_name(t,name) { return } }
+    b.model.tables.push(name.clone())
+    b.model.changed = true
+}
+
+priv fn model_table_in(b: Book, name: str) -> bool {
+    for t in b.model.tables { if same_name(t,name) { return true } }
+    false
+}
+
+// Stores a checked relationship at `editing` (or appends it) and adds both
+// tables to the model. Returns the message to show, empty on success.
+priv fn model_save_relationship(mut b: Book, draft: ModelRelationship, editing: i64) -> str {
+    if b.model.excel { return "This Data Model was saved by Excel. Sheets keeps it as it is and cannot change its relationships." }
+    let r = match check_relationship(b,draft,editing) { .Ok(x) => x.clone(), .Err(m) => { return m.clone() } }
+    model_add_table(mut b,r.table)
+    model_add_table(mut b,r.related_table)
+    if editing>=0 && editing.to_u64()<b.model.relationships.len() { b.model.relationships[editing.to_u64()] = r } else { b.model.relationships.push(r) }
+    b.model.changed = true
+    b.dirty = true
+    ""
+}
+
+priv fn model_toggle(mut b: Book, i: u64) -> str {
+    if b.model.excel { return "This Data Model was saved by Excel. Sheets keeps it as it is and cannot change its relationships." }
+    if i>=b.model.relationships.len() { return "" }
+    let r = b.model.relationships[i].clone()
+    if !r.active {
+        let others: Vec<ModelRelationship> = []
+        for j in 0..b.model.relationships.len() { if j!=i { others.push(b.model.relationships[j].clone()) } }
+        if model_reaches(others,r.related_table,r.table) { return "This relationship cannot be activated because it would create a circular chain of relationships." }
+        // Activating one deactivates another active path between the tables.
+        for j in 0..b.model.relationships.len() {
+            let o = b.model.relationships[j]
+            if j!=i && o.active && (same_name(o.table,r.table) && same_name(o.related_table,r.related_table)) { b.model.relationships[j].active = false }
+        }
+        let rest: Vec<ModelRelationship> = []
+        for j in 0..b.model.relationships.len() { if j!=i { rest.push(b.model.relationships[j].clone()) } }
+        if model_reaches(rest,r.table,r.related_table) { return "Another active relationship already joins these tables. Deactivate it first." }
+    }
+    b.model.relationships[i].active = !r.active
+    b.model.changed = true
+    b.dirty = true
+    ""
+}
+
+priv fn model_delete(mut b: Book, i: u64) -> str {
+    if b.model.excel { return "This Data Model was saved by Excel. Sheets keeps it as it is and cannot change its relationships." }
+    if i>=b.model.relationships.len() { return "" }
+    let _ = try b.model.relationships.remove(i)
+    b.model.changed = true
+    b.dirty = true
+    ""
+}
+
+priv fn relationship_text(r: ModelRelationship) -> str {
+    "${r.table} (${r.column}) → ${r.related_table} (${r.related_column})${if r.active { "" } else { " (inactive)" }}"
+}
+
+// The related table's row for each row of `from`, following one
+// relationship; -1 where no key matches (Power Pivot's blank row).
+priv fn model_follow(b: Book, r: ModelRelationship, rows: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let (.Some(t),.Some(rt)) = (model_table(b,r.table),model_table(b,r.related_table)) else { for _ in rows { out.push(-1) }
+        return out }
+    let keys = model_column_values(b,t,r.column) ?? []
+    let related = model_column_values(b,rt,r.related_column) ?? []
+    let index: Map<str,i64> = Map.new()
+    for i in 0..related.len() { let k = model_key(related[i])
+        if !k.is_empty() && !index.contains(k) { index.insert(k,i.to_i64()) } }
+    for row in rows {
+        if row<0 || row.to_u64()>=keys.len() { out.push(-1)
+            continue }
+        out.push(index.get(model_key(keys[row.to_u64()])) ?? -1)
+    }
+    out
+}
+
+// The chain of active relationships from `from` to `to`, shortest first.
+priv fn model_path(b: Book, from: str, to: str) -> Option<Vec<ModelRelationship>> {
+    if same_name(from,to) { return .Some([]) }
+    let todo: Vec<(str,Vec<ModelRelationship>)> = [(from.clone(),[])]
+    let seen = std.Set.new()
+    let _ = seen.insert(std.text.upper(from))
+    let at: u64 = 0
+    while at<todo.len() {
+        let (name,path) = todo[at].clone()
+        at += 1
+        for r in b.model.relationships {
+            if !r.active || !same_name(r.table,name) || seen.contains(std.text.upper(r.related_table)) { continue }
+            let next = path.clone()
+            next.push(r.clone())
+            if same_name(r.related_table,to) { return .Some(next) }
+            let _ = seen.insert(std.text.upper(r.related_table))
+            todo.push((r.related_table.clone(),next))
+        }
+    }
+    .None
+}
+
+// The fact table's rows with the row field looked up through the model:
+// a two-column page (row field, value field) that the PivotTable engine reads.
+priv fn model_flat_page(b: Book, spec: ModelPivotSpec) -> Result<Page,str> {
+    if !model_table_in(b,spec.value_table) || !model_table_in(b,spec.row_table) { return .Err("Add both tables to the Data Model first.") }
+    let .Some(fact) = model_table(b,spec.value_table) else { return .Err("The table ${spec.value_table} is not in this workbook.") }
+    let .Some(values) = model_column_values(b,fact,spec.value_column) else { return .Err("The column ${spec.value_column} is not in ${spec.value_table}.") }
+    let .Some(path) = model_path(b,spec.value_table,spec.row_table) else { return .Err("Relationships between tables may be needed: ${spec.row_table} is not related to ${spec.value_table}.") }
+    let rows: Vec<i64> = []
+    for i in 0..values.len() { rows.push(i.to_i64()) }
+    for r in path { rows = model_follow(b,r,rows) }
+    let .Some(dim) = model_table(b,spec.row_table) else { return .Err("The table ${spec.row_table} is not in this workbook.") }
+    let .Some(labels) = model_column_values(b,dim,spec.row_column) else { return .Err("The column ${spec.row_column} is not in ${spec.row_table}.") }
+    let p = page("Data Model")
+    put(mut p,0,spec.row_column)
+    put(mut p,1,spec.value_column)
+    for i in 0..values.len() {
+        let y = (i+1)*16384
+        let at = rows[i]
+        let text = if at<0 || at.to_u64()>=labels.len() { "" } else { display(labels[at.to_u64()]) }
+        put(mut p,y,if text.is_empty() { "(blank)" } else { text })
+        put(mut p,y+1,display(values[i]))
+    }
+    recalc(mut p)
+    .Ok(p)
+}
+
+priv fn model_pivot_model(b: Book, spec: ModelPivotSpec, number: u64) -> Result<PivotModel,str> {
+    let flat = model_flat_page(b,spec)?
+    let .Some(fact) = model_table(b,spec.value_table) else { return .Err("The table ${spec.value_table} is not in this workbook.") }
+    let n = (model_column_values(b,fact,spec.value_column) ?? []).len()
+    let area = Rect { l: 0,t: 0,r: 1,b: n }
+    let .Ok(m) = try rec_pivot_model(flat,RecPivot { row: 0,value: 1,func: spec.func.clone(),area },number) else { return .Err("Sheets cannot build this PivotTable: the value field must be numeric.") }
+    let tab = fact.area.t/1048576
+    m.source_sheet = if tab<b.pages.len() { b.pages[tab].name.clone() } else { "" }
+    m.source_ref = area_text(local_area(fact.area))
+    m.from_model = true
+    .Ok(m)
+}
+
+// Manage Data Model → PivotTable: a new sheet with the multi-table PivotTable.
+priv fn insert_model_pivot(mut b: Book, spec: ModelPivotSpec) -> str {
+    if block_structure(mut b) { return "The workbook structure is protected." }
+    let m = match model_pivot_model(b,spec,rec_pivot_number(b.pages)) { .Ok(x) => x.clone(), .Err(e) => { return e.clone() } }
+    let from = b.tab
+    let p = page(forecast_sheet_name(b.pages))
+    let problem = place_native(mut p,mut m)
+    if !problem.is_empty() { return problem }
+    p.undo.clear()
+    p.redo.clear()
+    p.native_pivots.push(NativePivot { model: m,refreshed: true,reshaped: true,fresh: true })
+    p.model_pivot = .Some(spec.clone())
+    index_native(mut p)
+    p.selected = 2*16384
+    p.forecast_from = .Some(from)
+    recalc(mut p)
+    b.pages.push(move p)
+    b.tab = b.pages.len()-1
+    b.forecast_redo = .None
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    b.info = "PivotTable • Data Model • ${spec.row_table}[${spec.row_column}] by ${pivot_function_label(spec.func)} of ${spec.value_table}[${spec.value_column}]"
+    ""
+}
+
+// Refresh on a Data Model PivotTable rebuilds it from the current tables.
+priv fn refresh_model_pivot(mut b: Book) -> bool {
+    let .Some(spec) = b.pages[b.tab].model_pivot else { return false }
+    if b.pages[b.tab].native_pivots.is_empty() { return false }
+    let old = b.pages[b.tab].native_pivots[0].model.clone()
+    let m = match model_pivot_model(b,spec,1) { .Ok(x) => x.clone(), .Err(e) => { b.info = e.clone()
+        return true } }
+    m.name = old.name.clone()
+    let p = b.pages[b.tab].clone()
+    for k in p.data.raw.keys() { if k>=old.location.t/16384*16384 { p.data.raw.remove(k) } }
+    let problem = place_native(mut p,mut m)
+    if !problem.is_empty() { b.info = problem
+        return true }
+    p.native_pivots[0] = NativePivot { model: m,refreshed: true,reshaped: true,fresh: p.native_pivots[0].fresh }
+    index_native(mut p)
+    recalc(mut p)
+    b.pages[b.tab] = move p
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    b.info = "Refreshed the Data Model PivotTable"
+    true
+}
+
+// "Table[Column]" choices for the PivotTable picker.
+priv fn model_fields(b: Book, numeric: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in b.model.tables {
+        let .Some(t) = model_table(b,name) else { continue }
+        for c in model_columns(b,t) {
+            if numeric && model_column_type(model_column_values(b,t,c) ?? [])!="number" { continue }
+            out.push("$name[$c]")
+        }
+    }
+    out
+}
+
+priv fn split_field(text: str) -> (str,str) {
+    let open = text.find("[") ?? text.len()
+    if open>=text.len() || !text.ends_with("]") { return (text.clone(),"") }
+    (text[0..open].clone(),text[open+1..text.len()-1].clone())
+}
+
+// The table whose cells hold the active cell, for "Add this data to the Data Model".
+priv fn table_at_selection(b: Book) -> str {
+    if b.pages.is_empty() { return "" }
+    let p = b.pages[b.tab]
+    let y = p.selected/16384+b.tab*1048576
+    let x = p.selected%16384
+    for t in b.pages[0].data.tables {
+        if y>=t.area.t && y<=t.area.b && x>=t.area.l && x<=t.area.r { return if t.title.is_empty() { t.name.clone() } else { t.title.clone() } }
+    }
+    ""
+}
+
+priv fn model_command(mut b: Book, op: str) -> bool {
+    if !op.starts_with("dm:") { return false }
+    let rest = op[3..op.len()].clone()
+    if rest=="relationships" {
+        b.model_dialog = .Some(ModelDialog {})
+        return true
+    }
+    if rest=="manage" {
+        b.model_dialog = .Some(ModelDialog { mode: "manage" })
+        return true
+    }
+    if rest=="addsel" {
+        let name = table_at_selection(b)
+        if name.is_empty() { b.info = "Select a cell in a table to add it to the Data Model"
+            return true }
+        if b.model.excel { b.info = "This Data Model was saved by Excel. Sheets keeps it as it is and cannot add tables to it."
+            return true }
+        model_add_table(mut b,name)
+        b.dirty = true
+        b.info = "Added $name to the Data Model"
+        return true
+    }
+    let .Some(d) = b.model_dialog.clone() else { return true }
+    d.message = ""
+    if rest=="close" { b.model_dialog = .None
+        return true }
+    if rest=="new" {
+        if b.pages.is_empty() || b.pages[0].data.tables.len()<2 { d.message = "Relationships join two tables. Create at least two tables first." }
+        else { d.mode = "edit"
+            d.index = -1
+            d.draft = ModelRelationship { table: "",column: "",related_table: "",related_column: "" } }
+    } else if rest=="edit" {
+        if d.selected<b.model.relationships.len() {
+            d.mode = "edit"
+            d.index = d.selected.to_i64()
+            d.draft = b.model.relationships[d.selected].clone()
+        }
+    } else if rest.starts_with("pick:") { d.selected = std.num.parse_u64(rest[5..rest.len()]) ?? 0 }
+    else if rest=="toggle" { d.message = model_toggle(mut b,d.selected) }
+    else if rest=="delete" {
+        d.message = model_delete(mut b,d.selected)
+        if d.selected>0 && d.selected>=b.model.relationships.len() { d.selected -= 1 }
+    } else if rest.starts_with("table:") { d.draft.table = rest[6..rest.len()].clone()
+        d.draft.column = "" }
+    else if rest.starts_with("column:") { d.draft.column = rest[7..rest.len()].clone() }
+    else if rest.starts_with("rtable:") { d.draft.related_table = rest[7..rest.len()].clone()
+        d.draft.related_column = "" }
+    else if rest.starts_with("rcolumn:") { d.draft.related_column = rest[8..rest.len()].clone() }
+    else if rest=="ok" {
+        let message = model_save_relationship(mut b,d.draft,d.index)
+        if message.is_empty() { d.mode = "relationships"
+            d.selected = if d.index>=0 { d.index.to_u64() } else if b.model.relationships.is_empty() { 0 } else { b.model.relationships.len()-1 } }
+        else { d.message = message }
+    } else if rest=="cancel" { d.mode = if d.mode=="pivot" { "manage" } else { "relationships" } }
+    else if rest.starts_with("view:") { d.view = std.num.parse_u64(rest[5..rest.len()]) ?? 0 }
+    else if rest.starts_with("add:") {
+        if b.model.excel { d.message = "This Data Model was saved by Excel. Sheets keeps it as it is and cannot add tables to it." }
+        else { model_add_table(mut b,rest[4..rest.len()].clone())
+            b.dirty = true }
+    } else if rest=="remove" {
+        if b.model.excel { d.message = "This Data Model was saved by Excel. Sheets keeps it as it is and cannot remove its tables." }
+        else if d.view<b.model.tables.len() {
+            let name = b.model.tables[d.view].clone()
+            let _ = try b.model.tables.remove(d.view)
+            let kept: Vec<ModelRelationship> = []
+            for r in b.model.relationships { if !same_name(r.table,name) && !same_name(r.related_table,name) { kept.push(r.clone()) } }
+            b.model.relationships = kept
+            b.model.changed = true
+            b.dirty = true
+            if d.view>0 && d.view>=b.model.tables.len() { d.view -= 1 }
+        }
+    } else if rest=="pivot" {
+        d.mode = "pivot"
+        let rows = model_fields(b,false)
+        let values = model_fields(b,true)
+        if d.row_field.is_empty() && !rows.is_empty() { d.row_field = rows[0].clone() }
+        if d.value_field.is_empty() && !values.is_empty() { d.value_field = values[0].clone() }
+    } else if rest.starts_with("row:") { d.row_field = rest[4..rest.len()].clone() }
+    else if rest.starts_with("value:") { d.value_field = rest[6..rest.len()].clone() }
+    else if rest=="create" {
+        let (rt,rc) = split_field(d.row_field)
+        let (vt,vc) = split_field(d.value_field)
+        let message = insert_model_pivot(mut b,ModelPivotSpec { row_table: rt,row_column: rc,value_table: vt,value_column: vc })
+        if message.is_empty() { b.model_dialog = .None
+            return true }
+        d.message = message
+    }
+    b.model_dialog = .Some(d)
+    true
+}
