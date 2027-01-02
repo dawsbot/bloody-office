@@ -21,9 +21,15 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 87 | 60 | 15 |
+| Ribbon commands (below) | 90 | 57 | 15 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
+
+Insert gained Comment, Home → Cells gained Insert Sheet Rows, Insert
+Sheet Columns and Insert Sheet, Formulas gained Use in Formula and Review
+gained Protect Workbook, so those four rows are now yes. Insert Cells went
+back to partial: it refuses to shift cells of a table, where Excel moves a
+whole table. Before it the ribbon counts were 87 / 60 / 15.
 
 View gained the Sheet View group (Keep, Exit, New, Options). Before it
 the ribbon counts were 87 / 59 / 16.
@@ -145,8 +151,8 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Styles | Conditional Formatting | yes | Color scales, data bars, icons, top/bottom, duplicates, formulas, Manage Rules |
 | Styles | Format as Table | partial | Table styles from **Insert → Table** |
 | Styles | Cell Styles | partial | 16 built-in styles (Good, Bad, Neutral, headings, Input, Output, Note and more) applied as direct formatting and saved in cellStyles; no custom or modified styles |
-| Cells | Insert Cells (shift right or down, entire row or column) | yes | New. Moves the block with Cut and Paste, so formulas follow the cells |
-| Cells | Delete Cells (shift left or up, entire row or column) | partial | New. References to deleted cells are not changed to #REF! |
+| Cells | Insert Cells (shift right or down, entire row or column) | partial | New. Moves the block with Cut and Paste, so formulas follow the cells. A shift that would move cells of a table is refused with Excel's message; Excel refuses this for part of a table but moves a whole table, which Sheets cannot yet |
+| Cells | Delete Cells (shift left or up, entire row or column) | partial | New. References to deleted cells become #REF!, and ranges in the shifted band shrink or move, as in Excel. A shift that would move cells of a table is refused with Excel's message; Excel refuses this for part of a table but moves a whole table, which Sheets cannot yet |
 | Cells | Insert or delete sheet rows and columns | yes | |
 | Cells | Row Height, Column Width | partial | Taller, Shorter, Wider, Narrower steps and header drag |
 | Cells | AutoFit Row Height and Column Width | yes | Under **Cells**, or double-click a header border. Widths use the grid's font metrics |
@@ -158,7 +164,7 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Editing | AutoSum (Sum, Average, Count, Max, Min) | yes | |
 | Editing | Fill (Down, Right, Up, Left, Series, Flash Fill) | yes | |
 | Editing | Clear Contents, Clear Formats | yes | |
-| Editing | Clear All, Clear Comments, Clear Hyperlinks | partial | Clear Formats and Remove Link are separate |
+| Editing | Clear All, Clear Comments, Clear Hyperlinks | partial | New. **Home → Clear** opens Clear All, Clear Formats, Clear Contents, Clear Comments and Notes, Clear Hyperlinks and Remove Hyperlinks, each one undo step over every selected area. Clear All empties contents, formats, links, notes and threaded comments; Clear Hyperlinks keeps the blue underlined look, as Excel keeps the Hyperlink style, and Remove Hyperlinks also clears the linked cells' formats. Clear All and Clear Formats keep conditional formatting rules, which Excel takes off the cleared cells: a Sheets rule covers one rectangle, so it cannot lose part of its range |
 | Editing | Sort & Filter | yes | On the Data tab and the Home key tips |
 | Editing | Find, Replace, Go To, Go To Special | yes | |
 | Editing | Select Objects | partial | New. **Home → Find → Select Objects** selects every visible picture, shape, text box and group on the sheet at once, ready for Align, Group or Delete. Excel's pointer mode that draws a selection rectangle is missing |
@@ -183,13 +189,13 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Filters | Slicer | partial | One linked PivotTable slicer |
 | Filters | Timeline | partial | New. **Insert → Timeline** (at the end of the tab) on a PivotTable Sheets made whose first field is dates adds a timeline. It shows under the ribbon with YEARS, QUARTERS, MONTHS and DAYS, period tiles with ‹ and ›, **Extend** (the next tile widens the range) and **Clear Filter**; a pick filters the PivotTable's source rows by date, with undo. Timelines in a file are read and drawn, and their parts are kept byte for byte until the level or selection changes; then the timeline and its cache are rewritten. Sheets does not refilter an imported PivotTable, new timelines are not saved to the file yet, and there is one timeline per sheet. See [FIDELITY.md](FIDELITY.md#timelines) |
 | Links | Link | yes | |
-| Comments | Comment (threaded) | partial | **Review → New Threaded Comment** adds one; there is no Insert tab button yet |
+| Comments | Comment (threaded) | yes | **Insert → Comment** (after Link) adds a threaded comment to the active cell, or a reply when the cell has a thread, as **Review → New Threaded Comment** does |
 | Text | Text Box | partial | Inserts a white box with a gray outline at the selected cell; type its text in **Shape Format**. Text is one font and size; rich text and fonts from the file are drawn plain |
 | Text | Header & Footer | partial | New. Opens the editor (and Page Layout view, as in Excel) with left, centre and right boxes for the header, footer and, when turned on, the first-page and even-page versions. Buttons insert Page Number, Number of Pages, Date, Time, File Path, File Name, Sheet Name, Bold, Italic and Underline, and common presets; fields show as `&[Page]` like Excel's dialog. Different First Page, Different Odd & Even Pages, Scale with Document and Align with Page Margins. OK is one undo step. Saved and read as `<headerFooter>` with Excel's codes (`&L &C &R`, `&P &N &D &T &F &A &Z`, `&"font,style"`, size, `&B &I &U &S`, `&K` colours). Print preview and printed or PDF pages draw them in the page margins with live page numbers; the Print pane sample shows them. Pictures in headers (`&G`) and theme colours are not drawn, and a whole section prints in its first run's font |
 | Text | WordArt, Signature Line, Object | missing | |
 | Symbols | Symbol | partial | New. **Insert → Symbol** (at the end of the tab) opens a grid of Latin-1, Greek, Currency, Arrows, Math Operators, Box Drawing and Dingbats, searchable by name (for the named characters), the character, its code (U+00E9 or 00e9) or block, with paging and the last 16 symbols used. Insert puts the symbol at the cursor in the cell editor, or replaces the active cell (one undo step). Fonts and subsets, the Special Characters tab, character code entry in other bases, AutoCorrect and Shortcut Key are missing |
 | Symbols | Equation | missing | |
-| Cells | Row Above, Column Left, Worksheet | partial | Excel puts these on Home → Cells |
+| Cells | Row Above, Column Left, Worksheet | yes | Also on **Home → Cells**, where Excel puts them: Insert Sheet Rows, Insert Sheet Columns and Insert Sheet, beside Delete Sheet Rows and Delete Sheet Columns. Insert Sheet (and the Worksheet key tip and the Mac Insert menu) adds a blank sheet named like Excel's (Sheet2) before the active sheet |
 
 ## Page Layout
 
@@ -220,7 +226,7 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Function Library | AutoSum | yes | |
 | Function Library | Recently Used, Financial, Logical, Text, Date & Time, Lookup, Math, More | yes | New. **Formulas → Function Library** opens Insert Function at that category |
 | Defined Names | Name Manager, Define Name | yes | Workbook and sheet scope |
-| Defined Names | Use in Formula | partial | Names appear in completion |
+| Defined Names | Use in Formula | yes | New. **Formulas → Use in Formula** lists the names the active sheet can use, sorted, with its own sheet-scoped names in place of workbook names of the same name. A name starts `=Name` in the active cell, or goes in at the cursor while a formula is edited. **Paste Names: Paste List** writes each name and what it refers to from the active cell down, in one undo step. Names also appear in completion |
 | Defined Names | Create from Selection | yes | Top row, left column, bottom row and right column labels; spaces and symbols become _, names that look like numbers or cell references get a _; workbook scope; one undo step |
 | Formula Auditing | Trace Precedents, Trace Dependents, Remove Arrows | yes | |
 | Formula Auditing | Show Formulas | yes | |
@@ -270,7 +276,7 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Comments | New Threaded Comment, Reply, Resolve or Reopen, Delete Thread, Convert to Comments | partial | New. At the end of the Review tab. A purple corner marks a thread (grey when resolved) and the red one a note. Selecting the cell opens a card under the formula bar with each comment's author, time (UTC) and text, and Reply, Resolve or Reopen and Delete Thread buttons. New Threaded Comment (Reply to Comment on a thread) opens a box; Enter posts. Delete Thread removes every thread in the selection, and Convert to Comments turns the sheet's notes into threads by their authors, each in one undo step. Comments carry the **File → Options → User name** (default "Author"), never the computer's account name. A cell holds a note or a thread, not both. Threads move with row and column inserts and deletes and with sort, not with cut and paste or Move or Copy Sheet. Editing a comment's text in the app, @mentions and Previous or Next for threads are missing |
 | Notes | New, Edit, Delete, Previous, Next, Show or Hide | yes | |
 | Protect | Protect Sheet, Unprotect Sheet | yes | |
-| Protect | Protect Workbook | partial | Workbook structure locks are respected, not set |
+| Protect | Protect Workbook | yes | Structure only, as in Excel 365 (Windows is gone); the optional password is saved as a SHA-512 hash in workbookProtection and asked for on unprotect |
 | Protect | Allow Edit Ranges | partial | New. **Review → Allow Edit Ranges** (while the sheet is unprotected) lists the sheet's ranges and adds, modifies and deletes them, each with a Title, Refers to cells (such as `=$B$2:$C$5,$E$1`) and an optional password entered twice. Once the sheet is protected, locked cells in a range without a password can be edited; a range with a password asks for it the first time and stays open for the session. Passwords are stored as Excel 2013 and later store them: SHA-512 with a random 16-byte salt and 100,000 spins; files with the older 16-bit password are checked with that hash. Ranges are saved as `<protectedRanges>` right after `<sheetProtection>`, and ranges you do not change keep their XML byte for byte. Permissions for Windows users and groups and Paste permissions into a new workbook are missing |
 | Protect | Lock Cell, Hide Formula | yes | Excel puts these on Format Cells → Protection |
 
@@ -280,7 +286,7 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 |---|---|---|---|
 | Sheet View | Keep, Exit, New, Options | partial | New. **View → Sheet View** opens the group: Default and each view of the sheet (the dropdown), then Keep, Exit, New and Options. New starts a Temporary View from what is shown; sorting (Sort ↑, Sort ↓, Custom Sort) and filtering then change only that view, and Keep names it View1, View2 and so on. Exit returns to Default and drops a Temporary View. Options lists the sheet's views to switch to, rename, duplicate or delete. Cell edits reach every view. A view sorts and filters the worksheet filter's range; sorting in a view turns that filter on if needed. Switching views applies the view's sort and filter again and clears Undo for the sheet, and inserting or deleting rows or columns is refused while a view is shown. Saved as `xl/namedSheetViews/namedSheetViewN.xml` related from the worksheet, with cells, hidden rows and the autoFilter always written in the Default order; Temporary Views are not saved. Views on table filters, colour or icon filters and other settings Sheets cannot apply open and keep their XML, but are not applied or changed. Formulas outside the filter range read the rows as shown |
 | Workbook Views | Normal | yes | |
-| Workbook Views | Page Break Preview | partial | Shows manual and estimated automatic breaks and grays cells outside the print area; not saved with the sheet view |
+| Workbook Views | Page Break Preview | partial | Shows manual and estimated automatic breaks and grays cells outside the print area. Each sheet keeps its own view, saved as `view="pageBreakPreview"` on the sheet view and in custom views, and Page Layout view replaces it as in Excel. Excel's "Page 1" watermarks and dragging a break or the print area edge are missing |
 | Workbook Views | Page Layout | partial | New. Saved as `view="pageLayout"` on the sheet view. Shows a ruler in inches from the left margin, the first page's header and footer in three boxes above and below the grid (click one to edit it) and gray gaps where pages break. The grid still scrolls as one sheet: pages are not drawn side by side with their own margins |
 | Workbook Views | Custom Views | partial | New. Add, Show and Delete views. A view keeps each sheet's selection, zoom and view mode, and, when chosen, print settings with the header and footer, and hidden rows and columns; Show also moves to the sheet that was active. Saved and read as `<customWorkbookViews>`, `<customSheetViews>` and the `Z_<GUID>_.wvu.Rows` and `.wvu.Cols` names. Filter settings in imported views are kept but not applied; Add and Delete do not undo, as in Excel |
 | Show | Gridlines | yes | |

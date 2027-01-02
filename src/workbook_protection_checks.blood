@@ -1,0 +1,134 @@
+namespace sheets
+
+priv fn book_lock_run(mut b: Book,op: str) needs { std.sys.Random } {
+    let cmds = ui.Cmds.new<Msg>()
+    assert book_lock_command(mut b,op,mut cmds)
+}
+
+test "Protect Workbook without a password locks the structure, saves and toggles off" {
+    let b = Book { pages: [sample(),page("Other")] }
+    provide { std.sys.Host } {
+        book_lock_run(mut b,"wbp:open")
+        assert b.book_lock_dialog.is_some()
+        book_lock_run(mut b,"wbp:ok")
+    }
+    assert b.book_lock_dialog.is_none() && b.pages[0].structure_locked && b.dirty && !range_locked(b.pages[0].book_lock)
+    assert block_structure(mut b) && b.info=="Workbook structure is protected"
+    let bytes = workbook_bytes(b)?
+    let wb = xml_part(zip.Archive.from_bytes(bytes)?,"xl/workbook.xml")?
+    assert wb.contains("<workbookProtection lockStructure=\"1\"/><sheets>")
+    let pages = unpack(bytes)?
+    assert pages[0].structure_locked && !range_locked(pages[0].book_lock)
+    provide { std.sys.Host } { book_lock_run(mut b,"wbp:open") }
+    assert b.book_lock_dialog.is_none() && !b.pages[0].structure_locked
+    assert !xml_part(zip.Archive.from_bytes(workbook_bytes(b)?)?,"xl/workbook.xml")?.contains("workbookProtection")
+    // Structure unchecked: OK protects nothing.
+    provide { std.sys.Host } {
+        book_lock_run(mut b,"wbp:open")
+        book_lock_run(mut b,"wbp:structure")
+        book_lock_run(mut b,"wbp:ok")
+    }
+    assert !b.pages[0].structure_locked && b.book_lock_dialog.is_none()
+}
+
+test "Protect Workbook with a password stores Excel's SHA-512 hash and asks for it to unprotect" {
+    let b = Book { pages: [sample()] }
+    provide { std.sys.Host } {
+        book_lock_run(mut b,"wbp:open")
+        assert book_lock_setting(mut b,"bookLockPassword","pw") && book_lock_setting(mut b,"bookLockConfirm","px")
+        book_lock_run(mut b,"wbp:ok")
+        assert !b.pages[0].structure_locked && (b.book_lock_dialog ?? BookLockDialog {}).error=="Confirmation password is not identical."
+        assert book_lock_setting(mut b,"bookLockPassword","pw") && book_lock_setting(mut b,"bookLockConfirm","pw")
+        book_lock_run(mut b,"wbp:ok")
+    }
+    let lock = b.pages[0].book_lock
+    assert b.pages[0].structure_locked && lock.algorithm=="SHA-512" && lock.spin==100000 && lock.hash.len()==88 && range_password_ok(lock,"pw")
+    let bytes = workbook_bytes(b)?
+    let wb = xml_part(zip.Archive.from_bytes(bytes)?,"xl/workbook.xml")?
+    assert wb.contains("workbookAlgorithmName=\"SHA-512\" workbookHashValue=\"${lock.hash}\" workbookSaltValue=\"${lock.salt}\" workbookSpinCount=\"100000\" lockStructure=\"1\"")
+    let reopened = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+    assert reopened.pages[0].structure_locked && range_password_ok(reopened.pages[0].book_lock,"pw")
+    provide { std.sys.Host } {
+        book_lock_run(mut reopened,"wbp:open")
+        assert (reopened.book_lock_dialog ?? BookLockDialog {}).unprotect
+        assert book_lock_setting(mut reopened,"bookLockPassword","PW")
+        book_lock_run(mut reopened,"wbp:ok")
+        assert reopened.pages[0].structure_locked && (reopened.book_lock_dialog ?? BookLockDialog {}).error.starts_with("The password you supplied is not correct")
+        assert book_lock_setting(mut reopened,"bookLockPassword","pw")
+        book_lock_run(mut reopened,"wbp:ok")
+    }
+    assert !reopened.pages[0].structure_locked && reopened.book_lock_dialog.is_none()
+    // The imported package is rewritten, so a new sheet saves.
+    reopened.pages.push(page("Added"))
+    let saved = workbook_bytes(reopened)?
+    assert !xml_part(zip.Archive.from_bytes(saved)?,"xl/workbook.xml")?.contains("workbookProtection") && unpack(saved)?.len()==2
+}
+
+test "An imported legacy workbook password unprotects, and protecting an imported workbook blocks new sheets" {
+    let z = zip.Archive.from_bytes(pack([sample(),page("Other")])?)?
+    let text = xml_part(z,"xl/workbook.xml")?
+    store_part(mut z,"xl/workbook.xml",insert_xml(text,"workbook",["sheets"],"<workbookProtection lockStructure='1' lockWindows='1' workbookPassword='CBEB'/>")?)?
+    let bytes = z.to_bytes()
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+    assert b.pages[0].structure_locked && b.pages[0].book_lock.legacy=="CBEB"
+    provide { std.sys.Host } {
+        book_lock_run(mut b,"wbp:open")
+        assert book_lock_setting(mut b,"bookLockPassword","test")
+        book_lock_run(mut b,"wbp:ok")
+    }
+    assert !b.pages[0].structure_locked && !xml_part(zip.Archive.from_bytes(b.original_xlsx)?,"xl/workbook.xml")?.contains("workbookProtection")
+    provide { std.sys.Host } {
+        book_lock_run(mut b,"wbp:open")
+        book_lock_run(mut b,"wbp:ok")
+    }
+    assert b.pages[0].structure_locked && xml_part(zip.Archive.from_bytes(b.original_xlsx)?,"xl/workbook.xml")?.contains("<workbookProtection lockStructure=\"1\"/>")
+    assert unpack(workbook_bytes(b)?)?[0].structure_locked
+    b.pages.push(page("Blocked"))
+    assert (try workbook_bytes(b)).is_err()
+}
+
+// Review → Protect Workbook → password twice → OK, then Insert Sheet is
+// refused; Protect Workbook again asks for the password and unprotects.
+priv fn check_protect_workbook_ribbon() -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let b = Book { pages: [sample()] }
+    let scene = ui.Scene.new<Msg>(scene_width(),760.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let cmds = ui.Cmds.new<Msg>()
+    let dialog = ui.key("bookLock").child("dialog")
+    if !click_path(mut scene,mut b,mut shell,"Review",["protectWorkbook"]) || b.book_lock_dialog.is_none() { return false }
+    on(mut b,.Setting { key: "bookLockPassword",text: "s3cret" },mut cmds)
+    on(mut b,.Setting { key: "bookLockConfirm",text: "s3cret" },mut cmds)
+    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+    if !click_node(mut scene,mut b,mut shell,dialog.child("buttons").child("ok")) || !b.pages[0].structure_locked || b.book_lock_dialog.is_some() { return false }
+    if !click_path(mut scene,mut b,mut shell,"Home",["cells","insertSheet"]) || b.pages.len()!=1 || b.info!="Workbook structure is protected" { return false }
+    if !click_path(mut scene,mut b,mut shell,"Review",["protectWorkbook"]) || !(b.book_lock_dialog ?? BookLockDialog {}).unprotect { return false }
+    on(mut b,.Setting { key: "bookLockPassword",text: "s3cret" },mut cmds)
+    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+    if !click_node(mut scene,mut b,mut shell,dialog.child("buttons").child("ok")) || b.pages[0].structure_locked { return false }
+    click_path(mut scene,mut b,mut shell,"Home",["cells","insertSheet"]) && b.pages.len()==2
+}
+
+test "Ribbon Protect Workbook locks and unlocks the structure with a password" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } { assert check_protect_workbook_ribbon() }
+    }
+}
+
+test "Excel workbook protection round trip" {
+    let b = Book { pages: [sample(),page("Other")] }
+    provide { std.sys.Host } {
+        book_lock_run(mut b,"wbp:open")
+        assert book_lock_setting(mut b,"bookLockPassword","s3cret") && book_lock_setting(mut b,"bookLockConfirm","s3cret")
+        book_lock_run(mut b,"wbp:ok")
+    }
+    let saved = workbook_bytes(b)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,saved)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { saved = std.sys.Fs.read(path)? }
+    }
+    let pages = unpack(saved)?
+    assert pages.len()==2 && pages[0].structure_locked && range_locked(pages[0].book_lock)
+    assert range_password_ok(pages[0].book_lock,"s3cret") && !range_password_ok(pages[0].book_lock,"S3cret")
+    assert shown(pages[0],16387)=="320"
+}

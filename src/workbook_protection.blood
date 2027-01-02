@@ -1,0 +1,152 @@
+namespace sheets
+
+// Review → Protect Workbook, as Excel 365's Protect Structure and Windows
+// dialog: an optional password (entered twice) locks the structure, so
+// sheets cannot be added, deleted, moved, renamed, hidden or shown. The
+// same button unprotects, asking for the password when there is one.
+// Saved as <workbookProtection lockStructure="1"> with the password as
+// Excel 2013 and later write it: workbookAlgorithmName SHA-512, a random
+// 16-byte salt and 100,000 spins (edit_ranges.blood has the hash). An
+// imported password, SHA-512 or the legacy 16-bit workbookPassword, is
+// checked before Unprotect removes the element.
+
+priv struct BookLockDialog {
+    unprotect: bool = false,
+    structure: bool = true,
+    password: str = "",
+    confirm: str = "",
+    error: str = "",
+}
+
+priv const BOOK_PROTECTION_FOLLOWERS: [str; 15] = ["bookViews","sheets","functionGroups","externalReferences","definedNames","calcPr","oleSize","customWorkbookViews","pivotCaches","smartTagPr","smartTagTypes","webPublishing","fileRecoveryPr","webPublishObjects","extLst"]
+
+// The password fields of <workbookProtection>, held in an EditRange so the
+// range password hash and check apply unchanged.
+priv fn read_book_lock(text: str) -> EditRange fails { Invalid } {
+    for e in elements(text,"workbookProtection")? {
+        let t = e.tag
+        return EditRange { algorithm: attr(t,text,"workbookAlgorithmName"),hash: attr(t,text,"workbookHashValue"),
+            salt: attr(t,text,"workbookSaltValue"),spin: std.num.parse_u64(attr(t,text,"workbookSpinCount")) ?? 0,
+            legacy: attr(t,text,"workbookPassword") }
+    }
+    EditRange {}
+}
+
+priv fn book_protection_xml(lock: EditRange) -> str {
+    let out = "<workbookProtection"
+    if !lock.hash.is_empty() {
+        out.push(" workbookAlgorithmName=\"${escaped_attr(lock.algorithm)}\" workbookHashValue=\"${escaped_attr(lock.hash)}\" workbookSaltValue=\"${escaped_attr(lock.salt)}\" workbookSpinCount=\"${lock.spin}\"")
+    } else if !lock.legacy.is_empty() { out.push(" workbookPassword=\"${escaped_attr(lock.legacy)}\"") }
+    out.push(" lockStructure=\"1\"/>")
+    out
+}
+
+// Replace the workbook's protection element, or remove it when `node` is empty.
+priv fn set_book_protection(source: str,node: str) -> str fails { Invalid } {
+    let text = source.clone()
+    let old = elements(text,"workbookProtection")?
+    if old.len()>1 { fail .File }
+    if old.len()==1 { text = replace_element(text,old[0],"") }
+    if node.is_empty() { return text }
+    let following: Vec<str> = []
+    for name in BOOK_PROTECTION_FOLLOWERS { following.push(name.clone()) }
+    insert_xml(text,"workbook",following,node)?
+}
+
+// Rewrite the imported package at once, so the structure checks that read
+// it (sheet moves, renames and visibility) see the new protection.
+priv fn apply_book_lock(mut b: Book,locked: bool,lock: EditRange) -> bool {
+    if !b.original_xlsx.is_empty() {
+        let .Ok(z) = try zip.Archive.from_bytes_with(b.original_xlsx,xlsx_limits()) else { return false }
+        let .Ok(text) = try xml_part(z,"xl/workbook.xml") else { return false }
+        let .Ok(next) = try set_book_protection(text,if locked { book_protection_xml(lock) } else { "" }) else { return false }
+        if (try store_part(mut z,"xl/workbook.xml",std.bytes.of_str(next).view_of())).is_err() { return false }
+        b.original_xlsx = z.to_bytes()
+    }
+    b.pages[0].structure_locked = locked
+    b.pages[0].book_lock = if locked { lock.clone() } else { EditRange {} }
+    b.dirty = true
+    true
+}
+
+priv fn book_lock_command(mut b: Book,op: str,mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Random } {
+    if !op.starts_with("wbp:") { return false }
+    let rest = op[4..op.len()]
+    if rest=="open" {
+        if !b.pages[0].structure_locked { b.book_lock_dialog = .Some(BookLockDialog {}) }
+        else if range_locked(b.pages[0].book_lock) { b.book_lock_dialog = .Some(BookLockDialog { unprotect: true }) }
+        else if apply_book_lock(mut b,false,EditRange {}) { b.info = "Workbook structure unprotected" }
+        else { b.info = "Sheets cannot change the protection of this file" }
+        if b.book_lock_dialog.is_some() { cmds.focus(ui.key("bookLock").child("dialog").child("bookLockPassword").child("field")) }
+        return true
+    }
+    let .Some(d) = b.book_lock_dialog.clone() else { return true }
+    if rest=="cancel" { b.book_lock_dialog = .None
+        cmds.focus(ui.key("root").child("grid"))
+        return true }
+    if rest=="structure" { b.book_lock_dialog = .Some(BookLockDialog { structure: !d.structure,..d })
+        return true }
+    if rest!="ok" { return true }
+    if d.unprotect {
+        if !range_password_ok(b.pages[0].book_lock,d.password) {
+            b.book_lock_dialog = .Some(BookLockDialog { password: "",error: "The password you supplied is not correct. Verify that the CAPS LOCK key is off and be sure to use the correct capitalization.",..d })
+            return true
+        }
+        b.book_lock_dialog = .None
+        b.info = if apply_book_lock(mut b,false,EditRange {}) { "Workbook structure unprotected" } else { "Sheets cannot change the protection of this file" }
+        cmds.focus(ui.key("root").child("grid"))
+        return true
+    }
+    if !d.structure { b.book_lock_dialog = .None
+        return true }
+    if d.password!=d.confirm {
+        b.book_lock_dialog = .Some(BookLockDialog { password: "",confirm: "",error: "Confirmation password is not identical.",..d })
+        return true
+    }
+    if std.text.char_count(d.password)>255 {
+        b.book_lock_dialog = .Some(BookLockDialog { error: "Use a password of 255 characters or fewer.",..d })
+        return true
+    }
+    let lock = EditRange {}
+    set_range_password(mut lock,d.password)
+    b.book_lock_dialog = .None
+    b.info = if apply_book_lock(mut b,true,lock) { "Workbook structure protected" } else { "Sheets cannot change the protection of this file" }
+    cmds.focus(ui.key("root").child("grid"))
+    true
+}
+
+priv fn book_lock_setting(mut b: Book,key: str,text: str) -> bool {
+    if key!="bookLockPassword" && key!="bookLockConfirm" { return false }
+    let .Some(d) = b.book_lock_dialog.clone() else { return true }
+    if key=="bookLockPassword" { d.password = unmask(d.password,text) } else { d.confirm = unmask(d.confirm,text) }
+    d.error = ""
+    b.book_lock_dialog = .Some(d)
+    true
+}
+
+priv fn book_lock_view(d: BookLockDialog,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    v.key(.Enter,ui.Mods {},.Run { op: "wbp:ok" })
+    v.key(.Escape,ui.Mods {},.Run { op: "wbp:cancel" })
+    macro_frame(mut v,s,"bookLock",440.0,if d.unprotect { 210.0 } else { 330.0 }) { mut v =>
+        v.text_box("title",if d.unprotect { "Unprotect Workbook" } else { "Protect Structure and Windows" },.Fill,.Fixed(28.0),s.title)
+        v.text_box("passwordLabel",if d.unprotect { "Password:" } else { "Password (optional):" },.Fill,.Fixed(20.0),s.muted)
+        v.field("bookLockPassword","Password",masked(d.password),ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "bookLockPassword",text: t } }
+        if !d.unprotect {
+            v.text_box("confirmLabel","Reenter password to proceed:",.Fill,.Fixed(20.0),s.muted)
+            v.field("bookLockConfirm","Confirm",masked(d.confirm),ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "bookLockConfirm",text: t } }
+            v.text_box("protectFor","Protect workbook for:",.Fill,.Fixed(20.0),s.muted)
+            v.row("options",ui.Box { h: .Fixed(30.0),gap: 8.0 }) { mut v =>
+                v.button_box("structure","${if d.structure { "☑" } else { "☐" }} Structure",.Fixed(130.0),.Fill,s.plain,.Run { op: "wbp:structure" })
+                v.text_box("windows","☐ Windows (not available)",.Fill,.Fill,s.muted)
+            }
+        }
+        v.text_box("error",d.error,.Fill,.Fixed(40.0),s.strong)
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("ok","OK",.Fixed(96.0),.Fill,s.primary,.Run { op: "wbp:ok" })
+            v.button_box("cancel","Cancel",.Fixed(96.0),.Fill,s.plain,.Run { op: "wbp:cancel" })
+        }
+    }
+}

@@ -1,0 +1,105 @@
+namespace sheets
+
+// Formulas → Defined Names → Use in Formula, as in Excel: the names the
+// active sheet can use (its own sheet-scoped names hide workbook names of the
+// same name), sorted. A name starts a formula in the active cell, or goes in
+// at the cursor while a formula is being edited. Paste List (Excel's Paste
+// Names → Paste List) writes each name and what it refers to from the
+// active cell down, in one undo step.
+
+priv struct UsableName { title: str,refers: str }
+
+priv fn usable_names(b: Book) -> Vec<UsableName> {
+    let root = b.pages[0]
+    let local = "${b.tab}:"
+    let picked: Map<str,UsableName> = Map.new()
+    for key in root.data.names.keys_view() {
+        let split = key.find(":") ?? 0
+        let scope = key[0..split+1]
+        if scope!=":" && scope!=local { continue }
+        let title = manager_title(root,key)
+        if title.is_empty() || std.text.upper(title).starts_with("_XLNM.") { continue }
+        let upper = key[split+1..key.len()].clone()
+        if scope==":" && picked.contains(upper) { continue }
+        picked.insert(upper,UsableName { title,refers: root.data.names.get(key) ?? "" })
+    }
+    let keys: Vec<str> = []
+    for k in picked.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let out: Vec<UsableName> = []
+    for k in keys { out.push(picked.get(k) ?? UsableName { title: "",refers: "" }) }
+    out
+}
+
+priv fn use_in_formula_buttons(b: Book,mut strip: RibbonStrip,normal: ui.StyleId,accent: ui.StyleId) {
+    let names = usable_names(b)
+    if names.is_empty() {
+        ribbon_button(mut strip,"uifNone","No names defined",normal,.Ribbon { name: "Names" })
+        return
+    }
+    for i in 0..std.num.min(names.len(),200) {
+        ribbon_button(mut strip,"uifName$i",names[i].title,normal,.Run { op: "uif:name:${names[i].title}" })
+    }
+    ribbon_button(mut strip,"uifPasteList","Paste Names: Paste List",accent,.Run { op: "uif:pasteList" })
+}
+
+priv fn use_name(mut b: Book,title: str,mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let i = b.tab
+    let id = b.pages[i].selected
+    if !can_edit(b.pages[i],id) || b.pages[i].data.spills.contains(id) { b.info = "Protected sheet"
+        return }
+    if b.pages[i].editing {
+        let raw = visible_input(b.pages[i],id)
+        let span = formula_selection(b.pages[i],raw)
+        let piece = if raw.is_empty() { "=$title" } else { title.clone() }
+        let next = "${raw[0..span.start]}$piece${raw[span.end..raw.len()]}"
+        on(mut b,.Type { text: next.clone() },mut cmds)
+        position_formula(mut b.pages[i],next,span.start+piece.len())
+        cmds.focus(input_key(b.pages[i]))
+    } else {
+        on(mut b,.Start { text: "=$title" },mut cmds)
+    }
+    b.ribbon = "Use in Formula"
+    b.info = "Inserted $title"
+}
+
+// Paste List writes over the cells below and right of the active cell
+// without asking, as Excel does; Undo puts them back.
+priv fn paste_name_list(mut b: Book) {
+    let i = b.tab
+    let names = usable_names(b)
+    if names.is_empty() { b.info = "No names defined"
+        return }
+    let p = b.pages[i]
+    let top = p.selected/16384
+    let left = p.selected%16384
+    if p.locked || left>=16383 || top+names.len()>1048576 { b.info = "Cannot paste the list here"
+        return }
+    let cells: Vec<(u64,str)> = []
+    for n in 0..names.len() {
+        let k = (top+n)*16384+left
+        cells.push((k,names[n].title.clone()))
+        cells.push((k+1,"'=${names[n].refers}"))
+    }
+    for (k,_) in cells {
+        if b.pages[i].data.spills.contains(k) || merge_at(b.pages[i],k).is_some() || what_if_anchor(b.pages[i],k) { b.info = "Cannot paste the list over merged, spilled or data table cells"
+            return }
+    }
+    let start = b.pages[i].undo.len()
+    b.pages[i].batch += 1
+    for (k,text) in cells { record_edit(mut b.pages[i],k,text) }
+    if b.pages[i].undo.len()==start { return }
+    b.pages[i].redo.clear()
+    recalc(mut b.pages[i])
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    b.info = if names.len()==1 { "Pasted 1 name" } else { "Pasted ${names.len()} names" }
+}
+
+priv fn use_in_formula_command(mut b: Book,op: str,mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    if !op.starts_with("uif:") { return false }
+    if op.starts_with("uif:name:") { use_name(mut b,op[9..op.len()].clone(),mut cmds) }
+    else if op=="uif:pasteList" { paste_name_list(mut b)
+        cmds.focus(ui.key("root").child("grid")) }
+    true
+}

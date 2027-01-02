@@ -1,0 +1,116 @@
+namespace sheets
+
+// Home → Clear, as Excel's Clear menu: Clear All, Clear Formats, Clear
+// Contents, Clear Comments and Notes, Clear Hyperlinks and Remove
+// Hyperlinks. Each command is one undo step over every selected area.
+
+priv fn clear_buttons(mut strip: RibbonStrip,normal: ui.StyleId,accent: ui.StyleId) {
+    ribbon_button(mut strip,"clearAll","Clear All",normal,.Run { op: "clear:all" })
+    ribbon_button(mut strip,"clearFormats","Clear Formats",normal,.Decorate { op: "resetStyle" })
+    ribbon_button(mut strip,"clearContents","Clear Contents",accent,.Clear)
+    ribbon_button(mut strip,"clearComments","Clear Comments and Notes",normal,.Run { op: "clear:comments" })
+    ribbon_button(mut strip,"clearLinks","Clear Hyperlinks",normal,.Run { op: "clear:links" })
+    ribbon_button(mut strip,"removeLinks","Remove Hyperlinks",normal,.Run { op: "clear:removeLinks" })
+}
+
+// Linked cells in the selection, skipping links Sheets keeps but cannot edit.
+priv fn selected_link_cells(p: Page) -> Vec<u64> {
+    let areas = selection_areas(p)
+    let keys: Vec<u64> = []
+    for k in p.hyperlinks.cells.keys_view() {
+        if link_reserved(p,k) { continue }
+        for r in areas {
+            if contains_cell(r,k) { keys.push(k)
+                break }
+        }
+    }
+    keys.sort()
+    keys
+}
+
+// Clear Hyperlinks keeps the blue underlined look the link had, as Excel
+// keeps the Hyperlink style; Remove Hyperlinks clears the cell's formats.
+priv fn clear_link_cells(mut p: Page,keys: Vec<u64>,remove_formats: bool) {
+    let hlink = ThemeColor { slot: 10 }
+    for k in keys {
+        let text = p.data.raw.get(k) ?? ""
+        let before = p.hyperlinks.cells.lookup(k).clone()
+        p.undo.push(Edit { id: k,before: text.clone(),after: text.clone(),batch: p.batch,layout: boxed_layout(.Link { id: k,before,after: .None }) })
+        put_link(mut p,k,.None)
+        let old = look_at(p,k)
+        let next = old.clone()
+        if remove_formats { next = CellLook {} }
+        else {
+            let face = next.face
+            if face.ink.is_none() && face.ink_theme.is_none() {
+                face.ink = .Some(theme_rgb(p.theme,hlink))
+                face.ink_theme = .Some(hlink)
+                face.set_ink = true
+            }
+            if !face.underline { face.underline = true
+                face.set_underline = true }
+            next.face = face
+        }
+        if old==next { continue }
+        let looks = LookChange { before: old,after: next.clone() }
+        p.undo.push(Edit { id: k,before: text.clone(),after: text,batch: p.batch,looks: .Some(std.Box.new(move looks)) })
+        assign_look(mut p,k,next)
+    }
+}
+
+// Group everything pushed since `start` into one new undo step.
+priv fn clear_finish(mut b: Book,start: u64) -> bool {
+    let i = b.tab
+    if b.pages[i].undo.len()==start { return false }
+    b.pages[i].batch += 1
+    merge_batches(mut b.pages[i],start,b.pages[i].batch)
+    b.pages[i].redo.clear()
+    b.dirty = true
+    true
+}
+
+priv fn clear_command(mut b: Book,op: str,mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    if !op.starts_with("clear:") { return false }
+    let i = b.tab
+    let kind = op[6..op.len()]
+    let start = b.pages[i].undo.len()
+    if kind=="comments" {
+        let notes = delete_selected_notes(mut b)
+        let threads = delete_selected_threads(mut b)
+        b.clip_notice = true
+        if clear_finish(mut b,start) { b.note_visible = false
+            b.info = "Cleared comments and notes" }
+        else { b.info = if notes.starts_with("No ") { threads } else { notes } }
+        return true
+    }
+    if b.pages[i].locked { b.info = "The cell is on a protected sheet. Unprotect the sheet to clear it."
+        b.clip_notice = true
+        return true }
+    if kind=="links" || kind=="removeLinks" {
+        let keys = selected_link_cells(b.pages[i])
+        b.clip_notice = true
+        if keys.is_empty() { b.info = "No hyperlinks in the selection"
+            return true }
+        clear_link_cells(mut b.pages[i],keys,kind=="removeLinks")
+        let _ = clear_finish(mut b,start)
+        b.info = if keys.len()==1 { "Removed the hyperlink from ${label(keys[0])}" } else { "Removed ${keys.len()} hyperlinks" }
+        return true
+    }
+    if kind!="all" { return false }
+    for r in selection_areas(b.pages[i]) {
+        if what_if_intersects(b.pages[i],r,true) { b.info = "Cannot change part of a data table."
+            b.clip_notice = true
+            return true }
+    }
+    let keys = selected_link_cells(b.pages[i])
+    on(mut b,.Clear,mut cmds)
+    on(mut b,.Decorate { op: "resetStyle" },mut cmds)
+    clear_link_cells(mut b.pages[i],keys,true)
+    let _ = delete_selected_notes(mut b)
+    let _ = delete_selected_threads(mut b)
+    b.clip_notice = true
+    if clear_finish(mut b,start) { b.note_visible = false
+        b.info = "Cleared all" }
+    else { b.info = "Nothing to clear" }
+    true
+}
