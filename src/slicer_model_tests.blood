@@ -1,0 +1,123 @@
+namespace sheets
+
+priv fn slicer_part(data: Vec<u8>,path: str) -> str fails { Invalid, zip.Error } {
+    xml_part(zip.Archive.from_bytes(data)?,path)?
+}
+
+test "Excel slicers load: two on one PivotTable, one shared by two, one on a table" {
+    let b = slicer_book()?
+    assert b.pages[0].slicer_caches.len()==3
+    let by_region = b.pages[0].slicer_caches[0]
+    assert by_region.name=="Slicer_Region" && by_region.pivot_pages.len()==2 && by_region.labels==["East","West","North"]
+    assert b.pages[0].slicer_caches[1].pivot_pages.len()==1
+    let table = b.pages[0].slicer_caches[2]
+    assert table.table && table.column==0 && table.labels==["East","West","North"]
+    assert b.pages[1].slicers.len()==2 && b.pages[0].slicers.len()==1
+    assert b.pages[1].slicers[0].caption=="Region" && b.pages[1].slicers[0].style=="SlicerStyleLight1" && b.pages[1].slicers[0].columns==1
+    assert b.pages[1].timelines.len()==1
+    assert shown(b.pages[0],5)=="105" && shown(b.pages[0],16389)=="105"
+}
+
+test "Slicers filter together: AND across fields and one slicer for two PivotTables" {
+    let b = slicer_book()?
+    assert slicer_command(mut b,"sc:pick:0:1")
+    assert shown(b.pages[0],5)=="70" && shown(b.pages[0],16389)=="70"
+    assert slicer_command(mut b,"sc:pick:1:0")
+    assert shown(b.pages[0],5)=="30" && shown(b.pages[0],16389)=="70"
+    // Ctrl-click adds North; the Multi-Select toggle then removes West.
+    assert slicer_command(mut b,"sc:ctrl:0:2")
+    assert shown(b.pages[0],5)=="35" && b.pages[0].slicer_caches[0].chosen==[false,true,true]
+    assert slicer_command(mut b,"sc:multi:0") && slicer_command(mut b,"sc:pick:0:1")
+    assert shown(b.pages[0],5)=="5" && b.pages[0].slicer_caches[0].chosen==[false,false,true]
+    // North sold no Pears: Pear is greyed and moves last.
+    let product = slicer_buttons(b.pages,b.pages[0].slicer_caches[1])
+    assert product.len()==2 && product[0].label=="Apple" && product[0].data && !product[1].data
+    assert slicer_command(mut b,"sc:set:1:hide:1")
+    assert slicer_buttons(b.pages,b.pages[0].slicer_caches[1]).len()==1
+    assert slicer_command(mut b,"sc:clear:0") && slicer_command(mut b,"sc:clear:1")
+    assert shown(b.pages[0],5)=="105" && shown(b.pages[0],16389)=="105"
+}
+
+test "Table slicers hide table rows as AutoFilter does" {
+    let b = slicer_book()?
+    b.tab = 0
+    assert slicer_command(mut b,"sc:pick:0:0")
+    assert b.pages[0].data.filtered.contains(3) && b.pages[0].data.filtered.contains(4) && b.pages[0].data.filtered.contains(5)
+    assert !b.pages[0].data.filtered.contains(1) && !b.pages[0].data.filtered.contains(2)
+    let saved = workbook_bytes(b)?
+    assert slicer_part(saved,"xl/tables/table1.xml")?.contains("<filter val=\"East\"/>")
+    let again = unpack(saved)?
+    assert again[0].slicer_caches[2].chosen==[true,false,false]
+    assert slicer_command(mut b,"sc:clear:0") && b.pages[0].data.filtered.is_empty()
+}
+
+test "Slicer parts stay byte for byte until changed, and keep picks and settings" {
+    let bytes = slicer_workbook()?
+    let b = slicer_book()?
+    put(mut b.pages[0],7,"note")
+    let same = workbook_bytes(b)?
+    for path in ["xl/slicerCaches/slicerCache1.xml","xl/slicerCaches/slicerCache2.xml","xl/slicerCaches/slicerCache3.xml","xl/slicers/slicer1.xml","xl/slicers/slicer2.xml","xl/timelines/timeline1.xml","xl/timelineCaches/timelineCache1.xml","xl/drawings/drawing2.xml","xl/pivotTables/pivotTable1.xml"] {
+        assert slicer_part(bytes,path)?==slicer_part(same,path)?
+    }
+    assert slicer_command(mut b,"sc:pick:0:1")
+    for op in ["sc:set:0:caption:Sales region","sc:set:0:style:SlicerStyleLight3","sc:set:0:columns:2","sc:set:0:height:20","sc:set:0:sort:descending","sc:set:0:cross:none"] {
+        assert slicer_command(mut b,op)
+    }
+    assert slicer_command(mut b,"sc:set:0:style:SlicerStyleDark9") && b.pages[1].slicers[0].style=="SlicerStyleLight3"
+    let buttons = slicer_buttons(b.pages,b.pages[0].slicer_caches[0])
+    assert buttons[0].label=="West" && buttons[2].label=="East"
+    let saved = workbook_bytes(b)?
+    let cache = slicer_part(saved,"xl/slicerCaches/slicerCache1.xml")?
+    assert cache.contains("<i x=\"0\"/><i x=\"1\" s=\"1\"/><i x=\"2\"/>") && cache.contains("sortOrder=\"descending\"") && cache.contains("crossFilter=\"none\"")
+    let part = slicer_part(saved,"xl/slicers/slicer1.xml")?
+    assert part.contains("caption=\"Sales region\"") && part.contains("rowHeight=\"254000\"") && part.contains("style=\"SlicerStyleLight3\"") && part.contains("columnCount=\"2\"")
+    assert slicer_part(saved,"xl/pivotTables/pivotTable1.xml")?.contains("<item x=\"0\" h=\"1\"/>") || slicer_part(saved,"xl/pivotTables/pivotTable1.xml")?.contains("<item h=\"1\" x=\"0\"/>")
+    assert slicer_part(saved,"xl/pivotCache/pivotCacheDefinition1.xml")?.contains("refreshOnLoad=\"1\"")
+    let again = Book { pages: unpack(saved)?,original_xlsx: saved.clone(),tab: 1 }
+    recalc_links(mut again.pages,false)
+    let c = again.pages[0].slicer_caches[0]
+    assert c.chosen==[false,true,false] && c.descending && c.cross=="none"
+    let s = again.pages[1].slicers[0]
+    assert s.caption=="Sales region" && s.style=="SlicerStyleLight3" && s.columns==2 && s.row_height==254000
+    assert shown(again.pages[0],5)=="70"
+    assert slicer_command(mut again,"sc:set:1:hide:1")
+    let hidden = workbook_bytes(again)?
+    let product = slicer_part(hidden,"xl/slicerCaches/slicerCache2.xml")?
+    assert product.contains("slicerCacheHideItemsWithNoData") && unpack(hidden)?[0].slicer_caches[1].hide_empty
+    assert slicer_command(mut again,"sc:set:1:hide:0")
+    assert !slicer_part(workbook_bytes(again)?,"xl/slicerCaches/slicerCache2.xml")?.contains("extLst")
+}
+
+// Unverified until the Windows lab runs scripts/verify-slicers2.ps1.
+test "Excel slicers2 round trip" {
+    let b = slicer_book()?
+    assert slicer_command(mut b,"sc:pick:0:1") && slicer_command(mut b,"sc:pick:1:0")
+    b.tab = 0
+    assert slicer_command(mut b,"sc:pick:0:0")
+    b.tab = 1
+    assert timeline_command(mut b,"tl:level:2") && timeline_command(mut b,"tl:pick:0")
+    let data = workbook_bytes(b)?
+    let external = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,data)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { data = std.sys.Fs.read(path)?
+            external = true }
+    }
+    let pages = unpack(data)?
+    recalc_links(mut pages,false)
+    assert pages[0].slicer_caches.len()==3
+    if external {
+        // The probe clears Product in Excel and saves.
+        assert pages[0].slicer_caches[0].chosen==[false,true,false] && pages[0].slicer_caches[1].chosen==[true,true]
+    } else {
+        assert pages[0].slicer_caches[0].chosen==[false,true,false] && pages[0].slicer_caches[1].chosen==[true,false]
+        assert pages[0].slicer_caches[2].chosen==[true,false,false]
+        assert pages[1].timelines[0].start==45292.0 && pages[1].timelines[0].end==45322.0
+    }
+}
+
+test "Slicer panel buttons and Clear Filter filter by clicking" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } { assert check_slicer_panel_ribbon() }
+    }
+}

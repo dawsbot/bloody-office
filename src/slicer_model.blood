@@ -1,0 +1,587 @@
+namespace sheets
+
+// Slicers Excel wrote: x14 slicer parts on sheets and slicerCache parts in
+// the workbook. A PivotTable cache (x14 tabular) may serve several
+// PivotTables that share a pivot cache (Report Connections); a table cache
+// (x15 tableSlicerCache) filters a table through its AutoFilter. A pick
+// hides pivot items of the slicer's field, so several slicers on one
+// PivotTable filter together (AND across fields), and recomputes each
+// connected PivotTable Sheets can model (pivot_native.blood). Parts stay
+// byte for byte until a pick or a setting changes them.
+
+priv const SLICER_X15: str = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"
+priv const HIDE_NO_DATA_URI: str = "{470722E0-AACD-4C17-9CDC-17EF765DBC7E}"
+
+priv struct SlicerCacheState {
+    name: str = "",
+    source: str = "",
+    part: str = "",
+    // Connected PivotTables Sheets can recompute: page and native pivot.
+    pivot_pages: Vec<u64> = [],
+    pivot_slots: Vec<u64> = [],
+    field: u64 = 0,
+    // A table slicer: the table in pages[0].data.tables and its column.
+    table: bool = false,
+    table_index: u64 = 0,
+    column: u64 = 0,
+    labels: Vec<str> = [],
+    // All true means no filter.
+    chosen: Vec<bool> = [],
+    descending: bool = false,
+    // none, showItemsWithDataAtTop or showItemsWithNoData.
+    cross: str = "showItemsWithDataAtTop",
+    hide_empty: bool = false,
+    changed: bool = false,
+}
+
+priv struct SheetSlicer {
+    name: str = "",
+    cache: str = "",
+    caption: str = "",
+    style: str = "SlicerStyleLight1",
+    columns: u64 = 1,
+    // Button height in EMU, as the rowHeight attribute.
+    row_height: u64 = 241300,
+    show_caption: bool = true,
+    part: str = "",
+    multi: bool = false,
+    changed: bool = false,
+}
+
+priv struct SlicerButton { x: u64, label: str, selected: bool, data: bool }
+
+priv fn slicer_styles() -> Vec<str> {
+    ["SlicerStyleLight1","SlicerStyleLight2","SlicerStyleLight3","SlicerStyleLight4","SlicerStyleLight5","SlicerStyleLight6"]
+}
+
+// Selected button fill and its border for each light style, as Excel draws them.
+priv fn slicer_style_colors(style: str) -> (u32,u32) {
+    match style {
+        "SlicerStyleLight2" => (0xF8CBAD,0xED7D31),
+        "SlicerStyleLight3" => (0xDBDBDB,0xA5A5A5),
+        "SlicerStyleLight4" => (0xFFE699,0xFFC000),
+        "SlicerStyleLight5" => (0xBDD7EE,0x5B9BD5),
+        "SlicerStyleLight6" => (0xC6E0B4,0x70AD47),
+        _ => (0xB4C6E7,0x4472C4),
+    }
+}
+
+priv fn slicer_cache_of(pages: Vec<Page>,name: str) -> Option<u64> {
+    if pages.is_empty() { return .None }
+    for i in 0..pages[0].slicer_caches.len() {
+        if pages[0].slicer_caches[i].name==name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pivot_item_label(item: PivotItem) -> str {
+    if item.kind==1 { return pivot_number(item.num) }
+    if item.kind==2 { return pivot_date_label(item.num) }
+    item.text.clone()
+}
+
+priv fn slicer_sort_order(text: str,tag: xml.Token,mut c: SlicerCacheState) {
+    c.descending = attr(tag,text,"sortOrder")=="descending"
+    let cross = attr(tag,text,"crossFilter")
+    if !cross.is_empty() { c.cross = cross }
+}
+
+priv fn read_pivot_slicer_cache(text: str,tag: xml.Token,ids: Vec<str>,pages: Vec<Page>,mut c: SlicerCacheState) fails { Invalid } {
+    slicer_sort_order(text,tag,mut c)
+    for e in elements(text,"pivotTable")? {
+        let tab = attr(e.tag,text,"tabId")
+        let name = attr(e.tag,text,"name")
+        for i in 0..ids.len() {
+            if ids[i]!=tab { continue }
+            for k in 0..pages[i].native_pivots.len() {
+                if pages[i].native_pivots[k].model.name==name {
+                    c.pivot_pages.push(i)
+                    c.pivot_slots.push(k)
+                }
+            }
+        }
+    }
+    if c.pivot_pages.is_empty() { fail .File }
+    let m = pages[c.pivot_pages[0]].native_pivots[c.pivot_slots[0]].model
+    let found = false
+    for f in 0..m.fields.len() {
+        if std.text.upper(m.fields[f].name)==std.text.upper(c.source) && m.fields[f].database && m.fields[f].group.is_none() {
+            c.field = f
+            found = true
+            break
+        }
+    }
+    if !found { fail .File }
+    for item in m.fields[c.field].items {
+        c.labels.push(pivot_item_label(item))
+        c.chosen.push(false)
+    }
+    let any = false
+    for e in elements(text,"i")? {
+        let x = std.num.parse_u64(attr(e.tag,text,"x")) ?? c.labels.len()
+        if x>=c.labels.len() { fail .File }
+        if validation_flag(attr(e.tag,text,"s")) {
+            c.chosen[x] = true
+            any = true
+        }
+    }
+    if !any { for x in 0..c.chosen.len() { c.chosen[x] = true } }
+}
+
+priv fn read_table_slicer_cache(z: zip.Archive,text: str,tag: xml.Token,pages: Vec<Page>,mut c: SlicerCacheState) fails { Invalid } {
+    slicer_sort_order(text,tag,mut c)
+    c.table = true
+    let id = attr(tag,text,"tableId")
+    let column = attr(tag,text,"column")
+    let defs = pages[0].data.tables
+    let found = false
+    for j in 0..defs.len() {
+        if defs[j].path.is_empty() || defs[j].headers!=1 { continue }
+        let part = xml_part(z,defs[j].path)?
+        if attr(element(part,"table")?.tag,part,"id")!=id { continue }
+        let columns = elements(part,"tableColumn")?
+        for k in 0..columns.len() {
+            if attr(columns[k].tag,part,"id")==column {
+                c.table_index = j
+                c.column = local_area(defs[j].area).l+k
+                found = true
+            }
+        }
+    }
+    if !found { fail .File }
+    let def = defs[c.table_index]
+    let tab = def.area.t/1048576
+    if tab>=pages.len() { fail .File }
+    let area = local_area(def.area)
+    let seen = std.Set.new()
+    for y in area.t+1..=area.b-def.totals {
+        let label = formatted(pages[tab],y*16384+c.column)
+        if seen.insert(std.text.upper(label)) { c.labels.push(label) }
+    }
+    let rule: Option<ColumnFilter> = .None
+    for f in def.criteria { if f.col==c.column { rule = .Some(f.clone()) } }
+    for label in c.labels {
+        let on = if rule is .Some(f) { f.keys.contains(std.text.upper(label)) } else { true }
+        c.chosen.push(on)
+    }
+}
+
+priv fn read_slicer_cache(z: zip.Archive,path: str,ids: Vec<str>,pages: Vec<Page>) -> SlicerCacheState fails { Invalid } {
+    let text = xml_part(z,path)?
+    let root = element(text,"slicerCacheDefinition")?
+    let c = SlicerCacheState { name: attr(root.tag,text,"name"),source: attr(root.tag,text,"sourceName"),part: path.clone() }
+    c.hide_empty = !elements(text,"slicerCacheHideItemsWithNoData")?.is_empty()
+    let tabular = elements(text,"tabular")?
+    let tables = elements(text,"tableSlicerCache")?
+    if tabular.len()==1 { read_pivot_slicer_cache(text,tabular[0].tag,ids,pages,mut c)? }
+    else if tables.len()==1 { read_table_slicer_cache(z,text,tables[0].tag,pages,mut c)? }
+    else { fail .File }
+    if c.labels.is_empty() { fail .File }
+    c
+}
+
+priv fn read_sheet_slicers(z: zip.Archive,mut pages: Vec<Page>) {
+    for i in 0..pages.len() {
+        let path = pages[i].worksheet_path
+        if path.is_empty() { continue }
+        let links = "xl/worksheets/_rels/${std.path.file_name_in(.Posix,path) ?? ""}.rels"
+        let .Ok(rels) = try xml_part(z,links) else { continue }
+        let .Ok(found) = try elements(rels,"Relationship") else { continue }
+        for rel in found {
+            if attr(rel.tag,rels,"Type")!="$SLICER_REL/slicer" { continue }
+            let part = rel_target("xl/worksheets",attr(rel.tag,rels,"Target"))
+            let .Ok(text) = try xml_part(z,part) else { continue }
+            let .Ok(items) = try elements(text,"slicer") else { continue }
+            for e in items {
+                let cache = attr(e.tag,text,"cache")
+                if slicer_cache_of(pages,cache).is_none() { continue }
+                let style = attr(e.tag,text,"style")
+                pages[i].slicers.push(SheetSlicer {
+                    name: attr(e.tag,text,"name"),cache,caption: attr(e.tag,text,"caption"),
+                    style: if style.is_empty() { "SlicerStyleLight1" } else { style },
+                    columns: std.num.max(std.num.parse_u64(attr(e.tag,text,"columnCount")) ?? 1,1),
+                    row_height: std.num.parse_u64(attr(e.tag,text,"rowHeight")) ?? 241300,
+                    show_caption: attr(e.tag,text,"showCaption")!="0",part: part.clone() })
+            }
+        }
+    }
+}
+
+priv fn restore_slicer_model(z: zip.Archive,workbook: str,mut pages: Vec<Page>) {
+    if pages.is_empty() { return }
+    let .Ok(tabs) = try elements(workbook,"sheet") else { return }
+    if tabs.len()!=pages.len() { return }
+    let ids: Vec<str> = []
+    for t in tabs { ids.push(attr(t.tag,workbook,"sheetId")) }
+    let .Ok(rels) = try xml_part(z,"xl/_rels/workbook.xml.rels") else { return }
+    let .Ok(found) = try elements(rels,"Relationship") else { return }
+    let caches: Vec<SlicerCacheState> = []
+    for rel in found {
+        if attr(rel.tag,rels,"Type")!="$SLICER_REL/slicerCache" || attr(rel.tag,rels,"TargetMode")=="External" { continue }
+        let path = rel_target("xl",attr(rel.tag,rels,"Target"))
+        let .Ok(c) = try read_slicer_cache(z,path,ids,pages) else { continue }
+        caches.push(move c)
+    }
+    if caches.is_empty() { return }
+    pages[0].slicer_caches = move caches
+    read_sheet_slicers(z,mut pages)
+}
+
+// Which items still have rows once the other filters apply (cross filtering).
+priv fn slicer_has_data(pages: Vec<Page>,c: SlicerCacheState) -> Vec<bool> {
+    let data: Vec<bool> = []
+    for _ in c.labels { data.push(false) }
+    if c.table {
+        let def = pages[0].data.tables[c.table_index]
+        let tab = def.area.t/1048576
+        let area = local_area(def.area)
+        let p = pages[tab]
+        let index: Map<str,u64> = Map.new()
+        for x in 0..c.labels.len() { index.insert(std.text.upper(c.labels[x]),x) }
+        for y in area.t+1..=area.b-def.totals {
+            let other = false
+            for f in p.filters {
+                if f.top==area.t && f.col!=c.column && f.col>=area.l && f.col<=area.r && excludes(p,f,y) { other = true }
+            }
+            if other { continue }
+            if index.lookup(std.text.upper(formatted(p,y*16384+c.column))) is .Some(x) { data[x] = true }
+        }
+        return data
+    }
+    if c.pivot_pages.is_empty() { return data }
+    let m = pages[c.pivot_pages[0]].native_pivots[c.pivot_slots[0]].model
+    for r in m.records {
+        if r.len()<=c.field { continue }
+        let ok = true
+        for f in 0..m.setup.len() {
+            if f!=c.field && f<r.len() && m.setup[f].hidden.contains(r[f]) { ok = false }
+        }
+        if ok && r[c.field]<data.len() { data[r[c.field]] = true }
+    }
+    data
+}
+
+priv fn slicer_compare(a: str,b: str) -> std.Ordering {
+    if (try std.num.parse_f64(a)) is .Ok(x) && (try std.num.parse_f64(b)) is .Ok(y) {
+        return if x<y { .Less } else if x>y { .Greater } else { .Equal }
+    }
+    let ua = std.text.upper(a)
+    let ub = std.text.upper(b)
+    if ua<ub { .Less } else if ua>ub { .Greater } else { .Equal }
+}
+
+// The buttons in the order Excel shows them: sorted, items with data first
+// when crossFilter asks for it, and items with no data left out when the
+// slicer hides them.
+priv fn slicer_buttons(pages: Vec<Page>,c: SlicerCacheState) -> Vec<SlicerButton> {
+    let data = slicer_has_data(pages,c)
+    let labels = c.labels.clone()
+    let descending = c.descending
+    let order: Vec<u64> = []
+    for x in 0..labels.len() { order.push(x) }
+    order.sort_by { a,b =>
+        let o = slicer_compare(labels[a],labels[b])
+        if !descending { o } else if o is .Less { .Greater } else if o is .Greater { .Less } else { .Equal }
+    }
+    let first: Vec<SlicerButton> = []
+    let last: Vec<SlicerButton> = []
+    for x in order {
+        let has = data[x] || c.cross=="none"
+        if c.hide_empty && !data[x] { continue }
+        let button = SlicerButton { x,label: labels[x].clone(),selected: c.chosen[x],data: has }
+        if c.cross=="showItemsWithDataAtTop" && !has { last.push(button) } else { first.push(button) }
+    }
+    for button in last { first.push(button.clone()) }
+    first
+}
+
+priv fn slicer_filtered(c: SlicerCacheState) -> bool {
+    for on in c.chosen { if !on { return true } }
+    false
+}
+
+priv fn apply_slicer_cache(mut b: Book,ci: u64,chosen: Vec<bool>) {
+    let c = b.pages[0].slicer_caches[ci].clone()
+    if chosen.len()!=c.labels.len() { return }
+    let targets: Vec<u64> = if c.table { [b.pages[0].data.tables[c.table_index].area.t/1048576] } else { c.pivot_pages.clone() }
+    for i in targets {
+        if b.pages[i].locked { b.info = "The sheet this slicer filters is protected"
+            return }
+    }
+    if c.table {
+        let def = b.pages[0].data.tables[c.table_index]
+        let tab = def.area.t/1048576
+        let area = local_area(def.area)
+        let values: Vec<str> = []
+        let all = true
+        for x in 0..chosen.len() {
+            if chosen[x] { values.push(c.labels[x].clone()) } else { all = false }
+        }
+        if all { values.clear() }
+        update_filter(mut b.pages[tab],Rect { l: area.l,t: area.t,r: area.r,b: area.b-def.totals },c.column,values)
+        let keep = b.tab
+        b.tab = tab
+        sync_filters(mut b)
+        b.tab = keep
+    } else {
+        let hidden = std.Set.new()
+        for x in 0..chosen.len() { if !chosen[x] { let _ = hidden.insert(x) } }
+        for j in 0..c.pivot_pages.len() {
+            let i = c.pivot_pages[j]
+            let k = c.pivot_slots[j]
+            let m = b.pages[i].native_pivots[k].model.clone()
+            if c.field>=m.setup.len() { continue }
+            m.setup[c.field].hidden = hidden.clone()
+            b.pages[i].batch += 1
+            let problem = place_native(mut b.pages[i],mut m)
+            if !problem.is_empty() { b.info = problem
+                return }
+            let reshaped = b.pages[i].native_pivots[k].reshaped
+            b.pages[i].native_pivots[k] = NativePivot { model: m,refreshed: true,reshaped }
+            index_native(mut b.pages[i])
+            b.pages[i].redo.clear()
+            recalc(mut b.pages[i])
+        }
+    }
+    recalc_links(mut b.pages,false)
+    b.pages[0].slicer_caches[ci].chosen = chosen.clone()
+    b.pages[0].slicer_caches[ci].changed = true
+    b.dirty = true
+    let count: u64 = 0
+    for on in chosen { if on { count += 1 } }
+    b.info = if count==chosen.len() { "Slicer ${c.source}: all items" } else { "Slicer ${c.source}: $count of ${chosen.len()} items" }
+}
+
+// mode: "pick" selects one item, "ctrl" adds or removes one (Ctrl-click),
+// and a slicer in Multi-Select mode toggles every click.
+priv fn slicer_pick(mut b: Book,s: u64,x: u64,mode: str) {
+    let p = b.pages[b.tab]
+    if s>=p.slicers.len() { return }
+    let .Some(ci) = slicer_cache_of(b.pages,p.slicers[s].cache) else { return }
+    let c = b.pages[0].slicer_caches[ci]
+    if x>=c.labels.len() { return }
+    let chosen = c.chosen.clone()
+    let all = !slicer_filtered(c)
+    if p.slicers[s].multi {
+        if all { chosen[x] = false } else { chosen[x] = !chosen[x] }
+    } else if mode=="ctrl" && !all {
+        chosen[x] = !chosen[x]
+    } else {
+        for k in 0..chosen.len() { chosen[k] = k==x }
+    }
+    let any = false
+    for on in chosen { if on { any = true } }
+    if !any { for k in 0..chosen.len() { chosen[k] = true } }
+    apply_slicer_cache(mut b,ci,chosen)
+}
+
+priv fn slicer_clear(mut b: Book,s: u64) {
+    let p = b.pages[b.tab]
+    if s>=p.slicers.len() { return }
+    let .Some(ci) = slicer_cache_of(b.pages,p.slicers[s].cache) else { return }
+    let chosen: Vec<bool> = []
+    for _ in b.pages[0].slicer_caches[ci].labels { chosen.push(true) }
+    apply_slicer_cache(mut b,ci,chosen)
+}
+
+// Slicer Settings and the Slicer tab: caption, sort, items with no data,
+// style, columns and button height (points, as Excel's Height box).
+priv fn slicer_setting(mut b: Book,s: u64,key: str,value: str) {
+    let i = b.tab
+    if s>=b.pages[i].slicers.len() { return }
+    if b.pages[i].locked { b.info = "Protected sheet"
+        return }
+    let .Some(ci) = slicer_cache_of(b.pages,b.pages[i].slicers[s].cache) else { return }
+    let sl = b.pages[i].slicers[s].clone()
+    let c = b.pages[0].slicer_caches[ci].clone()
+    if key=="caption" { sl.caption = value.clone() }
+    else if key=="style" {
+        if !slicer_styles().contains(value) { b.info = "Choose a light slicer style"
+            return }
+        sl.style = value.clone()
+    }
+    else if key=="columns" {
+        let n = std.num.parse_u64(value) ?? 0
+        if n<1 || n>20000 { b.info = "Enter a number of columns from 1 to 20000"
+            return }
+        sl.columns = n
+    }
+    else if key=="height" {
+        let .Ok(pt) = try std.num.parse_f64(value) else { b.info = "Enter a button height in points"
+            return }
+        if pt<1.0 || pt>500.0 { b.info = "Enter a button height in points"
+            return }
+        sl.row_height = (pt*12700.0).to_u64()
+    }
+    else if key=="caption_on" { sl.show_caption = value=="1" }
+    else if key=="sort" { c.descending = value=="descending" }
+    else if key=="hide" { c.hide_empty = value=="1" }
+    else if key=="cross" {
+        if value!="none" && value!="showItemsWithDataAtTop" && value!="showItemsWithNoData" { return }
+        c.cross = value.clone()
+    }
+    else { return }
+    if key=="sort" || key=="hide" || key=="cross" {
+        c.changed = true
+        b.pages[0].slicer_caches[ci] = move c
+    } else {
+        sl.changed = true
+        b.pages[i].slicers[s] = move sl
+    }
+    b.dirty = true
+    b.info = "Slicer settings"
+}
+
+priv fn slicer_command(mut b: Book,op: str) -> bool {
+    if !op.starts_with("sc:") { return false }
+    let parts = op.split(":")
+    if parts.len()<3 { return true }
+    let s = std.num.parse_u64(parts[2]) ?? 1000000
+    let i = b.tab
+    if s>=b.pages[i].slicers.len() { return true }
+    if parts[1]=="multi" {
+        b.pages[i].slicers[s].multi = !b.pages[i].slicers[s].multi
+        return true
+    }
+    if parts[1]=="clear" { slicer_clear(mut b,s)
+        return true }
+    if (parts[1]=="pick" || parts[1]=="ctrl") && parts.len()==4 {
+        slicer_pick(mut b,s,std.num.parse_u64(parts[3]) ?? 1000000,parts[1])
+        return true
+    }
+    if parts[1]=="set" && parts.len()>=5 {
+        let value = op[("sc:set:${parts[2]}:${parts[3]}:").len()..op.len()].clone()
+        slicer_setting(mut b,s,parts[3],value)
+    }
+    true
+}
+
+priv fn slicer_panel(b: Book,mut v: ui.View<Msg>,normal: ui.StyleId,marked: ui.StyleId) {
+    let p = b.pages[b.tab]
+    for s in 0..p.slicers.len() {
+        let sl = p.slicers[s]
+        let .Some(ci) = slicer_cache_of(b.pages,sl.cache) else { continue }
+        let c = b.pages[0].slicer_caches[ci]
+        let (fill,edge) = slicer_style_colors(sl.style)
+        let on = v.style(ui.Style { bg: color(fill),border: color(edge),border_w: 1.0,color: color(0x222222),font: ui.Font { size_pt: 11.0 } })
+        let off = v.style(ui.Style { bg: color(0xFFFFFF),border: color(0xD9D9D9),border_w: 1.0,color: color(0x222222),font: ui.Font { size_pt: 11.0 } })
+        let dim = v.style(ui.Style { bg: color(0xFFFFFF),border: color(0xE7E6E6),border_w: 1.0,color: color(0xA6A6A6),font: ui.Font { size_pt: 11.0 } })
+        let buttons = slicer_buttons(b.pages,c)
+        let filtered = slicer_filtered(c)
+        let height = std.f32.max(sl.row_height.to_f32()/9525.0,16.0)
+        v.col("slicer$s",ui.Box { gap: 2.0,pad: ui.Insets.xy(8.0,2.0) }) { mut v =>
+            v.row("head",ui.Box { h: .Fixed(26.0),gap: 4.0,align: .Center }) { mut v =>
+                if sl.show_caption { v.text("caption",sl.caption,normal) }
+                v.button_styled("multi",if sl.multi { "✓ Multi-Select" } else { "Multi-Select" },if sl.multi { marked } else { normal },.Run { op: "sc:multi:$s" })
+                v.button_styled("clear",if filtered { "Clear Filter" } else { "Clear Filter (none)" },normal,.Run { op: "sc:clear:$s" })
+            }
+            let rows = (buttons.len()+sl.columns-1)/sl.columns
+            for r in 0..std.num.min(rows,12) {
+                v.row("line$r",ui.Box { h: .Fixed(height),gap: 3.0 }) { mut v =>
+                    for k in r*sl.columns..std.num.min(buttons.len(),(r+1)*sl.columns) {
+                        let item = buttons[k]
+                        let style = if item.selected && (filtered || item.data) { if item.data { on } else { dim } } else if item.data { off } else { dim }
+                        let x = item.x
+                        v.button_box("item$x",item.label,.Fixed(110.0),.Fixed(height),style,.Run { op: "sc:pick:$s:$x" })
+                        // Ctrl-click (Command-click on the Mac) adds or removes the item.
+                        v.on_input_masked(ui.InputMask.pointer()) { move e =>
+                            if e.kind is .Down { .. } && (e.mods.ctrl || e.mods.cmd) { return .Send(.Run { op: "sc:ctrl:$s:$x" }) }
+                            .Pass
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn slicer_flag(node: str,name: str,key: str,on: bool) -> str fails { Invalid } {
+    let tag = element(node,name)?.tag
+    if on { return set_text_attr(node,tag,key,"1") }
+    if tag.attr_qualified(node,key) is .Some(a) { return splice(node,a.name_start-1,a.value_end+1,"") }
+    node.clone()
+}
+
+priv fn hide_no_data_xml(text: str,hide: bool) -> str fails { Invalid } {
+    let found = elements(text,"slicerCacheHideItemsWithNoData")?
+    if hide==!found.is_empty() { return text.clone() }
+    if hide {
+        let ext = "<x:ext xmlns:x=\"$MAIN_XML\" uri=\"$HIDE_NO_DATA_URI\" xmlns:x15=\"$SLICER_X15\"><x15:slicerCacheHideItemsWithNoData/></x:ext>"
+        let lists = elements(text,"extLst")?
+        if lists.len()==1 { return splice(text,lists[0].close,lists[0].close,ext) }
+        let root = element(text,"slicerCacheDefinition")?
+        return splice(text,root.close,root.close,"<extLst>$ext</extLst>")
+    }
+    for e in elements(text,"ext")? {
+        let node = text[e.tag.start..e.end].clone()
+        if !node.contains("slicerCacheHideItemsWithNoData") { continue }
+        let out = replace_element(text,e,"")
+        let lists = elements(out,"extLst")?
+        if lists.len()==1 && elements(out[lists[0].tag.start..lists[0].end].clone(),"ext")?.is_empty() { out = replace_element(out,lists[0],"") }
+        return out
+    }
+    text.clone()
+}
+
+priv fn slicer_cache_xml(text: str,c: SlicerCacheState,data: Vec<bool>) -> str fails { Invalid } {
+    let name = if c.table { "tableSlicerCache" } else { "tabular" }
+    let out = set_text_attr(text,element(text,name)?.tag,"sortOrder",if c.descending { "descending" } else { "ascending" })
+    out = set_text_attr(out,element(out,name)?.tag,"crossFilter",c.cross)
+    if !c.table {
+        let next = ""
+        let pos: u64 = 0
+        for e in elements(out,"i")? {
+            let x = std.num.parse_u64(attr(e.tag,out,"x")) ?? c.labels.len()
+            if x>=c.labels.len() { fail .File }
+            next.push(out[pos..e.tag.start])
+            let node = slicer_flag(out[e.tag.start..e.end].clone(),"i","s",c.chosen[x])?
+            next.push(slicer_flag(node,"i","nd",!data[x])?)
+            pos = e.end
+        }
+        next.push(out[pos..out.len()])
+        out = move next
+    }
+    hide_no_data_xml(out,c.hide_empty)?
+}
+
+priv fn sheet_slicer_xml(text: str,s: SheetSlicer) -> str fails { Invalid } {
+    for e in elements(text,"slicer")? {
+        if attr(e.tag,text,"name")!=s.name { continue }
+        let node = text[e.tag.start..e.end].clone()
+        node = set_text_attr(node,element(node,"slicer")?.tag,"caption",escaped_attr(s.caption))
+        node = set_text_attr(node,element(node,"slicer")?.tag,"rowHeight","${s.row_height}")
+        node = set_text_attr(node,element(node,"slicer")?.tag,"style",s.style)
+        if s.columns==1 {
+            let tag = element(node,"slicer")?.tag
+            if tag.attr_qualified(node,"columnCount") is .Some(a) { node = splice(node,a.name_start-1,a.value_end+1,"") }
+        } else { node = set_text_attr(node,element(node,"slicer")?.tag,"columnCount","${s.columns}") }
+        if !s.show_caption { node = set_text_attr(node,element(node,"slicer")?.tag,"showCaption","0") }
+        else {
+            let tag = element(node,"slicer")?.tag
+            if tag.attr_qualified(node,"showCaption") is .Some(a) { node = splice(node,a.name_start-1,a.value_end+1,"") }
+        }
+        return replace_element(text,e,node)
+    }
+    text.clone()
+}
+
+priv fn slicer_model_changed(p: Page) -> bool {
+    for c in p.slicer_caches { if c.changed { return true } }
+    for s in p.slicers { if s.changed { return true } }
+    for t in p.timelines { if t.changed { return true } }
+    false
+}
+
+priv fn save_slicer_model(mut z: zip.Archive,pages: Vec<Page>) fails { Invalid } {
+    if pages.is_empty() { return }
+    for c in pages[0].slicer_caches {
+        if !c.changed || c.part.is_empty() { continue }
+        store_part(mut z,c.part,slicer_cache_xml(xml_part(z,c.part)?,c,slicer_has_data(pages,c))?)?
+    }
+    for p in pages {
+        for s in p.slicers {
+            if !s.changed || s.part.is_empty() { continue }
+            store_part(mut z,s.part,sheet_slicer_xml(xml_part(z,s.part)?,s)?)?
+        }
+    }
+}
