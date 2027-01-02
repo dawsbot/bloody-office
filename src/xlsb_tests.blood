@@ -1,0 +1,297 @@
+namespace sheets
+
+priv fn xlsb_test_names() -> XlsbNames {
+    let n = XlsbNames { funcs: xlsb_funcs() }
+    n.sheets.insert("SHEET1",0)
+    n.sheets.insert("MY SHEET",1)
+    n.sheets.insert("DATA",2)
+    n.names.insert(":RATE",1)
+    n.count = 1
+    n
+}
+
+priv fn xlsb_test_refs(n: XlsbNames) -> XlsbRefs {
+    let r = XlsbRefs { sheets: ["Sheet1","My Sheet","Data"], names: ["Rate"], funcs: xlsb_funcs() }
+    for (a,b) in n.xti { r.xti.push((true,a.to_i64(),b.to_i64())) }
+    for f in n.functions { r.names.push(f.clone()) }
+    r
+}
+
+priv fn xlsb_formula_trip(text: str) -> str fails { Invalid } {
+    let n = xlsb_test_names()
+    let reason = ""
+    let (rgce,rgcb) = xlsb_encode(text,mut n,0,XLSB_VALUE,mut reason)?
+    xlsb_decode(rgce,rgcb,xlsb_test_refs(n),0,0)?
+}
+
+test "BIFF12 formulas decode to the text they were encoded from" {
+    for f in ["1+2*3","(1+2)*3","-2^2","A1%","SUM(A1:B2)","SUM($$A$$1:B$$2,C3)","IF(A1>0,\"yes\",\"no\")","IF(A1,B1)",
+        "Sheet1!A1+'My Sheet'!$$B$$2","SUM(Sheet1:Data!A1:B2)","Rate*2","AVERAGE(A:A)","SUM(1:3)","VLOOKUP(A1,Data!A:C,3,FALSE)",
+        "{1,2;3,\"x\"}","#DIV/0!","TRUE","A1&\" & \"&B1","A1<>B1","A1<=B1","IFERROR(1/0,\"none\")","SUMIFS(A:A,B:B,\">1\",C:C,\"x\")",
+        "_xlfn.XLOOKUP(A1,B:B,C:C)","ROUND(PI(),2)","CONCATENATE(\"a\",\"\"\"b\")","COUNTIF(A1:A9,\"<5\")","NOW()","INDEX(A1:C3,2,2)",
+        "SUM((A1,B1))","SUM(A1:B2 B1:C3)","1.5E+20","0.25","IF(A1,,1)","Data!#REF!","LOG10(100)"] {
+        let back = xlsb_formula_trip(f)?
+        assert back==f
+    }
+}
+
+test "BIFF12 formula tokens match Excel's encoding" {
+    let n = xlsb_test_names()
+    let reason = ""
+    // =A1 in a cell is a value reference; SUM takes a reference area.
+    let (a,_) = xlsb_encode("A1",mut n,0,XLSB_VALUE,mut reason)?
+    assert a==[68u8,0u8,0u8,0u8,0u8,0u8,192u8]
+    let (b,_) = xlsb_encode("SUM($$A$$1:B2)",mut n,0,XLSB_VALUE,mut reason)?
+    assert b==[37u8,0u8,0u8,0u8,0u8,1u8,0u8,0u8,0u8,0u8,0u8,1u8,192u8,66u8,1u8,4u8,0u8]
+    // Fixed-argument functions use PtgFunc.
+    let (c,_) = xlsb_encode("ABS(-1)",mut n,0,XLSB_VALUE,mut reason)?
+    assert c==[30u8,1u8,0u8,19u8,65u8,24u8,0u8]
+    // A volatile function begins with PtgAttrSemi.
+    let (d,_) = xlsb_encode("RAND()",mut n,0,XLSB_VALUE,mut reason)?
+    assert d==[25u8,1u8,0u8,0u8,65u8,63u8,0u8]
+    // Defined names keep references.
+    let (e,_) = xlsb_encode("Sheet1!$$A$$1",mut n,0,XLSB_REF,mut reason)?
+    assert e==[58u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8]
+}
+
+test "BIFF12 formulas refuse what they cannot encode" {
+    let n = xlsb_test_names()
+    for f in ["Table1[Amount]","[1]Sheet1!A1","Missing*2","Other!A1"] {
+        let reason = ""
+        assert (try xlsb_encode(f,mut n,0,XLSB_VALUE,mut reason)).is_err()
+        assert !reason.is_empty()
+    }
+}
+
+// Sheets workbook -> XLSX -> XLSB -> XLSX -> Sheets workbook.
+priv fn xlsb_round(pages: Vec<Page>) -> Vec<Page> needs { std.sys.Stdio } fails { Invalid } {
+    let xlsx = pack(pages)?
+    let reason = ""
+    let .Ok(bin) = try xlsb_from_xlsx(xlsx,pages,mut reason) else {
+        std.sys.Stdio.eprintln("save failed: $reason")
+        fail .File
+    }
+    let opened = xlsb_to_xlsx(bin)?
+    assert opened.lost==0
+    unpack(opened.xlsx)?
+}
+
+priv fn xlsb_fixture_pages() -> Vec<Page> {
+    let a = page("Data")
+    let cells = ["12.5","Label","=A1*2","=SUM(A1,C1)","TRUE","#N/A","=IF(A1>10,\"big\",\"small\")","='Other Sheet'!A1+1",
+        "=Rate*A1","=ROUND(PI(),3)","=CONCATENATE(B1,\"!\")","=1/0","=A1>3","=VLOOKUP(2,'Other Sheet'!A2:B4,2,FALSE)",
+        "=SUMIFS('Other Sheet'!B2:B4,'Other Sheet'!A2:A4,\">1\")","=IFERROR(1/0,\"none\")","=-2^2","=AVERAGE(A1:C1)%",
+        "=INDEX('Other Sheet'!A2:B4,3,2)","=SUM({1,2;3,4})","=DATE(2024,2,29)","=COUNTIF('Other Sheet'!A2:A4,\"<3\")",
+        "=XLOOKUP(3,'Other Sheet'!A2:A4,'Other Sheet'!B2:B4)","=LEN(B1)&\"x\"","0.000123","-7"]
+    for i in 0..cells.len() { put(mut a,16384+i,cells[i]) }
+    put(mut a,0,"12.5")
+    put(mut a,1,"Label")
+    let _ = a.bold.insert(1)
+    let _ = a.fill.insert(1)
+    a.formats.insert(0,"0.00%")
+    let _ = a.format_edits.insert(0)
+    a.fonts.insert(1,CellFont { italic: true, set_italic: true })
+    let _ = a.font_edits.insert(1)
+    a.widths.insert(1,140.0)
+    let _ = a.resized_cols.insert(1)
+    a.heights.insert(2,40.0)
+    let _ = a.resized_rows.insert(2)
+    a.merges.push(Rect { t: 5, b: 6, l: 0, r: 1 })
+    a.merge_changed = true
+    let b = page("Other Sheet")
+    for r in 1..4 {
+        put(mut b,r*16384,"$r")
+        put(mut b,r*16384+1,"=A${r+1}*10")
+    }
+    put(mut b,0,"41")
+    let pages = [a,b]
+    pages[0].data.names.insert(":RATE","'Other Sheet'!$$A$$1")
+    pages[0].edited_names.insert(":RATE","Rate")
+    for i in 0..pages.len() { recalc(mut pages[i]) }
+    recalc_links(mut pages,false)
+    pages
+}
+
+test "xlsb round trip keeps values, formulas and their results" {
+    let pages = xlsb_fixture_pages()
+    let back = provide { std.sys.Host } { xlsb_round(pages)? }
+    assert back.len()==2 && back[0].name=="Data" && back[1].name=="Other Sheet"
+    for p in 0..2 {
+        for k in pages[p].data.raw.keys_view() {
+            let before = pages[p].data.raw.get(k) ?? ""
+            let after = back[p].data.raw.get(k) ?? ""
+            if before!=after || shown(pages[p],k)!=shown(back[p],k) {
+                provide { std.sys.Host } { std.sys.Stdio.eprintln("${label(k)}: $before = ${shown(pages[p],k)} became $after = ${shown(back[p],k)}") }
+            }
+            assert before==after
+            assert shown(pages[p],k)==shown(back[p],k)
+        }
+    }
+    assert shown(back[0],16384+7)=="42"
+    assert back[0].data.names.lookup(":RATE") is .Some(_)
+}
+
+test "xlsb round trip keeps styles, sizes and merges" {
+    let back = provide { std.sys.Host } { xlsb_round(xlsb_fixture_pages())? }
+    let p = back[0]
+    assert p.bold.contains(1) && p.fill.contains(1)
+    assert (p.formats.get(0) ?? "")=="0.00%"
+    assert (p.fonts.get(1) ?? CellFont {}).italic
+    assert ((p.widths.get(1) ?? 0.0)-140.0).abs()<2.0
+    assert ((p.heights.get(2) ?? 0.0)-40.0).abs()<1.0
+    assert p.merges.len()==1 && p.merges[0]==Rect { t: 5, b: 6, l: 0, r: 1 }
+}
+
+test "xlsb keeps the 1904 date system" {
+    let pages = xlsb_fixture_pages()
+    for i in 0..pages.len() { pages[i].data.date1904 = true }
+    put(mut pages[0],0,"=DATE(2024,1,1)")
+    recalc(mut pages[0])
+    recalc_links(mut pages,false)
+    let back = provide { std.sys.Host } { xlsb_round(pages)? }
+    assert back[0].data.date1904 && shown(back[0],0)==shown(pages[0],0)
+}
+
+test "xlsb files open as workbooks, keep their VBA project and never run it" {
+    provide { std.sys.Host } {
+        let (pid,nonce) = std.sys.Fs.temp_seed("xlsb")
+        let base = std.path.join(std.sys.temp_dir(),"sheets-$pid-$nonce")
+        let code = "Attribute VB_Name = \"Example\"\nSub Auto_Open()\n    Range(\"A1\").Value = 99\nEnd Sub\n"
+        let xlsm = xlsm_replace_sources(vba_test_workbook()?,[VbaSource { name: "Example",text: code }])?
+        let modules = vba_sources(xlsm)?.len()
+        let source = "$base.xlsm"
+        let saved = "$base.xlsb"
+        let again = "$base-again.xlsb"
+        defer { for f in [source,saved,again,"$saved.backup-1.xlsb"] { let _ = try std.sys.Fs.remove(f) } }
+        std.sys.Fs.write_atomic(source,xlsm)?
+        let b = Book { pages: [page("Sheet 1")] }
+        load(mut b,source)
+        put(mut b.pages[0],0,"7")
+        put(mut b.pages[0],1,"=A1*6")
+        recalc(mut b.pages[0])
+        b.dirty = true
+        save_to(mut b,.SaveAs,saved)
+        assert b.info=="Saved xlsb" && b.path==saved && b.macro_question.is_none()
+        let z = zip.Archive.from_bytes(std.sys.Fs.read(saved)?)?
+        let original = zip.Archive.from_bytes(xlsm)?
+        assert z.find("xl/workbook.bin").is_some() && z.find("xl/worksheets/sheet1.bin").is_some() && z.find("xl/workbook.xml").is_none()
+        assert part(z,"xl/vbaProject.bin")?==part(original,"xl/vbaProject.bin")?
+        let types = xml_part(z,"[Content_Types].xml")?
+        assert types.contains("application/vnd.ms-excel.sheet.binary.macroEnabled.main") && types.contains("application/vnd.ms-office.vbaProject")
+        let c = Book { pages: [page("Other")] }
+        load(mut c,saved)
+        assert c.inspector.is_none() && c.path==saved && !c.dirty
+        assert shown(c.pages[0],0)=="7" && shown(c.pages[0],1)=="42" && (c.pages[0].data.raw.get(1) ?? "")=="=A1*6"
+        // Auto_Open is listed but sandboxed: nothing ran on open.
+        assert c.macros.sources.len()==modules && modules>0 && c.macros.package && !c.macros.enabled && c.macros.report.is_none()
+        assert save_extensions(.SaveAs,true).contains("xlsb")
+        put(mut c.pages[0],2,"=B1+1")
+        recalc(mut c.pages[0])
+        c.dirty = true
+        save_to(mut c,.Save,again)
+        assert c.info.starts_with("Saved")
+        let d = Book { pages: [page("Other")] }
+        load(mut d,again)
+        assert shown(d.pages[0],2)=="43" && d.macros.sources.len()==modules
+        let y = zip.Archive.from_bytes(std.sys.Fs.read(again)?)?
+        assert part(y,"xl/vbaProject.bin")?==part(original,"xl/vbaProject.bin")?
+    }
+}
+
+test "xlsb saves refuse formulas they cannot encode and leave no file" {
+    provide { std.sys.Host } {
+        let (pid,nonce) = std.sys.Fs.temp_seed("xlsb")
+        let path = std.path.join(std.sys.temp_dir(),"sheets-$pid-$nonce.xlsb")
+        let p = page("Sheet1")
+        put(mut p,0,"=Missing*2")
+        recalc(mut p)
+        let b = Book { pages: [p], dirty: true }
+        save_to(mut b,.SaveAs,path)
+        assert b.info.starts_with("Cannot save as .xlsb: Undefined names such as Missing") && !std.sys.Fs.exists(path)?
+    }
+}
+
+priv fn xlsb_raw(p: Page,k: u64) -> str { p.data.raw.get(k) ?? "" }
+
+// tests/xlsb/Fixture.xlsb is written record by record by
+// tests/xlsb/make_fixture.py, independently of the Sheets writer.
+test "hand-built xlsb fixture opens with values, formulas, styles and names" {
+    let opened = provide { std.sys.Host } { xlsb_to_xlsx(std.sys.Fs.read("tests/xlsb/Fixture.xlsb")?)? }
+    assert opened.lost==0
+    let pages = unpack(opened.xlsx)?
+    for i in 0..pages.len() { recalc(mut pages[i]) }
+    recalc_links(mut pages,false)
+    assert pages.len()==2 && pages[0].name=="Sheet1" && pages[1].name=="Hidden"
+    assert pages[1].state==.Hidden && pages[0].tab_color==.Some(0x112233)
+    let p = pages[0]
+    let row = 16384u64
+    assert shown(p,0)=="10" && shown(p,1)=="12.34" && shown(p,2)=="0.1" && shown(p,3)=="Shared"
+    assert shown(p,row)=="Inline" && shown(p,row+1)=="Rich" && shown(p,row+2)=="TRUE" && shown(p,row+3)=="#DIV/0!"
+    assert xlsb_raw(p,2*row)=="=SUM(A1:C1)" && shown(p,2*row)=="22.44"
+    assert xlsb_raw(p,2*row+1)=="=A1&\" items\"" && shown(p,2*row+1)=="10 items"
+    assert xlsb_raw(p,2*row+2)=="=A1>5" && xlsb_raw(p,2*row+3)=="=1/0"
+    assert xlsb_raw(p,3*row)=="=B4*2" && xlsb_raw(p,4*row)=="=B5*2" && xlsb_raw(p,5*row)=="=B6*2"
+    assert shown(p,3*row)=="28" && shown(p,4*row)=="10" && shown(p,5*row)=="12"
+    assert xlsb_raw(p,3*row+1)=="=Rate*2" && shown(p,3*row+1)=="14"
+    assert xlsb_raw(p,3*row+2)=="=Hidden!A1+1" && shown(p,3*row+2)=="8"
+    assert (p.formats.get(0) ?? "")=="0.000"
+    assert (p.fonts.get(2) ?? CellFont {}).italic && p.bold.contains(3) && p.fill.contains(3)
+    assert ((p.widths.get(1) ?? 0.0)-145.0).abs()<10.0
+    assert ((p.heights.get(1) ?? 0.0)-40.0).abs()<1.0
+    assert p.merges.len()==1 && p.merges[0]==Rect { t: 1, b: 1, l: 2, r: 3 }
+    assert p.data.names.lookup(":RATE") is .Some(_)
+    // Sheets opens the fixture, saves it as .xlsb and reads the same workbook.
+    provide { std.sys.Host } {
+        let (pid,nonce) = std.sys.Fs.temp_seed("xlsb")
+        let saved = std.path.join(std.sys.temp_dir(),"sheets-$pid-$nonce.xlsb")
+        defer { let _ = try std.sys.Fs.remove(saved) }
+        let b = Book { pages: [page("Sheet 1")] }
+        load(mut b,"tests/xlsb/Fixture.xlsb")
+        assert b.pages.len()==2 && !b.dirty
+        put(mut b.pages[0],6*row,"=C4+B4")
+        recalc(mut b.pages[0])
+        b.dirty = true
+        save_to(mut b,.SaveAs,saved)
+        assert b.info=="Saved xlsb"
+        let c = Book { pages: [page("Other")] }
+        load(mut c,saved)
+        let back = c.pages
+        assert back.len()==2 && back[1].state==.Hidden && back[0].tab_color==.Some(0x112233)
+        for k in [2*row,2*row+1,3*row,4*row,5*row,3*row+1,3*row+2] {
+            assert xlsb_raw(back[0],k)==xlsb_raw(p,k) && shown(back[0],k)==shown(p,k)
+        }
+        assert xlsb_raw(back[0],6*row)=="=C4+B4" && shown(back[0],6*row)=="22"
+        assert back[0].merges.len()==1 && back[0].bold.contains(3) && (back[0].formats.get(0) ?? "")=="0.000"
+    }
+}
+
+// scripts/verify-workbook.sh --xlsb: Excel opens this .xlsb, checks it with
+// scripts/verify-xlsb.ps1, saves it as .xlsb and Sheets reads Excel's file.
+test "Excel binary workbook round trip" {
+    let expected = xlsb_fixture_pages()
+    let reason = ""
+    let bytes = xlsb_from_xlsx(pack(expected)?,expected,mut reason)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+    }
+    let opened = xlsb_to_xlsx(bytes)?
+    assert opened.lost==0
+    let pages = unpack(opened.xlsx)?
+    for i in 0..pages.len() { recalc(mut pages[i]) }
+    recalc_links(mut pages,false)
+    assert pages.len()==2 && pages[0].name=="Data" && pages[1].name=="Other Sheet"
+    for p in 0..2 {
+        for k in expected[p].data.raw.keys_view() {
+            assert xlsb_raw(pages[p],k)==xlsb_raw(expected[p],k) && shown(pages[p],k)==shown(expected[p],k)
+        }
+    }
+    let row = 16384u64
+    let want = [(0u64,"12.5"),(row+2,"25"),(row+3,"12.5"),(row+6,"big"),(row+7,"42"),(row+8,"512.5"),(row+9,"3.142"),
+        (row+10,"Label!"),(row+11,"#DIV/0!"),(row+13,"20"),(row+14,"50"),(row+15,"none"),(row+16,"4"),(row+18,"30"),
+        (row+19,"10"),(row+21,"2"),(row+22,"30"),(row+23,"5x")]
+    for (k,v) in want { assert shown(pages[0],k)==v }
+    assert (pages[0].formats.get(0) ?? "")=="0.00%" && pages[0].bold.contains(1)
+    assert pages[0].merges.len()==1 && pages[0].merges[0]==Rect { t: 5, b: 6, l: 0, r: 1 }
+    assert pages[0].data.names.lookup(":RATE") is .Some(_)
+}
