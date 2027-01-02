@@ -303,7 +303,7 @@ In implementation order. Each box covers the full item.
 - [x] [Record macros](docs/VBA.md#record-macros) from the Developer or View tab, with absolute or relative references, into VBA that the interpreter replays. Sorting, fills, copy and paste and some formats are not recorded yet.
 - [x] Show [UserForms](docs/VBA.md#userforms) from macros with their designer controls and events, and keep form designers byte for byte on save.
 - [x] Match desktop Excel on the VBA language and library: 3,656 of 3,659 language cases and 1,714 of 1,717 library expressions recorded from desktop Excel match. [Known gaps](tests/vba_run/known-gaps.txt).
-- [ ] Match the Excel object model in macros. Range, Cells, Worksheets, Application, Selection, formulas, formatting and sheet operations run, but only 4 of 120 object-model cases and none of the 15 [business macros](tests/vba_real/README.md) have been checked against desktop Excel yet.
+- [x] Match the Excel object model in macros. Range, Cells, Worksheets, Application, Selection, formulas, formatting and sheet operations match desktop Excel on all 117 recorded [object-model cases](tests/vba_excel/expected.tsv) (3 more stall in Excel and are unrecorded), and 13 of the 15 [business macros](tests/vba_real/README.md) produce Excel's results. The other two need a person (a UserForm) or are blocked by the sandbox by design.
 - [ ] Support Power Query. Sheets keeps query parts intact, shows queries in **Data → Queries & Connections**, and refreshes a subset of M in a sandbox. See [Get & Transform](docs/EXTERNAL_DATA.md#get--transform-power-query) for what works. Not yet verified against desktop Excel.
 
 ### Working so far
