@@ -28,25 +28,31 @@ try {
         if ($book.RepairMode) { throw "Excel repaired $file" }
         if ($book.FileFormat -ne 56) { throw "Expected an Excel 97-2003 workbook, got format $($book.FileFormat)" }
         $excel.CalculateFull()
+        # Collect every mismatch so one run shows them all.
+        $problems = @()
         foreach ($key in $expected.Keys) {
             $parts = $key.Split('!')
             $cell = $book.Worksheets.Item($parts[0]).Range($parts[1])
             $want = $expected[$key]
             $got = $cell.Value2
             $ok = if ($want -is [double] -or $want -is [int]) { [math]::Abs([double]$got - [double]$want) -lt 1e-9 } else { "$got" -eq "$want" }
-            if (-not $ok) { throw "$key shows '$got', expected '$want' (formula $($cell.Formula))" }
+            if (-not $ok) { $problems += "$key shows '$got', expected '$want' (formula $($cell.Formula))" }
         }
         $sales = $book.Worksheets.Item('Sales')
-        if ($sales.Range('D9').Value2 -ne -2146826246) { throw 'Sales!D9 lost #N/A' }
-        foreach ($f in 'D2','D5','A6','D6','C8','D8') { if (-not $sales.Range($f).HasFormula) { throw "Sales!$f lost its formula" } }
-        if (-not $sales.Range('A1').Font.Bold) { throw 'Sales!A1 lost bold' }
-        if (-not $sales.Range('A2').Font.Italic) { throw 'Sales!A2 lost italic' }
-        if ($sales.Range('D5').NumberFormat -ne '#,##0.00') { throw "Sales!D5 format is $($sales.Range('D5').NumberFormat)" }
-        if (-not $sales.Range('A11').MergeCells -or $sales.Range('A11').MergeArea.Address(0,0) -ne 'A11:C12') { throw 'Sales!A11:C12 lost its merge' }
-        if ($sales.Range('D1').Interior.ColorIndex -eq -4142) { throw 'Sales!D1 lost its fill' }
+        if ($sales.Range('D9').Value2 -ne -2146826246) { $problems += 'Sales!D9 lost #N/A' }
+        foreach ($f in 'D2','D5','A6','D6','C8','D8') { if (-not $sales.Range($f).HasFormula) { $problems += "Sales!$f lost its formula" } }
+        if (-not $sales.Range('A1').Font.Bold) { $problems += 'Sales!A1 lost bold' }
+        if (-not $sales.Range('A2').Font.Italic) { $problems += 'Sales!A2 lost italic' }
+        if ($sales.Range('D5').NumberFormat -ne '#,##0.00') { $problems += "Sales!D5 format is $($sales.Range('D5').NumberFormat)" }
+        if (-not $sales.Range('A11').MergeCells -or $sales.Range('A11').MergeArea.Address(0,0) -ne 'A11:C12') { $problems += 'Sales!A11:C12 lost its merge' }
+        if ($sales.Range('D1').Interior.ColorIndex -eq -4142) { $problems += 'Sales!D1 lost its fill' }
         $names = @()
         foreach ($n in $book.Names) { $names += $n.Name }
-        foreach ($n in 'TaxRate','Units') { if ($names -notcontains $n) { throw "Name $n missing (found $($names -join ', '))" } }
+        foreach ($n in 'TaxRate','Units') { if ($names -notcontains $n) { $problems += "Name $n missing (found $($names -join ', '))" } }
+        if ($problems.Count -gt 0) {
+            foreach ($p in $problems) { Write-Output "MISMATCH $p" }
+            throw "$($problems.Count) mismatches in $file"
+        }
         Write-Output "Checked $file"
         if ($file -eq $inputFile) { $book.SaveAs($savedFile,56) }
         $book.Close($false)

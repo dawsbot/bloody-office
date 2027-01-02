@@ -250,6 +250,8 @@ def basic():
     extra = rec(0x01AE, struct.pack('<HH', 2, 0x0401))
     extra += rec(0x01AE, struct.pack('<HH', 1, 0x3A01))
     extra += rec(0x0023, struct.pack('<HI', 0, 0) + short_string('EOMONTH') + struct.pack('<H', 2) + b'\x1C\x17')
+    # Excel 2007 functions keep the _xlfn. prefix in BIFF8.
+    extra += rec(0x0023, struct.pack('<HI', 0, 0) + short_string('_xlfn.IFERROR') + struct.pack('<H', 2) + b'\x1C\x17')
     extra += rec(0x0017, struct.pack('<H', 3) + struct.pack('<HHH', 0, 0, 0) + struct.pack('<HHH', 0, 1, 1) + struct.pack('<HHH', 1, 0xFFFE, 0xFFFE))
     # NAME: grbit, key, name length, cce, ixals, itab, four lengths, name, rgce.
     def name(text, tokens, itab=0, builtin=False):
@@ -316,6 +318,7 @@ def basic():
         (integer(50) + PERCENT, 0.5),
         (integer(2) + area(0, 2, 0, 1) + integer(2) + b'\x1D\x00' + funcvar(102, 4), 20.0),
         (area3d(1, 0, 1, 0, 0, rel=True) + funcvar(4, 1), 15.0),
+        (struct.pack('<BHHH', 0x39, 2, 2, 0) + integer(1) + integer(0) + DIV + b'\x17\x04\x00none' + funcvar(255, 3), 'none'),
     ]
     for i, (tokens, cached) in enumerate(more):
         data += formula(21 + i, 0, 15, tokens, cached)
