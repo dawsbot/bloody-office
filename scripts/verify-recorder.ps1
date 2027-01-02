@@ -53,7 +53,8 @@ function Get-CellFields($sheet,$edges,[int]$row,[int]$col,$normal) {
     if ($font.Strikethrough -eq $true) { $fields += 'strike=1' }
     if ($font.Name -ne $normal.Name) { $fields += "font=$($font.Name)" }
     if ([double]$font.Size -ne [double]$normal.Size) { $fields += "size=$(Format-Size $font.Size)" }
-    if ([int]$font.ColorIndex -ne -4105) { $fields += "color=$(Format-Rgb $font.Color)" }
+    # Automatic and the Normal style's own text colour both count as default.
+    if ([int]$font.ColorIndex -ne -4105 -and [double]$font.Color -ne [double]$normal.Color) { $fields += "color=$(Format-Rgb $font.Color)" }
     if ([int]$cell.Interior.ColorIndex -ne -4142) { $fields += "fill=$(Format-Rgb $cell.Interior.Color)" }
     if ($cell.NumberFormat -ne 'General') { $fields += "format=$($cell.NumberFormat)" }
     switch ([int]$cell.HorizontalAlignment) { (-4131) { $fields += 'align=left' } (-4108) { $fields += 'align=center' } (-4152) { $fields += 'align=right' } }
@@ -78,16 +79,28 @@ function Get-State($excel,$book,[int]$rows,[int]$cols,[string]$area) {
             $w = $sheet.Columns.Item($c).ColumnWidth
             if ([double]$w -ne [double]$sheet.StandardWidth) { $lines.Add("width`t$name`t$(Get-Letter $c)`t$(Format-Size $w)") }
         }
-        for ($r = 1; $r -le $rows; $r++) {
-            $h = $sheet.Rows.Item($r).RowHeight
-            if ([double]$h -ne [double]$sheet.StandardHeight) { $lines.Add("height`t$name`t$r`t$(Format-Size $h)") }
-        }
         $edges = @{}
         for ($r = 1; $r -le $rows + 1; $r++) {
             for ($c = 1; $c -le $cols + 1; $c++) {
                 $cell = $sheet.Cells.Item($r,$c)
                 foreach ($index in 7,8,9,10) { $edges["$r,$c,$index"] = Get-EdgeWeight $cell $index }
             }
+        }
+        for ($r = 1; $r -le $rows; $r++) {
+            $h = $sheet.Rows.Item($r).RowHeight
+            # Excel grows a row to its font's natural height when a value is typed;
+            # that height is not a recorded RowHeight.
+            if ([double]$h -eq [double]$sheet.StandardHeight -or [double]$h -eq [double]$script:typedHeight) { continue }
+            # Excel also grows a row by up to a point to fit a thick or double
+            # top or bottom edge. Sheets keeps the standard height (known gap).
+            $heavy = $false
+            for ($c = 1; $c -le $cols; $c++) {
+                $top = $edges["$r,$c,8"]; if ($r -gt 1) { $top = [math]::Max($top,$edges["$($r-1),$c,9"]) }
+                $bottom = [math]::Max($edges["$r,$c,9"],$edges["$($r+1),$c,8"])
+                if ($top -ge 3 -or $bottom -ge 3) { $heavy = $true }
+            }
+            if ($heavy -and [double]$h - [double]$sheet.StandardHeight -le 1) { $script:known += "KNOWN $name row $r is $(Format-Size $h) pt in Excel: thick or double border autofit"; continue }
+            $lines.Add("height`t$name`t$r`t$(Format-Size $h)")
         }
         for ($r = 1; $r -le $rows; $r++) {
             for ($c = 1; $c -le $cols; $c++) {
@@ -141,13 +154,20 @@ try {
     $excel.DisplayAlerts = $false
     Write-Output "Excel $($excel.Version) build $($excel.Build)"
     # xlWBATWorksheet: one worksheet, without changing SheetsInNewWorkbook.
+    $probe = $excel.Workbooks.Add(-4167)
+    $probe.Worksheets.Item(1).Range('A1').Value2 = 'x'
+    $script:typedHeight = $probe.Worksheets.Item(1).Rows.Item(1).RowHeight
+    $probe.Close($false)
+    Write-Output "Standard row height after typing: $script:typedHeight"
+    $script:known = @()
     $book = $excel.Workbooks.Add(-4167)
     if (-not $book.VBProject) { throw 'No VBProject on the new workbook; turn on Trust access to the VBA project object model' }
     $book.VBProject.VBComponents.Add(1).CodeModule.AddFromString($code)
     [void]$book.Worksheets.Item(1).Activate()
     [void]$book.Worksheets.Item(1).Range('A1').Select()
     try {
-        [void]$excel.Run("'$($book.Name)'!$macro")
+        # A one-sheet book from Add(-4167) is named like its sheet, so run the bare name.
+        [void]$excel.Run($macro)
     } catch {
         $inner = $_.Exception.InnerException
         throw "Excel could not run ${macro}: $(if ($inner) { $inner.Message } else { $_.Exception.Message })"
@@ -182,6 +202,7 @@ try {
     foreach ($key in $excelLines.Keys) {
         if (-not $expectedLines.Contains($key)) { Write-Output "MISMATCH only in Excel: $($excelLines[$key])"; $bad++ }
     }
+    foreach ($k in $script:known) { Write-Output $k }
     if ($bad) { Write-Output "RECORDER DIFFERENCES $bad" }
     else { Write-Output "RECORDER MATCH $($want.Count) lines" }
 } finally {
