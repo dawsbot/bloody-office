@@ -21,9 +21,12 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 94 | 69 | 5 |
+| Ribbon commands (below) | 94 | 70 | 4 |
 | Windows shortcuts | 137 | 4 | 9 |
 | Mac shortcuts | 96 | 8 | 3 |
+
+Data → Data Tools gained Relationships and Manage Data Model, so that row
+moved from missing to partial. Before it the ribbon counts were 94 / 69 / 5.
 
 Data → Get & Transform gained From Web and From Picture. The row was
 split into two partial rows. Before it the ribbon counts were 94 / 67 / 6.
@@ -304,7 +307,7 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Data Tools | Data Validation | yes | |
 | Data Tools | Circle Invalid Data | yes | |
 | Data Tools | Consolidate | partial | Sum, Count, Average, Max, Min and Product over ranges on any sheet, by position or by top-row and left-column labels; values are written at the active cell in one undo step. Create links to source data is missing |
-| Data Tools | Relationships, Manage Data Model | missing | |
+| Data Tools | Relationships, Manage Data Model | partial | New. **Relationships** lists the workbook's relationships (Status, Table, Column, Related Table, Related Column) with **New…**, **Edit…**, **Activate**/**Deactivate** and **Delete**. Create Relationship checks as Excel does: both columns must exist, the related column must hold unique values (when only the first column is unique the sides are swapped), the types must match, the pair must not exist already, and no circular chain is allowed; a second path between two tables is added inactive. Creating one adds both tables to the Data Model. **Manage Data Model** lists the model tables with a preview of the first rows, a diagram-style list of the relationships (many *───1 one), Add and Remove Table, and **PivotTable**, which builds a multi-table PivotTable on a new sheet: the row field can come from any model table and the summed field from the fact table, reached through active relationships the way Power Pivot filters by default (one direction, chains allowed, unmatched keys under (blank)); unrelated tables show Excel's "Relationships between tables may be needed". **Insert → PivotTable → Add this data to the Data Model** adds the table at the active cell. Refresh rebuilds it from the tables. There is no DAX engine: calculated columns, measures, hierarchies, many-to-many and both-direction filters are missing. Workbooks with an Excel Data Model open with the relationships read from `x15:modelRelationships` (shown read-only), and `xl/model/item.data`, its connections and the `x15:dataModel` extension are kept byte for byte. A model Sheets makes is written as `x15:dataModel` (modelTables, modelRelationships) under a Sheets extension URI, and the PivotTable is saved as a regular cache of the merged rows (not refreshed on open), because Excel cannot load a model without the VertiPaq `item.data` that Sheets cannot write; Excel opening it without repair is not yet checked (`verify-workbook.sh --data-model`). See [Data Model](EXTERNAL_DATA.md#data-model) |
 | Forecast | What-If Analysis (Scenario Manager, Goal Seek, Data Table) | yes | |
 | Forecast | Forecast Sheet | partial | New. **Data → Forecast Sheet** (at the end of the tab) reads the timeline and values from a two-column selection and opens Create Forecast Worksheet: Forecast End (default a third of the history past the last point), Timeline and Values ranges, Confidence Interval (95%), Seasonality (Detect Automatically or Set Manually), Fill Missing Points Using (Interpolation or Zeros), Aggregate Duplicates Using (Average, Count, CountA, Max, Median, Min, Sum) and Include forecast statistics. Create adds a sheet named like Excel's (Sheet2) with Table1: the timeline and values sorted by time, Forecast, Lower and Upper Confidence Bound columns with `=FORECAST.ETS(A14,$B$2:$B$13,$A$2:$A$13,1,1)` and `=C14-FORECAST.ETS.CONFINT(A14,$B$2:$B$13,$A$2:$A$13,0.95,1,1)` as Excel writes them, the statistics table (`FORECAST.ETS.STAT`, Alpha to RMSE) in G:H and a line chart with the four series. Undo on the new sheet removes it in one step. The column chart, Forecast Start and the live preview are missing; see [FIDELITY.md](FIDELITY.md#forecast-sheets) |
 | Outline | Group, Ungroup | yes | |
