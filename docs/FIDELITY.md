@@ -107,6 +107,24 @@ without repair is what `./scripts/verify-workbook.sh --chartex` checks
 (it also compares bin edges and quartiles). The lab was unavailable, so it
 has not run.
 
+### Pictures, shapes and text boxes
+
+| | Feature | Excel |
+|---|---|---|
+| [x] | Pictures (`xdr:pic` with an image relationship to `xl/media`), shapes and connectors (`xdr:sp`, `xdr:cxnSp`) in two-cell, one-cell and absolute anchors are read and drawn at their anchor, scrolling and zooming with the sheet | Unverified |
+| [x] | Preset geometry drawn: rect, roundRect, ellipse, line and straightConnector1 (with a tail arrowhead), rightArrow; other presets and custom geometry are drawn as their bounding rectangle | Unverified |
+| [x] | Plain `srgbClr` fills and outlines, `noFill`, flips on lines, text box (`txBox`) and text body paragraphs are read; theme colors use the Office defaults | Unverified |
+| [x] | Move, resize and text edits splice only the anchor's from/to (or ext and pos), the object's `a:xfrm` extent and the text paragraphs; the first run's formatting, `bodyPr`, `lstStyle`, extLst and every other anchor stay byte for byte | Tested in Sheets |
+| [x] | Groups, charts, ink, `mc:AlternateContent` and objects whose cNvPr id is shared are not loaded and stay in the file untouched; objects with noMove, noResize or noSelect locks are drawn but cannot be moved, resized or deleted | Tested in Sheets |
+| [x] | Insert → Pictures, Shapes and Text Box write a new two-cell anchor, a new `xl/media` part with a Default content type and a drawing relationship; Delete removes only that object's anchor and keeps the media part | Tested in Sheets |
+| [ ] | Rotation, groups, effects, gradients, pictures from a URL, cropping, alt text editing, the Selection Pane, copy and paste of objects, shapes moving with inserted or deleted rows and columns, and objects on copied sheets | Not started |
+
+Column widths in Sheets are in pixels with a wider default than Excel, so a
+one-cell or absolute anchor keeps its size in EMU but can land over
+different cells than in Excel. Moving or resizing snaps to whole cells and
+keeps the offsets inside the corner cells. None of this has been opened in
+desktop Excel yet.
+
 ### Conditional formatting
 
 Imported rules the editable rule list cannot hold are now drawn read-only

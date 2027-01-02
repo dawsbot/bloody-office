@@ -21,7 +21,7 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 87 | 27 | 29 |
+| Ribbon commands (below) | 87 | 29 | 29 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
 
@@ -53,6 +53,10 @@ row was split, so the totals differ. Before it the ribbon counts were
 
 A later change added Record Macro and Use Relative References. Before it
 the ribbon counts were 87 / 25 / 31.
+
+A later change added Pictures, Shapes and Text Box. The Illustrations and
+Text rows were split, so the totals differ. Before it the ribbon counts
+were 87 / 27 / 29.
 
 ## File (Backstage)
 
@@ -119,7 +123,8 @@ the ribbon counts were 87 / 25 / 31.
 | Tables | PivotTable | yes | Rows, columns, values, date groups, slicer |
 | Tables | Recommended PivotTables | missing | |
 | Tables | Table | yes | Calculated columns, totals, styles |
-| Illustrations | Pictures, Shapes, Icons, SmartArt, Screenshot | missing | Cell pictures from IMAGE work |
+| Illustrations | Pictures, Shapes | partial | **Pictures** inserts a PNG or JPEG from a file at its own size (at most 480 by 360) at the selected cell. **Shapes** offers Rectangle, Rounded Rectangle, Oval, Line, Arrow and Block Arrow. Click an object to select it: drag to move it, drag a corner to resize it, press Delete or use **Shape Format → Delete**. **Shape Format → Apply Text** sets a shape's text. Each step undoes on its own. Pictures and shapes from the file are drawn at their anchors and scroll and zoom with the sheet. Move and resize snap to whole cells; rotation, grouping, styles, effects, cropping and the Format Shape pane are missing |
+| Illustrations | Icons, SmartArt, Screenshot | missing | Cell pictures from IMAGE work |
 | Charts | Column, Bar, Line, Pie, Area, Scatter, Bubble, Radar, Doughnut, Combo | yes | |
 | Charts | Recommended Charts | missing | |
 | Charts | Maps, Waterfall, Histogram, Treemap, Sunburst, Funnel | missing | |
@@ -129,7 +134,8 @@ the ribbon counts were 87 / 25 / 31.
 | Filters | Timeline | missing | |
 | Links | Link | yes | |
 | Comments | Comment (threaded) | missing | Notes work |
-| Text | Text Box, Header & Footer, WordArt, Signature Line, Object | missing | |
+| Text | Text Box | partial | Inserts a white box with a gray outline at the selected cell; type its text in **Shape Format**. Text is one font and size; rich text and fonts from the file are drawn plain |
+| Text | Header & Footer, WordArt, Signature Line, Object | missing | |
 | Symbols | Equation, Symbol | missing | |
 | Cells | Row Above, Column Left, Worksheet | partial | Excel puts these on Home → Cells |
 

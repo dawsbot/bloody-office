@@ -1,0 +1,429 @@
+namespace sheets
+
+// Drawing, selecting, moving, resizing, inserting and deleting floating
+// pictures, shapes and text boxes. Placement reuses the chart anchor maths
+// (anchor_edge) and drag state (ChartDrag with `shape` set).
+
+priv fn shape_active(b: Book) -> bool {
+    b.ribbon=="Shape Format" && b.tab<b.pages.len() && b.shape_index<b.pages[b.tab].shapes.len()
+}
+
+priv fn floating(p: Page) -> bool { anchored(p) || !p.shapes.is_empty() }
+
+priv fn shape_rect(xs: Vec<Edge>,ys: Vec<Edge>,area: Rect,f: ChartFrame,zoom: f32) -> ui.Rect {
+    let x = anchor_edge(xs,area.l,f.left,47.0,zoom)
+    let y = anchor_edge(ys,area.t,f.top,27.0,zoom)
+    let right = anchor_edge(xs,area.r,f.right,47.0,zoom)
+    let bottom = anchor_edge(ys,area.b,f.bottom,27.0,zoom)
+    ui.Rect { x,y,w: std.num.max(0.0,right-x),h: std.num.max(0.0,bottom-y) }
+}
+
+priv fn shape_boxes(b: Book,xs: Vec<Edge>,ys: Vec<Edge>,width: f32,height: f32) -> Vec<ChartBox> {
+    let p = b.pages[b.tab]
+    let boxes: Vec<ChartBox> = []
+    let zoom = magnification(p)
+    for n in 0..p.shapes.len() {
+        let s = p.shapes[n]
+        let area = if b.chart_drag is .Some(d) && d.shape && d.index==n && d.tab==b.tab { d.area } else { s.frame.area }
+        let r = shape_rect(xs,ys,area,s.frame,zoom)
+        if r.x>=width || r.y>=height { continue }
+        r.w = std.num.min(r.w,width-r.x)
+        r.h = std.num.min(r.h,height-r.y)
+        let line = s.kind=="line" || s.kind=="arrow"
+        if r.w<1.0 && r.h<1.0 || !line && (r.w<2.0 || r.h<2.0) { continue }
+        boxes.push(ChartBox { index: n,rect: ui.Rect { w: std.num.max(r.w,2.0),h: std.num.max(r.h,2.0),..r } })
+        if boxes.len()>=64 { break }
+    }
+    boxes
+}
+
+// 1 to 4 are the top-left, top-right, bottom-left and bottom-right handles.
+priv fn shape_handle(r: ui.Rect,x: f32,y: f32) -> u64 {
+    let near = 9.0
+    let left = x<r.x+near
+    let right = x>=r.x+r.w-near
+    let top = y<r.y+near
+    let bottom = y>=r.y+r.h-near
+    if r.w<3.0*near || r.h<3.0*near {
+        if right && bottom { return 4 }
+        return 0
+    }
+    if top && left { return 1 }
+    if top && right { return 2 }
+    if bottom && left { return 3 }
+    if bottom && right { return 4 }
+    0
+}
+
+priv fn shape_hit(boxes: Vec<ChartBox>,x: f32,y: f32) -> Option<ChartBox> {
+    let pad: f32 = 4.0
+    let i = boxes.len()
+    while i>0 {
+        i -= 1
+        let r = boxes[i].rect
+        if x>=r.x-pad && x<r.x+r.w+pad && y>=r.y-pad && y<r.y+r.h+pad { return .Some(boxes[i]) }
+    }
+    .None
+}
+
+priv fn shape_drag_area(d: ChartDrag,cell: u64,area: Rect) -> Rect {
+    let dx = (cell%16384).to_i64()-(d.cell%16384).to_i64()
+    let dy = (cell/16384).to_i64()-(d.cell/16384).to_i64()
+    if cell==d.cell { return area }
+    let l = area.l.to_i64()
+    let t = area.t.to_i64()
+    let r = area.r.to_i64()
+    let b = area.b.to_i64()
+    if d.handle==0 {
+        let nl = std.num.clamp(l+dx,0,16383-(r-l))
+        let nt = std.num.clamp(t+dy,0,1048575-(b-t))
+        return Rect { l: nl.to_u64(),t: nt.to_u64(),r: (nl+r-l).to_u64(),b: (nt+b-t).to_u64() }
+    }
+    if d.handle==1 || d.handle==3 { l = std.num.clamp(l+dx,0,r-1) }
+    if d.handle==2 || d.handle==4 { r = std.num.clamp(r+dx,l+1,16383) }
+    if d.handle==1 || d.handle==2 { t = std.num.clamp(t+dy,0,b-1) }
+    if d.handle==3 || d.handle==4 { b = std.num.clamp(b+dy,t+1,1048575) }
+    Rect { l: l.to_u64(),t: t.to_u64(),r: r.to_u64(),b: b.to_u64() }
+}
+
+priv fn shape_press(mut b: Book,index: u64,cell: u64,handle: u64) {
+    let p = b.pages[b.tab]
+    if p.editing || index>=p.shapes.len() { return }
+    let s = p.shapes[index].clone()
+    let locked = p.locked || s.locked
+    b.context_menu = false
+    b.picker = ""
+    b.gesture = .None
+    b.shape_index = index
+    b.shape_text = s.text.clone()
+    b.ribbon = "Shape Format"
+    b.ribbon_page = 0
+    b.info = if s.name.is_empty() { shape_label(s) } else { s.name.clone() }
+    if locked { b.info = "Protected object"
+        return }
+    b.chart_drag = .Some(ChartDrag { tab: b.tab,index,resize: handle!=0,cell,area: s.frame.area,shape: true,handle })
+}
+
+// Replace the sheet's objects in one undo step.
+priv fn commit_shapes(mut b: Book,move shapes: Vec<FloatShape>,move gone: Vec<ChartFrame>,info: str) {
+    let tab = b.tab
+    let before = b.pages[tab].shapes.clone()
+    let gone_before = b.pages[tab].deleted_shapes.clone()
+    let id = b.pages[tab].selected
+    b.pages[tab].shapes = shapes.clone()
+    b.pages[tab].deleted_shapes = gone.clone()
+    b.pages[tab].shapes_changed = true
+    record_layout(mut b.pages[tab],id,.ShapeChange { before,after: move shapes,gone_before,gone_after: move gone })
+    b.dirty = true
+    b.info = info.clone()
+}
+
+priv fn shape_motion(mut b: Book,d: ChartDrag,cell: u64,commit: bool) {
+    let i = d.index
+    if d.tab!=b.tab || i>=b.pages[b.tab].shapes.len() || b.pages[b.tab].locked {
+        b.chart_drag = .None
+        return
+    }
+    let original = b.pages[b.tab].shapes[i].frame.area
+    let area = shape_drag_area(d,cell,original)
+    if !commit {
+        b.chart_drag = .Some(ChartDrag { area,..d })
+        b.info = "${if d.handle!=0 { "Resize" } else { "Move" }} object • ${area_text(area)}"
+        return
+    }
+    b.chart_drag = .None
+    if area==original { return }
+    let next = b.pages[b.tab].shapes.clone()
+    next[i].frame.area = area
+    next[i].frame.changed = true
+    let gone = b.pages[b.tab].deleted_shapes.clone()
+    commit_shapes(mut b,move next,move gone,"Object ${if d.handle!=0 { "resized" } else { "moved" }} to ${area_text(area)}")
+}
+
+priv fn new_shape(p: Page,kind: str,text_box: bool,move frame: ChartFrame) -> FloatShape {
+    let s = FloatShape { frame,kind: kind.clone(),added: true,text_box,anchor: "two" }
+    if text_box {
+        s.fill = .Some(0xffffff)
+        s.line = .Some(0x7f7f7f)
+    }
+    if kind=="line" || kind=="arrow" {
+        s.fill = .None
+        s.line = .Some(0x4472c4)
+    }
+    if kind=="pic" {
+        s.fill = .None
+        s.line = .None
+    }
+    s.name = "${shape_label(s)} ${p.shapes.len()+1}"
+    s
+}
+
+priv fn place_shape(mut b: Book,move s: FloatShape) {
+    let tab = b.tab
+    let next = b.pages[tab].shapes.clone()
+    next.push(s.clone())
+    let gone = b.pages[tab].deleted_shapes.clone()
+    commit_shapes(mut b,move next,move gone,"${s.name} inserted")
+    b.shape_index = b.pages[tab].shapes.len()-1
+    b.shape_text = s.text.clone()
+    b.ribbon = "Shape Format"
+    b.ribbon_page = 0
+}
+
+priv fn insert_shape(mut b: Book,kind: str,text_box: bool) {
+    let p = b.pages[b.tab]
+    if p.locked { b.info = "Protected sheet"
+        return }
+    if p.shapes.len()>=256 { b.info = "This sheet has too many objects"
+        return }
+    let line = kind=="line" || kind=="arrow"
+    let l = std.num.min(p.selected%16384,16380)
+    let t = std.num.min(p.selected/16384,1048568)
+    let area = Rect { l,t,r: l+(if line { 3 } else { 2 }),b: t+(if text_box { 4 } else if line { 4 } else { 6 }) }
+    let s = new_shape(p,kind,text_box,move ChartFrame { area,changed: true })
+    place_shape(mut b,move s)
+}
+
+priv fn picture_key(pages: Vec<Page>,ext: str) -> str {
+    let n: u64 = 1
+    loop {
+        let key = "inserted/picture$n.$ext"
+        let used = for p in pages { if p.shape_media.contains(key) { break true } } else { false }
+        if !used { return key }
+        n += 1
+    }
+}
+
+// Insert > Pictures. PNG and JPEG only, at their own size up to 480 by 360.
+priv fn insert_picture(mut b: Book,bytes: Vec<u8>) -> bool {
+    let p = b.pages[b.tab]
+    if p.locked { b.info = "Protected sheet"
+        return false }
+    if bytes.is_empty() || bytes.len()>SHAPE_MEDIA_LIMIT || p.shapes.len()>=256 { b.info = "The picture is too large"
+        return false }
+    let caps = image.Caps { max_pixels: 4194304,max_chunks: 4096 }
+    let .Ok(info) = try image.inspect(bytes[0..bytes.len()],caps) else { b.info = "Choose a PNG or JPEG picture"
+        return false }
+    if !(info.format is .Png | .Jpeg) || info.w==0 || info.h==0 { b.info = "Choose a PNG or JPEG picture"
+        return false }
+    let w = info.w.to_f64()
+    let h = info.h.to_f64()
+    let scale = std.num.min(1.0,std.num.min(480.0/w,360.0/h))
+    let cx = (w*scale*9525.0).to_u64()
+    let cy = (h*scale*9525.0).to_u64()
+    let l = std.num.min(p.selected%16384,16380)
+    let t = std.num.min(p.selected/16384,1048568)
+    let (r,right) = emu_walk(p,true,l,0,cx)
+    let (bottom_row,bottom) = emu_walk(p,false,t,0,cy)
+    let key = picture_key(b.pages,media_extension(bytes[0..bytes.len()]))
+    let s = new_shape(p,"pic",false,move ChartFrame { area: Rect { l,t,r,b: bottom_row },right,bottom,changed: true })
+    s.media = key.clone()
+    b.pages[b.tab].shape_media.insert(key,bytes.clone())
+    place_shape(mut b,move s)
+    true
+}
+
+// The open panel grants read access to the chosen file only.
+priv fn pick_picture(mut b: Book) needs { std.sys.Fs, ui.desktop.Host } {
+    if b.pages[b.tab].editing && !finish_checked_entry(mut b,false,false,.None) { return }
+    let path = if !b.picture_probe.is_empty() { b.picture_probe.clone() } else if std.os.linux() { b.file_path.clone() } else {
+        let .Some(paths) = ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: ["png","jpg","jpeg"] }) ?? .None else { return }
+        if paths.is_empty() { return }
+        paths[0].clone()
+    }
+    if path.is_empty() { b.info = "Enter the path of a PNG or JPEG picture"
+        return }
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded(path,SHAPE_MEDIA_LIMIT) else { b.info = "Cannot read the picture"
+        return }
+    let _ = insert_picture(mut b,data.view_of().to_vec())
+}
+
+priv fn delete_shape(mut b: Book) {
+    if !shape_active(b) { return }
+    let tab = b.tab
+    let n = b.shape_index
+    let s = b.pages[tab].shapes[n].clone()
+    if b.pages[tab].locked || s.locked { b.info = "Protected object"
+        return }
+    let next: Vec<FloatShape> = []
+    for i in 0..b.pages[tab].shapes.len() { if i!=n { next.push(b.pages[tab].shapes[i].clone()) } }
+    let gone = b.pages[tab].deleted_shapes.clone()
+    if !s.added { gone.push(s.frame.clone()) }
+    commit_shapes(mut b,move next,move gone,"Object deleted")
+    b.ribbon = "Home"
+    b.ribbon_page = 0
+}
+
+priv fn shape_has_text(s: FloatShape) -> bool { s.kind!="pic" && s.kind!="line" && s.kind!="arrow" }
+
+priv fn apply_shape_text(mut b: Book) {
+    if !shape_active(b) { return }
+    let tab = b.tab
+    let n = b.shape_index
+    let s = b.pages[tab].shapes[n]
+    if b.pages[tab].locked || s.locked { b.info = "Protected object"
+        return }
+    if !shape_has_text(s) { b.info = "This object has no text"
+        return }
+    if s.text==b.shape_text { return }
+    let next = b.pages[tab].shapes.clone()
+    next[n].text = b.shape_text.clone()
+    next[n].text_changed = true
+    let gone = b.pages[tab].deleted_shapes.clone()
+    commit_shapes(mut b,move next,move gone,"Text updated")
+}
+
+priv fn shape_command(mut b: Book,name: str) {
+    if name.starts_with("shapeInsert:") { insert_shape(mut b,name[12..name.len()],false)
+        return }
+    if name=="shapeTextBox" { insert_shape(mut b,"rect",true)
+        return }
+    if name=="shapeDelete" { delete_shape(mut b)
+        return }
+    if name=="shapeTextApply" { apply_shape_text(mut b) }
+}
+
+priv fn shape_buttons(mut strip: RibbonStrip,normal: ui.StyleId) {
+    let kinds = ["rect","roundRect","ellipse","line","arrow","rightArrow"]
+    let labels = ["Rectangle","Rounded Rectangle","Oval","Line","Arrow","Block Arrow"]
+    for i in 0..kinds.len() {
+        ribbon_button(mut strip,"shape_${kinds[i]}",labels[i],normal,.ViewOption { name: "shapeInsert:${kinds[i]}" })
+    }
+}
+
+priv fn shape_format_commands(b: Book,mut v: ui.View<Msg>,mut strip: RibbonStrip,input: ui.StyleId,normal: ui.StyleId,accent: ui.StyleId) {
+    if !shape_active(b) { return }
+    let s = b.pages[b.tab].shapes[b.shape_index]
+    if shape_has_text(s) {
+        v.field("shapeText","Text",b.shape_text,ui.FieldSpec { style: input,h: .Fixed(30.0) }) { move text => .Setting { key: "shapeText",text } }
+        ribbon_button(mut strip,"applyShapeText","Apply Text",accent,.ViewOption { name: "shapeTextApply" })
+    }
+    ribbon_button(mut strip,"deleteShape","Delete",normal,.ViewOption { name: "shapeDelete" })
+}
+
+priv fn replay_shapes(mut p: Page,before: Vec<FloatShape>,after: Vec<FloatShape>,gone_before: Vec<ChartFrame>,gone_after: Vec<ChartFrame>,undo: bool) {
+    p.shapes = if undo { before.clone() } else { after.clone() }
+    p.deleted_shapes = if undo { gone_before.clone() } else { gone_after.clone() }
+    p.shapes_changed = true
+}
+
+// Preset geometry that a styled box cannot draw.
+priv fn paint_geometry(mut ctx: ui.canvas.Ctx,s: FloatShape,w: f32,h: f32) {
+    let fill: Option<ui.Color> = if s.fill is .Some(c) { .Some(ui.Color.from_rgb(c,1.0)) } else { .None }
+    let stroke: Option<ui.canvas.StrokeStyle> = if s.line is .Some(c) { .Some(ui.canvas.StrokeStyle { width: 1.5,ink: ui.Color.from_rgb(c,1.0) }) } else { .None }
+    if s.kind=="line" || s.kind=="arrow" {
+        let a = ui.canvas.Pt { x: if s.flip_h { w } else { 0.0 },y: if s.flip_v { h } else { 0.0 } }
+        let z = ui.canvas.Pt { x: if s.flip_h { 0.0 } else { w },y: if s.flip_v { 0.0 } else { h } }
+        let st = stroke ?? ui.canvas.StrokeStyle { width: 1.5,ink: ui.Color.from_rgb(0x4472c4,1.0) }
+        ctx.line(a,z,st)
+        if s.kind=="arrow" {
+            let len = std.num.max(a.dist(z),1.0)
+            let ux = (z.x-a.x)/len
+            let uy = (z.y-a.y)/len
+            let back = ui.canvas.Pt { x: z.x-ux*10.0,y: z.y-uy*10.0 }
+            let p1 = ui.canvas.Pt { x: back.x-uy*5.0,y: back.y+ux*5.0 }
+            let p2 = ui.canvas.Pt { x: back.x+uy*5.0,y: back.y-ux*5.0 }
+            ctx.tri_solid(z,p1,p2,st.ink,0)
+        }
+        return
+    }
+    let points: Vec<ui.canvas.Pt> = []
+    if s.kind=="ellipse" {
+        let c = ui.canvas.Pt { x: w/2.0,y: h/2.0 }
+        for i in 0..48 {
+            let a = 6.2831853*i.to_f32()/48.0
+            points.push(ui.canvas.Pt { x: c.x+(w/2.0-1.0)*std.f32.cos(a),y: c.y+(h/2.0-1.0)*std.f32.sin(a) })
+        }
+    } else {
+        let head = std.num.min(w*0.5,h*0.5)
+        points = [ui.canvas.Pt { x: 0.0,y: h*0.25 },ui.canvas.Pt { x: w-head,y: h*0.25 },ui.canvas.Pt { x: w-head,y: 0.0 },
+            ui.canvas.Pt { x: w,y: h/2.0 },ui.canvas.Pt { x: w-head,y: h },ui.canvas.Pt { x: w-head,y: h*0.75 },ui.canvas.Pt { x: 0.0,y: h*0.75 }]
+        if fill is .Some(ink) {
+            ctx.tri_solid(points[0],points[1],points[5],ink,0)
+            ctx.tri_solid(points[0],points[5],points[6],ink,0)
+            ctx.tri_solid(points[2],points[3],points[4],ink,0)
+        }
+    }
+    if s.kind=="ellipse" && fill is .Some(ink) {
+        let c = ui.canvas.Pt { x: w/2.0,y: h/2.0 }
+        for i in 0..points.len() { ctx.tri_solid(c,points[i],points[(i+1)%points.len()],ink,0) }
+    }
+    if stroke is .Some(st) {
+        for i in 0..points.len() { ctx.line(points[i],points[(i+1)%points.len()],st) }
+    }
+}
+
+priv fn floating_shape(mut v: ui.View<Msg>,b: Book,item: ChartBox) {
+    let n = item.index
+    let r = item.rect
+    let s = b.pages[b.tab].shapes[n]
+    let selected = shape_active(b) && b.shape_index==n
+    let boxed = s.kind=="rect" || s.kind=="roundRect" || s.text_box || !(s.kind=="pic" || s.kind=="ellipse" || s.kind=="line" || s.kind=="arrow" || s.kind=="rightArrow")
+    let radius = if s.kind=="roundRect" { std.num.min(r.w,r.h)*0.1667 } else { 0.0 }
+    let look = if boxed { v.style(ui.Style { bg: if s.fill is .Some(c) { color(c) } else { .None },border: if s.line is .Some(c) { color(c) } else { .None },
+        border_w: if s.line.is_some() { 1.0 } else { 0.0 },radius,clip_children: true }) } else { v.style(ui.Style { clip_children: true }) }
+    let container = ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { left: r.x,top: r.y,specified: true } }
+    v.row("shape$n",container) { mut v =>
+        v.stack("object",ui.Box { w: .Fixed(r.w),h: .Fixed(r.h),style: look }) { mut v =>
+            if s.kind=="pic" {
+                if b.shape_textures.lookup(s.media) is .Some(texture) && !texture.is_none() {
+                    v.image("pixels",ui.Size { w: r.w,h: r.h },texture)
+                    v.describe_image(s.name)
+                } else {
+                    let empty = v.style(ui.Style { bg: color(0xf3f3f3),border: color(0xaab7bf),border_w: 1.0,color: color(0x516256) })
+                    v.text_box("placeholder","Picture",.Fill,.Fill,empty)
+                }
+            } else if !boxed {
+                let w = r.w
+                let h = r.h
+                v.canvas_static("geometry",ui.Size { w,h }) { mut ctx => paint_geometry(mut ctx,s,w,h) }
+            }
+            if shape_has_text(s) && !s.text.is_empty() {
+                let ink = s.ink ?? (if s.text_box { 0x000000 } else { 0xffffff })
+                let words = v.style(ui.Style { color: color(ink),pad: ui.Insets.xy(6.0,4.0),clip_children: true,font: ui.Font { size_pt: 11.0*magnification(b.pages[b.tab]) } })
+                v.row("words",ui.Box { w: .Fill,h: .Fill,align: if s.text_box { .Start } else { .Center },justify: if s.text_box { .Start } else { .Center } }) { mut v =>
+                    v.text("label",s.text,words)
+                }
+            }
+            if selected {
+                v.rect("outline",ui.Box { w: .Fill,h: .Fill,style: v.style(ui.Style { border: color(0x107c41),border_w: 1.5 }) })
+                let ink = ui.Color.from_rgb(0x107c41,1.0)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0,y: 0.0,w: 7.0,h: 7.0 },fill: ink })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0,y: 0.0,w: 7.0,h: 7.0 },pin_x: .End,fill: ink })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0,y: 0.0,w: 7.0,h: 7.0 },pin_y: .End,fill: ink })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0,y: 0.0,w: 7.0,h: 7.0 },pin_x: .End,pin_y: .End,fill: ink })
+            }
+        }
+    }
+}
+
+priv fn decode_media(media: Map<str,Vec<u8>>,key: str) -> Option<image.Image> {
+    let .Some(bytes) = media.get_view(key) else { return .None }
+    let caps = image.Caps { max_pixels: 4194304,max_chunks: 4096 }
+    let .Ok(pic) = try image.decode(bytes[0..bytes.len()],caps) else { return .None }
+    if pic.w==0 || pic.h==0 || pic.pixels.len()!=pic.w.to_u64()*pic.h.to_u64()*4 { return .None }
+    .Some(pic)
+}
+
+// Decode each picture once, then upload it with the IMAGE() textures' code.
+priv fn decode_shape_media(mut b: Book) {
+    if b.tab>=b.pages.len() { return }
+    let keys: Vec<str> = []
+    for s in b.pages[b.tab].shapes {
+        if s.kind=="pic" && !b.shape_images.contains(s.media) && !b.shape_invalid.contains(s.media) && !keys.contains(s.media) { keys.push(s.media.clone()) }
+    }
+    for key in keys {
+        let _ = b.shape_invalid.insert(key.clone())
+        let .Some(pic) = decode_media(b.pages[b.tab].shape_media,key) else { continue }
+        let px = pic.w.to_u64()*pic.h.to_u64()
+        if b.shape_pixels+px>33554432 { continue }
+        b.shape_pixels += px
+        let _ = b.shape_invalid.remove(key)
+        b.shape_images.insert(key.clone(),move pic)
+    }
+}
+
+priv fn sync_shape_pictures(mut runner: ui.app.Runner<ui.app.Main,Msg>,mut b: Book) needs { ui.WindowHost } {
+    decode_shape_media(mut b)
+    upload_pictures(mut runner,b.shape_images,mut b.shape_textures)
+}

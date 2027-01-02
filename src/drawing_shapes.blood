@@ -1,0 +1,549 @@
+namespace sheets
+
+// Floating pictures, shapes and text boxes from xl/drawings/drawingN.xml.
+// The frame reuses the chart anchor: `frame.id` is the object's cNvPr id
+// and `frame.area` holds the from cell (l, t) and the to cell (r, b).
+// One-cell and absolute anchors keep their kind and are converted to this
+// form on import with the sheet's column widths and row heights.
+priv struct FloatShape {
+    frame: ChartFrame = ChartFrame {},
+    anchor: str = "two",
+    kind: str = "rect",
+    name: str = "",
+    text: str = "",
+    media: str = "",
+    fill: Option<u32> = .Some(0x4472c4),
+    line: Option<u32> = .Some(0x2f528f),
+    ink: Option<u32> = .None,
+    text_box: bool = false,
+    flip_h: bool = false,
+    flip_v: bool = false,
+    locked: bool = false,
+    added: bool = false,
+    text_changed: bool = false,
+}
+
+priv const SHAPE_MEDIA_LIMIT: u64 = 8388608
+priv const EMU_PER_PIXEL: u64 = 9525
+
+priv fn emu_size(p: Page,col: bool,index: u64) -> u64 {
+    let px = axis_size(p,col,index)
+    if !(px>0.0) { return 0 }
+    (px*9525.0).to_u64()
+}
+
+// Walk `offset+length` EMU from the start of line `index`. The result is
+// the line holding that point and the offset inside it.
+priv fn emu_walk(p: Page,col: bool,index: u64,offset: u64,length: u64) -> (u64,u64) {
+    let limit: u64 = if col { 16383 } else { 1048575 }
+    let i = index
+    let rest = offset+length
+    let steps: u64 = 0
+    loop {
+        let size = emu_size(p,col,i)
+        if rest<size || i>=limit || steps>=100000 { return (i,std.num.min(rest,size)) }
+        rest -= size
+        i += 1
+        steps += 1
+    }
+}
+
+// EMU between two anchor points on one axis (zero when reversed).
+priv fn emu_span(p: Page,col: bool,from: u64,from_off: u64,to: u64,to_off: u64) -> u64 {
+    if to<from || to==from && to_off<=from_off { return 0 }
+    let total: u64 = 0
+    let i = from
+    while i<to && i-from<100000 {
+        total += emu_size(p,col,i)
+        i += 1
+    }
+    if total+to_off<from_off { return 0 }
+    total+to_off-from_off
+}
+
+priv fn shape_width_emu(p: Page,f: ChartFrame) -> u64 { emu_span(p,true,f.area.l,f.left,f.area.r,f.right) }
+priv fn shape_height_emu(p: Page,f: ChartFrame) -> u64 { emu_span(p,false,f.area.t,f.top,f.area.b,f.bottom) }
+
+priv fn anchor_kind(t: xml.Token,text: str) -> str {
+    if t.named(text,"oneCellAnchor") { return "one" }
+    if t.named(text,"absoluteAnchor") { return "abs" }
+    "two"
+}
+
+// Every anchor in document order, which is also the drawing order.
+priv fn drawing_anchor_nodes(text: str) -> Vec<Element> fails { Invalid } {
+    let nodes: Vec<Element> = []
+    for name in ["twoCellAnchor","oneCellAnchor","absoluteAnchor"] {
+        for n in elements(text,name)? { nodes.push(n.clone()) }
+    }
+    if nodes.len()>4096 { fail .File }
+    nodes.sort_by { a,b => a.tag.start.cmp(b.tag.start) }
+    nodes
+}
+
+// The single pic, sp or cxnSp an anchor holds. Charts, groups, ink and
+// alternate content stay in the file untouched and are not loaded.
+priv fn shape_object(body: str) -> Element fails { Invalid } {
+    for skip in ["graphicFrame","grpSp","AlternateContent","contentPart"] {
+        if body.contains(":$skip") || body.contains("<$skip") { fail .File }
+    }
+    let found: Vec<Element> = []
+    for name in ["pic","sp","cxnSp"] {
+        for n in elements(body,name)? { found.push(n.clone()) }
+    }
+    if found.len()!=1 { fail .File }
+    found[0].clone()
+}
+
+priv fn object_id(body: str,obj: Element) -> str fails { Invalid } {
+    let part = body[obj.tag.start..obj.end]
+    let node = element(part,"cNvPr")?
+    let id = attr(node.tag,part,"id")
+    if id.is_empty() || (std.num.parse_u64(id) ?? std.u64.MAX)==std.u64.MAX { fail .File }
+    id
+}
+
+// The ext (and pos) children of one-cell and absolute anchors come before
+// the object, so extLst entries inside it never match.
+priv fn anchor_child(body: str,obj: Element,name: str) -> Element fails { Invalid } {
+    element(body[0..obj.tag.start],name)?
+}
+
+priv fn emu_attr(text: str,node: Element,key: str) -> u64 fails { Invalid } {
+    let value = std.num.parse_u64(attr(node.tag,text,key)) ?? std.u64.MAX
+    if value>2147483647000 { fail .File }
+    value
+}
+
+priv fn shape_frame(p: Page,body: str,kind: str,obj: Element) -> ChartFrame fails { Invalid } {
+    if kind=="two" {
+        let start = element(body,"from")?
+        let end = element(body,"to")?
+        let first = body[start.tag.start..start.end]
+        let last = body[end.tag.start..end.end]
+        let l = anchor_number(first,"col")?
+        let t = anchor_number(first,"row")?
+        let r = anchor_number(last,"col")?
+        let b = anchor_number(last,"row")?
+        if l>r || t>b || r>16383 || b>1048575 { fail .File }
+        return ChartFrame { area: Rect { l,t,r,b },left: anchor_number(first,"colOff")?,top: anchor_number(first,"rowOff")?,
+            right: anchor_number(last,"colOff")?,bottom: anchor_number(last,"rowOff")? }
+    }
+    let ext = anchor_child(body,obj,"ext")?
+    let cx = emu_attr(body,ext,"cx")?
+    let cy = emu_attr(body,ext,"cy")?
+    let (l,left,t,top) = if kind=="one" {
+        let start = element(body[0..obj.tag.start],"from")?
+        let first = body[start.tag.start..start.end]
+        (anchor_number(first,"col")?,anchor_number(first,"colOff")?,anchor_number(first,"row")?,anchor_number(first,"rowOff")?)
+    } else {
+        let pos = anchor_child(body,obj,"pos")?
+        let (col,dx) = emu_walk(p,true,0,0,emu_attr(body,pos,"x")?)
+        let (row,dy) = emu_walk(p,false,0,0,emu_attr(body,pos,"y")?)
+        (col,dx,row,dy)
+    }
+    if l>16383 || t>1048575 { fail .File }
+    let (r,right) = emu_walk(p,true,l,0,left+cx)
+    let (b,bottom) = emu_walk(p,false,t,0,top+cy)
+    ChartFrame { area: Rect { l,t,r,b },left,top,right,bottom }
+}
+
+priv fn hex_color(text: str,node: Element) -> Option<u32> { rule_rgb(attr(node.tag,text,"val")) }
+
+// Plain srgbClr fills and outlines. Theme colors use the Office defaults.
+priv fn read_shape_paint(mut s: FloatShape,obj: str) fails { Invalid } {
+    let props = elements(obj,"spPr")?
+    if props.len()!=1 || props[0].tag.kind is .EmptyTag { return }
+    let sp = obj[props[0].tag.start..props[0].end].clone()
+    let lines = elements(sp,"ln")?
+    let outside = sp.clone()
+    if lines.len()==1 {
+        let ln = sp[lines[0].tag.start..lines[0].end].clone()
+        outside = splice(sp,lines[0].tag.start,lines[0].end,"")
+        if ln.contains("noFill") { s.line = .None }
+        else if elements(ln,"srgbClr")?.len()>0 { s.line = if hex_color(ln,elements(ln,"srgbClr")?[0]) is .Some(c) { .Some(c) } else { s.line } }
+        if ln.contains("tailEnd") || ln.contains("headEnd") {
+            for end in elements(ln,"tailEnd")? {
+                let kind = attr(end.tag,ln,"type")
+                if !kind.is_empty() && kind!="none" && s.kind=="line" { s.kind = "arrow" }
+            }
+        }
+    }
+    if outside.contains("noFill") { s.fill = .None }
+    else {
+        let fills = elements(outside,"solidFill")?
+        if fills.len()>0 {
+            let node = outside[fills[0].tag.start..fills[0].end].clone()
+            let colors = elements(node,"srgbClr")?
+            if colors.len()>0 { s.fill = if hex_color(node,colors[0]) is .Some(c) { .Some(c) } else { s.fill } }
+        }
+    }
+    let transform = elements(sp,"xfrm")?
+    if transform.len()==1 {
+        s.flip_h = attr(transform[0].tag,sp,"flipH")=="1"
+        s.flip_v = attr(transform[0].tag,sp,"flipV")=="1"
+    }
+}
+
+priv fn read_shape_text(mut s: FloatShape,obj: str) fails { Invalid } {
+    let bodies = elements(obj,"txBody")?
+    if bodies.len()!=1 || bodies[0].tag.kind is .EmptyTag { return }
+    let body = obj[bodies[0].tag.start..bodies[0].end].clone()
+    let lines: Vec<str> = []
+    for para in elements(body,"p")? {
+        if para.tag.kind is .EmptyTag { lines.push("")
+            continue }
+        let node = body[para.tag.start..para.end]
+        let line = ""
+        for span in elements(node,"t")? {
+            if span.tag.kind is .StartTag { line.push(xml.decode(node[span.tag.end..span.close])) }
+        }
+        lines.push(line)
+        if lines.len()>=200 { break }
+    }
+    let joined = ""
+    for i in 0..lines.len() {
+        if i>0 { joined.push("\n") }
+        joined.push(lines[i])
+    }
+    s.text = joined
+    for run in elements(body,"rPr")? {
+        if run.tag.kind is .EmptyTag { break }
+        let node = body[run.tag.start..run.end]
+        let colors = elements(node,"srgbClr")?
+        if colors.len()>0 { s.ink = hex_color(node,colors[0]) }
+        break
+    }
+}
+
+priv fn locked_object(obj: str) -> bool {
+    for name in ["spLocks","picLocks","cxnSpLocks"] {
+        for node in elements(obj,name) ?? [] {
+            for key in ["noMove","noResize","noSelect"] {
+                let val = attr(node.tag,obj,key)
+                if val=="1" || val=="true" { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn read_shape(p: Page,body: str,kind: str,drawing: str,images: Map<str,str>) -> FloatShape fails { Invalid } {
+    let obj = shape_object(body)?
+    let id = object_id(body,obj)?
+    let frame = shape_frame(p,body,kind,obj)?
+    frame.drawing = drawing.clone()
+    frame.id = id
+    let part = body[obj.tag.start..obj.end].clone()
+    let s = FloatShape { frame,anchor: kind.clone(),locked: locked_object(part) }
+    let names = element(part,"cNvPr")?
+    s.name = attr(names.tag,part,"name")
+    if obj.tag.named(body,"pic") {
+        let blip = element(part,"blip")?
+        let rid = attr(blip.tag,part,"embed")
+        let path = images.get(rid) ?? ""
+        if path.is_empty() { fail .File }
+        s.kind = "pic"
+        s.media = path
+        s.fill = .None
+        s.line = .None
+        read_shape_paint(mut s,part)?
+        return s
+    }
+    let geometry = elements(part,"prstGeom")?
+    let preset = if geometry.len()==1 { attr(geometry[0].tag,part,"prst") } else { "rect" }
+    s.kind = if preset=="line" || preset=="straightConnector1" || obj.tag.named(body,"cxnSp") && preset.is_empty() { "line" }
+        else if preset.is_empty() { "rect" } else { preset }
+    for flag in elements(part,"cNvSpPr")? { s.text_box = attr(flag.tag,part,"txBox")=="1" }
+    if s.text_box {
+        s.fill = .Some(0xffffff)
+        s.line = .Some(0xbfbfbf)
+    }
+    if s.kind=="line" || s.kind=="arrow" { s.fill = .None }
+    read_shape_paint(mut s,part)?
+    read_shape_text(mut s,part)?
+    s
+}
+
+// Image relationships of one drawing, by relationship id.
+priv fn drawing_images(z: zip.Archive,drawing: str) -> Map<str,str> fails { Invalid } {
+    let links = xml_part(z,drawing_rels_path(drawing))?
+    let dir = std.path.parent_in(.Posix,drawing) ?? ""
+    let out: Map<str,str> = Map.new()
+    for e in elements(links,"Relationship")? {
+        if attr(e.tag,links,"Type")!="$DOC_REL/image" || attr(e.tag,links,"TargetMode")=="External" { continue }
+        let target = attr(e.tag,links,"Target")
+        let path = if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"$dir/$target") }
+        if path.starts_with("xl/media/") && !path.contains("..") { out.insert(attr(e.tag,links,"Id"),path) }
+    }
+    out
+}
+
+priv fn read_shapes(z: zip.Archive,mut p: Page) {
+    let drawings = chart_relationships(z,p.worksheet_path,"drawing") ?? []
+    let loaded: u64 = 0
+    for d in drawings {
+        let .Ok(text) = try xml_part(z,d.path) else { continue }
+        let images = drawing_images(z,d.path) ?? Map.new()
+        let .Ok(nodes) = try drawing_anchor_nodes(text) else { continue }
+        let found: Vec<FloatShape> = []
+        let seen: Map<str,u64> = Map.new()
+        for node in nodes {
+            let body = text[node.tag.start..node.end]
+            let kind = anchor_kind(node.tag,text)
+            let .Ok(s) = try read_shape(p,body,kind,d.path,images) else { continue }
+            seen.insert(s.frame.id.clone(),(seen.get(s.frame.id) ?? 0)+1)
+            found.push(move s)
+            if found.len()>=256 { break }
+        }
+        for s in found {
+            // An id shared by two objects cannot be saved safely: keep both as they are.
+            if (seen.get(s.frame.id) ?? 0)!=1 { continue }
+            if s.kind=="pic" && !p.shape_media.contains(s.media) {
+                let entry = z.find(s.media)
+                let .Some(index) = entry else { continue }
+                let size = z.entries()[index].uncompressed_size
+                if size==0 || size>SHAPE_MEDIA_LIMIT || loaded+size>4*SHAPE_MEDIA_LIMIT { continue }
+                let .Ok(bytes) = try part(z,s.media) else { continue }
+                loaded += size
+                p.shape_media.insert(s.media.clone(),bytes)
+            }
+            p.shapes.push(s.clone())
+        }
+    }
+}
+
+priv fn shape_anchor(text: str,id: str) -> Element fails { Invalid } {
+    let target: Option<Element> = .None
+    for node in drawing_anchor_nodes(text)? {
+        let body = text[node.tag.start..node.end]
+        let .Ok(obj) = try shape_object(body) else { continue }
+        if (object_id(body,obj) ?? "")!=id { continue }
+        if target.is_some() { fail .File }
+        target = .Some(node.clone())
+    }
+    let .Some(node) = target else { fail .File }
+    node
+}
+
+priv fn set_ext(body: str,key: str,cx: u64,cy: u64) -> str fails { Invalid } {
+    let obj = shape_object(body)?
+    let node = anchor_child(body,obj,key)?
+    let a = if key=="pos" { "x" } else { "cx" }
+    let b = if key=="pos" { "y" } else { "cy" }
+    let next = set_attr(body,node.tag,a,cx)
+    let obj2 = shape_object(next)?
+    let node2 = anchor_child(next,obj2,key)?
+    set_attr(next,node2.tag,b,cy)
+}
+
+// Keep the object's own extent in step with the anchor. The offset is
+// recalculated by Excel from the anchor, so only cx and cy change.
+priv fn set_object_extent(body: str,cx: u64,cy: u64) -> str fails { Invalid } {
+    let obj = shape_object(body)?
+    let part = body[obj.tag.start..obj.end].clone()
+    let props = elements(part,"spPr")?
+    if props.len()!=1 { return body.clone() }
+    let sp = part[props[0].tag.start..props[0].end].clone()
+    let frames = elements(sp,"xfrm")?
+    if frames.len()!=1 || frames[0].tag.kind is .EmptyTag { return body.clone() }
+    let xf = sp[frames[0].tag.start..frames[0].end].clone()
+    let exts = elements(xf,"ext")?
+    if exts.len()!=1 { return body.clone() }
+    let node = set_attr(xf,exts[0].tag,"cx",cx)
+    node = set_attr(node,element(node,"ext")?.tag,"cy",cy)
+    let sp_next = splice(sp,frames[0].tag.start,frames[0].end,node)
+    let part_next = splice(part,props[0].tag.start,props[0].end,sp_next)
+    splice(body,obj.tag.start,obj.end,part_next)
+}
+
+priv fn text_paragraphs(text: str,run: str,center: bool) -> str {
+    let out = ""
+    let align = if center { "<a:pPr algn=\"ctr\"/>" } else { "" }
+    for line in text.split("\n") {
+        if line.is_empty() { out.push("<a:p>$align<a:endParaRPr lang=\"en-US\" sz=\"1100\"/></a:p>") }
+        else { out.push("<a:p>$align<a:r>$run<a:t>${escaped_attr(line)}</a:t></a:r></a:p>") }
+    }
+    out
+}
+
+priv fn default_run(s: FloatShape) -> str {
+    if s.text_box { return "<a:rPr lang=\"en-US\" sz=\"1100\"/>" }
+    "<a:rPr lang=\"en-US\" sz=\"1100\"><a:solidFill><a:srgbClr val=\"FFFFFF\"/></a:solidFill></a:rPr>"
+}
+
+// Keep bodyPr, lstStyle and the first run's formatting; replace the paragraphs.
+priv fn set_shape_text(body: str,s: FloatShape) -> str fails { Invalid } {
+    let obj = shape_object(body)?
+    if !obj.tag.named(body,"sp") { fail .File }
+    let part = body[obj.tag.start..obj.end].clone()
+    let bodies = elements(part,"txBody")?
+    let ns = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\""
+    if bodies.is_empty() {
+        let prefix = part[obj.tag.name_start..obj.tag.name_end].clone()
+        let pre = if prefix.contains(":") { prefix[0..(prefix.find(":") ?? 0)].clone() } else { "" }
+        let tag = if pre.is_empty() { "txBody" } else { "$pre:txBody" }
+        let node = "<$tag $ns><a:bodyPr anchor=\"ctr\"/><a:lstStyle/>${text_paragraphs(s.text,default_run(s),!s.text_box)}</$tag>"
+        if obj.tag.kind is .EmptyTag { fail .File }
+        let next = splice(part,obj.close-obj.tag.start,obj.close-obj.tag.start,node)
+        return splice(body,obj.tag.start,obj.end,next)
+    }
+    if bodies.len()!=1 || bodies[0].tag.kind is .EmptyTag { fail .File }
+    let tx = part[bodies[0].tag.start..bodies[0].end].clone()
+    let start: u64 = 0
+    for name in ["bodyPr","lstStyle"] {
+        for node in elements(tx,name)? { start = std.num.max(start,node.end) }
+    }
+    let paras = elements(tx,"p")?
+    if paras.len()>0 { start = std.num.min(if start==0 { paras[0].tag.start } else { start },paras[0].tag.start) }
+    if start==0 { fail .File }
+    let run = default_run(s)
+    for node in elements(tx,"rPr")? {
+        run = tx[node.tag.start..node.end].clone()
+        break
+    }
+    let close = element(tx,"txBody")?.close
+    let next_tx = splice(tx,start,close,text_paragraphs(s.text,run,false))
+    let next = splice(part,bodies[0].tag.start,bodies[0].end,next_tx)
+    splice(body,obj.tag.start,obj.end,next)
+}
+
+priv fn update_shape_anchor(text: str,p: Page,s: FloatShape) -> str fails { Invalid } {
+    let node = shape_anchor(text,s.frame.id)?
+    let body = text[node.tag.start..node.end].clone()
+    let f = s.frame
+    if f.changed {
+        let cx = shape_width_emu(p,f)
+        let cy = shape_height_emu(p,f)
+        if s.anchor=="two" {
+            body = move_anchor(body,"from",f.area.l,f.area.t,f.left,f.top)?
+            body = move_anchor(body,"to",f.area.r,f.area.b,f.right,f.bottom)?
+        } else if s.anchor=="one" {
+            body = move_anchor(body,"from",f.area.l,f.area.t,f.left,f.top)?
+            body = set_ext(body,"ext",cx,cy)?
+        } else {
+            body = set_ext(body,"pos",emu_span(p,true,0,0,f.area.l,f.left),emu_span(p,false,0,0,f.area.t,f.top))?
+            body = set_ext(body,"ext",cx,cy)?
+        }
+        body = set_object_extent(body,cx,cy)?
+    }
+    if s.text_changed { body = set_shape_text(body,s)? }
+    replace_element(text,node,body)
+}
+
+priv fn paint_xml(s: FloatShape) -> str {
+    let fill = if s.fill is .Some(c) { "<a:solidFill><a:srgbClr val=\"${rule_hex(c)}\"/></a:solidFill>" } else { "<a:noFill/>" }
+    let head = if s.kind=="arrow" { "<a:tailEnd type=\"triangle\"/>" } else { "" }
+    let line = if s.line is .Some(c) { "<a:ln w=\"${if s.kind=="line" || s.kind=="arrow" { 19050u64 } else { 12700u64 }}\"><a:solidFill><a:srgbClr val=\"${rule_hex(c)}\"/></a:solidFill>$head</a:ln>" } else { "<a:ln><a:noFill/></a:ln>" }
+    if s.kind=="line" || s.kind=="arrow" { return line }
+    "$fill$line"
+}
+
+priv fn new_anchor_xml(p: Page,s: FloatShape,id: u64,rid: str) -> str {
+    let ns = "http://schemas.openxmlformats.org/drawingml/2006"
+    let f = s.frame
+    let cx = shape_width_emu(p,f)
+    let cy = shape_height_emu(p,f)
+    let flips = "${if s.flip_h { " flipH=\"1\"" } else { "" }}${if s.flip_v { " flipV=\"1\"" } else { "" }}"
+    let xfrm = "<a:xfrm$flips><a:off x=\"0\" y=\"0\"/><a:ext cx=\"$cx\" cy=\"$cy\"/></a:xfrm>"
+    let name = escaped_attr(s.name)
+    let geometry = if s.kind=="pic" || s.text_box { "rect" } else if s.kind=="arrow" { "line" } else { s.kind.clone() }
+    let prst = "<a:prstGeom prst=\"$geometry\"><a:avLst/></a:prstGeom>"
+    let object = if s.kind=="pic" {
+        "<xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"$id\" name=\"$name\"/><xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip xmlns:r=\"$DOC_REL\" r:embed=\"$rid\"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr>$xfrm$prst</xdr:spPr></xdr:pic>"
+    } else if s.kind=="line" || s.kind=="arrow" {
+        "<xdr:cxnSp macro=\"\"><xdr:nvCxnSpPr><xdr:cNvPr id=\"$id\" name=\"$name\"/><xdr:cNvCxnSpPr/></xdr:nvCxnSpPr><xdr:spPr>$xfrm$prst${paint_xml(s)}</xdr:spPr></xdr:cxnSp>"
+    } else {
+        let flag = if s.text_box { " txBox=\"1\"" } else { "" }
+        let anchor = if s.text_box { "t" } else { "ctr" }
+        "<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"$id\" name=\"$name\"/><xdr:cNvSpPr$flag/></xdr:nvSpPr><xdr:spPr>$xfrm$prst${paint_xml(s)}</xdr:spPr><xdr:txBody><a:bodyPr vertOverflow=\"clip\" rtlCol=\"0\" anchor=\"$anchor\"/><a:lstStyle/>${text_paragraphs(s.text,default_run(s),!s.text_box)}</xdr:txBody></xdr:sp>"
+    }
+    let edit = if s.kind=="pic" { " editAs=\"oneCell\"" } else { "" }
+    "<xdr:twoCellAnchor xmlns:xdr=\"$ns/spreadsheetDrawing\" xmlns:a=\"$ns/main\"$edit><xdr:from><xdr:col>${f.area.l}</xdr:col><xdr:colOff>${f.left}</xdr:colOff><xdr:row>${f.area.t}</xdr:row><xdr:rowOff>${f.top}</xdr:rowOff></xdr:from><xdr:to><xdr:col>${f.area.r}</xdr:col><xdr:colOff>${f.right}</xdr:colOff><xdr:row>${f.area.b}</xdr:row><xdr:rowOff>${f.bottom}</xdr:rowOff></xdr:to>$object<xdr:clientData/></xdr:twoCellAnchor>"
+}
+
+priv fn media_extension(bytes: [u8]) -> str {
+    if bytes.len()>=3 && bytes[0]==255 && bytes[1]==216 { return "jpeg" }
+    "png"
+}
+
+// New media parts get a unique name and a Default content type.
+priv fn add_media(mut z: zip.Archive,bytes: [u8]) -> str fails { Invalid } {
+    let ext = media_extension(bytes)
+    let i: u64 = 1
+    while z.find("xl/media/image$i.$ext").is_some() {
+        i += 1
+        if i>65535 { fail .File }
+    }
+    let path = "xl/media/image$i.$ext"
+    store_part(mut z,path,bytes)?
+    let types = xml_part(z,"[Content_Types].xml")?
+    let known = for e in elements(types,"Default")? {
+        if std.text.ascii_lower_str(attr(e.tag,types,"Extension"))==ext { break true }
+    } else { false }
+    if !known {
+        let node = "<Default xmlns='http://schemas.openxmlformats.org/package/2006/content-types' Extension='$ext' ContentType='image/$ext'/>"
+        store_part(mut z,"[Content_Types].xml",add_chart_child(types,"Types",node)?)?
+    }
+    path
+}
+
+priv fn has_shape_edits(p: Page) -> bool { p.shapes_changed }
+
+priv fn save_page_shapes(mut z: zip.Archive,p: Page,sheet: str) fails { Invalid } {
+    let drawings: Vec<str> = []
+    for s in p.shapes {
+        if !s.added && (s.frame.changed || s.text_changed) && !drawings.contains(s.frame.drawing) { drawings.push(s.frame.drawing.clone()) }
+    }
+    for f in p.deleted_shapes { if !drawings.contains(f.drawing) { drawings.push(f.drawing.clone()) } }
+    for drawing in drawings {
+        let text = xml_part(z,drawing)?
+        for s in p.shapes {
+            if !s.added && s.frame.drawing==drawing && (s.frame.changed || s.text_changed) { text = update_shape_anchor(text,p,s)? }
+        }
+        for f in p.deleted_shapes {
+            if f.drawing==drawing { text = replace_element(text,shape_anchor(text,f.id)?,"") }
+        }
+        store_part(mut z,drawing,text)?
+    }
+    let added = for s in p.shapes { if s.added { break true } } else { false }
+    if !added { return }
+    let drawing = worksheet_drawing(mut z,sheet)?
+    let text = xml_part(z,drawing)?
+    let ids = std.Set.new<u64>()
+    for node in elements(text,"cNvPr")? { let _ = ids.insert(std.num.parse_u64(attr(node.tag,text,"id")) ?? 0) }
+    let next: u64 = 2
+    for s in p.shapes {
+        if !s.added { continue }
+        while ids.contains(next) { next += 1 }
+        let _ = ids.insert(next)
+        let rid = ""
+        if s.kind=="pic" {
+            let .Some(bytes) = p.shape_media.get_view(s.media) else { fail .File }
+            let media = add_media(mut z,bytes[0..bytes.len()])?
+            rid = link_part(mut z,drawing,"$DOC_REL/image",media)?
+        }
+        let named = s.clone()
+        if named.name.is_empty() { named.name = "${shape_label(s)} ${next-1}" }
+        text = add_chart_child(text,"wsDr",new_anchor_xml(p,named,next,rid))?
+    }
+    store_part(mut z,drawing,text)?
+}
+
+priv fn save_shapes(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
+    for i in 0..pages.len() {
+        if pages[i].shapes_changed { save_page_shapes(mut z,pages[i],paths[i])? }
+    }
+}
+
+priv fn shape_label(s: FloatShape) -> str {
+    match s.kind {
+        "pic" => "Picture",
+        "ellipse" => "Oval",
+        "roundRect" => "Rectangle: Rounded Corners",
+        "line" => "Straight Connector",
+        "arrow" => "Straight Arrow Connector",
+        "rightArrow" => "Arrow: Right",
+        _ => if s.text_box { "TextBox" } else { "Rectangle" },
+    }
+}
