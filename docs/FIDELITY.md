@@ -190,3 +190,19 @@ choice has not been measured.
 | [x] | Structured references with special items and `#This Row` | Existing (`structured.tsv`, `--table-lines`) |
 | [x] | Spilled range references (`A1#`, ANCHORARRAY) | Existing (`--trim` covers saved spills) |
 | [x] | External workbook references read from the saved cache | Verified (`--external-cache`) |
+
+### Workbook theme
+
+| | Feature | Excel |
+|---|---|---|
+| [x] | The theme part's 12 colour slots and its major and minor Latin fonts are read; a workbook without one uses the Office (2023+) theme | Palettes copied from Excel's built-in theme files |
+| [x] | Theme colours with tints in cell fonts and solid fills resolve with Excel's tint rule (whole-number HLS, 240 steps) | Verified: all 616 colours desktop Excel reported for 28 base colours and 22 tints match (`theme_tint` tests) |
+| [x] | Cells keep their theme reference: a theme change recolours them, and edited cells save `theme` and `tint` again | Tested in Sheets |
+| [x] | A changed theme saves by replacing only the colour scheme and the two Latin typefaces in the theme part; new workbooks get a theme part | Tested in Sheets |
+| [ ] | Theme colours in borders (border colours are not kept), conditional format dxfs, sparklines, charts and tab colours | Not started |
+| [ ] | Theme fonts change the grid's font (the grid draws Arial, Times New Roman, Courier New or its own font) | Not started |
+
+Text 1 with no tint is read as the automatic text colour, since every
+built-in palette makes it black. Tints are saved as the shortest decimal
+that reads back as the same number, so a tint Excel wrote as
+`0.39997558519241921` is saved as `0.3999755851924192` when a cell is edited.

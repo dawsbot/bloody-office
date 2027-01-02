@@ -21,7 +21,7 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 87 | 27 | 29 |
+| Ribbon commands (below) | 87 | 29 | 29 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
 
@@ -53,6 +53,11 @@ row was split, so the totals differ. Before it the ribbon counts were
 
 A later change added Record Macro and Use Relative References. Before it
 the ribbon counts were 87 / 25 / 31.
+
+A later change added the workbook theme: Page Layout → Colors and Fonts,
+and theme colours with tints in Fill Color and Font Color. The Themes row
+was split, so the totals differ. Before it the ribbon counts were
+87 / 27 / 29.
 
 ## File (Backstage)
 
@@ -137,7 +142,9 @@ the ribbon counts were 87 / 25 / 31.
 
 | Group | Command | Status | Notes |
 |---|---|---|---|
-| Themes | Themes, Colors, Fonts, Effects | missing | |
+| Themes | Colors | partial | New. **Page Layout → Colors** offers Office (2023+), Office 2013 - 2022, Office 2007 - 2010, Grayscale, Blue, Green, Marquee and Paper, copied from Excel's built-in theme files. Cells with theme colours recolour; one undo step; saved in the theme part. **Fill Color** and **Font Color** show the ten theme colours and, one row at a time, their five tints as in Excel's grid. Custom colour sets are missing |
+| Themes | Fonts | partial | New. **Page Layout → Fonts** sets the theme's heading and body fonts (Office, Office 2013 - 2022, Office 2007 - 2010, Arial, Georgia), undoable and saved. The grid does not draw the theme font |
+| Themes | Themes, Effects | missing | Whole themes and effect schemes |
 | Page Setup | Margins, Orientation, Size | yes | In the Print pane |
 | Page Setup | Print Area | yes | |
 | Page Setup | Breaks | yes | Insert, Remove and Reset All; saved as rowBreaks and colBreaks, and shifted by row and column inserts |
