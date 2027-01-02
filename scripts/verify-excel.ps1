@@ -27,6 +27,8 @@ try {
     $sheet = $book.Worksheets.Item(1)
     $cells = $sheet.Cells
     $cell = $sheet.Range('G1')
+    # Errors are read from Text; keep #BLOCKED! and similar from showing as ####.
+    $sheet.Columns('G').ColumnWidth = 40
     $cell.Formula2 = '=SUM(SEQUENCE(3))'
     [void]$cell.Calculate()
     if ($cell.Value2 -ne 6) { throw 'Excel Formula2 health check failed' }
