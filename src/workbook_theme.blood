@@ -18,6 +18,14 @@ priv struct WorkbookTheme {
     // A custom indexed palette from styles.xml; empty is the legacy default.
     indexed: Vec<u32> = [],
     changed: bool = false,
+    // The a:theme name, the effect scheme (the whole a:fmtScheme element;
+    // empty is Office's) and its gallery name.
+    name: str = "Office Theme",
+    effects: str = "",
+    effects_name: str = "Office",
+    // A whole theme also replaces the thm15 theme family extension.
+    family: str = "",
+    family_changed: bool = false,
 }
 
 priv struct ThemePalette { name: str, colors: Vec<u32> }
@@ -184,6 +192,11 @@ priv fn parse_theme(source: str) -> WorkbookTheme {
         }
     }
     if (try element(source,"fontScheme")) is .Ok(block) { t.fonts_name = attr(block.tag,source,"name") }
+    if (try element(source,"theme")) is .Ok(root) { t.name = attr(root.tag,source,"name") }
+    if (try element(source,"fmtScheme")) is .Ok(block) {
+        t.effects = source[block.tag.start..block.end].clone()
+        t.effects_name = effects_label(t.effects,attr(block.tag,source,"name"))
+    }
     let major = scheme_font(source,"majorFont")
     let minor = scheme_font(source,"minorFont")
     if !major.is_empty() { t.major = major }
@@ -223,10 +236,58 @@ priv fn font_block_xml(tag: str,face: str) -> str {
 
 // A complete theme part for workbooks which have none.
 priv fn fresh_theme_xml(t: WorkbookTheme) -> str {
-    let fill = "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>"
-    let line = "<a:ln w=\"6350\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln>"
-    let effect = "<a:effectStyle><a:effectLst/></a:effectStyle>"
-    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" name=\"Office Theme\"><a:themeElements>${scheme_xml(t)}<a:fontScheme name=\"${xml_attr_text(t.fonts_name)}\">${font_block_xml("majorFont",t.major)}${font_block_xml("minorFont",t.minor)}</a:fontScheme><a:fmtScheme name=\"Office\"><a:fillStyleLst>$fill$fill$fill</a:fillStyleLst><a:lnStyleLst>$line$line$line</a:lnStyleLst><a:effectStyleLst>$effect$effect$effect</a:effectStyleLst><a:bgFillStyleLst>$fill$fill$fill</a:bgFillStyleLst></a:fmtScheme></a:themeElements><a:objectDefaults/><a:extraClrSchemeLst/></a:theme>"
+    let family = if t.family.is_empty() { "" } else { "<a:extLst><a:ext uri=\"$THEME_FAMILY_URI\">${t.family}</a:ext></a:extLst>" }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" name=\"${xml_attr_text(t.name)}\"><a:themeElements>${scheme_xml(t)}<a:fontScheme name=\"${xml_attr_text(t.fonts_name)}\">${font_block_xml("majorFont",t.major)}${font_block_xml("minorFont",t.minor)}</a:fontScheme>${theme_effects_xml(t)}</a:themeElements><a:objectDefaults/><a:extraClrSchemeLst/>$family</a:theme>"
+}
+
+priv const THEME_FAMILY_URI: str = "{05A4C25C-085E-4340-85A3-A5531E510DB2}"
+
+priv fn theme_effects_xml(t: WorkbookTheme) -> str {
+    if t.effects.is_empty() { office_effects() } else { t.effects.clone() }
+}
+
+// A built-in effect scheme or theme whose fmtScheme matches, else the name
+// in the file.
+priv fn effects_label(xml: str,fallback: str) -> str {
+    for e in theme_effect_schemes() { if e.xml==xml { return e.name.clone() } }
+    for t in builtin_themes() { if t.effects==xml { return t.label.clone() } }
+    fallback.clone()
+}
+
+// Removes the thm15 theme family extension and adds `family` in its place.
+priv fn replace_theme_family(source: str,family: str) -> str fails { Invalid } {
+    let text = source.clone()
+    if (try text.find("<thm15:themeFamily")) is .Ok(at) {
+        let open = std.text.rfind(text[0..at].clone(),"<a:ext ") ?? { fail .File }
+        let .Ok(close) = try text.find_from("</a:ext>",at) else { fail .File }
+        text = splice(text,open,close+8,"")
+        if (try text.find("<a:extLst></a:extLst>")) is .Ok(empty) { text = splice(text,empty,empty+21,"") }
+    }
+    if family.is_empty() { return text }
+    let ext = "<a:ext uri=\"$THEME_FAMILY_URI\">$family</a:ext>"
+    if (try text.find("<a:extLst>")) is .Ok(_) && (try text.find("</a:extLst></a:theme>")) is .Ok(end) { return splice(text,end,end,ext) }
+    let .Ok(end) = try text.find("</a:theme>") else { fail .File }
+    splice(text,end,end,"<a:extLst>$ext</a:extLst>")
+}
+
+// Theme fonts in styles.xml carry a scheme; Excel keeps their names in
+// step with the theme, so other readers show the same font.
+priv fn refont_styles(source: str,t: WorkbookTheme) -> str fails { Invalid } {
+    let .Ok(block) = try element(source,"fonts") else { return source.clone() }
+    let inner = source[block.tag.start..block.end].clone()
+    let list = elements(inner,"font")?
+    let minor = t.minor.clone()
+    let major = t.major.clone()
+    for j in 0..list.len() {
+        let e = list[list.len()-1-j]
+        let node = inner[e.tag.start..e.end].clone()
+        let scheme = font_attribute(node,"scheme","val")
+        if scheme!="minor" && scheme!="major" { continue }
+        let face = if scheme=="minor" { minor } else { major }
+        if font_attribute(node,"name","val")==face { continue }
+        inner = replace_element(inner,e,font_property(node,"name","<name val=\"${xml_attr_text(face)}\"/>")?)
+    }
+    splice(source,block.tag.start,block.end,inner)
 }
 
 priv fn replace_font_face(source: str,group: str,face: str) -> str fails { Invalid } {
@@ -237,20 +298,36 @@ priv fn replace_font_face(source: str,group: str,face: str) -> str fails { Inval
     splice(source,block.tag.start+latin.tag.start,block.tag.start+latin.end,node)
 }
 
-// Replaces only the colour scheme and the two Latin typefaces, so the
-// format scheme, other scripts and extensions stay as the file had them.
+// Replaces the colour scheme, the two Latin typefaces, a chosen effect
+// scheme and, after a whole theme, its name and family, so other scripts
+// and extensions stay as the file had them.
 priv fn patched_theme_xml(source: str,t: WorkbookTheme) -> str fails { Invalid } {
     let block = element(source,"clrScheme")?
     let text = replace_element(source,block,scheme_xml(t))
     let fonts = element(text,"fontScheme")?
     text = set_text_attr(text,fonts.tag,"name",xml_attr_text(t.fonts_name))
     text = replace_font_face(text,"majorFont",t.major)?
-    replace_font_face(text,"minorFont",t.minor)?
+    text = replace_font_face(text,"minorFont",t.minor)?
+    if !t.effects.is_empty() {
+        let effects = element(text,"fmtScheme")?
+        if text[effects.tag.start..effects.end]!=t.effects { text = replace_element(text,effects,t.effects) }
+    }
+    if t.family_changed {
+        text = set_text_attr(text,element(text,"theme")?.tag,"name",xml_attr_text(t.name))
+        text = replace_theme_family(text,t.family)?
+    }
+    text
 }
 
 priv fn save_theme(mut z: zip.Archive,t: WorkbookTheme) fails { Invalid } {
     if !t.changed { return }
     let path = theme_path(z)?
+    let styles = style_path(z)?
+    if !styles.is_empty() && z.find(styles).is_some() {
+        let text = xml_part(z,styles)?
+        let next = refont_styles(text,t)?
+        if next!=text { store_part(mut z,styles,next)? }
+    }
     if !path.is_empty() && z.find(path).is_some() {
         store_part(mut z,path,patched_theme_xml(xml_part(z,path)?,t)?)?
         return
@@ -324,6 +401,25 @@ priv fn apply_theme_choice(mut b: Book,name: str) {
     if name.starts_with("themeColors:") {
         let wanted = name[12..name.len()].clone()
         for palette in theme_palettes() { if palette.name==wanted { after = palette_theme(before,palette) } }
+    } else if name.starts_with("theme:") {
+        let wanted = name[6..name.len()].clone()
+        for theme in builtin_themes() {
+            if theme.label!=wanted { continue }
+            after = palette_theme(before,theme.palette)
+            after.name = theme.name.clone()
+            after.fonts_name = theme.fonts.name.clone()
+            after.major = theme.fonts.major.clone()
+            after.minor = theme.fonts.minor.clone()
+            after.effects = theme.effects.clone()
+            after.effects_name = effects_label(theme.effects,theme.label)
+            after.family = theme.family.clone()
+            after.family_changed = true
+        }
+    } else if name.starts_with("themeEffects:") {
+        let wanted = name[13..name.len()].clone()
+        for e in theme_effect_schemes() {
+            if e.name==wanted { after = WorkbookTheme { effects: e.xml.clone(),effects_name: e.name.clone(),changed: true,..before.clone() } }
+        }
     } else if name.starts_with("themeFonts:") {
         let wanted = name[11..name.len()].clone()
         for set in theme_font_sets() {

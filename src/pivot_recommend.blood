@@ -1,0 +1,400 @@
+namespace sheets
+
+// Insert → Tables → Recommended PivotTables. Like Excel's dialog, it reads
+// the data range around the selection and suggests a few PivotTables from
+// the kinds of its columns: a text field with a number field summed, a date
+// field grouped by years (or by months when the data sits in one year) with
+// a sum, and a count by category. Each suggestion shows a preview of its
+// first rows. Choosing one builds a PivotTable on a new sheet with the
+// PivotTable model Excel's own pivots use (pivot_model.blood), so the field
+// list, Refresh and GETPIVOTDATA work on it, and it saves as PivotTable
+// parts that Excel refreshes on open. Undo removes the new sheet in one
+// step, as for a Forecast Sheet.
+
+// row and value are column offsets in the data range; by is "", "years" or
+// "months"; func is sum or count.
+priv struct RecPivot { title: str = "", row: u64 = 0, value: u64 = 0, func: str = "sum", by: str = "", area: Rect = rect(0,0) }
+
+// Column kinds below the header row: 0 numbers, 1 dates, 2 text (no
+// numbers), 3 mixed or empty.
+priv fn rec_pivot_kind(p: Page,area: Rect,col: u64) -> u64 {
+    let nums: u64 = 0
+    let dates: u64 = 0
+    let texts: u64 = 0
+    for row in area.t+1..=area.b {
+        let k = row*16384+col
+        let v = value_at(p,k)
+        if v is .Num(_) {
+            nums += 1
+            let mask = std.text.ascii_lower_str(p.formats.get(k) ?? "")
+            if !mask.contains("[") && (mask.contains("y") || mask.contains("d") && mask.contains("m")) { dates += 1 }
+        } else if !shown(p,k).trim().is_empty() { texts += 1 }
+    }
+    if nums>0 && texts==0 { return if dates==nums { 1 } else { 0 } }
+    if nums==0 && texts>0 { 2 } else { 3 }
+}
+
+// Headers must be present and distinct, as a PivotTable's field names are.
+priv fn rec_pivot_headers(p: Page,area: Rect) -> bool {
+    let seen = std.Set.new()
+    for col in area.l..=area.r {
+        let name = shown(p,area.t*16384+col).trim()
+        if name.is_empty() || !seen.insert(std.text.upper(name)) { return false }
+    }
+    true
+}
+
+priv fn rec_pivot_years(p: Page,area: Rect,col: u64) -> bool {
+    let first: Option<i32> = .None
+    let epoch = date_system(p.data).offset.to_f64()
+    for row in area.t+1..=area.b {
+        let .Num(n) = value_at(p,row*16384+col) else { continue }
+        let year = serial_date(std.f64.floor(n+epoch).to_i64()).year
+        if first is .Some(y) && y!=year { return true }
+        first = .Some(year)
+    }
+    false
+}
+
+priv fn recommend_pivots(p: Page,area: Rect) -> Vec<RecPivot> {
+    let out: Vec<RecPivot> = []
+    if area.b<=area.t || area.r<=area.l || area.r-area.l>60 || area.b-area.t>100000 || !rec_pivot_headers(p,area) { return out }
+    let texts: Vec<u64> = []
+    let numbers: Vec<u64> = []
+    let dates: Vec<u64> = []
+    for col in area.l..=area.r {
+        let kind = rec_pivot_kind(p,area,col)
+        if kind==0 { numbers.push(col-area.l) } else if kind==1 { dates.push(col-area.l) } else if kind==2 { texts.push(col-area.l) }
+    }
+    if !numbers.is_empty() {
+        let sum = rec_field_name(p,area,numbers[0])
+        for i in 0..std.num.min(texts.len(),2) {
+            rec_add(mut out,RecPivot { title: "Sum of $sum by ${rec_field_name(p,area,texts[i])}",row: texts[i],value: numbers[0],area })
+        }
+        if !dates.is_empty() {
+            let d = dates[0]
+            let by = if rec_pivot_years(p,area,area.l+d) { "years" } else { "months" }
+            rec_add(mut out,RecPivot { title: "Sum of $sum by ${period_title(by)} (${rec_field_name(p,area,d)})",row: d,value: numbers[0],by,area })
+        }
+        if numbers.len()>1 && !texts.is_empty() {
+            rec_add(mut out,RecPivot { title: "Sum of ${rec_field_name(p,area,numbers[1])} by ${rec_field_name(p,area,texts[0])}",row: texts[0],value: numbers[1],area })
+        }
+    }
+    for i in 0..std.num.min(texts.len(),2) {
+        let t = texts[i]
+        let name = rec_field_name(p,area,t)
+        rec_add(mut out,RecPivot { title: "Count of $name by $name",row: t,value: t,func: "count",area })
+    }
+    out
+}
+
+priv fn rec_field_name(p: Page,area: Rect,col: u64) -> str {
+    shown(p,area.t*16384+area.l+col).trim()
+}
+
+priv fn rec_add(mut out: Vec<RecPivot>,r: RecPivot) {
+    for x in out { if x.row==r.row && x.value==r.value && x.func==r.func && x.by==r.by { return } }
+    if out.len()<5 { out.push(r.clone()) }
+}
+
+// The PivotTable for a suggestion, laid out from A3 of its new sheet.
+priv fn rec_pivot_model(source: Page,r: RecPivot,number: u64) -> PivotModel fails { Invalid } {
+    let area = r.area
+    let epoch = date_system(source.data).offset.to_f64()
+    let m = PivotModel { name: "PivotTable$number",source_sheet: source.name.clone(),source_ref: area_text(area),location: rect(2*16384,2*16384) }
+    let width = area.r-area.l+1
+    let columns: Vec<Vec<u64>> = []
+    for j in 0..width {
+        let kind = rec_pivot_kind(source,area,area.l+j)
+        let field = PivotCacheField { name: shown(source,area.t*16384+area.l+j).trim(),dates: kind==1,format: if kind==1 { 14 } else { 0 } }
+        let keys: Map<str,u64> = Map.new()
+        let index: Vec<u64> = []
+        for y in area.t+1..=area.b {
+            let item = atom_item(value_at(source,y*16384+area.l+j),kind==1)
+            if kind==1 && item.kind==2 {
+                item.num += epoch
+                item.text = pivot_date_label(item.num)
+            }
+            let key = pivot_item_key(item)
+            let at = keys.get(key) ?? field.raw.len()
+            if at==field.raw.len() {
+                keys.insert(key,at)
+                field.raw.push(item)
+            }
+            index.push(at)
+        }
+        // Excel shares text and dates; plain numbers stay inline.
+        field.shared = if kind==0 { 0 } else { field.raw.len() }
+        field.items = field.raw.clone()
+        m.fields.push(move field)
+        m.setup.push(PivotFieldSetup {})
+        columns.push(move index)
+    }
+    for y in 0..area.b-area.t {
+        let rec: Vec<u64> = []
+        for j in 0..width { rec.push(columns[j][y]) }
+        m.records.push(move rec)
+    }
+    let row = r.row
+    if r.by.is_empty() {
+        let items = m.fields[row].items.clone()
+        let order: Vec<u64> = []
+        for i in 0..items.len() { order.push(i) }
+        order.sort_by { a,b =>
+            if pivot_item_before(items[a],items[b]) { .Less } else if pivot_item_before(items[b],items[a]) { .Greater } else { .Equal }
+        }
+        m.setup[row].order = order
+        m.setup[row].axis = "axisRow"
+        m.rows.push(row.to_i64())
+    } else {
+        let lo: f64 = 2958465.0
+        let hi: f64 = 0.0
+        for item in m.fields[row].raw {
+            if item.kind!=2 { fail .File }
+            lo = std.num.min(lo,std.f64.floor(item.num))
+            hi = std.num.max(hi,std.f64.floor(item.num)+1.0)
+        }
+        let labels: Vec<PivotItem> = [PivotItem { text: "<${date_boundary(lo.to_u64())}" }]
+        if r.by=="years" {
+            for year in serial_date(lo.to_i64()).year..=serial_date((hi-1.0).to_i64()).year { labels.push(PivotItem { text: "$year" }) }
+        } else { for n in 1..=12 { labels.push(PivotItem { text: period_label("months",n) }) } }
+        labels.push(PivotItem { text: ">${date_boundary(hi.to_u64())}" })
+        let group = PivotCacheField { name: "${period_title(r.by)} (${m.fields[row].name})",database: false,
+            group: .Some(PivotGroup { base: row,by: r.by.clone(),start: lo,end: hi }),items: labels }
+        let order: Vec<u64> = []
+        for i in 0..group.items.len() { order.push(i) }
+        m.fields.push(move group)
+        m.setup.push(PivotFieldSetup { axis: "axisRow",order })
+        m.rows.push((m.fields.len()-1).to_i64())
+    }
+    m.setup[r.value].data = true
+    m.values.push(PivotValueField { name: "${pivot_function_label(r.func)} of ${m.fields[r.value].name}",field: r.value,func: r.func.clone() })
+    let _ = render_pivot(m)?
+    m
+}
+
+// Part XML for a PivotTable that is not in the package yet. The patch
+// functions Refresh uses then fill in the items, records and layout.
+priv fn rec_pivot_parts(m: PivotModel,n: u64) -> (str,str,str) fails { Invalid } {
+    let fields = "<cacheFields count=\"${m.fields.len()}\">"
+    let controls = "<pivotFields count=\"${m.fields.len()}\">"
+    for i in 0..m.fields.len() {
+        let f = m.fields[i]
+        let name = escaped_attr(f.name)
+        if f.group is .Some(g) {
+            fields.push("<cacheField name=\"$name\" numFmtId=\"0\" databaseField=\"0\"><fieldGroup base=\"${g.base}\"><rangePr groupBy=\"${g.by}\" startDate=\"${pivot_serial_iso(g.start)}\" endDate=\"${pivot_serial_iso(g.end)}\"/><groupItems count=\"${f.items.len()}\">")
+            for item in f.items { fields.push("<s v=\"${escaped_attr(item.text)}\"/>") }
+            fields.push("</groupItems></fieldGroup></cacheField>")
+        } else {
+            let parent = ""
+            for j in 0..m.fields.len() { if m.fields[j].group is .Some(g) && g.base==i { parent = "<fieldGroup par=\"$j\"/>" } }
+            fields.push("<cacheField name=\"$name\" numFmtId=\"${f.format}\"><sharedItems/>$parent</cacheField>")
+        }
+        controls.push("<pivotField showAll=\"0\"/>")
+    }
+    fields.push("</cacheFields>")
+    controls.push("</pivotFields>")
+    let definition = "<pivotCacheDefinition xmlns=\"$MAIN_XML\" xmlns:r=\"$DOC_REL\" r:id=\"rId1\" refreshOnLoad=\"1\" recordCount=\"0\" createdVersion=\"8\" refreshedVersion=\"8\" minRefreshableVersion=\"3\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"${m.source_ref}\" sheet=\"${escaped_attr(m.source_sheet)}\"/></cacheSource>$fields</pivotCacheDefinition>"
+    let records = "<pivotCacheRecords xmlns=\"$MAIN_XML\" xmlns:r=\"$DOC_REL\" count=\"0\"/>"
+    let table = "<pivotTableDefinition xmlns=\"$MAIN_XML\" name=\"${escaped_attr(m.name)}\" cacheId=\"$n\" applyNumberFormats=\"0\" applyBorderFormats=\"0\" applyFontFormats=\"0\" applyPatternFormats=\"0\" applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"1\" dataCaption=\"Values\" updatedVersion=\"8\" minRefreshableVersion=\"3\" useAutoFormatting=\"1\" itemPrintTitles=\"1\" createdVersion=\"8\" indent=\"0\" outline=\"1\" outlineData=\"1\" multipleFieldFilters=\"0\"><location ref=\"A3:B4\" firstHeaderRow=\"1\" firstDataRow=\"1\" firstDataCol=\"1\"/>$controls<pivotTableStyleInfo name=\"PivotStyleLight16\" showRowHeaders=\"1\" showColHeaders=\"1\" showRowStripes=\"0\" showColStripes=\"0\" showLastColumn=\"1\"/></pivotTableDefinition>"
+    let shaped = native_table_xml(reshape_table_xml(table,m)?,m)?
+    (shaped,native_cache_xml(definition,m)?,native_records_xml(records,m)?)
+}
+
+priv fn rec_pivot_number(pages: Vec<Page>) -> u64 {
+    let used = std.Set.new()
+    for p in pages { for n in p.native_pivots { let _ = used.insert(std.text.upper(n.model.name)) } }
+    let number: u64 = 1
+    while used.contains("PIVOTTABLE$number") { number += 1 }
+    number
+}
+
+priv fn open_recommended_pivots(mut b: Book) {
+    let p = b.pages[b.tab]
+    let area = selection(p)
+    if area.b==area.t && area.r==area.l {
+        if current_region(p,p.selected) is .Some(r) { area = r }
+    }
+    let list = recommend_pivots(p,area)
+    if list.is_empty() {
+        b.info = "Select a range with distinct headers and at least one row of data to see recommended PivotTables"
+        return
+    }
+    b.pivot_recs = list
+    b.ribbon = "Recommended PivotTables"
+    b.ribbon_page = 0
+}
+
+// The preview's first lines: row label and value, as the PivotTable shows them.
+priv fn rec_pivot_preview(b: Book,r: RecPivot) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Ok(m) = try rec_pivot_model(b.pages[b.tab],r,1) else { return out }
+    let .Ok(view) = try render_pivot(m) else { return out }
+    for y in 0..std.num.min(view.height,8) {
+        let label = input_label(view.cells.get(y*16384) ?? "")
+        let value = view.cells.get(y*16384+1) ?? ""
+        out.push("$label    $value")
+    }
+    if view.height>8 { out.push("…") }
+    out
+}
+
+priv fn insert_recommended_pivot(mut b: Book,i: u64) {
+    if i>=b.pivot_recs.len() { return }
+    if block_structure(mut b) { return }
+    let r = b.pivot_recs[i].clone()
+    let from = b.tab
+    let .Ok(m) = try rec_pivot_model(b.pages[from],r,rec_pivot_number(b.pages)) else {
+        b.info = "Sheets cannot build this PivotTable from the data"
+        return
+    }
+    let p = page(forecast_sheet_name(b.pages))
+    let problem = place_native(mut p,mut m)
+    if !problem.is_empty() { b.info = problem
+        return }
+    // The new sheet is one step: Undo removes it, as for a Forecast Sheet.
+    p.undo.clear()
+    p.redo.clear()
+    p.native_pivots.push(NativePivot { model: m,refreshed: true,reshaped: true,fresh: true })
+    index_native(mut p)
+    p.selected = 2*16384
+    p.forecast_from = .Some(from)
+    recalc(mut p)
+    b.pages.push(move p)
+    b.tab = b.pages.len()-1
+    b.forecast_redo = .None
+    b.pivot_recs = []
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    b.ribbon = "Pivot"
+    b.info = "PivotTable • ${r.title}"
+}
+
+priv fn recommend_pivot_command(mut b: Book,op: str) -> bool {
+    if op=="rpv:open" {
+        open_recommended_pivots(mut b)
+        return true
+    }
+    if op=="rpv:cancel" {
+        b.pivot_recs = []
+        b.ribbon = "Insert"
+        return true
+    }
+    if !op.starts_with("rpv:") { return false }
+    insert_recommended_pivot(mut b,std.num.parse_u64(op[4..op.len()]) ?? 99)
+    true
+}
+
+priv fn recommended_pivot_buttons(b: Book,mut strip: RibbonStrip,normal: ui.StyleId,accent: ui.StyleId) {
+    for i in 0..b.pivot_recs.len() {
+        ribbon_button(mut strip,"rpv$i",b.pivot_recs[i].title,if i==0 { accent } else { normal },.Run { op: "rpv:$i" })
+    }
+    ribbon_button(mut strip,"rpvCancel","Cancel",normal,.Run { op: "rpv:cancel" })
+}
+
+// The dialog's previews, one column per suggestion; a click inserts it.
+priv fn recommended_pivot_panel(b: Book,mut v: ui.View<Msg>) {
+    let base = ui.Style { bg: color(0xf3f5f4),color: color(0x222222),pad: ui.Insets.xy(8.0,2.0),clip_children: true,font: ui.Font { size_pt: 12.0,align: .Left },hover_bg: color(0xe5f6ed) }
+    let normal = v.style(base)
+    let heading = v.style(ui.Style { color: color(0x075832),font: ui.Font { size_pt: 12.0,align: .Left },..base })
+    v.row("pivotPreviews",ui.Box { h: .Fixed(196.0) }) { mut v =>
+        for i in 0..b.pivot_recs.len() {
+            let r = b.pivot_recs[i]
+            let lines = rec_pivot_preview(b,r)
+            v.col("rpvPreview$i",ui.Box { w: .Fill,h: .Fill }) { mut v =>
+                v.button_box("rpvPick$i",r.title,.Fill,.Fixed(26.0),heading,.Run { op: "rpv:$i" })
+                for j in 0..lines.len() { v.text_box("rpvLine$i.$j",lines[j],.Fill,.Fixed(19.0),normal) }
+            }
+        }
+    }
+}
+
+priv fn rec_pivot_sample() -> Book {
+    let b = Book { pages: [page("Sales")] }
+    let rows = [
+        "Date,Region,Product,Units,Revenue",
+        "45292,East,Pens,4,10",
+        "45323,West,Pens,2,12",
+        "45352,East,Ink,5,9",
+        "45658,West,Paper,1,14",
+        "45689,North,Ink,3,6",
+    ]
+    for y in 0..rows.len() {
+        let cells = rows[y].split(",")
+        for x in 0..cells.len() { put(mut b.pages[0],y*16384+x,cells[x]) }
+        if y>0 {
+            b.pages[0].formats.insert(y*16384,"m/d/yyyy")
+            let _ = b.pages[0].format_edits.insert(y*16384)
+        }
+    }
+    recalc(mut b.pages[0])
+    b
+}
+
+test "Recommended PivotTables follow the kinds of the columns" {
+    let b = rec_pivot_sample()
+    let list = recommend_pivots(b.pages[0],rect(0,5*16384+4))
+    let titles: Vec<str> = []
+    for r in list { titles.push(r.title.clone()) }
+    assert titles==["Sum of Units by Region","Sum of Units by Product","Sum of Units by Years (Date)","Sum of Revenue by Region","Count of Region by Region"]
+    // One year of dates groups by months.
+    let one = recommend_pivots(b.pages[0],rect(0,3*16384+4))
+    assert one[2].title=="Sum of Units by Months (Date)" && one[2].by=="months"
+    // No numbers: counts only. Duplicate or empty headers: nothing.
+    assert recommend_pivots(b.pages[0],rect(1,5*16384+2)).len()==2
+    put(mut b.pages[0],2,"Region")
+    assert recommend_pivots(b.pages[0],rect(0,5*16384+4)).is_empty()
+}
+
+test "A recommended PivotTable sums, groups dates and counts like Excel" {
+    let b = rec_pivot_sample()
+    let area = rect(0,5*16384+4)
+    let list = recommend_pivots(b.pages[0],area)
+    let m = rec_pivot_model(b.pages[0],list[0],1)?
+    let view = render_pivot(m)?
+    assert view.cells.get(0)?=="Row Labels" && view.cells.get(1)?=="Sum of Units"
+    assert view.cells.get(16384)?=="East" && view.cells.get(16385)?=="9"
+    assert view.cells.get(2*16384)?=="North" && view.cells.get(3*16384)?=="West" && view.cells.get(3*16384+1)?=="3"
+    assert view.cells.get(4*16384)?=="Grand Total" && view.cells.get(4*16384+1)?=="15"
+    let years = render_pivot(rec_pivot_model(b.pages[0],list[2],1)?)?
+    assert input_label(years.cells.get(16384)?)=="2024" && years.cells.get(16385)?=="11" && input_label(years.cells.get(2*16384)?)=="2025" && years.cells.get(2*16384+1)?=="4"
+    let months = render_pivot(rec_pivot_model(b.pages[0],recommend_pivots(b.pages[0],rect(0,3*16384+4))[2],1)?)?
+    assert months.cells.get(16384)?=="Jan" && months.cells.get(3*16384)?=="Mar" && months.cells.get(3*16384+1)?=="5"
+    let counts = render_pivot(rec_pivot_model(b.pages[0],list[4],1)?)?
+    assert counts.cells.get(1)?=="Count of Region" && counts.cells.get(16385)?=="2" && counts.cells.get(4*16384+1)?=="5"
+}
+
+test "Choosing a recommended PivotTable adds a sheet in one undo step and saves parts Excel reads" {
+    let b = rec_pivot_sample()
+    let bytes = workbook_bytes(b)?
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone() }
+    navigate(mut b,"B3")
+    assert recommend_pivot_command(mut b,"rpv:open") && b.ribbon=="Recommended PivotTables" && b.pivot_recs.len()==5
+    assert rec_pivot_preview(b,b.pivot_recs[0])[1]=="East    9"
+    assert recommend_pivot_command(mut b,"rpv:2")
+    assert b.pages.len()==2 && b.tab==1 && b.pages[1].name=="Sheet2" && b.pivot_recs.is_empty()
+    assert shown(b.pages[1],2*16384)=="Row Labels" && shown(b.pages[1],3*16384)=="2024" && shown(b.pages[1],4*16384+1)=="4"
+    let saved = workbook_bytes(b)?
+    let .Ok(z) = try zip.Archive.from_bytes_with(saved,xlsx_limits()) else { assert false
+        return }
+    let table = xml_part(z,"xl/pivotTables/pivotTable1.xml")?
+    assert table.contains("name=\"PivotTable1\"") && table.contains("<location ref=\"A3:B6\"") && table.contains("<rowFields count=\"1\"><field x=\"5\"/></rowFields>")
+    assert table.contains("<dataField name=\"Sum of Units\" fld=\"3\"")
+    let cache = xml_part(z,"xl/pivotCache/pivotCacheDefinition1.xml")?
+    assert cache.contains("<worksheetSource ref=\"A1:E6\" sheet=\"Sales\"/>") && cache.contains("groupBy=\"years\"") && cache.contains("<fieldGroup par=\"5\"/>")
+    assert xml_part(z,"xl/workbook.xml")?.contains("<pivotCaches>")
+    let again = unpack(saved)?
+    assert again.len()==2 && again[1].native_pivots.len()==1 && again[1].native_pivots[0].model.rows==[5i64]
+    assert shown(again[1],3*16384)=="2024"
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Undo,mut cmds)
+            assert b.pages.len()==1 && b.tab==0
+            on(mut b,.Redo,mut cmds)
+            assert b.pages.len()==2 && b.pages[1].native_pivots.len()==1
+        }
+    }
+    let empty = Book { pages: [page("Empty")] }
+    assert recommend_pivot_command(mut empty,"rpv:open") && empty.ribbon!="Recommended PivotTables" && empty.info.contains("recommended")
+}
