@@ -1,0 +1,109 @@
+namespace sheets
+
+// Sheet groups: Ctrl+Shift+PageDown and Ctrl+Shift+PageUp add the next or
+// previous sheet, as in Excel. While two or more sheets are grouped, a value
+// or formula typed on the active sheet, Clear, and cell formatting apply to
+// the same cells on every grouped sheet, one undo step per sheet. Clicking
+// an ungrouped tab ends the group. Grouped sheets save tabSelected="1".
+
+priv fn grouped_count(pages: Vec<Page>) -> u64 {
+    let n: u64 = 0
+    for p in pages { if p.grouped { n += 1 } }
+    n
+}
+
+priv fn ungroup_sheets(mut b: Book) {
+    for i in 0..b.pages.len() { b.pages[i].grouped = false }
+}
+
+// Adds the next (or previous) visible sheet to the group and moves to it.
+priv fn group_neighbor(mut b: Book,next: bool) {
+    let i = neighbor_sheet(b.pages,b.tab,next)
+    if i==b.tab || i>=b.pages.len() { return }
+    b.pages[b.tab].grouped = true
+    b.pages[i].grouped = true
+    b.tab = i
+}
+
+// Messages replayed on every grouped sheet.
+priv fn group_replayed(msg: Msg) -> bool {
+    match msg {
+        .Decorate { .. } | .Format { .. } | .Bold => true,
+        .Run { op } => op.starts_with("clear:"),
+        _ => false,
+    }
+}
+
+// Messages that may commit a typed value on the active sheet.
+priv fn group_entry(msg: Msg) -> bool {
+    msg is .Traverse { .. } | .FillEntry
+}
+
+priv fn group_dispatch(mut b: Book,msg: Msg,mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    if b.grouping || b.tab>=b.pages.len() || grouped_count(b.pages)<2 { return false }
+    if msg is .Tab { i } {
+        if i<b.pages.len() && !b.pages[i].grouped { ungroup_sheets(mut b) }
+        return false
+    }
+    if msg is .Run { op } && op=="group:ungroup" { return false }
+    let replay = group_replayed(msg)
+    if !replay && !group_entry(msg) { return false }
+    let active = b.tab
+    let sel = b.pages[active].selected
+    let anchor = b.pages[active].anchor
+    let before = b.pages[active].data.raw.get(sel) ?? ""
+    let steps = b.pages[active].undo.len()
+    b.grouping = true
+    on(mut b,msg.clone(),mut cmds)
+    let after = b.pages[active].data.raw.get(sel) ?? ""
+    // A draft can already sit in the cell; the new undo step marks the commit.
+    let entered = after!=before || b.pages[active].undo.len()!=steps
+    for g in 0..b.pages.len() {
+        if g==active || !b.pages[g].grouped { continue }
+        b.pages[g].selected = sel
+        b.pages[g].anchor = anchor
+        if replay {
+            b.tab = g
+            on(mut b,msg.clone(),mut cmds)
+        } else if entered { edit(mut b.pages[g],after) }
+    }
+    b.tab = active
+    b.grouping = false
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    true
+}
+
+// Excel marks each grouped sheet's first sheetView tabSelected="1".
+priv fn save_group_tabs(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
+    if grouped_count(pages)<2 { return }
+    for i in 0..std.num.min(pages.len(),paths.len()) {
+        if !pages[i].grouped { continue }
+        let sheet = xml_part(z,paths[i])?
+        let views = elements(sheet,"sheetView")?
+        if views.is_empty() {
+            if !elements(sheet,"sheetViews")?.is_empty() { continue }
+            sheet = insert_xml(sheet,"worksheet",["sheetFormatPr","cols","sheetData"],"<sheetViews><sheetView tabSelected='1' workbookViewId='0'/></sheetViews>")?
+        } else { sheet = set_attr(sheet,views[0].tag,"tabSelected",1) }
+        store_part(mut z,paths[i],sheet)?
+    }
+}
+
+// Release check: grouping, entry, formatting and ungrouping.
+priv fn check_sheet_group() -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let b = Book { pages: [page("Sheet1"),page("Sheet2"),page("Sheet3")] }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut b,.Run { op: "group:next" },mut cmds)
+    if b.tab!=1 || grouped_count(b.pages)!=2 || b.pages[2].grouped { return false }
+    b.pages[1].selected = 16385
+    begin_entry(mut b)
+    draft(mut b,"42")
+    on(mut b,.Traverse { vertical: true,reverse: false },mut cmds)
+    if (b.pages[0].data.raw.get(16385) ?? "")!="42" || (b.pages[1].data.raw.get(16385) ?? "")!="42" || b.pages[2].data.raw.contains(16385) { return false }
+    if b.pages[0].undo.len()!=1 || b.pages[1].undo.len()!=1 { return false }
+    b.pages[1].selected = 16385
+    on(mut b,.Run { op: "clear:all" },mut cmds)
+    if b.pages[0].data.raw.contains(16385) || b.pages[1].data.raw.contains(16385) { return false }
+    on(mut b,.Tab { i: 2 },mut cmds)
+    b.tab==2 && grouped_count(b.pages)==0
+}
