@@ -87,6 +87,8 @@ function Get-State($excel,$book,[int]$rows,[int]$cols,[string]$area) {
             }
         }
         for ($r = 1; $r -le $rows; $r++) {
+            # A hidden row reads as 0 pt; the hidden line below covers it.
+            if ($sheet.Rows.Item($r).Hidden) { continue }
             $h = $sheet.Rows.Item($r).RowHeight
             # Excel grows a row to its font's natural height when a value is typed;
             # that height is not a recorded RowHeight.
@@ -102,8 +104,23 @@ function Get-State($excel,$book,[int]$rows,[int]$cols,[string]$area) {
             if ($heavy -and [double]$h - [double]$sheet.StandardHeight -le 1) { $script:known += "KNOWN $name row $r is $(Format-Size $h) pt in Excel: thick or double border autofit"; continue }
             $lines.Add("height`t$name`t$r`t$(Format-Size $h)")
         }
+        # Merged areas, the worksheet filter's range and the rows it hides.
+        # Cells a merge covers are left out, as in the Sheets state.
+        $covered = @{}
         for ($r = 1; $r -le $rows; $r++) {
             for ($c = 1; $c -le $cols; $c++) {
+                $cell = $sheet.Cells.Item($r,$c)
+                if (-not $cell.MergeCells) { continue }
+                $m = $cell.MergeArea
+                if ($m.Row -eq $r -and $m.Column -eq $c) { $lines.Add("merge`t$name`t$($m.Address($false,$false))") }
+                else { $covered["$r,$c"] = $true }
+            }
+        }
+        if ($sheet.AutoFilterMode) { $lines.Add("filter`t$name`t$($sheet.AutoFilter.Range.Address($false,$false))") }
+        for ($r = 1; $r -le $rows; $r++) { if ($sheet.Rows.Item($r).Hidden) { $lines.Add("hidden`t$name`t$r") } }
+        for ($r = 1; $r -le $rows; $r++) {
+            for ($c = 1; $c -le $cols; $c++) {
+                if ($covered.Contains("$r,$c")) { continue }
                 $fields = @(Get-CellFields $sheet $edges $r $c $normal)
                 if ($fields.Count) { $lines.Add("cell`t$name`t$(Get-Letter $c)$r`t$($fields -join "`t")") }
             }
