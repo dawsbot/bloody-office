@@ -1,9 +1,11 @@
 namespace sheets
 
 // Sheet groups: Ctrl+Shift+PageDown and Ctrl+Shift+PageUp add the next or
-// previous sheet, as in Excel. While two or more sheets are grouped, a value
-// or formula typed on the active sheet, Clear, and cell formatting apply to
-// the same cells on every grouped sheet, one undo step per sheet. Clicking
+// previous sheet, Ctrl+click on a tab adds or removes it, Shift+click groups
+// a range of tabs, and the tab menu has Select All Sheets and Ungroup Sheets,
+// as in Excel. While two or more sheets are grouped, a value or formula typed
+// on the active sheet, Clear, and cell formatting apply to the same cells on
+// every grouped sheet, as one undo step that restores every sheet. Clicking
 // an ungrouped tab ends the group. Grouped sheets save tabSelected="1".
 
 priv fn grouped_count(pages: Vec<Page>) -> u64 {
@@ -25,6 +27,76 @@ priv fn group_neighbor(mut b: Book,next: bool) {
     b.tab = i
 }
 
+// Ctrl+click: add the tab to the group and make it active, or take a
+// grouped tab other than the active one out of the group.
+priv fn group_toggle(mut b: Book,i: u64) {
+    if i>=b.pages.len() || i==b.tab || !(b.pages[i].state is .Visible) { return }
+    if b.pages[i].grouped {
+        b.pages[i].grouped = false
+        if grouped_count(b.pages)<2 { ungroup_sheets(mut b) }
+        return
+    }
+    b.pages[b.tab].grouped = true
+    b.pages[i].grouped = true
+    b.tab = i
+}
+
+// Shift+click: the visible tabs from the active one to `i` become the group.
+priv fn group_range(mut b: Book,i: u64) {
+    if i>=b.pages.len() || !(b.pages[i].state is .Visible) { return }
+    let lo = std.num.min(i,b.tab)
+    let hi = std.num.max(i,b.tab)
+    ungroup_sheets(mut b)
+    if lo==hi { return }
+    for g in lo..=hi { if b.pages[g].state is .Visible { b.pages[g].grouped = true } }
+    b.tab = i
+}
+
+priv fn group_all(mut b: Book) {
+    let n: u64 = 0
+    for i in 0..b.pages.len() { if b.pages[i].state is .Visible { n += 1 } }
+    if n<2 { return }
+    for i in 0..b.pages.len() { b.pages[i].grouped = b.pages[i].state is .Visible }
+}
+
+// The tab pointer gestures and the tab menu's commands.
+priv fn sheet_group_command(mut b: Book,op: str,mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    if !op.starts_with("group:") && !op.starts_with("tab:menu:") { return false }
+    let parts = op.split(":")
+    let i = std.num.parse_u64(parts[parts.len()-1]) ?? std.u64.MAX
+    if op.starts_with("tab:menu:") {
+        if i<b.pages.len() && i!=b.tab && !b.pages[i].grouped { on(mut b,.Tab { i },mut cmds) }
+        else if i<b.pages.len() && b.pages[i].state is .Visible { b.tab = i }
+        b.context_menu = true
+        b.tab_menu = true
+        b.ribbon_page = 0
+        return true
+    }
+    b.context_menu = false
+    b.tab_menu = false
+    if op=="group:next" || op=="group:previous" { group_neighbor(mut b,op=="group:next") }
+    else if op=="group:ungroup" { ungroup_sheets(mut b) }
+    else if op=="group:all" { group_all(mut b) }
+    else if op.starts_with("group:toggle:") { group_toggle(mut b,i) }
+    else if op.starts_with("group:range:") { group_range(mut b,i) }
+    else { return false }
+    cmds.focus(ui.key("root").child("grid"))
+    true
+}
+
+// The sheet tab menu: right-click on a tab.
+priv fn tab_menu_commands(b: Book,mut strip: RibbonStrip,normal: ui.StyleId) {
+    ribbon_button(mut strip,"tabInsert","Insert Sheet",normal,.Run { op: "sheet:insert" })
+    ribbon_button(mut strip,"tabRename","Rename",normal,.Ribbon { name: "Rename Sheet" })
+    ribbon_button(mut strip,"tabMove","Move or Copy…",normal,.Ribbon { name: "Move or Copy" })
+    ribbon_button(mut strip,"tabColor","Tab Color",normal,.Ribbon { name: "Tab Color" })
+    ribbon_button(mut strip,"tabHide","Hide",normal,.ViewOption { name: "hideSheet" })
+    ribbon_button(mut strip,"tabUnhide","Unhide…",normal,.Picker { kind: "unhideSheet" })
+    ribbon_button(mut strip,"tabSelectAll","Select All Sheets",normal,.Run { op: "group:all" })
+    if grouped_count(b.pages)>=2 { ribbon_button(mut strip,"tabUngroup","Ungroup Sheets",normal,.Run { op: "group:ungroup" }) }
+    ribbon_button(mut strip,"tabClose","Close",normal,.Collapse)
+}
+
 // Messages replayed on every grouped sheet.
 priv fn group_replayed(msg: Msg) -> bool {
     match msg {
@@ -40,6 +112,10 @@ priv fn group_entry(msg: Msg) -> bool {
 }
 
 priv fn group_dispatch(mut b: Book,msg: Msg,mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    if b.tab_menu && !(msg is .Tick | .Release | .Drag { .. }) && !(msg is .Run { op } && op.starts_with("tab:menu:")) {
+        b.tab_menu = false
+        b.context_menu = false
+    }
     if b.grouping || b.tab>=b.pages.len() || grouped_count(b.pages)<2 { return false }
     if msg is .Tab { i } {
         if i<b.pages.len() && !b.pages[i].grouped { ungroup_sheets(mut b) }
@@ -53,6 +129,8 @@ priv fn group_dispatch(mut b: Book,msg: Msg,mut cmds: ui.Cmds<Msg>) -> bool need
     let anchor = b.pages[active].anchor
     let before = b.pages[active].data.raw.get(sel) ?? ""
     let steps = b.pages[active].undo.len()
+    let starts: Vec<u64> = []
+    for g in 0..b.pages.len() { starts.push(b.pages[g].undo.len()) }
     b.grouping = true
     on(mut b,msg.clone(),mut cmds)
     let after = b.pages[active].data.raw.get(sel) ?? ""
@@ -69,6 +147,8 @@ priv fn group_dispatch(mut b: Book,msg: Msg,mut cmds: ui.Cmds<Msg>) -> bool need
     }
     b.tab = active
     b.grouping = false
+    // One undo step restores every grouped sheet (move_history.blood).
+    join_shift_history(mut b,starts)
     recalc_links(mut b.pages,false)
     b.dirty = true
     true
@@ -89,7 +169,8 @@ priv fn save_group_tabs(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fai
     }
 }
 
-// Release check: grouping, entry, formatting and ungrouping.
+// Release check: grouping, entry, Clear and its single undo step, tab
+// gestures, the tab menu and ungrouping.
 priv fn check_sheet_group() -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
     let b = Book { pages: [page("Sheet1"),page("Sheet2"),page("Sheet3")] }
     let cmds = ui.Cmds.new<Msg>()
@@ -104,6 +185,51 @@ priv fn check_sheet_group() -> bool needs { std.sys.Fs, ui.desktop.Host, ui.Wind
     b.pages[1].selected = 16385
     on(mut b,.Run { op: "clear:all" },mut cmds)
     if b.pages[0].data.raw.contains(16385) || b.pages[1].data.raw.contains(16385) { return false }
+    on(mut b,.Undo,mut cmds)
+    if (b.pages[0].data.raw.get(16385) ?? "")!="42" || (b.pages[1].data.raw.get(16385) ?? "")!="42" { return false }
     on(mut b,.Tab { i: 2 },mut cmds)
-    b.tab==2 && grouped_count(b.pages)==0
+    if b.tab!=2 || grouped_count(b.pages)!=0 { return false }
+    on(mut b,.Run { op: "group:toggle:0" },mut cmds)
+    on(mut b,.Run { op: "tab:menu:0" },mut cmds)
+    if b.tab!=0 || grouped_count(b.pages)!=2 || !b.tab_menu { return false }
+    on(mut b,.Run { op: "group:range:2" },mut cmds)
+    if grouped_count(b.pages)!=3 || b.tab_menu { return false }
+    on(mut b,.Run { op: "group:ungroup" },mut cmds)
+    on(mut b,.Run { op: "group:all" },mut cmds)
+    grouped_count(b.pages)==3
+}
+
+// Right-click opens the tab menu; Ctrl+click (Command+click on the Mac) adds
+// or removes the tab and Shift+click groups a range. Plain clicks pass to
+// the tab button.
+priv fn tab_gestures(mut v: ui.View<Msg>,i: u64) {
+    let mac = std.os.macos()
+    v.on_input_masked(ui.InputMask.pointer()) { move e =>
+        if e.kind is .Down { button, .. } {
+            if button==.Right || mac && e.mods.ctrl { return .Send(.Run { op: "tab:menu:$i" }) }
+            if e.mods.shift { return .Send(.Run { op: "group:range:$i" }) }
+            if e.mods.cmd || !mac && e.mods.ctrl { return .Send(.Run { op: "group:toggle:$i" }) }
+        }
+        .Pass
+    }
+}
+
+// On open: a sheet whose first sheetView has tabSelected="1" is selected.
+priv fn group_tab_flag(frame: str) -> bool {
+    if !frame.contains("tabSelected") { return false }
+    let .Ok(views) = try elements(frame,"sheetView") else { return false }
+    !views.is_empty() && xml_flag(attr(views[0].tag,frame,"tabSelected"),false)
+}
+
+// Two or more selected visible sheets, including the active one, are a group.
+priv fn settle_group_tabs(mut pages: Vec<Page>) {
+    if pages.is_empty() { return }
+    let active = pages[0].opening_tab
+    let n: u64 = 0
+    for i in 0..pages.len() {
+        if !(pages[i].state is .Visible) { pages[i].grouped = false }
+        if pages[i].grouped { n += 1 }
+    }
+    if n>=2 && active<pages.len() && pages[active].grouped { return }
+    for i in 0..pages.len() { pages[i].grouped = false }
 }
