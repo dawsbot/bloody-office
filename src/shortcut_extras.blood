@@ -1,0 +1,154 @@
+namespace sheets
+
+// Excel shortcuts bound on top of excel_keys: Ctrl+Shift+F3 Create from
+// Selection, Ctrl+Shift+A argument names and F6 panes on both platforms;
+// Alt+Q Tell Me, F1 Help, Ctrl+Q Quick Analysis and Ctrl+6 objects on
+// Windows; Command+Shift+X strikethrough on the Mac. Command+T while editing
+// is bound in menu_keys, where Command+T creates a table.
+priv fn extra_keys(b: Book,mut v: ui.View<Msg>) {
+    let mac = std.os.macos()
+    v.key(.F(3),ui.Mods { cmd: true,shift: true },.Run { op: "cfs:open" })
+    v.key(.Char('a'),ui.Mods { cmd: true,shift: true },.Run { op: "formula:args" })
+    v.key(.F(6),ui.Mods {},.Run { op: "pane:next" })
+    v.key(.F(6),ui.Mods { shift: true },.Run { op: "pane:previous" })
+    if mac {
+        v.key(.Char('x'),ui.Mods { cmd: true,shift: true },.Decorate { op: "fontStrike" })
+        return
+    }
+    if b.tips.group.is_empty() { v.key(.Char('q'),ui.Mods { opt: true },.Ribbon { name: "Tell Me" }) }
+    v.key(.F(1),ui.Mods {},.Ribbon { name: "Help" })
+    v.key(.Char('q'),ui.Mods { cmd: true },.Ribbon { name: "Quick Analysis" })
+    v.key(.Char('6'),ui.Mods { cmd: true },.Run { op: "objects:toggle" })
+}
+
+// The regions F6 visits, in Excel's order.
+priv fn pane_regions() -> Vec<ui.Id> {
+    let root = ui.key("root")
+    [root.child("top").child(if std.os.macos() { "Home" } else { "file" }),root.child("formula").child("input"),
+        root.child("grid"),root.child("tabs").child("add")]
+}
+
+priv fn extra_command(mut b: Book,op: str,mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    match op {
+        "formula:args" => {
+            if formula_arguments(mut b) { cmds.focus(input_key(b.pages[b.tab])) }
+            else { b.info = "Type a function name and ( first" }
+        },
+        "pane:next" | "pane:previous" => {
+            let regions = pane_regions()
+            let n = regions.len()
+            b.pane_region = if op=="pane:next" { (b.pane_region+1)%n } else { (b.pane_region+n-1)%n }
+            cmds.focus(regions[b.pane_region])
+        },
+        "objects:toggle" => {
+            b.objects_hidden = !b.objects_hidden
+            b.info = if b.objects_hidden { "Objects hidden (Ctrl+6 shows them)" } else { "Objects shown" }
+        },
+        "tellMe:run" => {
+            if b.tell_hits.is_empty() { b.info = "No matching commands"
+                return true }
+            let action = b.tell_hits[0].action.clone()
+            b.ribbon = "Home"
+            on(mut b,action,mut cmds)
+        },
+        _ => return false,
+    }
+    true
+}
+
+// Ctrl+Shift+A after =NAME( inserts the argument names, as Excel does.
+priv fn argument_text(prefix: str) -> str {
+    if !prefix.starts_with("=") || !prefix.ends_with("(") { return "" }
+    let hint = function_hint(prefix)
+    let .Ok(open) = try std.text.find(hint,"(") else { return "" }
+    if hint.len()<open+2 { return "" }
+    let names = ""
+    let inner = hint[open+1..hint.len()-1].clone()
+    for part in inner.split(",") {
+        let name = part.trim().replace("[","").replace("]","")
+        if name.is_empty() || name=="…" { continue }
+        if !names.is_empty() { names.push(",") }
+        names.push(name)
+    }
+    if names.is_empty() { "" } else { "$names)" }
+}
+
+priv fn formula_arguments(mut b: Book) -> bool {
+    let p = b.pages[b.tab]
+    let raw = visible_input(p,p.selected)
+    let at = formula_selection(p,raw).end
+    let args = argument_text(raw[0..at].clone())
+    if args.is_empty() { return false }
+    let rest = raw[at..raw.len()].clone()
+    if rest.starts_with(")") { args = args[0..args.len()-1].clone() }
+    formula_insert(mut b,"${raw[0..at]}$args$rest",rest)
+    true
+}
+
+// Alt+Q: every ribbon command with a key tip, matched by label.
+priv fn tell_me_search(mut b: Book,query: str) {
+    b.tell_me = query.clone()
+    b.tell_hits.clear()
+    let words = std.text.lower(query.trim())
+    if words.is_empty() { return }
+    let saved = b.tips.group.clone()
+    for group in ["Home","Insert","Page Layout","Formulas","Data","Review","View","Developer"] {
+        b.tips.group = group.clone()
+        for t in tip_items(b) {
+            if t.action is .KeyTip { .. } || !std.text.lower(t.label).contains(words) { continue }
+            let seen = for h in b.tell_hits { if h.label==t.label { break true } } else { false }
+            if !seen { b.tell_hits.push(t.clone()) }
+        }
+    }
+    b.tips.group = saved
+}
+
+priv fn extra_strip(b: Book,mut v: ui.View<Msg>,mut commands: RibbonStrip,input: ui.StyleId,normal: ui.StyleId,accent: ui.StyleId,light: ui.StyleId) -> bool {
+    if b.ribbon=="Tell Me" {
+        v.field("tellMe","Tell me what you want to do",b.tell_me,ui.FieldSpec { style: input,h: .Fixed(30.0) }) { move text => .Setting { key: "tellMe",text } }
+        if b.tell_hits.is_empty() && !b.tell_me.trim().is_empty() { v.text("tellNone","No matching commands",light) }
+        for i in 0..std.num.min(b.tell_hits.len(),8) {
+            let t = b.tell_hits[i]
+            ribbon_button(mut commands,"tell$i",t.label,if i==0 { accent } else { normal },t.action.clone())
+        }
+        return true
+    }
+    if b.ribbon=="Help" {
+        v.text("about","Sheets $APP_VERSION. Help is offline: see the docs folder shipped with Sheets.",light)
+        ribbon_button(mut commands,"helpSearch","Search Commands (Alt+Q)",accent,.Ribbon { name: "Tell Me" })
+        ribbon_button(mut commands,"helpFeedback","Feedback",normal,.Pane { pane: .Feedback })
+        ribbon_button(mut commands,"helpClose","Close",normal,.Ribbon { name: "Home" })
+        return true
+    }
+    if b.ribbon=="Quick Analysis" {
+        ribbon_button(mut commands,"qaFormatting","Formatting",normal,.Ribbon { name: "Rules" })
+        ribbon_button(mut commands,"qaCharts","Charts",normal,.Ribbon { name: "Recommended Charts" })
+        ribbon_button(mut commands,"qaTotals","Totals",normal,.Sum)
+        ribbon_button(mut commands,"qaTables","Tables",normal,.Ribbon { name: "Ranges" })
+        ribbon_button(mut commands,"qaSparklines","Sparklines",normal,.Ribbon { name: "Sparklines" })
+        ribbon_button(mut commands,"qaClose","Close",normal,.Ribbon { name: "Home" })
+        return true
+    }
+    false
+}
+
+// Release check: the commands behind the new shortcuts change the workbook.
+priv fn check_shortcut_extras() -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    if argument_text("=PMT(")!="rate,nper,pv,fv,type)" || argument_text("=SUM(")!="number1)" || !argument_text("=PMT").is_empty() { return false }
+    let b = Book { pages: [sample()] }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut b,.Run { op: "objects:toggle" },mut cmds)
+    if !b.objects_hidden { return false }
+    on(mut b,.Run { op: "objects:toggle" },mut cmds)
+    if b.objects_hidden { return false }
+    on(mut b,.Ribbon { name: "Tell Me" },mut cmds)
+    on(mut b,.Setting { key: "tellMe",text: "ital" },mut cmds)
+    if b.ribbon!="Tell Me" || b.tell_hits.is_empty() || b.tell_hits[0].label!="Italic" { return false }
+    on(mut b,.Run { op: "pane:next" },mut cmds)
+    if b.pane_region!=3 { return false }
+    on(mut b,.Run { op: "pane:next" },mut cmds)
+    if b.pane_region!=0 { return false }
+    on(mut b,.Run { op: "pane:previous" },mut cmds)
+    on(mut b,.Run { op: "pane:previous" },mut cmds)
+    b.pane_region==2
+}
