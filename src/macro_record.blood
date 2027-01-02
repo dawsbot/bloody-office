@@ -24,19 +24,39 @@ priv struct MacroRecorder {
     module: str = "",
 }
 
-// `op` is a ribbon border command and `tool` a row or column insert or
-// delete, which the undo entries alone do not name; `area` and `active`
-// are the selection before the message. `add`, `sheets` and `name` catch a
-// new sheet and a rename, which leave no undo entry.
+// `op` is a ribbon format command and `tool` a grid tool, which the undo
+// entries alone do not name; `area` and `active` are the selection before
+// the message. `add`, `sheets` and `name` catch a new sheet and a rename,
+// which leave no undo entry. `kind` names the clipboard, fill handle,
+// Replace, filter and sort messages, `cutting` whether cut cells wait to
+// be pasted, `sort` the Sort dialog and `undos` every sheet's undo length.
 priv struct MacroRecordMark { on: bool = false, tab: u64 = 0, undo: u64 = 0, runs: u64 = 0, drag: bool = false, op: str = "", tool: Option<Tool> = .None,
-    area: Rect = Rect { l: 0, t: 0, r: 0, b: 0 }, active: u64 = 0, add: bool = false, sheets: u64 = 0, name: str = "" }
+    area: Rect = Rect { l: 0, t: 0, r: 0, b: 0 }, active: u64 = 0, add: bool = false, sheets: u64 = 0, name: str = "",
+    kind: str = "", cutting: bool = false, sort: Option<SortDialog> = .None, undos: Vec<u64> = [] }
+
+priv fn macro_record_kind(b: Book,msg: Msg) -> str {
+    match msg {
+        .Copy => "copy", .Cut => "cut", .Paste => "paste", .PasteValues => "values", .PasteFormats => "formats", .PasteFormulas => "formulas",
+        .Release => if b.gesture is .Some(g) && g.fill { "fill" } else { "" },
+        .FillMode { .. } => "fillMode",
+        .Find { op } => if op=="all" || op=="replace" { "replace:$op" } else { "" },
+        .ViewOption { name } => if name=="autoFilter" { "autoFilter" } else if name=="sortApply" { "sort" } else { "" },
+        .Run { op } => if op=="sheet:insert" { "insertSheet" } else { "" },
+        _ => "",
+    }
+}
 
 priv fn macro_record_mark(b: Book,msg: Msg) -> MacroRecordMark {
     if !b.macros.recorder.active || b.tab>=b.pages.len() { return MacroRecordMark {} }
-    let op = if msg is .Decorate { op } && op.starts_with("border") { op.clone() } else { "" }
-    let tool: Option<Tool> = if msg is .Action { tool } && (tool is .InsertRow | .RemoveRow | .InsertCol | .RemoveCol) { .Some(tool) } else { .None }
+    let op = if msg is .Decorate { op } { op.clone() } else { "" }
+    let tool: Option<Tool> = if msg is .Action { tool } { .Some(tool) } else { .None }
+    let kind = macro_record_kind(b,msg)
+    let undos: Vec<u64> = []
+    if kind.starts_with("replace:") { for p in b.pages { undos.push(p.undo.len()) } }
+    let sort: Option<SortDialog> = if kind=="sort" { b.sort_dialog.clone() } else { .None }
     MacroRecordMark { on: true, tab: b.tab, undo: b.pages[b.tab].undo.len(), runs: b.macros.runs, drag: msg is .Drag | .SizeMove | .ChartMotion, op, tool,
-        area: selection(b.pages[b.tab]), active: b.pages[b.tab].selected, add: msg is .Add, sheets: b.pages.len(), name: b.pages[b.tab].name.clone() }
+        area: selection(b.pages[b.tab]), active: b.pages[b.tab].selected, add: msg is .Add, sheets: b.pages.len(), name: b.pages[b.tab].name.clone(),
+        kind, cutting: b.area_move.is_some(), sort, undos }
 }
 
 priv fn macro_record_quote(s: str) -> str { "\"${s.replace("\"","\"\"")}\"" }
@@ -45,6 +65,13 @@ priv fn macro_record_address(r: Rect) -> str {
     let first = label(r.t*16384+r.l)
     if r.l==r.r && r.t==r.b { return first }
     "$first:${label(r.b*16384+r.r)}"
+}
+
+// $A$1:$C$5, as Excel writes the range of an AutoFilter.
+priv fn macro_record_absolute(r: Rect) -> str {
+    let first = "$$${column(r.l)}$$${r.t+1}"
+    if r.l==r.r && r.t==r.b { return first }
+    "$first:$$${column(r.r)}$$${r.b+1}"
 }
 
 // The target of a statement at `r`: Range("B2") or, with relative
@@ -72,13 +99,29 @@ priv fn macro_record_number(x: f64) -> str {
 // A dragged column border becomes Columns("B:B").ColumnWidth in Excel's
 // character units (the grid draws 7 pixels a character plus 5 of padding),
 // a row border Rows("3:3").RowHeight in points. Neither selects anything.
-priv fn macro_record_size(mut rec: MacroRecorder,col: bool,index: u64,size: f32) {
-    if col { macro_record_line(mut rec,"Columns(\"${column(index)}:${column(index)}\").ColumnWidth = ${macro_record_number((size.to_f64()-5.0)/7.0)}") }
-    else { macro_record_line(mut rec,"Rows(\"${index+1}:${index+1}\").RowHeight = ${macro_record_number(size.to_f64()*0.75)}") }
+// Taller, Shorter, Wider and Narrower size the active row or column: when
+// that is all the selection spans, Excel's Row Height and Column Width
+// dialogs write Selection.RowHeight and Selection.ColumnWidth.
+priv fn macro_record_size(mut rec: MacroRecorder,col: bool,index: u64,size: f32,selected: Option<Rect>) {
+    let one = if selected is .Some(r) { if col { r.l==index && r.r==index } else { r.t==index && r.b==index } } else { false }
+    if col {
+        let width = macro_record_number((size.to_f64()-5.0)/7.0)
+        macro_record_line(mut rec,if one { "Selection.ColumnWidth = $width" } else { "Columns(\"${column(index)}:${column(index)}\").ColumnWidth = $width" })
+    } else {
+        let height = macro_record_number(size.to_f64()*0.75)
+        macro_record_line(mut rec,if one { "Selection.RowHeight = $height" } else { "Rows(\"${index+1}:${index+1}\").RowHeight = $height" })
+    }
 }
 
 priv fn macro_record_line(mut rec: MacroRecorder,line: str) {
     rec.lines.push("    $line")
+}
+
+// A `With target` block of `.Name = value` lines.
+priv fn macro_record_with(mut rec: MacroRecorder,target: str,props: Vec<(str,str)>) {
+    macro_record_line(mut rec,"With $target")
+    for (key,value) in props { macro_record_line(mut rec,"    .$key = $value") }
+    macro_record_line(mut rec,"End With")
 }
 
 // Select `r` with `active` as the active cell, unless the replay already has it.
@@ -125,6 +168,19 @@ priv fn macro_record_truth(on: bool) -> str { if on { "True" } else { "False" } 
 
 priv fn macro_record_edge(mut lines: Vec<str>,edge: str,style: str) { lines.push("Selection.Borders($edge).LineStyle = $style") }
 
+// An edge drawn as Excel records it: a With block with the line style, the
+// automatic pen and the weight (a double line has its own weight).
+priv fn macro_record_pen(mut lines: Vec<str>,edge: str,style: str,weight: str) {
+    lines.push("With Selection.Borders($edge)")
+    lines.push("    .LineStyle = $style")
+    lines.push("    .ColorIndex = 0")
+    lines.push("    .TintAndShade = 0")
+    if !weight.is_empty() { lines.push("    .Weight = $weight") }
+    lines.push("End With")
+}
+
+priv fn macro_record_diagonals(mut lines: Vec<str>) { for e in ["xlDiagonalDown","xlDiagonalUp"] { macro_record_edge(mut lines,e,"xlNone") } }
+
 // The Borders lines Excel records for a ribbon border command.
 priv fn macro_record_borders(op: str,on: bool) -> Vec<str> {
     let edges = ["xlEdgeLeft","xlEdgeTop","xlEdgeBottom","xlEdgeRight"]
@@ -132,80 +188,167 @@ priv fn macro_record_borders(op: str,on: bool) -> Vec<str> {
     let lines: Vec<str> = []
     match op {
         "borderNone" => {
-            for e in ["xlDiagonalDown","xlDiagonalUp"] { macro_record_edge(mut lines,e,"xlNone") }
+            macro_record_diagonals(mut lines)
             for e in edges { macro_record_edge(mut lines,e,"xlNone") }
             for e in inside { macro_record_edge(mut lines,e,"xlNone") }
         },
         "border" => return macro_record_borders(if on { "borderAll" } else { "borderNone" },on),
         "borderAll" => {
-            for e in edges { macro_record_edge(mut lines,e,"xlContinuous") }
-            for e in inside { macro_record_edge(mut lines,e,"xlContinuous") }
+            macro_record_diagonals(mut lines)
+            for e in edges { macro_record_pen(mut lines,e,"xlContinuous","xlThin") }
+            for e in inside { macro_record_pen(mut lines,e,"xlContinuous","xlThin") }
         },
-        "borderOutside" => { for e in edges { macro_record_edge(mut lines,e,"xlContinuous") } },
+        "borderOutside" => {
+            macro_record_diagonals(mut lines)
+            for e in edges { macro_record_pen(mut lines,e,"xlContinuous","xlThin") }
+        },
         "borderThick" => {
-            for e in edges {
-                macro_record_edge(mut lines,e,"xlContinuous")
-                lines.push("Selection.Borders($e).Weight = xlThick")
-            }
+            macro_record_diagonals(mut lines)
+            for e in edges { macro_record_pen(mut lines,e,"xlContinuous","xlThick") }
         },
-        "borderInside" => { for e in inside { macro_record_edge(mut lines,e,"xlContinuous") } },
-        "borderLeft" => macro_record_edge(mut lines,"xlEdgeLeft","xlContinuous"),
-        "borderTop" => macro_record_edge(mut lines,"xlEdgeTop","xlContinuous"),
-        "borderBottom" => macro_record_edge(mut lines,"xlEdgeBottom","xlContinuous"),
-        "borderRight" => macro_record_edge(mut lines,"xlEdgeRight","xlContinuous"),
-        "borderMedium" => {
-            macro_record_edge(mut lines,"xlEdgeBottom","xlContinuous")
-            lines.push("Selection.Borders(xlEdgeBottom).Weight = xlMedium")
-        },
-        "borderDouble" => macro_record_edge(mut lines,"xlEdgeBottom","xlDouble"),
+        "borderInside" => { for e in inside { macro_record_pen(mut lines,e,"xlContinuous","xlThin") } },
+        "borderLeft" => macro_record_pen(mut lines,"xlEdgeLeft","xlContinuous","xlThin"),
+        "borderTop" => macro_record_pen(mut lines,"xlEdgeTop","xlContinuous","xlThin"),
+        "borderBottom" => macro_record_pen(mut lines,"xlEdgeBottom","xlContinuous","xlThin"),
+        "borderRight" => macro_record_pen(mut lines,"xlEdgeRight","xlContinuous","xlThin"),
+        "borderMedium" => macro_record_pen(mut lines,"xlEdgeBottom","xlContinuous","xlMedium"),
+        "borderDouble" => macro_record_pen(mut lines,"xlEdgeBottom","xlDouble",""),
         _ => {},
     }
     lines
 }
 
-// Format changes as Selection statements, one per property that changed.
+// One property over the changed cells: kept while they agree, dropped when
+// they differ, so a With block never sets a mixed property to one value.
+priv fn macro_record_note(mut values: Map<str,str>,mut mixed: std.Set<str>,key: str,value: str) {
+    if values.lookup(key) is .Some(old) {
+        if old!=value { let _ = mixed.insert(key.clone()) }
+    } else { values.insert(key.clone(),value.clone()) }
+}
+
+priv fn macro_record_agreed(values: Map<str,str>,mixed: std.Set<str>,key: str) -> Option<str> {
+    if mixed.contains(key) { return .None }
+    values.lookup(key)
+}
+
+priv fn macro_record_changed(changed: std.Set<str>,values: Map<str,str>,mixed: std.Set<str>,key: str) -> Option<str> {
+    if changed.contains(key) { macro_record_agreed(values,mixed,key) } else { .None }
+}
+
+priv fn macro_record_vertical(v: u64) -> str { match v { 1 => "xlTop", 2 => "xlCenter", _ => "xlBottom" } }
+
+priv fn macro_record_orientation(rotation: u64) -> str {
+    if rotation==255 { return "xlVertical" }
+    if rotation>90 { return "-${rotation-90}" }
+    "$rotation"
+}
+
+// The alignment of one cell as the properties of a `With Selection` block.
+priv fn macro_record_alignment(mut values: Map<str,str>,mut mixed: std.Set<str>,look: CellLook,merged: str) {
+    macro_record_note(mut values,mut mixed,"HorizontalAlignment",["xlGeneral","xlLeft","xlCenter","xlRight"][std.num.min(look.alignment,3)].clone())
+    macro_record_note(mut values,mut mixed,"VerticalAlignment",macro_record_vertical(look.lines.vertical))
+    macro_record_note(mut values,mut mixed,"WrapText",macro_record_truth(look.lines.wrapped))
+    macro_record_note(mut values,mut mixed,"Orientation",macro_record_orientation(look.lines.rotation))
+    macro_record_note(mut values,mut mixed,"IndentLevel","${look.lines.indent}")
+    macro_record_note(mut values,mut mixed,"MergeCells",merged)
+}
+
+// Excel's recorder writes every alignment property in one block.
+priv fn macro_record_align_block(mut rec: MacroRecorder,values: Map<str,str>,mixed: std.Set<str>) {
+    let props: Vec<(str,str)> = []
+    for key in ["HorizontalAlignment","VerticalAlignment","WrapText","Orientation","AddIndent","IndentLevel","ShrinkToFit","ReadingOrder","MergeCells"] {
+        let value: Option<str> = match key { "AddIndent" | "ShrinkToFit" => .Some("False"), "ReadingOrder" => .Some("xlContext"), _ => macro_record_agreed(values,mixed,key) }
+        if value is .Some(v) { props.push((key.clone(),v.clone())) }
+    }
+    macro_record_with(mut rec,"Selection",props)
+}
+
+priv fn macro_record_merged(p: Page,k: u64) -> str {
+    if merge_at(p,k) is .Some(m) && contains_cell(selection(p),m.t*16384+m.l) && contains_cell(selection(p),m.b*16384+m.r) { "True" } else { "False" }
+}
+
+priv fn macro_record_moved(mut changed: std.Set<str>,key: str,moved: bool) { if moved { let _ = changed.insert(key.clone()) } }
+
+// Format changes as Excel records them: Bold, Italic and Underline as
+// single Selection.Font lines, font name and size as the full `With
+// Selection.Font` block, colours and fills as With blocks, alignment as
+// the `With Selection` block and border commands as Borders lines.
 priv fn macro_record_looks(mut rec: MacroRecorder,p: Page,changes: Vec<LookChange>,op: str) {
-    let bold: Option<bool> = .None
-    let fill: Option<str> = .None
-    let mask: Option<str> = .None
-    let font: Map<str,str> = Map.new()
-    let align: Option<str> = .None
+    let values: Map<str,str> = Map.new()
+    let mixed: std.Set<str> = std.Set.new()
+    let changed: std.Set<str> = std.Set.new()
+    let aligned: Map<str,str> = Map.new()
+    let mixed_align: std.Set<str> = std.Set.new()
     let borders: Vec<str> = []
     for c in changes {
         let a = c.after.face
         let f = c.before.face
-        if c.before.bold!=c.after.bold { bold = .Some(c.after.bold) }
-        if f.italic!=a.italic { font.insert("Italic",macro_record_truth(a.italic)) }
-        if f.underline!=a.underline { font.insert("Underline",if a.underline { "xlUnderlineStyleSingle" } else { "xlUnderlineStyleNone" }) }
-        if f.strike!=a.strike { font.insert("Strikethrough",macro_record_truth(a.strike)) }
-        if f.family!=a.family { font.insert("Name",macro_record_quote(if a.family==0 { "Calibri" } else { family_name(a.family) })) }
-        if f.half_points!=a.half_points { font.insert("Size","${a.half_points/2}${if a.half_points%2==1 { ".5" } else { "" }}") }
-        if f.ink!=a.ink { font.insert(if a.ink.is_none() { "ColorIndex" } else { "Color" },if a.ink is .Some(rgb) { "${vba_xl_bgr(rgb)}" } else { "xlAutomatic" }) }
-        if c.before.fill!=c.after.fill || f.paper!=a.paper {
-            fill = .Some(if c.after.fill { "Selection.Interior.Color = ${vba_xl_bgr(a.paper ?? 0xffedcb)}" } else { "Selection.Interior.Pattern = xlNone" })
-        }
-        if c.before.mask!=c.after.mask { mask = .Some(if c.after.mask.is_empty() { "General" } else { c.after.mask.clone() }) }
-        if c.before.alignment!=c.after.alignment && c.after.alignment<=3 {
-            align = .Some(["xlGeneral","xlLeft","xlCenter","xlRight"][c.after.alignment].clone())
-        }
-        if !op.is_empty() && borders.is_empty() && (c.before.edges!=c.after.edges || c.before.border!=c.after.border) {
+        macro_record_moved(mut changed,"Bold",c.before.bold!=c.after.bold)
+        macro_record_moved(mut changed,"Italic",f.italic!=a.italic)
+        macro_record_moved(mut changed,"Underline",f.underline!=a.underline)
+        macro_record_moved(mut changed,"Strikethrough",f.strike!=a.strike)
+        macro_record_moved(mut changed,"Name",f.family!=a.family)
+        macro_record_moved(mut changed,"Size",f.half_points!=a.half_points)
+        macro_record_moved(mut changed,"Ink",f.ink!=a.ink)
+        macro_record_moved(mut changed,"Fill",c.before.fill!=c.after.fill || f.paper!=a.paper)
+        macro_record_moved(mut changed,"NumberFormat",c.before.mask!=c.after.mask)
+        macro_record_moved(mut changed,"Align",c.before.alignment!=c.after.alignment || c.before.lines!=c.after.lines)
+        macro_record_note(mut values,mut mixed,"Bold",macro_record_truth(c.after.bold))
+        macro_record_note(mut values,mut mixed,"Italic",macro_record_truth(a.italic))
+        macro_record_note(mut values,mut mixed,"Underline",if a.underline { "xlUnderlineStyleSingle" } else { "xlUnderlineStyleNone" })
+        macro_record_note(mut values,mut mixed,"Strikethrough",macro_record_truth(a.strike))
+        macro_record_note(mut values,mut mixed,"Name",macro_record_quote(if a.family==0 { "Calibri" } else { family_name(a.family) }))
+        macro_record_note(mut values,mut mixed,"Size","${a.half_points/2}${if a.half_points%2==1 { ".5" } else { "" }}")
+        macro_record_note(mut values,mut mixed,"ThemeFont",if a.family==0 { "xlThemeFontMinor" } else { "xlThemeFontNone" })
+        macro_record_note(mut values,mut mixed,"Ink",if a.ink is .Some(rgb) { "${vba_xl_bgr(rgb)}" } else { "" })
+        macro_record_note(mut values,mut mixed,"Fill",if c.after.fill { "${vba_xl_bgr(a.paper ?? 0xffedcb)}" } else { "" })
+        macro_record_note(mut values,mut mixed,"NumberFormat",if c.after.mask.is_empty() { "General" } else { c.after.mask.clone() })
+        macro_record_alignment(mut aligned,mut mixed_align,c.after,macro_record_merged(p,p.selected))
+        if op.starts_with("border") && borders.is_empty() && (c.before.edges!=c.after.edges || c.before.border!=c.after.border) {
             borders = macro_record_borders(op,c.after.border)
         }
     }
-    if bold.is_none() && fill.is_none() && mask.is_none() && font.is_empty() && align.is_none() && borders.is_empty() { return }
+    if changed.is_empty() && borders.is_empty() { return }
     macro_record_select(mut rec,selection(p),p.selected)
-    if bold is .Some(on) { macro_record_line(mut rec,"Selection.Font.Bold = ${macro_record_truth(on)}") }
-    for key in ["Name","Size","Italic","Underline","Strikethrough","Color","ColorIndex"] {
-        if font.lookup(key) is .Some(value) { macro_record_line(mut rec,"Selection.Font.$key = $value") }
+    for key in ["Bold","Italic","Underline","Strikethrough"] {
+        if macro_record_changed(changed,values,mixed,key) is .Some(v) { macro_record_line(mut rec,"Selection.Font.$key = $v") }
     }
-    if fill is .Some(line) { macro_record_line(mut rec,line) }
-    if mask is .Some(m) { macro_record_line(mut rec,"Selection.NumberFormat = ${macro_record_quote(m)}") }
-    if align is .Some(a) { macro_record_line(mut rec,"Selection.HorizontalAlignment = $a") }
+    if changed.contains("Name") || changed.contains("Size") {
+        let props: Vec<(str,str)> = []
+        for key in ["Name","Size","Strikethrough"] { if macro_record_agreed(values,mixed,key) is .Some(v) { props.push((key.clone(),v.clone())) } }
+        for key in ["Superscript","Subscript","OutlineFont","Shadow"] { props.push((key.clone(),"False")) }
+        if macro_record_agreed(values,mixed,"Underline") is .Some(v) { props.push(("Underline",v)) }
+        props.push(("TintAndShade","0"))
+        if macro_record_agreed(values,mixed,"ThemeFont") is .Some(v) { props.push(("ThemeFont",v)) }
+        macro_record_with(mut rec,"Selection.Font",props)
+    }
+    if macro_record_changed(changed,values,mixed,"Ink") is .Some(v) {
+        macro_record_with(mut rec,"Selection.Font",[(if v.is_empty() { "ColorIndex" } else { "Color" },if v.is_empty() { "xlAutomatic" } else { v.clone() }),("TintAndShade","0")])
+    }
+    if macro_record_changed(changed,values,mixed,"Fill") is .Some(v) {
+        if v.is_empty() { macro_record_with(mut rec,"Selection.Interior",[("Pattern","xlNone"),("TintAndShade","0"),("PatternTintAndShade","0")]) }
+        else { macro_record_with(mut rec,"Selection.Interior",[("Pattern","xlSolid"),("PatternColorIndex","xlAutomatic"),("Color",v.clone()),("TintAndShade","0"),("PatternTintAndShade","0")]) }
+    }
+    if macro_record_changed(changed,values,mixed,"NumberFormat") is .Some(m) { macro_record_line(mut rec,"Selection.NumberFormat = ${macro_record_quote(m)}") }
+    if changed.contains("Align") { macro_record_align_block(mut rec,aligned,mixed_align) }
     for line in borders { macro_record_line(mut rec,line) }
 }
 
+// Merge & Center, Merge Across, Merge Cells and Unmerge Cells: Excel
+// records the alignment block of the merged cell, then Selection.Merge.
+priv fn macro_record_merge(mut rec: MacroRecorder,p: Page,change: MergeChange,op: str) {
+    macro_record_select(mut rec,change.selection,p.selected)
+    let k = change.selection.t*16384+change.selection.l
+    let values: Map<str,str> = Map.new()
+    let mixed: std.Set<str> = std.Set.new()
+    macro_record_alignment(mut values,mut mixed,look_at(p,k),if change.remove { "True" } else { "False" })
+    macro_record_align_block(mut rec,values,mixed)
+    macro_record_line(mut rec,if change.remove { "Selection.UnMerge" } else if op=="mergeAcross" { "Selection.Merge True" } else { "Selection.Merge" })
+}
+
 // Insert or delete rows or columns where the selection is: Excel shifts a
-// whole-line selection and takes EntireRow or EntireColumn of cells.
+// whole-line selection and takes EntireRow or EntireColumn of cells. An
+// insert copies the format from above or the left, as Excel's does.
 priv fn macro_record_lines(mut rec: MacroRecorder,r: Rect,active: u64,tool: Tool) {
     macro_record_select(mut rec,r,active)
     let rows = tool is .InsertRow | .RemoveRow
@@ -214,10 +357,81 @@ priv fn macro_record_lines(mut rec: MacroRecorder,r: Rect,active: u64,tool: Tool
     let verb = if insert { "Insert" } else { "Delete" }
     if whole {
         let shift = if rows { if insert { "xlDown" } else { "xlUp" } } else { if insert { "xlToRight" } else { "xlToLeft" } }
-        macro_record_line(mut rec,"Selection.$verb Shift:=$shift")
+        macro_record_line(mut rec,"Selection.$verb Shift:=$shift${if insert { ", CopyOrigin:=xlFormatFromLeftOrAbove" } else { "" }}")
     } else {
         macro_record_line(mut rec,"Selection.${if rows { "EntireRow" } else { "EntireColumn" }}.$verb")
     }
+}
+
+// Sort A to Z, Sort Z to A and the Sort dialog, as Excel records a sort:
+// the sheet's SortFields, then SetRange, Header and Apply.
+priv fn macro_record_sort(mut rec: MacroRecorder,p: Page,area: Rect,levels: Vec<SortLevel>,header: bool,case: bool) {
+    let sheet = "ActiveWorkbook.Worksheets(${macro_record_quote(p.name)}).Sort"
+    macro_record_line(mut rec,"$sheet.SortFields.Clear")
+    let top = if header { area.t+1 } else { area.t }
+    for l in levels {
+        let key = macro_record_target(rec,rec.cell,Rect { l: l.col, r: l.col, t: top, b: area.b })
+        macro_record_line(mut rec,"$sheet.SortFields.Add2 Key:=$key, SortOn:=xlSortOnValues, Order:=${if l.descending { "xlDescending" } else { "xlAscending" }}, DataOption:=xlSortNormal")
+    }
+    macro_record_line(mut rec,"With $sheet")
+    macro_record_line(mut rec,"    .SetRange ${macro_record_target(rec,rec.cell,area)}")
+    macro_record_line(mut rec,"    .Header = ${if header { "xlYes" } else { "xlNo" }}")
+    macro_record_line(mut rec,"    .MatchCase = ${macro_record_truth(case)}")
+    macro_record_line(mut rec,"    .Orientation = xlTopToBottom")
+    macro_record_line(mut rec,"    .SortMethod = xlPinYin")
+    macro_record_line(mut rec,"    .Apply")
+    macro_record_line(mut rec,"End With")
+}
+
+priv fn macro_record_fill_type(mode: AutoMode) -> str {
+    match mode {
+        .Auto => "xlFillDefault", .Copy => "xlFillCopy", .Series => "xlFillSeries", .Formats => "xlFillFormats", .Values => "xlFillValues",
+        .Days => "xlFillDays", .Weekdays => "xlFillWeekdays", .Months => "xlFillMonths", .Years => "xlFillYears",
+    }
+}
+
+// Find and Replace. Replace All in Sheets searches the whole sheet (or
+// workbook), which Excel records as Cells.Replace; Replace changes the
+// active cell. Sheets can skip formulas, which Excel's Replace cannot:
+// then the replaced cells are recorded one by one instead.
+priv fn macro_record_replace(mut rec: MacroRecorder,b: Book,mark: MacroRecordMark) -> bool {
+    let s = b.search
+    if !s.formulas {
+        let needle = std.text.upper(s.query)
+        for i in 0..b.pages.len() {
+            if i>=mark.undos.len() || b.pages[i].undo.len()==mark.undos[i] { continue }
+            for k in b.pages[i].data.raw.keys_view() {
+                let raw = b.pages[i].data.raw.lookup(k) ?? ""
+                if raw.starts_with("=") && std.text.upper(raw).contains(needle) { return false }
+            }
+        }
+    }
+    let args = "What:=${macro_record_quote(s.query)}, Replacement:=${macro_record_quote(s.replacement)}, LookAt:=${if s.exact { "xlWhole" } else { "xlPart" }}, SearchOrder:=${if s.columns { "xlByColumns" } else { "xlByRows" }}, MatchCase:=${macro_record_truth(s.sensitive)}, SearchFormat:=False, ReplaceFormat:=False, FormulaVersion:=xlReplaceFormula2"
+    if mark.kind=="replace:replace" {
+        if b.pages[mark.tab].undo.len()==mark.undo { return true }
+        macro_record_select(mut rec,mark.area,mark.active)
+        macro_record_line(mut rec,"ActiveCell.Replace $args")
+        return true
+    }
+    for i in 0..b.pages.len() {
+        if i>=mark.undos.len() || b.pages[i].undo.len()==mark.undos[i] { continue }
+        macro_record_line(mut rec,"${if i==b.tab { "" } else { "Sheets(${macro_record_quote(b.pages[i].name)})." }}Cells.Replace $args")
+    }
+    true
+}
+
+// The name Sheets.Add gives a new sheet in the interpreter: the next unused
+// SheetN after the sheets there were.
+priv fn macro_record_new_name(pages: Vec<Page>,skip: u64) -> str {
+    let n: u64 = pages.len()
+    for i in 0..pages.len() {
+        let u = std.text.upper(pages[i].name)
+        if i!=skip && u.starts_with("SHEET") {
+            let k = std.num.parse_u64(u[5..u.len()]) ?? 0
+            if k>=n { n = k+1 }
+        }
+    }
+    "Sheet$n"
 }
 
 // After a message: turn what changed into VBA.
@@ -235,6 +449,14 @@ priv fn macro_record_check(mut b: Book,mark: MacroRecordMark) {
         macro_record_follow(mut rec,p)
         return
     }
+    if mark.kind=="insertSheet" && b.pages.len()>mark.sheets {
+        // Home → Insert Sheet adds before the active sheet, as Sheets.Add does.
+        macro_record_line(mut rec,"Sheets.Add")
+        if macro_record_new_name(b.pages,b.tab)!=p.name { macro_record_line(mut rec,"ActiveSheet.Name = ${macro_record_quote(p.name)}") }
+        rec.tab = b.tab
+        macro_record_follow(mut rec,p)
+        return
+    }
     if b.tab==mark.tab && b.pages.len()==mark.sheets && p.name!=mark.name {
         macro_record_line(mut rec,"Sheets(${macro_record_quote(mark.name)}).Name = ${macro_record_quote(p.name)}")
         return
@@ -245,16 +467,96 @@ priv fn macro_record_check(mut b: Book,mark: MacroRecordMark) {
         macro_record_follow(mut rec,p)
         return
     }
-    if p.undo.len()>mark.undo && mark.tool is .Some(tool) {
-        macro_record_lines(mut rec,mark.area,mark.active,tool)
-    } else if p.undo.len()>mark.undo {
+    let grew = p.undo.len()>mark.undo
+    let handled = true
+    match mark.kind {
+        "copy" | "cut" => {
+            if !b.copied_values.is_empty() {
+                macro_record_select(mut rec,mark.area,mark.active)
+                macro_record_line(mut rec,if mark.kind=="cut" { "Selection.Cut" } else { "Selection.Copy" })
+            }
+        },
+        "paste" | "values" | "formats" | "formulas" => {
+            if grew {
+                macro_record_select(mut rec,mark.area,mark.active)
+                if mark.kind=="paste" { macro_record_line(mut rec,"ActiveSheet.Paste") }
+                else {
+                    let kind = match mark.kind { "values" => "xlPasteValues", "formats" => "xlPasteFormats", _ => "xlPasteFormulas" }
+                    macro_record_line(mut rec,"Selection.PasteSpecial Paste:=$kind, Operation:=xlNone, SkipBlanks:=False, Transpose:=False")
+                }
+            }
+        },
+        "fill" => {
+            if b.auto_fill is .Some(f) && f.tab==b.tab {
+                macro_record_select(mut rec,f.source,f.source.t*16384+f.source.l)
+                macro_record_line(mut rec,"Selection.AutoFill Destination:=${macro_record_target(rec,rec.cell,f.area)}, Type:=${macro_record_fill_type(f.mode)}")
+            } else { handled = false }
+        },
+        "fillMode" => {
+            // Auto Fill Options changes the type of the fill just recorded.
+            if b.auto_fill is .Some(f) {
+                let n = rec.lines.len()
+                if n>0 && rec.lines[n-1].contains("Selection.AutoFill Destination:=") {
+                    let line = rec.lines[n-1].clone()
+                    rec.lines[n-1] = "${line[0..(line.find(", Type:=") ?? line.len())]}, Type:=${macro_record_fill_type(f.mode)}"
+                } else if n>1 && rec.lines[n-2].contains("Selection.AutoFill Destination:=") {
+                    let line = rec.lines[n-2].clone()
+                    rec.lines[n-2] = "${line[0..(line.find(", Type:=") ?? line.len())]}, Type:=${macro_record_fill_type(f.mode)}"
+                }
+            }
+        },
+        "replace:all" | "replace:replace" => handled = macro_record_replace(mut rec,b,mark),
+        "autoFilter" => {
+            if p.range_filter.is_some()!=b.pages[mark.tab].range_filter.is_some() || b.info.starts_with("Filter") {
+                macro_record_select(mut rec,mark.area,mark.active)
+                macro_record_line(mut rec,"Selection.AutoFilter")
+            }
+        },
+        "sort" => {
+            if mark.sort is .Some(s) && b.sort_dialog.is_none() && b.info.starts_with("Sorted") {
+                macro_record_sort(mut rec,p,s.area,s.levels,s.header,s.sensitive)
+            } else { handled = false }
+        },
+        _ => handled = false,
+    }
+    if !handled && mark.tool is .Some(tool) {
+        handled = true
+        match tool {
+            .InsertRow | .RemoveRow | .InsertCol | .RemoveCol => { if grew { macro_record_lines(mut rec,mark.area,mark.active,tool) } },
+            .Asc | .Desc => {
+                if grew {
+                    macro_record_select(mut rec,mark.area,mark.active)
+                    macro_record_sort(mut rec,p,mark.area,[SortLevel { col: mark.active%16384, descending: tool is .Desc }],false,false)
+                }
+            },
+            .Filter => {
+                if p.range_filter is .Some(def) {
+                    let col = mark.active%16384
+                    if col>=def.area.l && col<=def.area.r {
+                        macro_record_line(mut rec,"ActiveSheet.Range(${macro_record_quote(macro_record_absolute(def.area))}).AutoFilter Field:=${col-def.area.l+1}, Criteria1:=${macro_record_quote(formatted(p,mark.active))}")
+                    }
+                } else { handled = false }
+            },
+            .Unfilter => macro_record_line(mut rec,"ActiveSheet.ShowAllData"),
+            .FillDown | .FillRight => {
+                if grew {
+                    macro_record_select(mut rec,mark.area,mark.active)
+                    macro_record_line(mut rec,if tool is .FillDown { "Selection.FillDown" } else { "Selection.FillRight" })
+                }
+            },
+            _ => handled = false,
+        }
+    }
+    if !handled && grew {
         let cells: Vec<u64> = []
         let values: Vec<str> = []
         let looks: Vec<LookChange> = []
+        let sized: Option<Rect> = if mark.tool.is_some() { .Some(mark.area) } else { .None }
         for k in mark.undo..p.undo.len() {
             let e = p.undo[k]
             if edit_looks(e) is .Some(c) { looks.push(c) }
-            else if edit_layout(e) is .Some(.Size { col,index,after,.. }) { macro_record_size(mut rec,col,index,after) }
+            else if edit_layout(e) is .Some(.Size { col,index,after,.. }) { macro_record_size(mut rec,col,index,after,sized) }
+            else if edit_layout(e) is .Some(.Merge { change }) { macro_record_merge(mut rec,p,change,mark.op) }
             else if e.layout.is_none() && e.before!=e.after {
                 cells.push(e.id)
                 values.push(p.data.raw.get(e.id) ?? "")
@@ -263,6 +565,9 @@ priv fn macro_record_check(mut b: Book,mark: MacroRecordMark) {
         if !cells.is_empty() { macro_record_values(mut rec,p,cells,values) }
         if !looks.is_empty() { macro_record_looks(mut rec,p,looks,mark.op) }
     }
+    // Esc after Cut cancels it, as Application.CutCopyMode = False. Sheets
+    // has no copy mode to end: copied cells stay ready to paste.
+    if mark.cutting && b.area_move.is_none() && !(mark.kind=="paste" && grew) { macro_record_line(mut rec,"Application.CutCopyMode = False") }
     if mark.drag || p.editing || b.pick_origin.is_some() { return }
     macro_record_select(mut rec,selection(p),p.selected)
 }

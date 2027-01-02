@@ -1,0 +1,252 @@
+namespace sheets
+
+// Round trips for the commands the recorder writes as Excel's With
+// blocks, sorts, filters, fills, clipboard and Replace statements: record
+// the command in the app, replay the macro in the interpreter on a fresh
+// copy of the starting workbook, and compare cells and formats.
+
+// recorder_state plus what those commands change: vertical alignment,
+// wrap, rotation and indent, merged areas, hidden rows and the worksheet
+// filter. Cells a merge covers (all but its top-left) are left out: Merge &
+// Center centres only the top-left cell in Sheets and every cell in Excel.
+priv fn record_more_state(pages: Vec<Page>,active: u64) -> str {
+    let out = ""
+    for p in pages {
+        let lines = ""
+        for y in 0u64..14 {
+            if p.data.filtered.contains(y) || p.data.manual_hidden.contains(y) { lines.push("hidden\t${p.name}\t${y+1}\n") }
+            for c in 0u64..10 {
+                let k = y*16384+c
+                let l = p.lines.get(k) ?? CellLines {}
+                let vertical = if l.vertical==3 { 0 } else { l.vertical }
+                if vertical!=0 || l.wrapped || l.rotation!=0 || l.indent!=0 { lines.push("lines\t${p.name}\t${label(k)}\t$vertical\t${l.wrapped}\t${l.rotation}\t${l.indent}\n") }
+            }
+        }
+        for m in p.merges { out.push("merge\t${p.name}\t${macro_record_address(m)}\n") }
+        if p.range_filter is .Some(def) { out.push("filter\t${p.name}\t${macro_record_address(def.area)}\n") }
+        out.push(lines)
+    }
+    let base = recorder_state(pages,active)
+    for line in base.split("\n") {
+        let parts = line.split("\t")
+        if parts.len()>2 && parts[0]=="cell" {
+            let covered = false
+            for p in pages {
+                if p.name!=parts[1] { continue }
+                if merge_at(p,address(parts[2]) ?? 0) is .Some(m) && m.t*16384+m.l!=(address(parts[2]) ?? 0) { covered = true }
+            }
+            if covered { continue }
+        }
+        if !line.is_empty() { out.push("$line\n") }
+    }
+    out
+}
+
+priv fn record_start(mut b: Book,mut cmds: ui.Cmds<Msg>,relative: bool) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    if relative { on(mut b,.Macro { op: .RecordRelative },mut cmds) }
+    on(mut b,.Macro { op: .Record },mut cmds)
+    on(mut b,.Macro { op: .RecordOk },mut cmds)
+}
+
+priv fn record_area(mut b: Book,from: str,right: u64,down: u64,mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    on(mut b,.Choose { id: address(from) ?? 0 },mut cmds)
+    for _ in 0..right { on(mut b,.Extend { key: .Right,edge: false },mut cmds) }
+    for _ in 0..down { on(mut b,.Extend { key: .Down,edge: false },mut cmds) }
+}
+
+// Stop recording and replay the macro on `fresh`, as the round trip does.
+priv fn record_round_trip(mut b: Book,mut cmds: ui.Cmds<Msg>,move fresh: Vec<Page>) -> (str,bool) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    on(mut b,.Macro { op: .Record },mut cmds)
+    let text = record_source(b)
+    let .Some(x) = record_replay(b,"Macro1",move fresh) else { return (text,false) }
+    (text,record_more_state(x.pages,x.active)==record_more_state(b.pages,b.tab))
+}
+
+// Copy and paste as the Copy, Paste and Paste Values messages do, without
+// the system clipboard the test host lacks: the recorder marks the message,
+// the app's own copy snapshot and paste run, and the recorder checks it.
+priv fn record_clip(mut b: Book,msg: Msg) {
+    let mark = macro_record_mark(b,msg)
+    if msg is .Copy | .Cut {
+        let assert .Ok(plan) = try copy_plan(b.pages[b.tab])
+        snapshot_copy(mut b,plan,copy_text(b.pages[b.tab],plan),msg is .Cut)
+    } else {
+        let prior = b.pages[b.tab].undo.len()
+        paste_text(mut b,b.clipboard_text.clone(),msg)
+        recalc_paste(mut b.pages,b.tab,prior)
+    }
+    macro_record_check(mut b,mark)
+}
+
+priv fn record_align_pages() -> Vec<Page> {
+    let pages = vba_xl_test_pages("Sheet1\nA1=Title\nB3=A long line of text\nB4=4\nB5=5\nE1=left")
+    recalc(mut pages[0])
+    pages
+}
+
+test "Recording alignment, wrap, merges and row heights writes Excel's blocks and replays them" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: record_align_pages() }
+            let cmds = ui.Cmds.new<Msg>()
+            record_start(mut b,mut cmds,false)
+            record_area(mut b,"A1",2,0,mut cmds)
+            on(mut b,.Decorate { op: "mergeCenter" },mut cmds)
+            on(mut b,.Choose { id: address("B3") ?? 0 },mut cmds)
+            on(mut b,.Decorate { op: "wrapText" },mut cmds)
+            on(mut b,.Decorate { op: "alignTop" },mut cmds)
+            record_area(mut b,"B4",0,1,mut cmds)
+            on(mut b,.Decorate { op: "alignMiddle" },mut cmds)
+            on(mut b,.Decorate { op: "rotate:45" },mut cmds)
+            on(mut b,.Decorate { op: "indentMore" },mut cmds)
+            on(mut b,.Choose { id: address("D3") ?? 0 },mut cmds)
+            on(mut b,.Action { tool: .Taller },mut cmds)
+            on(mut b,.Action { tool: .Wider },mut cmds)
+            record_area(mut b,"E1",1,1,mut cmds)
+            on(mut b,.Decorate { op: "mergeAcross" },mut cmds)
+            record_area(mut b,"G2",1,0,mut cmds)
+            on(mut b,.Decorate { op: "mergeOnly" },mut cmds)
+            on(mut b,.Decorate { op: "unmerge" },mut cmds)
+            let (text,same) = record_round_trip(mut b,mut cmds,record_align_pages())
+            for line in ["    Range(\"A1:C1\").Select\r\n    With Selection\r\n        .HorizontalAlignment = xlCenter\r\n        .VerticalAlignment = xlBottom\r\n        .WrapText = False\r\n        .Orientation = 0\r\n        .AddIndent = False\r\n        .IndentLevel = 0\r\n        .ShrinkToFit = False\r\n        .ReadingOrder = xlContext\r\n        .MergeCells = False\r\n    End With\r\n    Selection.Merge\r\n",
+                "        .WrapText = True\r\n","        .VerticalAlignment = xlTop\r\n","        .VerticalAlignment = xlCenter\r\n","        .Orientation = 45\r\n","        .IndentLevel = 1\r\n",
+                "    Range(\"D3\").Select\r\n    Selection.RowHeight = ","    Selection.ColumnWidth = ","    Selection.Merge True\r\n","        .MergeCells = True\r\n    End With\r\n    Selection.UnMerge\r\n"] {
+                assert text.contains(line)
+            }
+            assert b.pages[0].merges.len()==3 && same
+        }
+    }
+}
+
+priv fn record_data_pages() -> Vec<Page> {
+    let pages = vba_xl_test_pages("Sheet1\nA1=Name\nB1=Score\nA2=Cole\nB2=7\nA3=Ada\nB3=9\nA4=Bea\nB4=7\nA5=Dan\nB5=3")
+    recalc(mut pages[0])
+    pages
+}
+
+test "Recording sorts, filters and fill handle drags writes Excel's statements and replays them" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: record_data_pages() }
+            let cmds = ui.Cmds.new<Msg>()
+            record_start(mut b,mut cmds,false)
+            // Sort A to Z on the names, then the Sort dialog by Score, largest first.
+            record_area(mut b,"A2",1,3,mut cmds)
+            on(mut b,.Action { tool: .Asc },mut cmds)
+            assert shown(b.pages[0],address("A2") ?? 0)=="Dan"
+            b.sort_dialog = .Some(SortDialog { levels: [SortLevel { col: 1,descending: true }],header: true,area: Rect { l: 0,t: 0,r: 1,b: 4 },tab: 0 })
+            on(mut b,.ViewOption { name: "sortApply" },mut cmds)
+            assert shown(b.pages[0],address("A2") ?? 0)=="Ada" && shown(b.pages[0],address("A5") ?? 0)=="Dan"
+            // Data → Filter on the records, then filter by a selected value.
+            record_area(mut b,"A1",1,4,mut cmds)
+            on(mut b,.ViewOption { name: "autoFilter" },mut cmds)
+            on(mut b,.Choose { id: address("B3") ?? 0 },mut cmds)
+            on(mut b,.Action { tool: .Filter },mut cmds)
+            on(mut b,.Action { tool: .Unfilter },mut cmds)
+            on(mut b,.Choose { id: address("B4") ?? 0 },mut cmds)
+            on(mut b,.Action { tool: .Filter },mut cmds)
+            assert !b.pages[0].data.filtered.is_empty()
+            // The fill handle dragged from D8:D9 to D12 (below the filter), then Copy Cells.
+            on(mut b,.Choose { id: address("D8") ?? 0 },mut cmds)
+            record_type(mut b,"1",mut cmds)
+            record_type(mut b,"2",mut cmds)
+            record_area(mut b,"D8",0,1,mut cmds)
+            on(mut b,.Press { id: address("D9") ?? 0,menu: false,add: false,extend: false,corner: true },mut cmds)
+            on(mut b,.Drag { id: address("D12") ?? 0 },mut cmds)
+            on(mut b,.Release,mut cmds)
+            assert shown(b.pages[0],address("D12") ?? 0)=="5"
+            on(mut b,.Choose { id: address("E1") ?? 0 },mut cmds)
+            record_type(mut b,"Mon",mut cmds)
+            on(mut b,.Choose { id: address("E1") ?? 0 },mut cmds)
+            on(mut b,.Press { id: address("E1") ?? 0,menu: false,add: false,extend: false,corner: true },mut cmds)
+            on(mut b,.Drag { id: address("G1") ?? 0 },mut cmds)
+            on(mut b,.Release,mut cmds)
+            on(mut b,.FillMode { mode: .Copy },mut cmds)
+            assert shown(b.pages[0],address("G1") ?? 0)=="Mon"
+            let (text,same) = record_round_trip(mut b,mut cmds,record_data_pages())
+            for line in ["    Range(\"A2:B5\").Select\r\n    ActiveWorkbook.Worksheets(\"Sheet1\").Sort.SortFields.Clear\r\n    ActiveWorkbook.Worksheets(\"Sheet1\").Sort.SortFields.Add2 Key:=Range(\"B2:B5\"), SortOn:=xlSortOnValues, Order:=xlAscending, DataOption:=xlSortNormal\r\n    With ActiveWorkbook.Worksheets(\"Sheet1\").Sort\r\n        .SetRange Range(\"A2:B5\")\r\n        .Header = xlNo\r\n        .MatchCase = False\r\n        .Orientation = xlTopToBottom\r\n        .SortMethod = xlPinYin\r\n        .Apply\r\n    End With\r\n",
+                "Sort.SortFields.Add2 Key:=Range(\"B2:B5\"), SortOn:=xlSortOnValues, Order:=xlDescending, DataOption:=xlSortNormal\r\n","        .SetRange Range(\"A1:B5\")\r\n        .Header = xlYes\r\n",
+                "    Range(\"A1:B5\").Select\r\n    Selection.AutoFilter\r\n","    ActiveSheet.Range(\"$$A$$1:$$B$$5\").AutoFilter Field:=2, Criteria1:=\"7\"\r\n","    ActiveSheet.ShowAllData\r\n",
+                "    Range(\"D8:D9\").Select\r\n    Selection.AutoFill Destination:=Range(\"D8:D12\"), Type:=xlFillDefault\r\n    Range(\"D8:D12\").Select\r\n",
+                "    Selection.AutoFill Destination:=Range(\"E1:G1\"), Type:=xlFillCopy\r\n"] {
+                assert text.contains(line)
+            }
+            assert same
+        }
+    }
+}
+
+test "Recording copy, paste, paste values, Replace and Insert Sheet writes Excel's statements and replays them" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: record_data_pages() }
+            let cmds = ui.Cmds.new<Msg>()
+            record_start(mut b,mut cmds,false)
+            on(mut b,.Choose { id: address("C2") ?? 0 },mut cmds)
+            record_type(mut b,"=B2*2",mut cmds)
+            record_area(mut b,"A2",2,1,mut cmds)
+            on(mut b,.Bold,mut cmds)
+            record_clip(mut b,.Copy)
+            on(mut b,.Choose { id: address("E2") ?? 0 },mut cmds)
+            record_clip(mut b,.Paste)
+            on(mut b,.Choose { id: address("E6") ?? 0 },mut cmds)
+            record_clip(mut b,.PasteValues)
+            // Cut, Esc, then Cut and Paste to move A5:B5 to A8.
+            record_area(mut b,"A5",1,0,mut cmds)
+            record_clip(mut b,.Cut)
+            on(mut b,.Collapse,mut cmds)
+            record_clip(mut b,.Cut)
+            on(mut b,.Choose { id: address("A8") ?? 0 },mut cmds)
+            record_clip(mut b,.Paste)
+            assert shown(b.pages[0],address("A8") ?? 0)=="Dan" && shown(b.pages[0],address("A5") ?? 0).is_empty()
+            assert (b.pages[0].data.raw.get(address("G2") ?? 0) ?? "")=="=F2*2" && (b.pages[0].data.raw.get(address("G6") ?? 0) ?? "")=="14"
+            // Replace All, then Insert Sheet before the first sheet.
+            b.search = Search { query: "a",replacement: "o" }
+            on(mut b,.Find { op: "all" },mut cmds)
+            on(mut b,.Run { op: "sheet:insert" },mut cmds)
+            assert b.pages.len()==2 && b.tab==0
+            let (text,same) = record_round_trip(mut b,mut cmds,record_data_pages())
+            for line in ["    Range(\"A2:C3\").Select\r\n    Selection.Font.Bold = True\r\n    Selection.Copy\r\n    Range(\"E2\").Select\r\n    ActiveSheet.Paste\r\n",
+                "    Range(\"E6\").Select\r\n    Selection.PasteSpecial Paste:=xlPasteValues, Operation:=xlNone, SkipBlanks:=False, Transpose:=False\r\n",
+                "    Range(\"A5:B5\").Select\r\n    Selection.Cut\r\n    Application.CutCopyMode = False\r\n    Selection.Cut\r\n    Range(\"A8\").Select\r\n    ActiveSheet.Paste\r\n",
+                "    Cells.Replace What:=\"a\", Replacement:=\"o\", LookAt:=xlPart, SearchOrder:=xlByRows, MatchCase:=False, SearchFormat:=False, ReplaceFormat:=False, FormulaVersion:=xlReplaceFormula2\r\n",
+                "    Sheets.Add\r\n"] {
+                assert text.contains(line)
+            }
+            assert same
+        }
+    }
+}
+
+test "Use Relative References records fills, sorts and pastes from the active cell" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: record_data_pages() }
+            let cmds = ui.Cmds.new<Msg>()
+            record_start(mut b,mut cmds,true)
+            record_area(mut b,"A2",1,3,mut cmds)
+            on(mut b,.Action { tool: .Desc },mut cmds)
+            on(mut b,.Choose { id: address("D1") ?? 0 },mut cmds)
+            record_type(mut b,"5",mut cmds)
+            on(mut b,.Choose { id: address("D1") ?? 0 },mut cmds)
+            on(mut b,.Press { id: address("D1") ?? 0,menu: false,add: false,extend: false,corner: true },mut cmds)
+            on(mut b,.Drag { id: address("D3") ?? 0 },mut cmds)
+            on(mut b,.Release,mut cmds)
+            record_area(mut b,"D1",0,2,mut cmds)
+            record_clip(mut b,.Copy)
+            on(mut b,.Choose { id: address("F1") ?? 0 },mut cmds)
+            record_clip(mut b,.Paste)
+            let (text,same) = record_round_trip(mut b,mut cmds,record_data_pages())
+            for line in ["SortFields.Add2 Key:=ActiveCell.Offset(0, 1).Range(\"A1:A4\"), SortOn:=xlSortOnValues, Order:=xlDescending","        .SetRange ActiveCell.Range(\"A1:B4\")\r\n",
+                "    Selection.AutoFill Destination:=ActiveCell.Range(\"A1:A3\"), Type:=xlFillDefault\r\n","    ActiveCell.Offset(0, 2).Range(\"A1\").Select\r\n    ActiveSheet.Paste\r\n"] {
+                assert text.contains(line)
+            }
+            assert same
+            // From B3 instead of A1 the same steps land one column right and two rows down.
+            let moved = record_data_pages()
+            moved[0].selected = address("B3") ?? 0
+            let assert .Some(x) = record_replay(b,"Macro1",move moved)
+            assert shown(x.pages[0],address("E3") ?? 0)=="5" && shown(x.pages[0],address("G3") ?? 0)=="5" && shown(x.pages[0],address("D1") ?? 0).is_empty()
+        }
+    }
+}
