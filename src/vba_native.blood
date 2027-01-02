@@ -1,0 +1,88 @@
+namespace sheets
+
+// Lower a counted loop to a native reduction. The induction variable and
+// accumulator remain unboxed across the back edge. A preceding store to
+// the exact element being reduced forwards the induction value.
+@derive(Copy)
+priv struct VbaReduction {
+    sum: u64, counter: u64, store: Option<VbaOperand> = .None,
+    subtract: bool = false,
+}
+
+priv fn vba_reduction(plan: VbaPlan,start: u64,end: u64) -> Option<VbaReduction> {
+    if end-start>2 { return .None }
+    let add = plan.code[end-1]
+    if !(add.op is .Add | .Subtract) || add.dest.tag!=.Double || add.dest.subscript!=std.u64.MAX { return .None }
+    if add.a.slot!=add.dest.slot || add.a.subscript!=std.u64.MAX || add.b.slot==std.u64.MAX { return .None }
+    let subtract = add.op==.Subtract
+    if end==start+1 {
+        if add.b.tag!=.Long || add.b.subscript!=std.u64.MAX { return .None }
+        return .Some(VbaReduction { sum: add.dest.slot, counter: add.b.slot, subtract })
+    }
+    let put = plan.code[start]
+    if put.op!=.Copy || put.dest.slot!=add.b.slot || put.dest.subscript!=add.b.subscript { return .None }
+    if put.dest.subscript==std.u64.MAX || put.a.slot!=put.dest.subscript || put.a.subscript!=std.u64.MAX || put.a.tag!=.Long { return .None }
+    .Some(VbaReduction { sum: add.dest.slot, counter: put.a.slot, store: .Some(put.dest), subtract })
+}
+
+// The caller proves every index and value fits. Only stores are vectorized.
+// Double additions keep source order, including for non-integral seeds.
+priv fn vba_fill_series(mut dst: [i32],at: u64,first: i64,count: u64) {
+    let k: u64 = 0
+    while k+4<=count {
+        let i = first+k.to_i64()
+        let lanes = std.simd.i32x4.from_array([i.to_i32(),(i+1).to_i32(),(i+2).to_i32(),(i+3).to_i32()])
+        std.simd.i32x4.store_slice(lanes,mut dst,at+k)
+        k += 4
+    }
+    while k<count {
+        dst[at+k] = (first+k.to_i64()).to_i32()
+        k += 1
+    }
+}
+
+priv fn vba_reduce(r: VbaReduction,mut rt: VbaRuntime,mut f: VbaFrame,start: u64,width: u64,extra: u64) -> Option<u64> {
+    let .Some(st) = f.loops.get_view(start-1) else { return .None }
+    let .Some(.Stack(i)) = st.place else { return .None }
+    if !(st.step.tag is .Long | .Integer) || !(st.limit.tag is .Long | .Integer) { return .None }
+    let step = st.step.i
+    if step==0 || rt.stack[i].constant || vba_numeric_slot(rt,f,r.counter,.Long)!=.Some(i) { return .None }
+    let .Long(n) = rt.stack[i].data else { return .None }
+    let .Some(d) = vba_numeric_slot(rt,f,r.sum,.Double) else { return .None }
+    let .Double(seed) = rt.stack[d].data else { return .None }
+    if rt.stack[d].constant || !seed.is_finite() { return .None }
+    let first = n.to_i64()
+    let delta = st.limit.i-first
+    if (step>0 && delta<0) || (step<0 && delta>0) { return .None }
+    let trips = (delta/step).to_u64()+1
+    let count = std.num.min(trips,(extra+1)/width)
+    if count==0 { return .None }
+    let next = first+count.to_i64()*step
+    if next< -2147483648 || next>2147483647 { return .None }
+    if r.store is .Some(a) {
+        if step!=1 { return .None }
+        let .Some((h,at)) = vba_indexed_slot(rt,f,a) else { return .None }
+        if next-1>rt.arrays[h].upper[0] { return .None }
+        if a.tag==.Long {
+            if at+count>rt.arrays[h].longs.len() { return .None }
+            vba_fill_series(mut rt.arrays[h].longs.view_of_mut(),at,first,count)
+        } else {
+            if at+count>rt.arrays[h].doubles.len() { return .None }
+            for k in 0..count { rt.arrays[h].doubles[at+k] = (first+k.to_i64()).to_f64() }
+        }
+    }
+    let total = seed
+    let value = first
+    if r.subtract {
+        for _ in 0..count { total -= value.to_f64()
+            value += step }
+    } else {
+        for _ in 0..count { total += value.to_f64()
+            value += step }
+    }
+    rt.stack[d].data = .Double(total)
+    rt.stack[i].data = .Long(next.to_i32())
+    rt.steps += count*width-1
+    f.line = start+width-1
+    .Some(if trips==count { start+width } else { start })
+}
