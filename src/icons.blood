@@ -1,0 +1,372 @@
+namespace sheets
+
+// Insert → Icons: the Insert Icons dialog over the bundled Lucide icons
+// (icons_data.blood), with categories, search and several picks at once.
+// An icon goes in as Excel inserts one: a picture whose a:blip is a PNG
+// fallback with the SVG in an asvg:svgBlip extension. Sheets draws the SVG
+// (svg_paint.blood), not the fallback; Graphics Fill recolours the SVG and
+// writes a new fallback. Excel's own icons read, draw, recolour and keep
+// their XML the same way.
+
+priv struct IconEntry { name: str, cats: Vec<u64> = [], tags: str = "", body: str = "" }
+
+priv struct IconDraft {
+    // 0 is All; k is category k-1 of ICON_CATEGORIES.
+    category: u64 = 0,
+    search: str = "",
+    // Catalogue indices in the order they were picked.
+    chosen: Vec<u64> = [],
+    page: u64 = 0,
+}
+
+priv const ICON_PAGE: u64 = 40
+priv const ICON_COLUMNS: u64 = 8
+// Excel inserts an icon one inch square.
+priv const ICON_EMU: u64 = 914400
+
+priv fn icon_categories() -> Vec<str> {
+    let out: Vec<str> = []
+    for c in ICON_CATEGORIES.split("|") { out.push(c.clone()) }
+    out
+}
+
+// The catalogue, unpacked once and kept in the Book (b.icons).
+priv fn icon_catalog() -> Vec<IconEntry> {
+    let out: Vec<IconEntry> = []
+    let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(ICON_DATA).view_of(),.Standard) else { return out }
+    let .Ok(raw) = try std.compress.deflate.inflate_zlib(bytes.view_of(),std.compress.deflate.Options { max_out: 1048576 }) else { return out }
+    let .Ok(text) = try raw.to_str() else { return out }
+    for line in text.split("\n") {
+        let f = line.split("\t")
+        if f.len()!=4 { continue }
+        let cats: Vec<u64> = []
+        for c in f[1].split(",") { let n = std.num.parse_u64(c) ?? std.u64.MAX
+            if n!=std.u64.MAX { cats.push(n) } }
+        out.push(IconEntry { name: f[0].clone(),cats,tags: f[2].clone(),body: f[3].clone() })
+    }
+    out
+}
+
+// "chart-bar" reads as "Chart bar", which is also the icon's alt text.
+priv fn icon_title(name: str) -> str {
+    let words = name.replace("-"," ")
+    if words.is_empty() { return words }
+    "${std.text.upper(words[0..1])}${words[1..words.len()]}"
+}
+
+priv fn icon_svg(e: IconEntry,rgb: u32) -> str {
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"96\" height=\"96\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#${rule_hex(rgb)}\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">${e.body}</svg>"
+}
+
+// Search matches the icon's name and tags; with no search the chosen
+// category's icons show, or all of them.
+priv fn icon_matches(list: Vec<IconEntry>,d: IconDraft) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let query = std.text.lower(std.text.trim(d.search))
+    for i in 0..list.len() {
+        let e = list[i]
+        if !query.is_empty() {
+            let words = "${e.name.replace("-"," ")},${e.tags}"
+            if words.contains(query) { out.push(i) }
+            continue
+        }
+        if d.category==0 || e.cats.contains(d.category-1) { out.push(i) }
+    }
+    out
+}
+
+priv fn open_icons(mut b: Book) {
+    if b.pages[b.tab].locked { b.info = "Protected sheet"
+        return }
+    if b.icons.is_empty() { b.icons = icon_catalog() }
+    if b.icons.is_empty() { b.info = "The icons could not be loaded"
+        return }
+    b.icon_dialog = .Some(IconDraft {})
+}
+
+// Rasterize an SVG for its PNG fallback at twice the object's size, as
+// Excel keeps a sharper fallback than the object's own pixels.
+priv fn icon_fallback(svg: str,cx: u64,cy: u64) -> Vec<u8> fails { Invalid } {
+    let art = svg_parse(svg)?
+    let w = std.num.clamp(cx/EMU_PER_PIXEL*2,16u64,512u64)
+    let h = std.num.clamp(cy/EMU_PER_PIXEL*2,16u64,512u64)
+    let .Ok(png) = try image.png_encode(svg_raster(art,w,h,0x000000)) else { fail .File }
+    png.view_of().to_vec()
+}
+
+// Insert the picked icons at the active cell, each a little below and to
+// the right of the one before, in one undo step.
+priv fn insert_icons(mut b: Book,picks: Vec<u64>) fails { Invalid } {
+    let tab = b.tab
+    if b.pages[tab].locked { b.info = "Protected sheet"
+        return }
+    if picks.is_empty() { b.info = "Choose one or more icons"
+        return }
+    let before = b.pages[tab].shapes.len()
+    if before+picks.len()>256 { b.info = "This sheet has too many objects"
+        return }
+    let next = b.pages[tab].shapes.clone()
+    let selected = b.pages[tab].selected
+    let l = std.num.min(selected%16384,16380)
+    let t = std.num.min(selected/16384,1048568)
+    let x0 = emu_span(b.pages[tab],true,0,0,l,0)
+    let y0 = emu_span(b.pages[tab],false,0,0,t,0)
+    let names: Vec<str> = []
+    for k in 0..picks.len() {
+        if picks[k]>=b.icons.len() { continue }
+        let e = b.icons[picks[k]].clone()
+        let svg = icon_svg(e,0x000000)
+        let png = icon_fallback(svg,ICON_EMU,ICON_EMU)?
+        let svg_key = picture_key(b.pages,"svg")
+        b.pages[tab].shape_media.insert(svg_key.clone(),std.bytes.of_str(svg))
+        let png_key = picture_key(b.pages,"png")
+        b.pages[tab].shape_media.insert(png_key.clone(),png)
+        let s = new_shape(b.pages[tab],"pic",false,move ChartFrame { changed: true })
+        s.media = png_key
+        s.svg = svg_key
+        s.frame.descr = icon_title(e.name)
+        let shift = k*190500
+        place_shape_emu(b.pages[tab],mut s,x0+shift,y0+shift,ICON_EMU,ICON_EMU)
+        s.name = "Graphic ${next.len()+1}"
+        names.push(icon_title(e.name))
+        next.push(move s)
+    }
+    let gone = b.pages[tab].deleted_shapes.clone()
+    let count = next.len()-before
+    commit_shapes(mut b,move next,move gone,if count==1 { "Icon inserted: ${names[0]}" } else { "$count icons inserted" })
+    b.shape_index = b.pages[tab].shapes.len()-1
+    b.shape_picks = [b.shape_index]
+    b.shape_name = b.pages[tab].shapes[b.shape_index].name.clone()
+    b.shape_text = ""
+    b.ribbon = "Shape Format"
+    b.ribbon_page = 0
+}
+
+priv fn icon_selected(b: Book) -> bool {
+    shape_active(b) && b.pages[b.tab].shapes[b.shape_index].kind=="pic" && !b.pages[b.tab].shapes[b.shape_index].svg.is_empty()
+}
+
+// Graphics Format → Graphics Fill: recolour the SVG and write a new
+// fallback. A loaded icon becomes a new object with the new parts (its
+// old anchor is removed), since its relationships are shared by nothing
+// Sheets rewrites in place.
+priv fn recolor_icon(mut b: Book,rgb: u32) fails { Invalid } {
+    if !icon_selected(b) { b.info = "Select an icon to change its fill"
+        return }
+    let tab = b.tab
+    let i = b.shape_index
+    let p = b.pages[tab]
+    let s = p.shapes[i].clone()
+    if p.locked || s.locked { b.info = "Protected object"
+        return }
+    let .Some(bytes) = p.shape_media.get_view(s.svg) else { b.info = "The icon's SVG is missing"
+        return }
+    let .Ok(text) = try std.text.from_utf8(bytes.view_of().to_vec()) else { b.info = "The icon's SVG cannot be read"
+        return }
+    let svg = svg_recolor(text,rgb)?
+    let (_,_,cx,cy) = shape_box_emu(p,s)
+    let png = icon_fallback(svg,cx,cy)?
+    let svg_key = picture_key(b.pages,"svg")
+    b.pages[tab].shape_media.insert(svg_key.clone(),std.bytes.of_str(svg))
+    let png_key = picture_key(b.pages,"png")
+    b.pages[tab].shape_media.insert(png_key.clone(),png)
+    let next = b.pages[tab].shapes.clone()
+    let gone = b.pages[tab].deleted_shapes.clone()
+    let c = next[i].clone()
+    if !c.added {
+        gone.push(s.frame.clone())
+        c.frame = placed_frame(b.pages[tab],s)
+        c.frame.drawing = ""
+        c.frame.id = ""
+        c.frame.changed = true
+        c.added = true
+        if c.anchor!="two" {
+            c.frame.edit_as = shape_placement(s)
+            c.anchor = "two"
+        }
+        settle_shape(b.pages[tab],mut c)
+    }
+    c.svg = svg_key
+    c.media = png_key
+    next[i] = move c
+    commit_shapes(mut b,move next,move gone,"Graphics Fill: #${rule_hex(rgb)}")
+    b.ribbon = "Shape Format"
+    b.ribbon_page = 0
+}
+
+// Theme and standard colours, as Excel's Graphics Fill menu lists them.
+priv fn graphics_fill_colors() -> Vec<(str,u32)> {
+    [("Black, Text 1",0x000000u32),("White, Background 1",0xffffff),("Blue-Gray, Text 2",0x44546a),("Blue, Accent 1",0x4472c4),("Orange, Accent 2",0xed7d31),
+        ("Gray, Accent 3",0xa5a5a5),("Gold, Accent 4",0xffc000),("Blue, Accent 5",0x5b9bd5),("Green, Accent 6",0x70ad47),("Dark Red",0xc00000),("Red",0xff0000),
+        ("Yellow",0xffff00),("Light Green",0x92d050),("Green",0x00b050),("Blue",0x0070c0),("Dark Blue",0x002060),("Purple",0x7030a0)]
+}
+
+priv fn graphics_fill_buttons(mut v: ui.View<Msg>,mut strip: RibbonStrip) {
+    let list = graphics_fill_colors()
+    for (name,rgb) in list {
+        let look = v.style(ui.Style { bg: color(rgb),hover_bg: color(rgb),color: color(if rgb==0xffffff { 0x000000 } else { rgb }),border: color(0x8a948e),border_w: 1.0,radius: 3.0,font: ui.Font { size_pt: 11.0,align: .Center } })
+        ribbon_button(mut strip,"iconFill${rule_hex(rgb)}",if rgb==0xffffff { "□" } else { "■" },look,.Run { op: "icon:fill:${rule_hex(rgb)}" })
+        let _ = name
+    }
+}
+
+priv fn icon_command(mut b: Book,op: str) -> bool {
+    if !op.starts_with("icon:") { return false }
+    let rest = op[5..op.len()]
+    if rest=="open" { open_icons(mut b)
+        return true }
+    if rest.starts_with("fill:") {
+        let rgb = rule_rgb(rest[5..rest.len()]) ?? 0
+        if (try recolor_icon(mut b,rgb)).is_err() { b.info = "The icon could not be recoloured" }
+        return true
+    }
+    let .Some(d) = b.icon_dialog.clone() else { return true }
+    if rest=="cancel" { b.icon_dialog = .None
+        return true }
+    if rest.starts_with("cat:") {
+        d.category = std.num.min(std.num.parse_u64(rest[4..rest.len()]) ?? 0,icon_categories().len())
+        d.search = ""
+        d.page = 0
+    } else if rest.starts_with("pick:") {
+        let n = std.num.parse_u64(rest[5..rest.len()]) ?? std.u64.MAX
+        if n<b.icons.len() {
+            if d.chosen.contains(n) { d.chosen.retain { k => k!=n } } else { d.chosen.push(n) }
+        }
+    } else if rest=="next" {
+        if (d.page+1)*ICON_PAGE<icon_matches(b.icons,d).len() { d.page += 1 }
+    } else if rest=="prev" {
+        if d.page>0 { d.page -= 1 }
+    } else if rest=="insert" {
+        b.icon_dialog = .None
+        if (try insert_icons(mut b,d.chosen)).is_err() { b.info = "The icons could not be inserted" }
+        return true
+    }
+    b.icon_dialog = .Some(d)
+    true
+}
+
+priv fn icon_setting(mut b: Book,key: str,text: str) -> bool {
+    if key!="iconSearch" { return false }
+    let .Some(d) = b.icon_dialog.clone() else { return false }
+    d.search = text.clone()
+    d.page = 0
+    b.icon_dialog = .Some(d)
+    true
+}
+
+// One icon drawn as its strokes in a w by h box.
+priv fn icon_canvas(mut v: ui.View<Msg>,key: str,e: IconEntry,w: f32,h: f32,ink: u32) {
+    let .Ok(art) = try svg_parse(icon_svg(e,ink)) else { return }
+    v.canvas_static(key,ui.Size { w,h }) { mut ctx => paint_svg_strokes(mut ctx,art,w,h,ink) }
+}
+
+priv fn icon_dialog_view(b: Book,d: IconDraft,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    let cell = v.style(ui.Style { bg: color(0xffffff),hover_bg: color(0xe8f3ec),border: color(0xd0d7d3),border_w: 1.0,radius: 3.0,pad: ui.Insets.xy(8.0,8.0) })
+    let picked = v.style(ui.Style { bg: color(0xd6ecdf),hover_bg: color(0xc8e4d4),border: color(0x107c41),border_w: 2.0,radius: 3.0,pad: ui.Insets.xy(8.0,8.0) })
+    v.key(.Enter,ui.Mods {},.Run { op: "icon:insert" })
+    v.key(.Escape,ui.Mods {},.Run { op: "icon:cancel" })
+    let found = icon_matches(b.icons,d)
+    let cats = icon_categories()
+    macro_frame(mut v,s,"icons",760.0,620.0) { mut v =>
+        v.text_box("title","Insert Icons",.Fill,.Fixed(28.0),s.title)
+        v.row("search",ui.Box { h: .Fixed(32.0),gap: 8.0 }) { mut v =>
+            v.text_box("label","Search:",.Fixed(60.0),.Fill,s.muted)
+            v.field("iconSearch","Search icons, such as chart, mail or star",d.search,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "iconSearch",text: t } }
+        }
+        v.row("body",ui.Box { h: .Fill,gap: 10.0 }) { mut v =>
+            v.scroll("categories",ui.Box { w: .Fixed(190.0),h: .Fill,gap: 2.0 }) { mut v =>
+                let all = d.search.trim().is_empty()
+                v.button_box("cat0","All",.Fill,.Fixed(24.0),if all && d.category==0 { s.chosen } else { s.row },.Run { op: "icon:cat:0" })
+                for i in 0..cats.len() {
+                    v.button_box("cat${i+1}",cats[i],.Fill,.Fixed(24.0),if all && d.category==i+1 { s.chosen } else { s.row },.Run { op: "icon:cat:${i+1}" })
+                }
+            }
+            v.col("grid",ui.Box { w: .Fill,h: .Fill,gap: 6.0 }) { mut v =>
+                if found.is_empty() { v.text_box("none","No icons match your search",.Fill,.Fixed(26.0),s.muted) }
+                let start = d.page*ICON_PAGE
+                let stop = std.num.min(found.len(),start+ICON_PAGE)
+                let row: u64 = 0
+                while start+row*ICON_COLUMNS<stop {
+                    let first = start+row*ICON_COLUMNS
+                    v.row("r$row",ui.Box { h: .Fixed(58.0),gap: 6.0 }) { mut v =>
+                        for j in first..std.num.min(first+ICON_COLUMNS,stop) {
+                            let n = found[j]
+                            let e = b.icons[n]
+                            v.stack("i$n",ui.Box { w: .Fixed(58.0),h: .Fixed(58.0),style: if d.chosen.contains(n) { picked } else { cell } }) { mut v =>
+                                v.on_click(.Run { op: "icon:pick:$n" })
+                                icon_canvas(mut v,"art",e,40.0,40.0,0x222823)
+                            }
+                        }
+                    }
+                    row += 1
+                }
+            }
+        }
+        let start = d.page*ICON_PAGE
+        let stop = std.num.min(found.len(),start+ICON_PAGE)
+        v.row("pages",ui.Box { h: .Fixed(26.0),gap: 8.0 }) { mut v =>
+            v.button_box("prev","‹",.Fixed(36.0),.Fill,s.plain,.Run { op: "icon:prev" })
+            v.text_box("count","${if found.is_empty() { 0 } else { start+1 }}-$stop of ${found.len()}",.Fixed(120.0),.Fill,s.muted)
+            v.button_box("next","›",.Fixed(36.0),.Fill,s.plain,.Run { op: "icon:next" })
+            let last = if d.chosen.is_empty() { "" } else { icon_title(b.icons[d.chosen[d.chosen.len()-1]].name) }
+            v.text_box("picked",if d.chosen.is_empty() { "Click icons to choose them" } else { "${d.chosen.len()} chosen: $last" },.Fill,.Fill,s.text)
+        }
+        v.text_box("source","Icons from Lucide (ISC licence).",.Fill,.Fixed(20.0),s.muted)
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("insert",if d.chosen.len()>1 { "Insert (${d.chosen.len()})" } else { "Insert" },.Fixed(110.0),.Fill,if d.chosen.is_empty() { s.disabled } else { s.primary },.Run { op: "icon:insert" })
+            v.button_box("cancel","Cancel",.Fixed(96.0),.Fill,s.plain,.Run { op: "icon:cancel" })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing icons on the sheet.
+
+// The parsed SVG of every shown icon, and for filled ones a rasterized
+// copy to upload, refreshed before each frame (decode_shape_media).
+priv fn decode_icon_art(mut b: Book) {
+    if b.tab>=b.pages.len() { return }
+    for s in b.pages[b.tab].shapes {
+        if s.kind!="pic" || s.svg.is_empty() || b.svg_arts.contains(s.svg) || b.shape_invalid.contains(s.svg) { continue }
+        let _ = b.shape_invalid.insert(s.svg.clone())
+        let .Some(bytes) = b.pages[b.tab].shape_media.get_view(s.svg) else { continue }
+        let .Ok(text) = try std.text.from_utf8(bytes.view_of().to_vec()) else { continue }
+        let .Ok(art) = try svg_parse(text) else { continue }
+        if !svg_strokes_only(art) {
+            let side: f64 = 384.0
+            let scale = std.f64.min(side/art.vw,side/art.vh)
+            let w = std.num.max((art.vw*scale).to_u64(),1u64)
+            let h = std.num.max((art.vh*scale).to_u64(),1u64)
+            if b.shape_pixels+w*h>33554432 { continue }
+            b.shape_pixels += w*h
+            b.shape_images.insert("${s.svg}#svg",svg_raster(art,w,h,0x000000))
+        }
+        let _ = b.shape_invalid.remove(s.svg)
+        b.svg_arts.insert(s.svg.clone(),move art)
+    }
+}
+
+// An icon on the sheet: strokes on a canvas, fills from the rasterized
+// SVG. Turned and flipped icons draw their fallback picture.
+priv fn icon_content(mut v: ui.View<Msg>,b: Book,s: FloatShape,bw: f32,bh: f32) -> bool {
+    if s.rot!=0 || s.flip_h || s.flip_v { return false }
+    let .Some(art) = b.svg_arts.get_view(s.svg) else { return false }
+    if svg_strokes_only(art) {
+        v.canvas_static("svg",ui.Size { w: bw,h: bh }) { mut ctx => paint_svg_strokes(mut ctx,art,bw,bh,0x000000) }
+        v.describe_image(s.name)
+        return true
+    }
+    let .Some(texture) = b.shape_textures.lookup("${s.svg}#svg") else { return false }
+    if texture.is_none() { return false }
+    let f = svg_fit(art,bw.to_f64(),bh.to_f64())
+    let w = (art.vw*f.scale).to_f32()
+    let h = (art.vh*f.scale).to_f32()
+    v.row("svgBox",ui.Box { w: .Fill,h: .Fill,align: .Center,justify: .Center }) { mut v =>
+        v.image("svg",ui.Size { w,h },texture)
+    }
+    v.describe_image(s.name)
+    true
+}

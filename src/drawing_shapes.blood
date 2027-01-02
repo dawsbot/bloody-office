@@ -44,6 +44,10 @@ priv struct FloatShape {
     // holds the same linear format.
     equation: bool = false,
     math: str = "",
+    // An icon (Insert → Icons, or Excel's): the media key of its SVG, drawn
+    // instead of `media`, which holds the PNG fallback (a:blip with an
+    // asvg:svgBlip extension).
+    svg: str = "",
 }
 
 // One object inside a group. Its place is a fraction of the group's box,
@@ -461,6 +465,10 @@ priv fn read_object(mut s: FloatShape,part: str,pic: bool,connector: bool,images
         s.media = path
         s.fill = .None
         s.line = .None
+        for node in elements(part,"svgBlip")? {
+            let svg = images.get(attr(node.tag,part,"embed")) ?? ""
+            if !svg.is_empty() { s.svg = svg }
+        }
         read_shape_paint(mut s,part)?
         return
     }
@@ -574,6 +582,7 @@ priv fn read_shapes(z: zip.Archive,mut p: Page) {
             // An id shared by two objects cannot be saved safely: keep both as they are.
             if (seen.get(s.frame.id) ?? 0)!=1 { continue }
             let wanted: Vec<str> = if s.kind=="pic" { [s.media.clone()] } else { [] }
+            if !s.svg.is_empty() { wanted.push(s.svg.clone()) }
             for m in s.members { if m.kind=="pic" { wanted.push(m.media.clone()) } }
             let missing = false
             for media in wanted {
@@ -798,14 +807,15 @@ priv fn xfrm_xml(s: FloatShape,x: u64,y: u64,cx: u64,cy: u64,child: str) -> str 
 
 // One pic, sp or cxnSp at an EMU box (the box is in the group's child
 // space for group members, and 0,0 for a top-level object).
-priv fn object_xml(s: FloatShape,id: u64,rid: str,x: u64,y: u64,cx: u64,cy: u64) -> str {
+priv fn object_xml(s: FloatShape,id: u64,rid: str,svg_rid: str,x: u64,y: u64,cx: u64,cy: u64) -> str {
     let xfrm = xfrm_xml(s,x,y,cx,cy,"")
     let hidden = if s.hidden { " hidden=\"1\"" } else { "" }
     let names = new_alt_names(id,s.name,hidden,s.frame)
     let geometry = if s.kind=="pic" || s.text_box { "rect" } else if s.kind=="arrow" { "line" } else { s.kind.clone() }
     let prst = "<a:prstGeom prst=\"$geometry\"><a:avLst/></a:prstGeom>"
     if s.kind=="pic" {
-        return "<xdr:pic><xdr:nvPicPr>$names<xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip xmlns:r=\"$DOC_REL\" r:embed=\"$rid\"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr>$xfrm$prst</xdr:spPr></xdr:pic>"
+        let blip = if svg_rid.is_empty() { "<a:blip xmlns:r=\"$DOC_REL\" r:embed=\"$rid\"/>" } else { "<a:blip xmlns:r=\"$DOC_REL\" r:embed=\"$rid\"><a:extLst><a:ext uri=\"$SVG_BLIP_EXT\"><asvg:svgBlip xmlns:asvg=\"$SVG_NS\" r:embed=\"$svg_rid\"/></a:ext></a:extLst></a:blip>" }
+        return "<xdr:pic><xdr:nvPicPr>$names<xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill>$blip<a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr>$xfrm$prst</xdr:spPr></xdr:pic>"
     }
     if s.kind=="line" || s.kind=="arrow" {
         return "<xdr:cxnSp macro=\"\"><xdr:nvCxnSpPr>$names<xdr:cNvCxnSpPr/></xdr:nvCxnSpPr><xdr:spPr>$xfrm$prst${paint_xml(s)}</xdr:spPr></xdr:cxnSp>"
@@ -827,7 +837,7 @@ priv fn group_xml(s: FloatShape,id: u64,ids: Vec<u64>,rids: Vec<str>,x: u64,y: u
         let c = member_shape(m)
         let mx = x+(m.fx*cx.to_f64()).to_u64()
         let my = y+(m.fy*cy.to_f64()).to_u64()
-        out.push(object_xml(c,ids[i],rids[i],mx,my,(m.fw*cx.to_f64()).to_u64(),(m.fh*cy.to_f64()).to_u64()))
+        out.push(object_xml(c,ids[i],rids[i],"",mx,my,(m.fw*cx.to_f64()).to_u64(),(m.fh*cy.to_f64()).to_u64()))
     }
     out.push("</xdr:grpSp>")
     out
@@ -841,8 +851,12 @@ priv fn new_anchor_xml(p: Page,s: FloatShape,object: str) -> str {
     "<xdr:twoCellAnchor xmlns:xdr=\"$ns/spreadsheetDrawing\" xmlns:a=\"$ns/main\"$edit><xdr:from><xdr:col>${f.area.l}</xdr:col><xdr:colOff>${f.left}</xdr:colOff><xdr:row>${f.area.t}</xdr:row><xdr:rowOff>${f.top}</xdr:rowOff></xdr:from><xdr:to><xdr:col>${f.area.r}</xdr:col><xdr:colOff>${f.right}</xdr:colOff><xdr:row>${f.area.b}</xdr:row><xdr:rowOff>${f.bottom}</xdr:rowOff></xdr:to>$object<xdr:clientData/></xdr:twoCellAnchor>"
 }
 
+priv const SVG_NS: str = "http://schemas.microsoft.com/office/drawing/2016/SVG/main"
+priv const SVG_BLIP_EXT: str = "{96DAC541-7B7A-43D3-8B79-37D633B846F1}"
+
 priv fn media_extension(bytes: [u8]) -> str {
     if bytes.len()>=3 && bytes[0]==255 && bytes[1]==216 { return "jpeg" }
+    if is_svg_bytes(bytes) { return "svg" }
     "png"
 }
 
@@ -861,7 +875,8 @@ priv fn add_media(mut z: zip.Archive,bytes: [u8]) -> str fails { Invalid } {
         if std.text.ascii_lower_str(attr(e.tag,types,"Extension"))==ext { break true }
     } else { false }
     if !known {
-        let node = "<Default xmlns='http://schemas.openxmlformats.org/package/2006/content-types' Extension='$ext' ContentType='image/$ext'/>"
+        let kind = if ext=="svg" { "image/svg+xml" } else { "image/$ext" }
+        let node = "<Default xmlns='http://schemas.openxmlformats.org/package/2006/content-types' Extension='$ext' ContentType='$kind'/>"
         store_part(mut z,"[Content_Types].xml",add_chart_child(types,"Types",node)?)?
     }
     path
@@ -931,7 +946,8 @@ priv fn save_page_shapes(mut z: zip.Archive,p: Page,sheet: str) fails { Invalid 
                 group_xml(named,id,member_ids,rids,emu_span(p,true,0,0,f.area.l,f.left),emu_span(p,false,0,0,f.area.t,f.top),cx,cy)
             } else {
                 let rid = if s.kind=="pic" { object_media(mut z,p,drawing,s.media)? } else { "" }
-                object_xml(named,id,rid,0,0,cx,cy)
+                let svg_rid = if s.kind=="pic" && !s.svg.is_empty() { object_media(mut z,p,drawing,s.svg)? } else { "" }
+                object_xml(named,id,rid,svg_rid,0,0,cx,cy)
             }
             given[i] = "$id"
             text = add_chart_child(text,"wsDr",new_anchor_xml(p,named,object))?
@@ -968,6 +984,7 @@ priv fn shapes_drifted(p: Page) -> bool {
 }
 
 priv fn shape_label(s: FloatShape) -> str {
+    if s.kind=="pic" && !s.svg.is_empty() { return "Graphic" }
     match s.kind {
         "pic" => "Picture",
         "ellipse" => "Oval",
