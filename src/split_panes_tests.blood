@@ -1,0 +1,165 @@
+namespace sheets
+
+priv fn split_book() -> Book {
+    let b = Book { pages: [page("Panes")] }
+    for j in 0..40 { put(mut b.pages[0],j*16384,"r$j") }
+    navigate(mut b,"C6")
+    assert split_command(mut b,"split:toggle")
+    b
+}
+
+priv fn leads_with(list: Vec<u64>,want: Vec<u64>) -> bool {
+    if list.len()<want.len() { return false }
+    for i in 0..want.len() { if list[i]!=want[i] { return false } }
+    true
+}
+
+priv fn panes_reopened(b: Book) -> Book fails { Invalid } {
+    let bytes = workbook_bytes(b)?
+    Book { pages: unpack(bytes)?,original_xlsx: bytes }
+}
+
+priv fn split_sheet_xml(b: Book) -> str fails { Invalid } {
+    let .Ok(z) = try zip.Archive.from_bytes_with(workbook_bytes(b)?,xlsx_limits()) else { fail .File }
+    xml_part(z,"xl/worksheets/sheet1.xml")?
+}
+
+test "Four split panes scroll on their own, sharing rows and columns as in Excel" {
+    let b = split_book()
+    let p = b.pages[0]
+    assert p.panes==SplitPanes { rows: 5,cols: 2,top: 0,left: 0,right: .Some(2) } && p.scroll_row==.Some(5)
+    let axes = grid_axes(p,900.0,500.0)
+    assert axes.upper==5 && axes.west==2 && leads_with(axes.rows,[0,1,2,3,4,5]) && leads_with(axes.cols,[0,1,2]) && axes.top==5
+    // The wheel over the top panes moves only their rows.
+    split_scroll(mut b.pages[0],"topRight",54.0,0.0)
+    assert b.pages[0].panes.top==2 && b.pages[0].scroll_row==.Some(5)
+    let upper = grid_axes(b.pages[0],900.0,500.0)
+    assert leads_with(upper.rows,[2,3,4,5,6,5])
+    // The wheel over the bottom panes moves only theirs.
+    split_scroll(mut b.pages[0],"bottomLeft",270.0,0.0)
+    assert b.pages[0].panes.top==2 && b.pages[0].scroll_row==.Some(15)
+    // Sideways, the left panes and the right panes move apart.
+    split_scroll(mut b.pages[0],"topLeft",0.0,110.0)
+    assert b.pages[0].panes.left==1 && b.pages[0].panes.right==.Some(2)
+    split_scroll(mut b.pages[0],"bottomRight",0.0,220.0)
+    assert b.pages[0].panes.left==1 && b.pages[0].panes.right==.Some(4)
+    let side = grid_axes(b.pages[0],900.0,500.0)
+    assert leads_with(side.cols,[1,2,4]) && side.west==2
+    // A keyboard move inside the top panes leaves the bottom panes alone.
+    navigate(mut b,"D4")
+    b.pages[0].scroll_row = .Some(15)
+    follow_selection(mut b.pages[0])
+    assert b.pages[0].scroll_row==.Some(15) && b.pages[0].panes.right==.None
+    b.pages[0].selected = 30*16384+3
+    follow_selection(mut b.pages[0])
+    let follow = grid_axes(b.pages[0],900.0,500.0)
+    assert b.pages[0].scroll_row.is_none() && follow.rows.contains(30) && follow.top>=7
+}
+
+test "Dragging a split bar moves it and double-clicking removes it" {
+    let b = split_book()
+    assert split_command(mut b,"split:grab:rows") && b.split_drag=="rows"
+    assert split_command(mut b,"split:set:7:-") && b.pages[0].panes.rows==7 && b.pages[0].panes.cols==2
+    assert split_command(mut b,"split:drop:3:-") && b.split_drag.is_empty() && b.pages[0].panes.rows==3
+    assert split_command(mut b,"split:drop:-:4") && b.pages[0].panes.cols==4
+    // The pointer position maps to the nearest row edge: rows are 26 + 1.
+    assert split_count_at(b.pages[0],false,27.0+27.0*2.0+5.0)==2 && split_count_at(b.pages[0],false,27.0+27.0*2.0+20.0)==3
+    assert bar_hit(100.0,30.0,0.0,28.0)=="rows" && bar_hit(300.0,200.0,300.0,0.0)=="cols" && bar_hit(300.0,28.0,299.0,28.0)=="both" && bar_hit(10.0,10.0,300.0,200.0)==""
+    assert split_command(mut b,"split:remove:cols") && b.pages[0].panes.cols==0 && b.pages[0].panes.rows==3
+    assert split_command(mut b,"split:remove:rows") && !split_on(b.pages[0]) && b.info=="Removed split"
+    let c = split_book()
+    assert split_command(mut c,"split:drop:0:0") && !split_on(c.pages[0])
+    // Freeze Panes and Split still replace each other.
+    let d = split_book()
+    assert decorate(mut d,"freeze") && !split_on(d.pages[0]) && d.pages[0].frozen==5*16384+2
+    assert split_command(mut d,"split:set:2:-") && d.pages[0].frozen==0 && d.pages[0].panes.rows==2
+}
+
+test "A split saves as state split with a selection per pane and reopens" {
+    let b = split_book()
+    assert change_size(mut b.pages[0],true,0,200.0) && change_size(mut b.pages[0],false,1,40.0)
+    navigate(mut b,"E9")
+    b.pages[0].scroll_row = .Some(5)
+    let .Ok(xml) = try split_sheet_xml(b) else { assert false
+        return }
+    // xSplit: heading 375 + A (200+5)*15 + B 960; ySplit: heading 300 + four default rows + 40*15.
+    assert xml.contains("<sheetView workbookViewId=\"0\" topLeftCell=\"A1\"><pane xSplit=\"4410\" ySplit=\"2100\" topLeftCell=\"C6\" activePane=\"bottomRight\" state=\"split\"/>") || xml.contains("topLeftCell=\"A1\" workbookViewId=\"0\"><pane xSplit=\"4410\" ySplit=\"2100\" topLeftCell=\"C6\" activePane=\"bottomRight\" state=\"split\"/>")
+    assert xml.contains("<selection activeCell=\"A1\" sqref=\"A1\"/><selection pane=\"topRight\" activeCell=\"C1\" sqref=\"C1\"/><selection pane=\"bottomLeft\" activeCell=\"A6\" sqref=\"A6\"/><selection pane=\"bottomRight\" activeCell=\"E9\" sqref=\"E9\"/>")
+    let .Ok(c) = try panes_reopened(b) else { assert false
+        return }
+    assert c.pages[0].panes==b.pages[0].panes && c.pages[0].scroll_row==.Some(5) && c.pages[0].panes_read==c.pages[0].panes
+    // Scrolled panes, saved over the opened file, and reopened again.
+    split_scroll(mut c.pages[0],"topLeft",27.0,110.0)
+    c.pages[0].scroll_row = .Some(20)
+    let .Ok(d) = try panes_reopened(c) else { assert false
+        return }
+    assert d.pages[0].panes==c.pages[0].panes && d.pages[0].panes.top==1 && d.pages[0].panes.left==1 && d.pages[0].scroll_row==.Some(20)
+    // Removing the split drops its pane; Freeze Panes still saves as frozen.
+    assert split_command(mut d,"split:toggle") && !split_on(d.pages[0])
+    let .Ok(plain) = try split_sheet_xml(d) else { assert false
+        return }
+    assert !plain.contains("<pane") && !plain.contains("state=\"split\"")
+    let .Ok(e) = try panes_reopened(d) else { assert false
+        return }
+    assert !split_on(e.pages[0])
+    navigate(mut e,"B3")
+    assert decorate(mut e,"freeze")
+    let .Ok(frozen) = try split_sheet_xml(e) else { assert false
+        return }
+    assert frozen.contains("state='frozen'") && !frozen.contains("state=\"split\"")
+    let .Ok(f) = try panes_reopened(e) else { assert false
+        return }
+    assert f.pages[0].frozen==2*16384+1 && !split_on(f.pages[0])
+}
+
+test "An Excel split opens with its panes, top and left only splits too" {
+    let p = page("Excel")
+    // Excel leaves state out for a split: it is the default.
+    read_pane_view(mut p,"<worksheet><sheetViews><sheetView tabSelected=\"1\" zoomScale=\"85\" topLeftCell=\"B3\" workbookViewId=\"0\"><pane xSplit=\"2205\" ySplit=\"1200\" topLeftCell=\"F20\" activePane=\"bottomRight\"/><selection pane=\"bottomRight\" activeCell=\"G21\" sqref=\"G21\"/></sheetView></sheetViews><sheetData/></worksheet>")
+    assert p.panes==SplitPanes { rows: 3,cols: 2,top: 2,left: 1,right: .Some(5) } && p.scroll_row==.Some(19) && p.zoom==85 && p.zoom_read==85
+    let rows = page("Rows")
+    read_pane_view(mut rows,"<worksheet><sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"900\" topLeftCell=\"A12\" activePane=\"bottomLeft\" state=\"split\"/></sheetView></sheetViews><sheetData/></worksheet>")
+    assert rows.panes==SplitPanes { rows: 2 } && rows.scroll_row==.Some(11)
+    let frozen = page("Frozen")
+    read_features(mut frozen,"<worksheet><sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"2\" topLeftCell=\"A3\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews><sheetData/></worksheet>")?
+    read_pane_view(mut frozen,"<worksheet><sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"2\" topLeftCell=\"A3\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews><sheetData/></worksheet>")
+    assert !split_on(frozen) && frozen.frozen==2*16384
+}
+
+test "Zoom saves as zoomScale on the sheet view and reads back from 10% to 400%" {
+    let b = Book { pages: [page("Z"),page("Y")] }
+    b.pages[0].zoom = 10
+    b.pages[1].zoom = 400
+    let .Ok(c) = try panes_reopened(b) else { assert false
+        return }
+    assert c.pages[0].zoom==10 && c.pages[1].zoom==400
+    let .Ok(xml) = try split_sheet_xml(b) else { assert false
+        return }
+    assert xml.contains("zoomScale=\"10\"")
+    // Back to 100% drops the attribute; an unchanged zoom keeps the file's XML.
+    c.pages[0].zoom = 100
+    let .Ok(plain) = try split_sheet_xml(c) else { assert false
+        return }
+    assert !plain.contains("zoomScale")
+    let .Ok(d) = try panes_reopened(c) else { assert false
+        return }
+    assert d.pages[0].zoom==100 && d.pages[1].zoom==400 && !pane_view_changed(d.pages[1])
+}
+
+test "At 10% the grid draws only the cells on screen and fills the height" {
+    let p = page("Tiny")
+    p.zoom = 10
+    let axes = grid_axes(p,1000.0,500.0)
+    // Rows are 2.6 pixels and a gap: about 140 fill 500 pixels.
+    assert axes.rows.len()>=130 && axes.rows.len()<=200
+    assert axes.cols.len()>=80 && axes.cols.len()<=90
+    p.zoom = 100
+    let normal = grid_axes(p,1000.0,500.0)
+    assert normal.rows.len()<=22 && normal.cols.len()<=10
+}
+
+test "The Split and zoom ribbon check passes" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } { assert check_split_zoom_ribbon() }
+    }
+}
