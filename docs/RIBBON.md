@@ -158,7 +158,7 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Editing | AutoSum (Sum, Average, Count, Max, Min) | yes | |
 | Editing | Fill (Down, Right, Up, Left, Series, Flash Fill) | yes | |
 | Editing | Clear Contents, Clear Formats | yes | |
-| Editing | Clear All, Clear Comments, Clear Hyperlinks | partial | Clear Formats and Remove Link are separate |
+| Editing | Clear All, Clear Comments, Clear Hyperlinks | partial | New. **Home → Clear** opens Clear All, Clear Formats, Clear Contents, Clear Comments and Notes, Clear Hyperlinks and Remove Hyperlinks, each one undo step over every selected area. Clear All empties contents, formats, links, notes and threaded comments; Clear Hyperlinks keeps the blue underlined look, as Excel keeps the Hyperlink style, and Remove Hyperlinks also clears the linked cells' formats. Clear All and Clear Formats keep conditional formatting rules, which Excel takes off the cleared cells: a Sheets rule covers one rectangle, so it cannot lose part of its range |
 | Editing | Sort & Filter | yes | On the Data tab and the Home key tips |
 | Editing | Find, Replace, Go To, Go To Special | yes | |
 | Editing | Select Objects | partial | New. **Home → Find → Select Objects** selects every visible picture, shape, text box and group on the sheet at once, ready for Align, Group or Delete. Excel's pointer mode that draws a selection rectangle is missing |
