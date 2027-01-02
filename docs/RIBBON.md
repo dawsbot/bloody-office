@@ -21,7 +21,7 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 94 | 74 | 0 |
+| Ribbon commands (below) | 95 | 73 | 0 |
 | Windows shortcuts | 141 | 8 | 1 |
 | Mac shortcuts | 98 | 9 | 0 |
 
@@ -37,6 +37,11 @@ Ctrl+Shift+PageDown (group sheets) is now partial: grouping, entry, Clear and
 formatting work, tab Ctrl+click and the Ungroup Sheets menu do not.
 Ctrl+Shift+Enter (legacy array entry) is still missing. Before it the Windows
 shortcut counts were 141 / 7 / 2. Before that the shortcut counts were 137 / 4 / 9 on Windows and 96 / 8 / 3 on the Mac.
+
+View → Zoom now allows 10% to 400% as Excel does, so Zoom to Selection
+moved from partial to yes, and View → Window → Split gives four panes
+that scroll on their own and is saved. Before it the ribbon counts were
+94 / 74 / 0.
 
 The cloud rows now work offline: File → Share, Publish, Account and
 Feedback, Home → Analyze Data and Review → Translate. Each moved from
@@ -358,10 +363,10 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Workbook Views | Custom Views | partial | New. Add, Show and Delete views. A view keeps each sheet's selection, zoom and view mode, and, when chosen, print settings with the header and footer, and hidden rows and columns; Show also moves to the sheet that was active. Saved and read as `<customWorkbookViews>`, `<customSheetViews>` and the `Z_<GUID>_.wvu.Rows` and `.wvu.Cols` names. Filter settings in imported views are kept but not applied; Add and Delete do not undo, as in Excel |
 | Show | Gridlines | yes | |
 | Show | Formula Bar, Headings, Ruler | partial | Formula bar expands and collapses; it cannot be hidden |
-| Zoom | Zoom In, Zoom Out, 100% | yes | |
-| Zoom | Zoom to Selection | partial | Fits the selection to the grid and scrolls it to the top; zoom stays within Sheets' 60-200% range (Excel allows 10-400%) |
+| Zoom | Zoom In, Zoom Out, 100% | yes | 10% to 400% as in Excel, in 10% steps; Ctrl+mouse wheel zooms by 15%. Saved as `zoomScale` on the sheet view and read back. Sheets has no Zoom dialog: the status bar has −, 100% and + |
+| Zoom | Zoom to Selection | yes | Fits the selection to the grid (10% to 400%) and scrolls it to the top |
 | Window | Freeze Panes, Freeze Top Row, Freeze First Column | yes | |
-| Window | Split | partial | Splits above and left of the active cell and toggles off; replaces Freeze Panes and the reverse. The top and left panes keep their rows and columns but do not scroll on their own, and the split is not saved |
+| Window | Split | partial | Splits above and left of the active cell into up to four panes and toggles off; replaces Freeze Panes and the reverse. Each pane scrolls on its own: panes in the same row share vertical scrolling and panes in the same column share horizontal scrolling (the mouse wheel over a pane scrolls it; sideways wheel for columns). Drag a bar to move it, drag it to the edge or double-click it to remove it. Saved as `<pane xSplit ySplit topLeftCell activePane state="split">` with a `<selection pane=...>` for each pane, and Excel files with a split open with it; Freeze Panes still saves as `state="frozen"`. The bars snap to row and column edges, xSplit and ySplit use Excel's default heading, row and column sizes, and a split in a second window (New Window) is kept but not saved from Sheets. `scripts/verify-workbook.sh --split` checks it in desktop Excel; it has not been run yet |
 | Window | New Window, Arrange All, Hide, Unhide, View Side by Side, Switch Windows | partial | New. **All windows stay inside Sheets' one native window.** The UI runner can open more native windows, but it cannot place them and cannot tell which window a click came from, so a second workbook window is a second view drawn in the same window. **New Window** makes a view titled Book.xlsx:2 (the first becomes Book.xlsx:1); each window keeps its own active sheet, selection, scroll, zoom, frozen panes, view mode and gridlines, and edits show in every window. Only the active window has the full grid. **Arrange All** (Tiled, Horizontal, Vertical, Cascade; Windows of active workbook is always on, since Sheets opens one workbook per process) shows up to three other visible windows as read-only panes beside the grid (Tiled, Vertical) or below it (Horizontal); Cascade shows only the active window. A click in a pane makes that window active. **Hide** and **Unhide** (which lists hidden windows) work as in Excel, but Sheets keeps one window visible, so the last window cannot be hidden. **View Side by Side** shows the other window below the grid (with three or more it asks which); **Synchronous Scrolling** (on by default) moves both with the mouse wheel; **Reset Window Position** brings them back after Arrange All. **Switch Windows** lists the visible windows. Ctrl+W (File → Close) closes the active window while there are several. Saved as one `<workbookView>` per window in `<bookViews>` (activeTab, visibility, and xWindow, yWindow, windowWidth and windowHeight after Arrange All) and one `<sheetView workbookViewId="n">` per window on every sheet (tabSelected, showGridLines, zoomScale, view, topLeftCell, frozen pane and selection), and read back; windows nothing changed keep their XML. Per-window headings and Show Formulas are not separate yet. `scripts/verify-workbook.sh --windows` checks the result in desktop Excel; it has not been run yet |
 | Macros | View Macros | yes | |
 | Macros | Record Macro | partial | Records selecting cells, typing values and formulas (as R1C1), Bold, Fill Color, Number Format, Clear Contents and switching sheets into a Sub in a standard module; other commands, such as fonts, borders, fill series, sorting and inserting rows, are not recorded yet. The status bar shows Recording and stops it. The Macros button opens the Macros dialog |
