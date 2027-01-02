@@ -1,0 +1,298 @@
+namespace sheets
+
+// Saving ActiveX controls. A sheet whose controls did not change keeps
+// every part byte for byte. An edited control rewrites its persisted
+// properties (the .bin, the compound file's contents stream or the
+// property bag), its worksheet entries and its VML anchor; a new one gets
+// the parts Excel writes: xl/activeX/activeXN.xml with persistStreamInit,
+// the .bin (class id, then the Forms 2.0 stream), a preview picture, a VML
+// picture shape and a <control> entry with its fallback.
+
+// A picture of the control for Excel to show before it loads the control.
+priv fn ax_preview_emf(c: AxControl,w: u64,h: u64) -> Vec<u8> {
+    let e = Emf { w: std.num.max(w,4),h: std.num.max(h,4) }
+    let wi = e.w.to_i64()
+    let hi = e.h.to_i64()
+    let kind = c.props.kind
+    emf_select(mut e,emf_pen(mut e,if kind=="CommandButton" || kind=="ToggleButton" { 0xadadad } else if kind=="Label" || ax_checked_kind(kind) { ax_rgb(c.props.back) } else { 0x7a7a7a },1))
+    emf_select(mut e,emf_brush(mut e,ax_rgb(c.props.back)))
+    emf_rect(mut e,0,0,wi,hi)
+    let x: i64 = 4
+    if kind=="CheckBox" || kind=="OptionButton" {
+        emf_select(mut e,emf_pen(mut e,0x333333,1))
+        emf_select(mut e,emf_brush(mut e,0xffffff))
+        let s = std.num.min(13,hi-2)
+        emf_rect(mut e,2,(hi-s)/2,2+s,(hi-s)/2+s)
+        x = s+6
+    }
+    if c.props.caption.is_empty() { return emf_bytes(mut e) }
+    emf_record(mut e,18,[1])
+    emf_record(mut e,22,[0])
+    emf_record(mut e,24,[emf_colorref(ax_rgb(c.props.fore)).to_i64()])
+    let size = std.num.max((c.props.size*96.0/72.0).to_i64(),6)
+    emf_select(mut e,emf_font(mut e,size,c.props.bold))
+    let count = std.num.min(math_char_count(c.props.caption),60).to_i64()
+    let advance = emf_advance(size)
+    if kind=="CommandButton" || kind=="ToggleButton" { x = std.num.max((wi-count*advance)/2,2) }
+    emf_text(mut e,x,std.num.max((hi-size)/2,0),c.props.caption,advance)
+    emf_bytes(mut e)
+}
+
+priv fn ax_ocx_xml(c: AxControl) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\r\n<ax:ocx ax:classid=\"${c.classid}\" ax:persistence=\"persistStreamInit\" r:id=\"rId1\" xmlns:ax=\"$AX_NS\" xmlns:r=\"$DOC_REL\"/>"
+}
+
+priv fn ax_anchor_xml(f: ChartFrame) -> str {
+    "<anchor moveWithCells=\"1\"><from><xdr:col xmlns:xdr=\"$XDR_NS\">${f.area.l}</xdr:col><xdr:colOff xmlns:xdr=\"$XDR_NS\">${f.left}</xdr:colOff><xdr:row xmlns:xdr=\"$XDR_NS\">${f.area.t}</xdr:row><xdr:rowOff xmlns:xdr=\"$XDR_NS\">${f.top}</xdr:rowOff></from><to><xdr:col xmlns:xdr=\"$XDR_NS\">${f.area.r}</xdr:col><xdr:colOff xmlns:xdr=\"$XDR_NS\">${f.right}</xdr:colOff><xdr:row xmlns:xdr=\"$XDR_NS\">${f.area.b}</xdr:row><xdr:rowOff xmlns:xdr=\"$XDR_NS\">${f.bottom}</xdr:rowOff></to></anchor>"
+}
+
+priv fn ax_links_attrs(c: AxControl) -> str {
+    let out = ""
+    if !c.link.is_empty() { out.push(" linkedCell=\"${xml_attr_text(c.link)}\"") }
+    if !c.range.is_empty() { out.push(" listFillRange=\"${xml_attr_text(c.range)}\"") }
+    out
+}
+
+priv fn ax_entry_choice(c: AxControl,rid: str,pic: str) -> str {
+    let head = "control xmlns:r=\"$DOC_REL\" shapeId=\"${c.shape_id}\" r:id=\"$rid\" name=\"${xml_attr_text(c.name)}\""
+    "<mc:AlternateContent xmlns:mc=\"$MC_NS\" xmlns:x14=\"$FC_X14_NS\"><mc:Choice Requires=\"x14\"><$head><controlPr defaultSize=\"0\" autoLine=\"0\"${ax_links_attrs(c)} r:id=\"$pic\">${ax_anchor_xml(c.frame)}</controlPr></control></mc:Choice><mc:Fallback><$head/></mc:Fallback></mc:AlternateContent>"
+}
+
+priv fn ax_entry_fallback(c: AxControl,rid: str) -> str {
+    "<control xmlns:r=\"$DOC_REL\" shapeId=\"${c.shape_id}\" r:id=\"$rid\" name=\"${xml_attr_text(c.name)}\"/>"
+}
+
+priv fn ax_vml_style(p: Page,c: AxControl,z: u64) -> str {
+    let (x,y,w,h) = ax_box_emu(p,c)
+    "position:absolute;margin-left:${control_points(x)};margin-top:${control_points(y)};width:${control_points(w)};height:${control_points(h)};z-index:$z${if c.visible { "" } else { ";visibility:hidden" }}"
+}
+
+priv fn ax_shape_xml(p: Page,c: AxControl,rid: str,z: u64) -> str {
+    "<v:shape $NOTE_NS id='${xml_attr_text(c.name)}' o:spid='_x0000_s${c.shape_id}' type='#_x0000_t201' style='${ax_vml_style(p,c,z)}' filled='f' stroked='f' o:insetmode='auto'><v:imagedata o:relid='$rid' o:title=''/><o:lock v:ext='edit' aspectratio='t'/><x:ClientData ObjectType='Pict'><x:SizeWithCells/><x:Anchor>${control_anchor(FormControl { frame: c.frame.clone() })}</x:Anchor><x:CF>Pict</x:CF><x:AutoPict/></x:ClientData></v:shape>"
+}
+
+// The persisted properties of an edited control, in its own persistence.
+priv fn ax_store_props(mut z: zip.Archive,c: AxControl) fails { Invalid } {
+    if !c.readable || c.part.is_empty() { return }
+    if c.persistence=="persistPropertyBag" {
+        let ocx = xml_part(z,c.part)?
+        let next = ax_write_bag(ocx,c.props)?
+        if next!=ocx { store_part(mut z,c.part,next)? }
+        return
+    }
+    if c.bin.is_empty() { return }
+    let old = part(z,c.bin)?
+    let fresh: Vec<u8> = ax_write_bin(c.props,c.prefixed)
+    if c.persistence=="persistStorage" {
+        let read: Option<Vec<CfbEntry>> = try cfb_entries(old)
+        let .Some(entries) = read else { return }
+        let done = false
+        for i in 0..entries.len() {
+            if !entries[i].storage && std.text.upper(entries[i].path)=="CONTENTS" {
+                entries[i].data = fresh.clone()
+                done = true
+            }
+        }
+        if !done { return }
+        let written: Option<Vec<u8>> = try cfb_write(entries)
+        let .Some(bytes) = written else { return }
+        fresh = bytes
+    }
+    if fresh!=old { store_part(mut z,c.bin,fresh)? }
+}
+
+priv fn ax_same_frame(a: ChartFrame,b: ChartFrame) -> bool {
+    a.area==b.area && a.left==b.left && a.top==b.top && a.right==b.right && a.bottom==b.bottom
+}
+
+// The sheet's <control> entries for an edited control: its name, links
+// and anchor.
+priv fn ax_patch_entries(sheet: str,c: AxControl) -> str fails { Invalid } {
+    let out = sheet.clone()
+    let old_name = if c.saved_name.is_empty() { c.name.clone() } else { c.saved_name.clone() }
+    let i: u64 = 0
+    loop {
+        let list = elements(out,"control")?
+        if i>=list.len() { break }
+        let e = list[i]
+        i += 1
+        if (std.num.parse_u64(attr(e.tag,out,"shapeId")) ?? 0)!=c.shape_id { continue }
+        let inner = out[e.tag.start..e.end].clone()
+        let next = inner.clone()
+        if xml.decode(attr(e.tag,out,"name"))!=c.name { next = put_attr(next,"control","name",c.name)? }
+        if e.tag.kind is .StartTag {
+            next = put_attr(next,"controlPr","linkedCell",c.link)?
+            next = put_attr(next,"controlPr","listFillRange",c.range)?
+            if ax_anchor(next)? is .Some(f) && !ax_same_frame(f,c.frame) {
+                let anchors = elements(next,"anchor")?
+                if anchors.len()==1 { next = splice(next,anchors[0].tag.start,anchors[0].end,ax_anchor_xml(c.frame)) }
+            }
+        }
+        if next!=inner { out = splice(out,e.tag.start,e.end,next) }
+        let _ = old_name
+    }
+    out
+}
+
+// Remove every entry of a deleted control, and the controls block once
+// no control is left in it.
+priv fn ax_cut_entries(sheet: str,gone: std.Set<u64>) -> str fails { Invalid } {
+    let out = sheet.clone()
+    let cut = true
+    while cut {
+        cut = false
+        for e in elements(out,"control")? {
+            if !gone.contains(std.num.parse_u64(attr(e.tag,out,"shapeId")) ?? 0) { continue }
+            let (a,z2) = control_span(out,e)
+            out = splice(out,a,z2,"")
+            cut = true
+            break
+        }
+    }
+    if !elements(out,"control")?.is_empty() || elements(out,"controls")?.is_empty() { return out }
+    let blocks = elements(out,"controls")?
+    let first = blocks[0].tag.start
+    let last = blocks[blocks.len()-1].end
+    let start = first
+    let end = last
+    if (try std.text.rfind(out[0..first],"<mc:AlternateContent")) is .Ok(open) && !out[open..first].contains("</") {
+        let closing = "</mc:AlternateContent>"
+        if (try out.find_from(closing,last)) is .Ok(close) && !out[last..close].contains("<control") {
+            start = open
+            end = close+closing.len()
+        }
+    }
+    splice(out,start,end,"")
+}
+
+priv fn ax_vml_patch(node: str,c: AxControl) -> str fails { Invalid } {
+    let out = node.clone()
+    if vml_anchor(out)? is .Some(f) && !ax_same_frame(f,c.frame) {
+        out = put_client(out,"Anchor",.Some(control_anchor(FormControl { frame: c.frame.clone() })))?
+    }
+    let heads = elements(out,"shape")?
+    if heads.is_empty() { return out }
+    let t = heads[0].tag
+    let style = attr(t,out,"style")
+    let hidden = ax_vml_style_hidden(out,heads[0])
+    if hidden==c.visible {
+        let next = if c.visible { style.replace(";visibility:hidden","").replace("visibility:hidden;","").replace("visibility:hidden","") } else { "$style;visibility:hidden" }
+        out = put_attr(out,"shape","style",next)?
+    }
+    let id = attr(t,out,"id")
+    if !c.saved_name.is_empty() && id==c.saved_name { out = put_attr(out,"shape","id",c.name)? }
+    out
+}
+
+priv fn save_page_activex(mut z: zip.Archive,pages: Vec<Page>,i: u64,path: str) fails { Invalid } {
+    let p = pages[i]
+    let controls = settled_activex(pages,i)
+    let sheet = xml_part(z,path)?
+    let parts = note_parts(z,path,sheet)?
+    let gone = std.Set.new()
+    for id in p.deleted_activex { let _ = gone.insert(id) }
+    let adding = false
+    for c in controls { if c.added { adding = true } }
+    // Existing controls: properties, entries and VML.
+    for c in controls {
+        if c.added || !c.edited { continue }
+        ax_store_props(mut z,c)?
+        sheet = ax_patch_entries(sheet,c)?
+    }
+    if !gone.is_empty() { sheet = ax_cut_entries(sheet,gone)? }
+    if !parts.vml.is_empty() {
+        let vml = xml_part(z,parts.vml)?
+        let by_id: Map<u64,u64> = Map.new()
+        for n in 0..controls.len() { if !controls[n].added && controls[n].edited { by_id.insert(controls[n].shape_id,n) } }
+        let out = ""
+        let offset: u64 = 0
+        for shape in elements(vml,"shape")? {
+            let node = vml[shape.tag.start..shape.end].clone()
+            let heads = elements(node,"shape")?
+            if heads.is_empty() { continue }
+            let id = vml_shape_id(node,heads[0])
+            if gone.contains(id) {
+                out.push(vml[offset..shape.tag.start])
+                offset = shape.end
+                continue
+            }
+            let .Some(n) = by_id.lookup(id) else { continue }
+            let next = ax_vml_patch(node,controls[n])?
+            if next==node { continue }
+            out.push(vml[offset..shape.tag.start])
+            out.push(next)
+            offset = shape.end
+        }
+        out.push(vml[offset..vml.len()])
+        if out!=vml { store_part(mut z,parts.vml,out)? }
+    }
+    if adding {
+        if parts.vml.is_empty() {
+            let id = attach_note_part(mut z,mut parts,"vmlDrawing")?
+            let node = "<legacyDrawing xmlns:r='$DOC_REL' r:id='$id'/>"
+            sheet = insert_xml(sheet,"worksheet",["legacyDrawingHF","picture","oleObjects","controls","webPublishItems","tableParts","extLst"],node)?
+            store_part(mut z,parts.vml,note_vml_root())?
+        }
+        let types = xml_part(z,"[Content_Types].xml")?
+        let vml = xml_part(z,parts.vml)?
+        let z_index = elements(vml,"shape")?.len()+1
+        let shapes = ""
+        let choices = ""
+        let fallbacks = ""
+        for c in controls {
+            if !c.added { continue }
+            let ocx = free_part(z,types,"xl/activeX/activeX")?
+            let bin = "${ocx[0..ocx.len()-4]}.bin"
+            let file = std.path.file_name_in(.Posix,bin) ?? "activeX1.bin"
+            store_part(mut z,ocx,ax_ocx_xml(c))?
+            store_part(mut z,"xl/activeX/_rels/${std.path.file_name_in(.Posix,ocx) ?? ""}.rels","<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$AX_BINARY_REL\" Target=\"$file\"/></Relationships>")?
+            store_part(mut z,bin,ax_write_bin(c.props,true))?
+            types = append_xml(types,"Types","<Override PartName=\"/$ocx\" ContentType=\"$AX_XML_TYPE\"/><Override PartName=\"/$bin\" ContentType=\"$AX_BIN_TYPE\"/>")?
+            let (_,_,w,h) = ax_box_emu(p,c)
+            let media = free_media(z,types,"xl/media/image","emf")?
+            store_part(mut z,media,ax_preview_emf(c,w/9525,h/9525))?
+            types = append_xml(types,"Types","<Override PartName=\"/$media\" ContentType=\"image/x-emf\"/>")?
+            let rid = free_rel(parts.rels)?
+            parts.rels = append_xml(parts.rels,"Relationships","<Relationship Id=\"$rid\" Type=\"$AX_CONTROL_REL\" Target=\"../activeX/${std.path.file_name_in(.Posix,ocx) ?? ""}\"/>")?
+            let pic = free_rel(parts.rels)?
+            parts.rels = append_xml(parts.rels,"Relationships","<Relationship Id=\"$pic\" Type=\"$IMAGE_REL\" Target=\"../media/${std.path.file_name_in(.Posix,media) ?? ""}\"/>")?
+            let image_rid = link_part(mut z,parts.vml,IMAGE_REL,media)?
+            shapes.push(ax_shape_xml(p,c,image_rid,z_index))
+            z_index += 1
+            choices.push(ax_entry_choice(c,rid,pic))
+            fallbacks.push(ax_entry_fallback(c,rid))
+        }
+        store_part(mut z,"[Content_Types].xml",types)?
+        let vml_now = xml_part(z,parts.vml)?
+        let typed = false
+        for t in elements(vml_now,"shapetype")? { if attr(t.tag,vml_now,"id")=="_x0000_t201" { typed = true } }
+        if !typed { shapes = "<v:shapetype $NOTE_NS id='_x0000_t201' coordsize='21600,21600' o:spt='201' path='m,l,21600r21600,l21600,xe'><v:stroke joinstyle='miter'/><v:path shadowok='f' o:extrusionok='f' strokeok='f' fillok='f' o:connecttype='rect'/><o:lock v:ext='edit' shapetype='t'/></v:shapetype>$shapes" }
+        store_part(mut z,parts.vml,append_xml(vml_now,"xml",shapes)?)?
+        let blocks = elements(sheet,"controls")?
+        if blocks.is_empty() {
+            let block = "<mc:AlternateContent xmlns:mc=\"$MC_NS\" xmlns:x14=\"$FC_X14_NS\"><mc:Choice Requires=\"x14\"><controls>$choices</controls></mc:Choice><mc:Fallback><controls>$fallbacks</controls></mc:Fallback></mc:AlternateContent>"
+            sheet = insert_xml(sheet,"worksheet",["webPublishItems","tableParts","extLst"],block)?
+        } else {
+            // The x14 block takes the full entries, a fallback block the
+            // plain ones. Insert later blocks first so offsets hold.
+            let k = blocks.len()
+            while k>0 {
+                k -= 1
+                let e = blocks[k]
+                let extra = if k==0 { choices.clone() } else { fallbacks.clone() }
+                if e.tag.kind is .EmptyTag { sheet = splice(sheet,e.close,e.end,">$extra</controls>") }
+                else { sheet = splice(sheet,e.close,e.close,extra) }
+            }
+        }
+    }
+    let rels_now = if z.find(parts.rel_path).is_some() { xml_part(z,parts.rel_path)? } else { "" }
+    if adding && rels_now!=parts.rels { store_part(mut z,parts.rel_path,parts.rels)? }
+    if sheet!=xml_part(z,path)? { store_part(mut z,path,sheet)? }
+}
+
+priv fn save_activex(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
+    for i in 0..pages.len() {
+        if !pages[i].activex_changed || pages[i].activex_blocked || i>=paths.len() { continue }
+        save_page_activex(mut z,pages,i,paths[i])?
+    }
+}
