@@ -182,7 +182,30 @@ different cells than in Excel. The line-shift rules follow Excel's
 documented placement options and have not been compared with desktop Excel
 yet. None of this has been opened in desktop Excel yet.
 
-### Conditional formatting
+### Forecast sheets
+
+| | Feature | Excel |
+|---|---|---|
+| [x] | Data → Forecast Sheet writes Excel's table layout: Timeline and Values headers from the source header row (or Timeline and Values), `Forecast(Sales)`, `Lower Confidence Bound(Sales)` and `Upper Confidence Bound(Sales)`; the last actual value is repeated in the three forecast columns so the lines join | From Microsoft's documentation and published examples; not yet compared with a sheet Excel made |
+| [x] | Formulas `=FORECAST.ETS(A14,$B$2:$B$13,$A$2:$A$13,1,1)`, `=C14-FORECAST.ETS.CONFINT(A14,$B$2:$B$13,$A$2:$A$13,0.95,1,1)` and `=C14+…`: seasonality (1 for automatic), data completion (1 interpolate, 0 zeros), and aggregation only when it is not Average | Unverified |
+| [x] | Forecast timeline steps: the history's smallest gap, or whole months when every date is a whole number of months apart on the same day | Unverified |
+| [x] | Statistics table in G1:H8 (`Statistic`, `Value`, Alpha, Beta, Gamma, MASE, SMAPE, MAE, RMSE with `FORECAST.ETS.STAT`) and a line chart of the four columns; the table is Table1 with TableStyleMedium2 | Placement unverified; Excel's chart styling (dashed bounds, orange forecast) is not copied |
+| [ ] | Column chart, Forecast Start before the last point, the dialog's live chart preview, the Options section collapsing | Not started |
+
+The timeline and values are copied as values sorted by time, and rows with
+a blank value are kept blank. The tests use twelve months of sales from
+`forecast_sample` in `src/forecast_sheet.blood`.
+
+### Timelines
+
+| | Feature | Excel |
+|---|---|---|
+| [x] | Read timeline caches (`timelineCacheDefinition`: name, source field, selection and bounds) through workbook relationships of type `2011/relationships/timelineCache`, and timelines (`xl/timelines`, level and caption) through worksheet relationships | Tested in Sheets with hand-written parts |
+| [x] | Untouched timeline parts, their x15 workbook and worksheet extensions and the pivot cache extensions are kept byte for byte | Tested in Sheets |
+| [x] | A changed level rewrites `level` and `selectionLevel`; a changed range rewrites `<selection startDate endDate>` and `filterType` (`dateBetween`, or `unknown` with no selection) in the cache | Unverified: Excel may also expect the PivotTable's own date filter to change |
+| [x] | On a PivotTable Sheets made, a timeline filters the source rows by the selected days before the report is rebuilt, in one undo step with the selection | Tested in Sheets |
+| [ ] | Writing a new timeline (timeline, cache, drawing anchor, x15 extensions, `NativeTimeline_` name); refiltering an imported PivotTable; several timelines on one sheet; dragging a range on the timeline; timeline styles and the Timeline tab | Not started |
+
 
 Imported rules the editable rule list cannot hold are now drawn read-only
 from their original XML, which Sheets never rewrites. They take part in

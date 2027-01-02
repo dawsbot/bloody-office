@@ -1,0 +1,425 @@
+namespace sheets
+
+// Insert → Filters → Timeline: a date slicer for PivotTables. Timelines in
+// a file (xl/timelines, xl/timelineCaches and the x15 extensions) are read
+// and kept byte for byte unless their level or selection changes. A
+// timeline on a PivotTable Sheets made filters its date field; new
+// timelines are not written to the file yet (docs/FIDELITY.md).
+
+priv const TIMELINE_REL: str = "http://schemas.microsoft.com/office/2011/relationships"
+
+priv struct SheetTimeline {
+    name: str = "",
+    caption: str = "",
+    cache: str = "",
+    source: str = "",
+    // 0 years, 1 quarters, 2 months, 3 days, as the x15 level attribute.
+    level: u64 = 2,
+    // The selected days, inclusive; both 0 means no filter.
+    start: f64 = 0.0,
+    end: f64 = 0.0,
+    first: f64 = 0.0,
+    last: f64 = 0.0,
+    scroll: u64 = 0,
+    extend: bool = false,
+    part: str = "",
+    cache_part: str = "",
+    changed: bool = false,
+}
+
+priv fn timeline_levels() -> Vec<str> { ["YEARS","QUARTERS","MONTHS","DAYS"] }
+
+priv fn timeline_active(p: Page) -> bool {
+    for t in p.timelines { if t.end>0.0 { return true } }
+    false
+}
+
+// A period's first and last day at the timeline's level.
+priv fn timeline_periods(t: SheetTimeline) -> Vec<(f64,f64)> {
+    let out: Vec<(f64,f64)> = []
+    if t.last<t.first || t.first<1.0 { return out }
+    let d = serial_date(std.f64.floor(t.first).to_i64())
+    let cursor = match t.level {
+        0 => std.time.Date { year: d.year,month: 1,day: 1 },
+        1 => std.time.Date { year: d.year,month: ((d.month-1)/3*3+1),day: 1 },
+        2 => std.time.Date { year: d.year,month: d.month,day: 1 },
+        _ => d,
+    }
+    let months: i64 = match t.level { 0 => 12, 1 => 3, _ => 1 }
+    while out.len()<5000 {
+        let lo = forecast_serial(cursor)
+        if lo>t.last { break }
+        let next = if t.level==3 { serial_date(lo.to_i64()+1) } else { std.time.add_months(cursor,months) }
+        out.push((lo,forecast_serial(next)-1.0))
+        cursor = next
+    }
+    out
+}
+
+priv fn timeline_period_label(t: SheetTimeline,lo: f64) -> str {
+    let d = serial_date(lo.to_i64())
+    let names = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+    match t.level {
+        0 => "${d.year}",
+        1 => "${d.year} Q${(d.month.to_u64()-1)/3+1}",
+        2 => "${names[d.month.to_u64()-1]} ${d.year}",
+        _ => "${d.day.to_u64()} ${names[d.month.to_u64()-1]} ${d.year}",
+    }
+}
+
+priv fn timeline_label(t: SheetTimeline) -> str {
+    if t.end<=0.0 { return "All Periods" }
+    let a = serial_date(t.start.to_i64())
+    let b = serial_date(t.end.to_i64())
+    "${std.time.format_date(a)} – ${std.time.format_date(b)}"
+}
+
+priv fn timeline_source_column(source: Page,spec: Report) -> Option<(f64,f64)> {
+    if spec.chart { return .None }
+    let r = spec.range
+    let fmt = std.text.ascii_lower_str(source.formats.get((r.t+1)*16384+r.l) ?? "")
+    if !fmt.contains("y") && !fmt.contains("d") && !fmt.contains("m") { return .None }
+    let first = 1e300
+    let last = -1e300
+    for y in r.t+1..=r.b {
+        let .Num(n) = value_at(source,y*16384+r.l) else { return .None }
+        if n<1.0 { return .None }
+        first = std.f64.min(first,std.f64.floor(n))
+        last = std.f64.max(last,std.f64.floor(n))
+    }
+    if last<first { return .None }
+    .Some((first,last))
+}
+
+// The source rows inside the selected days, as a compact range for the
+// report builder.
+priv fn timeline_source(p: Page,source: Page,spec: Report) -> (Page,Report) {
+    let r = spec.range
+    let out = page(source.name)
+    out.data.date1904 = source.data.date1904
+    let kept: u64 = 0
+    for y in r.t..=r.b {
+        if y>r.t {
+            let .Num(n) = value_at(source,y*16384+r.l) else { continue }
+            let inside = true
+            for t in p.timelines {
+                if t.end>0.0 && (n<t.start || n>=t.end+1.0) { inside = false }
+            }
+            if !inside { continue }
+        }
+        for x in r.l..=r.r {
+            let k = y*16384+x
+            let raw = source.data.raw.get(k) ?? ""
+            let text = if raw.starts_with("=") { as_text(value_at(source,k)) } else { raw }
+            put(mut out,kept*16384+x,text)
+            if source.formats.lookup(k) is .Some(f) { out.formats.insert(kept*16384+x,f) }
+        }
+        kept += 1
+    }
+    recalc(mut out)
+    (out,Report { range: Rect { l: r.l,t: 0,r: r.r,b: kept-1 },..spec.clone() })
+}
+
+priv fn insert_timeline(mut b: Book) {
+    let i = b.tab
+    let p = b.pages[i]
+    let .Some(spec) = p.report else { b.info = "Select a PivotTable with a date field for a timeline"
+        return }
+    if !p.timelines.is_empty() { b.info = "This PivotTable already has a timeline"
+        return }
+    let .Some((first,last)) = timeline_source_column(b.pages[spec.tab],spec) else {
+        b.info = "The PivotTable has no date field. Use a date-formatted first column"
+        return
+    }
+    let field = shown(b.pages[spec.tab],spec.range.t*16384+spec.range.l)
+    let t = SheetTimeline { name: field.clone(),caption: field.clone(),cache: "NativeTimeline_${field.replace(" ","_")}",source: field.clone(),first,last }
+    let change = LayoutChange.TimelineChange { before: [],after: [t.clone()] }
+    b.pages[i].batch += 1
+    b.pages[i].undo.push(Edit { id: b.pages[i].selected,before: "",after: "",layout: boxed_layout(move change),batch: b.pages[i].batch })
+    b.pages[i].redo.clear()
+    b.pages[i].timelines.push(move t)
+    b.dirty = true
+    b.info = "Timeline for $field"
+}
+
+priv fn timeline_apply(mut b: Book,next: SheetTimeline) {
+    let i = b.tab
+    if b.pages[i].timelines.is_empty() { return }
+    if b.pages[i].locked { b.info = "Report sheet is protected"
+        return }
+    let before = b.pages[i].timelines.clone()
+    b.pages[i].timelines[0] = next.clone()
+    if b.pages[i].report.is_none() {
+        // A timeline from the file: its selection is saved for Excel.
+        b.pages[i].timelines[0].changed = true
+        record_layout(mut b.pages[i],b.pages[i].selected,.TimelineChange { before,after: b.pages[i].timelines.clone() })
+        b.dirty = true
+        b.info = "Timeline: ${timeline_label(next)}. Excel applies it to the PivotTable on refresh"
+        return
+    }
+    let selected = b.pages[i].slice.selected.clone()
+    refresh_pivot_selection(mut b,selected)
+    if !b.info.starts_with("Refreshed") && !b.info.starts_with("Filtered") {
+        b.pages[i].timelines = move before
+        return
+    }
+    let after = b.pages[i].timelines.clone()
+    b.pages[i].undo.push(Edit { id: b.pages[i].selected,before: "",after: "",layout: boxed_layout(.TimelineChange { before,after }),batch: b.pages[i].batch })
+    b.info = "Timeline: ${timeline_label(next)}"
+}
+
+priv fn timeline_command(mut b: Book,op: str) -> bool {
+    if !op.starts_with("tl:") { return false }
+    let rest = op[3..op.len()]
+    if rest=="insert" { insert_timeline(mut b)
+        return true }
+    let i = b.tab
+    if b.pages[i].timelines.is_empty() { return true }
+    let t = b.pages[i].timelines[0].clone()
+    let periods = timeline_periods(t)
+    if rest.starts_with("level:") {
+        t.level = std.num.min(std.num.parse_u64(rest[6..rest.len()]) ?? 2,3)
+        t.scroll = 0
+        b.pages[i].timelines[0] = move t
+        b.pages[i].timelines[0].changed = b.pages[i].report.is_none() || b.pages[i].timelines[0].changed
+        return true
+    }
+    if rest=="left" || rest=="right" {
+        if rest=="left" && t.scroll>0 { t.scroll -= 1 }
+        if rest=="right" && t.scroll+1<periods.len() { t.scroll += 1 }
+        b.pages[i].timelines[0] = move t
+        return true
+    }
+    if rest=="extend" {
+        t.extend = !t.extend
+        b.pages[i].timelines[0] = move t
+        return true
+    }
+    if rest=="clear" {
+        t.start = 0.0
+        t.end = 0.0
+        timeline_apply(mut b,t)
+        return true
+    }
+    if rest.starts_with("pick:") {
+        let n = std.num.parse_u64(rest[5..rest.len()]) ?? periods.len()
+        if n>=periods.len() { return true }
+        let (lo,hi) = periods[n]
+        if t.extend && t.end>0.0 {
+            t.start = std.f64.min(t.start,lo)
+            t.end = std.f64.max(t.end,hi)
+        } else {
+            t.start = lo
+            t.end = hi
+        }
+        timeline_apply(mut b,t)
+        return true
+    }
+    true
+}
+
+priv fn timeline_strip(p: Page,mut v: ui.View<Msg>,normal: ui.StyleId,marked: ui.StyleId) {
+    let t = p.timelines[0]
+    let periods = timeline_periods(t)
+    v.row("timeline",ui.Box { h: .Fixed(34.0),gap: 4.0,pad: ui.Insets.xy(8.0,2.0),align: .Center }) { mut v =>
+        v.text("caption","${t.caption}: ${timeline_label(t)}",normal)
+        let levels = timeline_levels()
+        for n in 0..levels.len() {
+            v.button_styled("level$n",levels[n],if n==t.level { marked } else { normal },.Run { op: "tl:level:$n" })
+        }
+        v.button_styled("left","‹",normal,.Run { op: "tl:left" })
+        let stop = std.num.min(periods.len(),t.scroll+8)
+        for n in t.scroll..stop {
+            let (lo,hi) = periods[n]
+            let chosen = t.end>0.0 && lo<=t.end && hi>=t.start
+            v.button_styled("tile$n",timeline_period_label(t,lo),if chosen { marked } else { normal },.Run { op: "tl:pick:$n" })
+        }
+        v.button_styled("right","›",normal,.Run { op: "tl:right" })
+        v.button_styled("extend",if t.extend { "✓ Extend" } else { "Extend" },if t.extend { marked } else { normal },.Run { op: "tl:extend" })
+        v.button_styled("clear","Clear Filter",normal,.Run { op: "tl:clear" })
+    }
+}
+
+// Reading: workbook relationships name the caches, worksheet
+// relationships the timelines drawn on each sheet.
+priv fn timeline_stamp(text: str) -> f64 {
+    let day = text[0..std.num.min(10,text.len())].clone().split("-")
+    if day.len()!=3 { return 0.0 }
+    let y = std.num.parse_i64(day[0]) ?? 0
+    let m = std.num.parse_u64(day[1]) ?? 0
+    let d = std.num.parse_u64(day[2]) ?? 0
+    if m<1 || m>12 || d<1 || d>31 { return 0.0 }
+    forecast_serial(std.time.Date { year: y.to_i32(),month: std.time.Month(m.to_u8()),day: std.time.Day(d.to_u8()) })
+}
+
+priv fn timeline_iso(serial: f64) -> str { "${std.time.format_date(serial_date(serial.to_i64()))}T00:00:00" }
+
+priv fn rel_target(base: str,target: str) -> str {
+    if target.starts_with("/") { return target[1..target.len()].clone() }
+    std.path.normalize_in(.Posix,"$base/$target")
+}
+
+priv fn read_timeline_caches(z: zip.Archive) -> Map<str,SheetTimeline> fails { Invalid } {
+    let caches: Map<str,SheetTimeline> = Map.new()
+    let rels = xml_part(z,"xl/_rels/workbook.xml.rels")?
+    for rel in elements(rels,"Relationship")? {
+        if attr(rel.tag,rels,"Type")!="$TIMELINE_REL/timelineCache" { continue }
+        let path = rel_target("xl",attr(rel.tag,rels,"Target"))
+        let text = xml_part(z,path)?
+        let root = element(text,"timelineCacheDefinition")?
+        let t = SheetTimeline { cache: attr(root.tag,text,"name"),source: attr(root.tag,text,"sourceName"),cache_part: path.clone() }
+        if (try elements(text,"bounds")) is .Ok(found) && found.len()==1 {
+            t.first = timeline_stamp(attr(found[0].tag,text,"startDate"))
+            t.last = timeline_stamp(attr(found[0].tag,text,"endDate"))-1.0
+        }
+        if (try elements(text,"selection")) is .Ok(found) && found.len()==1 {
+            t.start = timeline_stamp(attr(found[0].tag,text,"startDate"))
+            t.end = timeline_stamp(attr(found[0].tag,text,"endDate"))
+            if t.end<t.start { t.end = t.start }
+        }
+        caches.insert(t.cache.clone(),t)
+    }
+    caches
+}
+
+priv fn restore_timelines(z: zip.Archive,mut pages: Vec<Page>) {
+    let .Ok(caches) = try read_timeline_caches(z) else { return }
+    if caches.is_empty() { return }
+    for i in 0..pages.len() {
+        let path = pages[i].worksheet_path
+        if path.is_empty() { continue }
+        let links = "xl/worksheets/_rels/${std.path.file_name_in(.Posix,path) ?? ""}.rels"
+        let .Ok(rels) = try xml_part(z,links) else { continue }
+        let .Ok(found) = try elements(rels,"Relationship") else { continue }
+        for rel in found {
+            if attr(rel.tag,rels,"Type")!="$TIMELINE_REL/timeline" { continue }
+            let part = rel_target("xl/worksheets",attr(rel.tag,rels,"Target"))
+            let .Ok(text) = try xml_part(z,part) else { continue }
+            let .Ok(items) = try elements(text,"timeline") else { continue }
+            for e in items {
+                let .Some(cache) = caches.lookup(attr(e.tag,text,"cache")) else { continue }
+                let level = std.num.parse_u64(attr(e.tag,text,"level")) ?? 2
+                pages[i].timelines.push(SheetTimeline { name: attr(e.tag,text,"name"),caption: attr(e.tag,text,"caption"),level: std.num.min(level,3),part: part.clone(),..cache })
+            }
+        }
+    }
+}
+
+// Writing: only a timeline whose level or selection changed is rewritten.
+priv fn patch_timeline(mut z: zip.Archive,t: SheetTimeline) fails { Invalid } {
+    let text = xml_part(z,t.part)?
+    for e in elements(text,"timeline")? {
+        if attr(e.tag,text,"name")!=t.name { continue }
+        let node = text[e.tag.start..e.end].clone()
+        let tag = element(node,"timeline")?.tag
+        node = set_text_attr(node,tag,"level","${t.level}")
+        node = set_text_attr(node,element(node,"timeline")?.tag,"selectionLevel","${t.level}")
+        text = replace_element(text,e,node)
+        break
+    }
+    store_part(mut z,t.part,text)?
+    let cache = xml_part(z,t.cache_part)?
+    let state = element(cache,"state")?
+    let selection = "<selection startDate=\"${timeline_iso(t.start)}\" endDate=\"${timeline_iso(t.end)}\"/>"
+    let old = elements(cache,"selection")?
+    if t.end<=0.0 {
+        if old.len()==1 { cache = replace_element(cache,old[0],"") }
+        cache = set_text_attr(cache,element(cache,"state")?.tag,"filterType","unknown")
+    } else {
+        if old.len()==1 { cache = replace_element(cache,old[0],selection) }
+        else if state.tag.kind is .EmptyTag { cache = splice(cache,state.close,state.end,">$selection</state>") }
+        else { cache = splice(cache,state.tag.end,state.tag.end,selection) }
+        cache = set_text_attr(cache,element(cache,"state")?.tag,"filterType","dateBetween")
+    }
+    store_part(mut z,t.cache_part,cache)?
+}
+
+priv fn save_timelines(mut z: zip.Archive,pages: Vec<Page>) {
+    for p in pages {
+        for t in p.timelines {
+            if !t.changed || t.part.is_empty() || t.cache_part.is_empty() { continue }
+            let _ = try patch_timeline(mut z,t)
+        }
+    }
+}
+
+priv fn timeline_package(data: Vec<u8>,state: str) -> Vec<u8> fails { Invalid } {
+    let .Ok(z) = try zip.Archive.from_bytes_with(data,xlsx_limits()) else { fail .File }
+    let rels = xml_part(z,"xl/_rels/workbook.xml.rels")?
+    store_part(mut z,"xl/_rels/workbook.xml.rels",append_xml(rels,"Relationships","<Relationship Id=\"rId90\" Type=\"$TIMELINE_REL/timelineCache\" Target=\"timelineCaches/timelineCache1.xml\"/>")?)?
+    let x15 = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"
+    store_part(mut z,"xl/timelineCaches/timelineCache1.xml","<timelineCacheDefinition xmlns=\"$x15\" name=\"NativeTimeline_When\" sourceName=\"When\"><pivotTables><pivotTable tabId=\"1\" name=\"PivotTable1\"/></pivotTables>$state</timelineCacheDefinition>")?
+    store_part(mut z,"xl/timelines/timeline1.xml","<timelines xmlns=\"$x15\"><timeline name=\"When\" cache=\"NativeTimeline_When\" caption=\"When\" level=\"2\" selectionLevel=\"2\" scrollPosition=\"2024-01-01T00:00:00\"/></timelines>")?
+    store_part(mut z,"xl/worksheets/_rels/sheet1.xml.rels","<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId7\" Type=\"$TIMELINE_REL/timeline\" Target=\"../timelines/timeline1.xml\"/></Relationships>")?
+    z.to_bytes()
+}
+
+priv fn timeline_sample() -> Book {
+    let p = page("Data")
+    put(mut p,0,"When")
+    put(mut p,1,"Amount")
+    let days = [45292u64,45300,45330,45361,45400,45420]
+    let amounts = ["1","2","4","8","16","32"]
+    for i in 0..days.len() {
+        put(mut p,(i+1)*16384,"${days[i]}")
+        p.formats.insert((i+1)*16384,"m/d/yyyy")
+        put(mut p,(i+1)*16384+1,amounts[i])
+    }
+    recalc(mut p)
+    p.selected = 0
+    p.anchor = .Some(6*16384+1)
+    Book { pages: [p] }
+}
+
+test "Timeline filters a PivotTable's date field by level and range, with undo" {
+    let b = timeline_sample()
+    make_report(mut b,false,0)
+    assert b.pages.len()==2 && b.tab==1 && shown(b.pages[1],7*16384+1)=="63"
+    assert timeline_command(mut b,"tl:insert") && b.pages[1].timelines.len()==1
+    let t = b.pages[1].timelines[0]
+    assert t.first==45292.0 && t.last==45420.0 && t.level==2
+    let periods = timeline_periods(t)
+    assert periods.len()==5 && periods[0]==(45292.0,45322.0) && timeline_period_label(t,periods[1].0)=="Feb 2024"
+    assert timeline_command(mut b,"tl:pick:0") && b.info=="Timeline: 2024-01-01 – 2024-01-31"
+    assert shown(b.pages[1],3*16384)=="Grand Total" && shown(b.pages[1],3*16384+1)=="3"
+    assert timeline_command(mut b,"tl:extend") && timeline_command(mut b,"tl:pick:2")
+    assert b.pages[1].timelines[0].end==45382.0 && shown(b.pages[1],5*16384+1)=="15"
+    assert replay(mut b.pages[1],true) && b.pages[1].timelines[0].end==45322.0
+    assert timeline_command(mut b,"tl:level:1") && timeline_periods(b.pages[1].timelines[0]).len()==2
+    assert timeline_command(mut b,"tl:clear") && shown(b.pages[1],7*16384+1)=="63"
+    let c = timeline_sample()
+    assert timeline_command(mut c,"tl:insert") && c.info=="Select a PivotTable with a date field for a timeline"
+}
+
+test "Timeline parts from a file load and stay byte for byte unless changed" {
+    let p = page("Data")
+    put(mut p,0,"x")
+    let state = "<state minimalRefreshVersion=\"6\" lastRefreshVersion=\"6\" pivotCacheId=\"1\" filterType=\"dateBetween\"><selection startDate=\"2024-02-01T00:00:00\" endDate=\"2024-03-31T00:00:00\"/><bounds startDate=\"2024-01-01T00:00:00\" endDate=\"2025-01-01T00:00:00\"/></state>"
+    let data = timeline_package(pack([p])?,state)?
+    let pages = unpack(data)?
+    assert pages[0].timelines.len()==1
+    let t = pages[0].timelines[0]
+    assert t.caption=="When" && t.source=="When" && t.level==2 && t.start==45323.0 && t.end==45382.0 && t.first==45292.0 && t.last==45657.0
+    assert t.part=="xl/timelines/timeline1.xml" && t.cache_part=="xl/timelineCaches/timelineCache1.xml"
+    let b = Book { pages: pages,original_xlsx: data.clone() }
+    put(mut b.pages[0],1,"y")
+    let saved = patch_workbook(b)?
+    let .Ok(before) = try zip.Archive.from_bytes_with(data,xlsx_limits()) else { assert false
+        return }
+    let .Ok(after) = try zip.Archive.from_bytes_with(saved,xlsx_limits()) else { assert false
+        return }
+    for path in ["xl/timelines/timeline1.xml","xl/timelineCaches/timelineCache1.xml","xl/worksheets/_rels/sheet1.xml.rels"] {
+        assert part(before,path)?==part(after,path)?
+    }
+    b.tab = 0
+    assert timeline_command(mut b,"tl:level:3") && timeline_command(mut b,"tl:pick:0")
+    assert b.pages[0].timelines[0].changed && b.pages[0].timelines[0].end==45292.0
+    let changed = patch_workbook(b)?
+    let .Ok(z) = try zip.Archive.from_bytes_with(changed,xlsx_limits()) else { assert false
+        return }
+    let cache = xml_part(z,"xl/timelineCaches/timelineCache1.xml")?
+    assert cache.contains("<selection startDate=\"2024-01-01T00:00:00\" endDate=\"2024-01-01T00:00:00\"/>") && cache.contains("<bounds startDate=\"2024-01-01T00:00:00\"")
+    assert xml_part(z,"xl/timelines/timeline1.xml")?.contains("level=\"3\" selectionLevel=\"3\"")
+    let again = unpack(changed)?
+    assert again[0].timelines[0].level==3 && again[0].timelines[0].start==45292.0
+}
