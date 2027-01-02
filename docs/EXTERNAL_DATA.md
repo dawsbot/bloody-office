@@ -81,7 +81,7 @@ The new table needs an empty cell and the empty cell below it. Like other querie
 
 Connections that refresh every N minutes refresh their queries while Sheets is open. A periodic refresh waits while a permission request is open, skips a query whose source you denied, and cannot read a source you have not allowed. Sheets does not refresh on open: it says which connections want it and waits for **Refresh All**. Sheets does not apply Adjust column width or Preserve cell formatting itself; they are saved for Excel.
 
-`scripts/verify-workbook.sh --connections` edits the fixture's connection properties and checks them in desktop Excel. It has not been run on the lab machine yet.
+`scripts/verify-workbook.sh --connections` edits the fixture's connection properties and checks them in desktop Excel. On 2 January 2027 the first run showed that Excel 16 (build 20729) reads Refresh data when opening the file and Enable background refresh from the query table, not the connection. Sheets now writes both, as Excel does, and the rerun matched every property. Excel saves the connections sorted by name.
 
 ### Known gaps
 
