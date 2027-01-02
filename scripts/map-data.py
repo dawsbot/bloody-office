@@ -81,6 +81,9 @@ def rings(geom):
         s = dp(r[:-1] if r[0] == r[-1] else r, 0.2)
         if len(s) >= 3:
             kept.append(s)
+    if not kept:
+        # Too small to simplify (District of Columbia): keep it as drawn.
+        kept.append(outer[0][:-1] if outer[0][0] == outer[0][-1] else outer[0])
     return kept
 
 EXTRA = {
