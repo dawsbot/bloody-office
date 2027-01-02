@@ -1,0 +1,229 @@
+namespace sheets
+
+// Binary parts for Insert → Signature Line and Insert → Object: small
+// Enhanced Metafiles (MS-EMF) for the pictures Excel shows, and the OLE
+// compound file (MS-CFB) of a Packager object (MS-OLEDS Ole10Native)
+// that embeds a chosen file.
+
+priv struct Emf {
+    body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    records: u64 = 0,
+    handles: u64 = 1,
+    w: u64 = 0,
+    h: u64 = 0,
+}
+
+priv fn emf_i32(mut out: std.bytes.Bytes,v: i64) { out.push_u32_le(v.to_u64().to_u32()) }
+
+priv fn emf_colorref(rgb: u32) -> u32 { ((rgb&255)<<16)|(rgb&0xff00)|((rgb>>16)&255) }
+
+// One record: type, size, then `words` (32-bit values).
+priv fn emf_record(mut e: Emf,kind: u32,words: Vec<i64>) {
+    e.body.push_u32_le(kind)
+    e.body.push_u32_le((8+words.len()*4).to_u32())
+    for w in words { emf_i32(mut e.body,w) }
+    e.records += 1
+}
+
+priv fn emf_pen(mut e: Emf,rgb: u32,width: i64) -> i64 {
+    let h = e.handles.to_i64()
+    e.handles += 1
+    emf_record(mut e,38,[h,0,width,0,emf_colorref(rgb).to_i64()])
+    h
+}
+
+priv fn emf_brush(mut e: Emf,rgb: u32) -> i64 {
+    let h = e.handles.to_i64()
+    e.handles += 1
+    emf_record(mut e,39,[h,0,emf_colorref(rgb).to_i64(),0])
+    h
+}
+
+priv fn emf_select(mut e: Emf,h: i64) { emf_record(mut e,37,[h]) }
+
+priv fn emf_line(mut e: Emf,x1: i64,y1: i64,x2: i64,y2: i64) {
+    emf_record(mut e,27,[x1,y1])
+    emf_record(mut e,54,[x2,y2])
+}
+
+priv fn emf_rect(mut e: Emf,l: i64,t: i64,r: i64,b: i64) { emf_record(mut e,43,[l,t,r,b]) }
+
+priv fn emf_utf16(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in text.chars() {
+        let v = c.to_u64()
+        if v>0xFFFF {
+            let u = v-0x10000
+            out.push(0xD800+(u>>10))
+            out.push(0xDC00+(u&0x3FF))
+        } else { out.push(v) }
+        if out.len()>=256 { break }
+    }
+    out
+}
+
+// A font `height` pixels tall (the cell height), in Arial.
+priv fn emf_font(mut e: Emf,height: i64,bold: bool) -> i64 {
+    let h = e.handles.to_i64()
+    e.handles += 1
+    e.body.push_u32_le(82)
+    e.body.push_u32_le(104)
+    emf_i32(mut e.body,h)
+    emf_i32(mut e.body,0-height)
+    for _ in 0..3 { e.body.push_u32_le(0) }
+    e.body.push_u32_le(if bold { 700 } else { 400 })
+    // Italic, underline, strike out, DEFAULT_CHARSET, then precision,
+    // clipping, quality and pitch bytes.
+    for b in [0u8,0,0,1,0,0,0,0] { e.body.push_byte(b) }
+    let face = emf_utf16("Arial")
+    for i in 0..32 { e.body.push_u16_le(if i<face.len() { face[i].to_u16() } else { 0 }) }
+    e.records += 1
+    h
+}
+
+// EMR_EXTTEXTOUTW at (x, y), the top left of the text, with an advance of
+// `advance` pixels per character.
+priv fn emf_text(mut e: Emf,x: i64,y: i64,text: str,advance: i64) {
+    let units = emf_utf16(text)
+    if units.is_empty() { return }
+    let n = units.len()
+    let chars = (n*2+3)/4*4
+    let size = 76+chars+n*4
+    e.body.push_u32_le(84)
+    e.body.push_u32_le(size.to_u32())
+    for v in [0i64,0,-1,-1] { emf_i32(mut e.body,v) }
+    e.body.push_u32_le(1)
+    e.body.push_u32_le(0)
+    e.body.push_u32_le(0)
+    emf_i32(mut e.body,x)
+    emf_i32(mut e.body,y)
+    e.body.push_u32_le(n.to_u32())
+    e.body.push_u32_le(76)
+    e.body.push_u32_le(0)
+    for v in [0i64,0,-1,-1] { emf_i32(mut e.body,v) }
+    e.body.push_u32_le((76+chars).to_u32())
+    for u in units { e.body.push_u16_le(u.to_u16()) }
+    for _ in n*2..chars { e.body.push_byte(0) }
+    for _ in 0..n { emf_i32(mut e.body,advance) }
+    e.records += 1
+}
+
+// The finished file: the header (88 bytes), the records and EMR_EOF.
+priv fn emf_bytes(mut e: Emf) -> Vec<u8> {
+    emf_record(mut e,14,[0,16,20])
+    let out = std.bytes.Bytes.new()
+    let total = 88+e.body.len()
+    out.push_u32_le(1)
+    out.push_u32_le(88)
+    for v in [0i64,0,e.w.to_i64()-1,e.h.to_i64()-1] { emf_i32(mut out,v) }
+    for v in [0i64,0,(e.w*2540/96).to_i64(),(e.h*2540/96).to_i64()] { emf_i32(mut out,v) }
+    out.push_u32_le(0x464D4520)
+    out.push_u32_le(0x00010000)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le((e.records+1).to_u32())
+    out.push_u16_le(e.handles.to_u16())
+    out.push_u16_le(0)
+    for _ in 0..3 { out.push_u32_le(0) }
+    for v in [1920i64,1080,508,286] { emf_i32(mut out,v) }
+    out.push_bytes(e.body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn emf_advance(height: i64) -> i64 { std.num.max(height*11/20,1) }
+
+// The signature line picture Excel shows before signing: an X, the line,
+// and the suggested signer and title under it, 192 by 96 pixels.
+priv fn signature_emf(signer: str,title: str) -> Vec<u8> {
+    let e = Emf { w: 192,h: 96 }
+    emf_select(mut e,0x80000008)
+    emf_select(mut e,emf_brush(mut e,0xffffff))
+    emf_rect(mut e,0,0,192,96)
+    emf_record(mut e,18,[1])
+    emf_record(mut e,22,[0])
+    emf_record(mut e,24,[0])
+    emf_select(mut e,emf_font(mut e,30,false))
+    emf_text(mut e,8,24,"X",18)
+    emf_select(mut e,emf_pen(mut e,0x000000,1))
+    emf_line(mut e,6,62,186,62)
+    emf_select(mut e,emf_font(mut e,13,false))
+    emf_text(mut e,8,66,signer,emf_advance(13))
+    emf_select(mut e,emf_font(mut e,11,false))
+    emf_text(mut e,8,81,title,emf_advance(11))
+    emf_bytes(mut e)
+}
+
+// A package icon: a page with a turned-down corner above the label.
+priv fn package_icon_emf(label: str) -> Vec<u8> {
+    let count = std.num.min(math_char_count(label),40).to_i64()
+    let w = std.num.max(96,count*7+8)
+    let e = Emf { w: w.to_u64(),h: 76 }
+    emf_select(mut e,0x80000008)
+    emf_select(mut e,emf_brush(mut e,0xffffff))
+    emf_rect(mut e,0,0,w,76)
+    let x = w/2-14
+    emf_select(mut e,emf_pen(mut e,0x5f6b66,1))
+    emf_select(mut e,emf_brush(mut e,0xf4f7f5))
+    emf_rect(mut e,x,4,x+28,42)
+    emf_line(mut e,x+18,4,x+28,14)
+    emf_line(mut e,x+18,4,x+18,14)
+    emf_line(mut e,x+18,14,x+28,14)
+    emf_line(mut e,x+6,22,x+22,22)
+    emf_line(mut e,x+6,28,x+22,28)
+    emf_line(mut e,x+6,34,x+18,34)
+    emf_record(mut e,18,[1])
+    emf_record(mut e,22,[0])
+    emf_record(mut e,24,[0])
+    emf_select(mut e,emf_font(mut e,12,false))
+    let shown = ""
+    let k: i64 = 0
+    for c in label.chars() {
+        if k>=40 { break }
+        shown.push(std.text.from_scalar(c))
+        k += 1
+    }
+    emf_text(mut e,std.num.max((w-count*7)/2,2),50,shown,7)
+    emf_bytes(mut e)
+}
+
+priv const PACKAGE_LIMIT: u64 = 4194304
+
+// Ole10Native: the packaged file's label, source and temporary paths and
+// its bytes (MS-OLEDS 2.3.6, as Packager writes it).
+priv fn ole10_native(label: str,data: [u8]) -> Vec<u8> {
+    let inner = std.bytes.Bytes.new()
+    inner.push_u16_le(2)
+    let ansi = ""
+    for c in label.chars() { if c>=32 && c<127 { ansi.push(std.text.from_scalar(c)) } else { ansi.push("_") } }
+    inner.push_str(ansi)
+    inner.push_byte(0)
+    inner.push_str(ansi)
+    inner.push_byte(0)
+    inner.push_u32_le(0x00030000)
+    inner.push_u32_le((ansi.len()+1).to_u32())
+    inner.push_str(ansi)
+    inner.push_byte(0)
+    inner.push_u32_le(data.len().to_u32())
+    inner.push_bytes(data)
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(inner.len().to_u32())
+    out.push_bytes(inner.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// The CLSID of Packager objects, {0003000C-0000-0000-C000-000000000046}.
+priv fn package_clsid() -> Vec<u8> { [0x0C,0x00,0x03,0x00,0x00,0x00,0x00,0x00,0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46] }
+
+// A Packager object: a compound file whose root storage has the Package
+// CLSID and holds the Ole10Native stream. The stream is padded to 4096
+// bytes so it never lands in the mini stream, as Packager does.
+priv fn package_object(label: str,data: [u8]) -> Vec<u8> fails { Invalid } {
+    if data.len()>PACKAGE_LIMIT { fail .File }
+    let native = ole10_native(label,data)
+    if native.len()<4096 { native.resize_u8(4096,0) }
+    let meta = package_clsid()
+    meta.resize_u8(36,0)
+    let entries: Vec<CfbEntry> = [CfbEntry { path: "",storage: true,meta },CfbEntry { path: "\u{1}Ole10Native",data: native }]
+    let out = try cfb_write(entries)
+    if out is .Ok(bytes) { return bytes }
+    fail .File
+}

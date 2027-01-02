@@ -21,9 +21,13 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 94 | 56 | 12 |
+| Ribbon commands (below) | 94 | 60 | 10 |
 | Windows shortcuts | 137 | 4 | 9 |
 | Mac shortcuts | 96 | 8 | 3 |
+
+Insert gained WordArt, Signature Line, Object and Equation. The Text row
+was split into three, so the totals differ. Before it the ribbon counts
+were 94 / 56 / 12.
 
 View gained the Window group (New Window, Arrange All, Hide, Unhide, View
 Side by Side, Synchronous Scrolling, Reset Window Position, Switch
@@ -210,9 +214,11 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Comments | Comment (threaded) | yes | **Insert → Comment** (after Link) adds a threaded comment to the active cell, or a reply when the cell has a thread, as **Review → New Threaded Comment** does |
 | Text | Text Box | partial | Inserts a white box with a gray outline at the selected cell; type its text in **Shape Format**. Text is one font and size; rich text and fonts from the file are drawn plain |
 | Text | Header & Footer | partial | New. Opens the editor (and Page Layout view, as in Excel) with left, centre and right boxes for the header, footer and, when turned on, the first-page and even-page versions. Buttons insert Page Number, Number of Pages, Date, Time, File Path, File Name, Sheet Name, Bold, Italic and Underline, and common presets; fields show as `&[Page]` like Excel's dialog. Different First Page, Different Odd & Even Pages, Scale with Document and Align with Page Margins. OK is one undo step. Saved and read as `<headerFooter>` with Excel's codes (`&L &C &R`, `&P &N &D &T &F &A &Z`, `&"font,style"`, size, `&B &I &U &S`, `&K` colours). Print preview and printed or PDF pages draw them in the page margins with live page numbers; the Print pane sample shows them. Pictures in headers (`&G`) and theme colours are not drawn, and a whole section prints in its first run's font |
-| Text | WordArt, Signature Line, Object | missing | |
+| Text | WordArt | partial | New. **Insert → WordArt** opens a gallery of 15 styles (fills, outlines, shadows, glows, reflections and gradients, as in Excel) that inserts a text box reading "Your text here" at the selected cell; replace the text in **Shape Format**, where **WordArt Styles** restyles it. Saved and read as DrawingML run properties (`a:solidFill`/`a:gradFill`, `a:ln`, `a:effectLst`); Excel's WordArt keeps its XML when only the text changes. Fill, outline and shadow are drawn; glow and reflection are approximated. Transform (warp) effects, bevels, 3-D and per-character styles are not drawn or edited |
+| Text | Signature Line | partial | New. **Insert → Signature Line** opens Signature Setup (suggested signer, title, e-mail, instructions, allow comments, show sign date) and inserts the unsigned line Excel shows: an X, the line, and the signer's name and title. Saved as Excel's VML picture with `o:signatureline` and a metafile picture; lines in a file are read and drawn and their parts kept byte for byte. Sheets cannot sign or show signatures; sign it in Excel |
+| Text | Object | partial | New. **Insert → Object** offers Create from File: the chosen file (4 MB at most) is embedded as a Packager object shown as an icon with its name, saved as `oleObjects` with an `embeddings/` part and a metafile icon. Embedded objects in a file are read, drawn as their icon or class name (Sheets does not paint metafile previews) and kept byte for byte; a click only names the object. Sheets never opens or runs an embedded object. Create New (which needs the other program) and linking are missing |
 | Symbols | Symbol | partial | New. **Insert → Symbol** (at the end of the tab) opens a grid of Latin-1, Greek, Currency, Arrows, Math Operators, Box Drawing and Dingbats, searchable by name (for the named characters), the character, its code (U+00E9 or 00e9) or block, with paging and the last 16 symbols used. Insert puts the symbol at the cursor in the cell editor, or replaces the active cell (one undo step). Fonts and subsets, the Special Characters tab, character code entry in other bases, AutoCorrect and Shortcut Key are missing |
-| Symbols | Equation | missing | |
+| Symbols | Equation | partial | New. **Insert → Equation** opens Insert New Equation and a gallery (Area of Circle, Binomial Theorem, Expansion of a Sum, Fourier Series, Pythagorean Theorem, Quadratic Formula, Taylor Expansion and two trig identities). Type in **Shape Format** in linear format (`x^2+y^2=r^2`, `a/b`, `\sqrt(x)`, `\pi`, `\sum_(i=1)^n`) and **Apply Equation**; the equation updates as you type. Fractions, superscripts, subscripts, radicals, delimiters, large operators and function names are drawn. Saved as Office Math (`a14:m` with `m:oMathPara`) in `mc:AlternateContent` with a text fallback; Excel's equations read back as linear format. Matrices, accents, equation arrays and the Ink and Professional (built-up) editors are missing |
 | Cells | Row Above, Column Left, Worksheet | yes | Also on **Home → Cells**, where Excel puts them: Insert Sheet Rows, Insert Sheet Columns and Insert Sheet, beside Delete Sheet Rows and Delete Sheet Columns. Insert Sheet (and the Worksheet key tip and the Mac Insert menu) adds a blank sheet named like Excel's (Sheet2) before the active sheet |
 
 ## Page Layout

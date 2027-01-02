@@ -1,0 +1,389 @@
+namespace sheets
+
+// Laying out and drawing equations, the OMML text box they are saved in,
+// and Insert → Equation with its gallery. Layout is in points from the
+// baseline (negative y is up); glyph widths are measured once per draw.
+
+priv struct MathGlyph { x: f32 = 0.0, y: f32 = 0.0, text: str = "", size: f32 = 11.0 }
+
+// A stroke: a line, or a quadratic curve through (cx, cy) for parentheses.
+priv struct MathRule { x1: f32 = 0.0, y1: f32 = 0.0, x2: f32 = 0.0, y2: f32 = 0.0, cx: f32 = 0.0, cy: f32 = 0.0, curve: bool = false }
+
+priv struct MathBox {
+    w: f32 = 0.0,
+    asc: f32 = 0.0,
+    desc: f32 = 0.0,
+    glyphs: Vec<MathGlyph> = [],
+    rules: Vec<MathRule> = [],
+}
+
+priv const EQUATION_HINT: str = "Type equation here."
+
+// A glyph's width at one point, measured or estimated.
+priv fn math_advance(widths: Map<str,f32>,text: str) -> f32 {
+    if widths.lookup(text) is .Some(w) { return w }
+    let w: f32 = 0.0
+    for c in text.chars() {
+        w += if c==32 { 0.25 } else if c>=48 && c<=57 { 0.5 } else if c<128 { 0.52 } else { 0.58 }
+    }
+    w
+}
+
+priv fn math_place(mut into: MathBox,part: MathBox,dx: f32,dy: f32) {
+    for g in part.glyphs { into.glyphs.push(MathGlyph { x: g.x+dx,y: g.y+dy,text: g.text.clone(),size: g.size }) }
+    for r in part.rules { into.rules.push(MathRule { x1: r.x1+dx,y1: r.y1+dy,x2: r.x2+dx,y2: r.y2+dy,cx: r.cx+dx,cy: r.cy+dy,curve: r.curve }) }
+}
+
+priv fn math_text_box(text: str,size: f32,widths: Map<str,f32>,left: f32,right: f32) -> MathBox {
+    let w = math_advance(widths,text)*size
+    MathBox { w: left+w+right,asc: 0.72*size,desc: 0.24*size,glyphs: [MathGlyph { x: left,y: 0.0,text: text.clone(),size }] }
+}
+
+priv fn math_line(x1: f32,y1: f32,x2: f32,y2: f32) -> MathRule { MathRule { x1,y1,x2,y2 } }
+
+priv fn math_spaced(op: str) -> bool {
+    let wide: Vec<str> = ["=","+","−","±","∓","<",">","≤","≥","≠","≈","≡","×","÷","→","←","↔","∈","∉","⊂","⊃","∪","∩","∝","∼"]
+    wide.contains(op)
+}
+
+priv fn math_layout(t: MathTree,n: u64,size: f32,widths: Map<str,f32>,depth: u64) -> MathBox {
+    let node = t.nodes[n]
+    let s = size
+    if depth>MATH_DEPTH*3 { return MathBox {} }
+    let script = std.num.max(size*0.7,6.0)
+    match node.kind {
+        "run" => math_text_box(math_italic_text(node.text),s,widths,0.0,0.03*s),
+        "word" => math_text_box(node.text,s,widths,0.0,0.12*s),
+        "op" => {
+            let gap = if math_spaced(node.text) { 0.22*s } else if node.text=="," || node.text==";" { 0.0 } else { 0.05*s }
+            let after = if node.text=="," || node.text==";" { 0.2*s } else { gap }
+            return math_text_box(node.text,s,widths,gap,after)
+        },
+        "frac" => {
+            let num = math_layout(t,node.kids[0],s,widths,depth+1)
+            let den = math_layout(t,node.kids[1],s,widths,depth+1)
+            let w = std.num.max(num.w,den.w)+0.24*s
+            let axis = 0.27*s
+            let gap = if node.text=="nobar" { 0.08*s } else { 0.12*s }
+            let out = MathBox { w }
+            let up = 0.0-axis-gap-num.desc
+            let down = 0.0-axis+gap+den.asc
+            math_place(mut out,num,(w-num.w)/2.0,up)
+            math_place(mut out,den,(w-den.w)/2.0,down)
+            if node.text!="nobar" { out.rules.push(math_line(0.06*s,0.0-axis,w-0.06*s,0.0-axis)) }
+            out.asc = num.asc-up
+            out.desc = down+den.desc
+            return out
+        },
+        "sup" | "sub" | "subsup" => {
+            let base = math_layout(t,node.kids[0],s,widths,depth+1)
+            let out = MathBox { w: base.w,asc: base.asc,desc: base.desc }
+            math_place(mut out,base,0.0,0.0)
+            let x = base.w+0.04*s
+            let wide: f32 = 0.0
+            if node.kind=="sup" || node.kind=="subsup" {
+                let p = math_layout(t,node.kids[if node.kind=="sup" { 1 } else { 2 }],script,widths,depth+1)
+                let rise = std.num.max(0.38*s,base.asc-0.55*p.asc)
+                math_place(mut out,p,x,0.0-rise)
+                out.asc = std.num.max(out.asc,rise+p.asc)
+                out.desc = std.num.max(out.desc,p.desc-rise)
+                wide = std.num.max(wide,p.w)
+            }
+            if node.kind=="sub" || node.kind=="subsup" {
+                let b = math_layout(t,node.kids[1],script,widths,depth+1)
+                let drop = std.num.max(0.2*s,base.desc-0.2*b.desc)
+                math_place(mut out,b,x,drop)
+                out.asc = std.num.max(out.asc,b.asc-drop)
+                out.desc = std.num.max(out.desc,drop+b.desc)
+                wide = std.num.max(wide,b.w)
+            }
+            out.w = x+wide
+            return out
+        },
+        "rad" => {
+            let body = math_layout(t,node.kids[1],s,widths,depth+1)
+            let has_deg = !math_empty_node(t,node.kids[0])
+            let deg = if has_deg { math_layout(t,node.kids[0],std.num.max(s*0.55,5.0),widths,depth+1) } else { MathBox {} }
+            let top = 0.0-body.asc-0.14*s
+            let bottom = body.desc+0.04*s
+            let x0 = if has_deg { std.num.max(0.0,deg.w-0.2*s) } else { 0.0 }
+            let sign = 0.55*s
+            let m = bottom-(bottom-top)*0.42
+            let out = MathBox { w: x0+sign+body.w+0.14*s,asc: 0.0-top+0.04*s,desc: bottom }
+            out.rules.push(math_line(x0,m,x0+0.08*s,m-0.05*s))
+            out.rules.push(math_line(x0+0.08*s,m-0.05*s,x0+0.24*s,bottom))
+            out.rules.push(math_line(x0+0.24*s,bottom,x0+sign,top))
+            out.rules.push(math_line(x0+sign,top,out.w-0.02*s,top))
+            math_place(mut out,body,x0+sign+0.06*s,0.0)
+            if has_deg {
+                let base = m-0.08*s-deg.desc
+                math_place(mut out,deg,0.0,base)
+                out.asc = std.num.max(out.asc,deg.asc-base)
+            }
+            return out
+        },
+        "delim" => {
+            let body = math_layout(t,node.kids[0],s,widths,depth+1)
+            let asc = std.num.max(body.asc,0.72*s)+0.06*s
+            let desc = std.num.max(body.desc,0.24*s)+0.06*s
+            let pw = 0.3*s+0.03*(asc+desc)
+            let out = MathBox { asc,desc }
+            let left = math_fence(node.text,pw,asc,desc,s,widths,false)
+            math_place(mut out,left,0.0,0.0)
+            let x = left.w
+            math_place(mut out,body,x,0.0)
+            x += body.w
+            if !node.close.is_empty() {
+                let right = math_fence(node.close,pw,asc,desc,s,widths,true)
+                math_place(mut out,right,x,0.0)
+                x += right.w
+            }
+            out.w = x
+            return out
+        },
+        "nary" => {
+            let big = s*1.4
+            let op = math_text_box(node.text,big,widths,0.0,0.0)
+            op.asc = 0.75*big
+            op.desc = 0.25*big
+            let sub = math_layout(t,node.kids[0],script,widths,depth+1)
+            let sup = math_layout(t,node.kids[1],script,widths,depth+1)
+            let body = math_layout(t,node.kids[2],s,widths,depth+1)
+            let out = MathBox { asc: op.asc,desc: op.desc }
+            let x: f32 = 0.0
+            if node.text=="∫" || node.text=="∬" || node.text=="∭" || node.text=="∮" {
+                math_place(mut out,op,0.0,0.0)
+                let sx = op.w+0.02*s
+                if !math_empty_node(t,node.kids[1]) {
+                    math_place(mut out,sup,sx+0.1*s,0.0-op.asc+sup.asc*0.6)
+                    out.asc = std.num.max(out.asc,op.asc+sup.asc*0.4)
+                }
+                if !math_empty_node(t,node.kids[0]) {
+                    math_place(mut out,sub,sx,op.desc)
+                    out.desc = std.num.max(out.desc,op.desc+sub.desc+sub.asc*0.2)
+                }
+                x = sx+std.num.max(sub.w,sup.w+0.1*s)
+            } else {
+                let wide = std.num.max(op.w,std.num.max(sub.w,sup.w))
+                math_place(mut out,op,(wide-op.w)/2.0,0.0)
+                if !math_empty_node(t,node.kids[1]) {
+                    let base = 0.0-op.asc-0.08*s-sup.desc
+                    math_place(mut out,sup,(wide-sup.w)/2.0,base)
+                    out.asc = sup.asc-base
+                }
+                if !math_empty_node(t,node.kids[0]) {
+                    let base = op.desc+0.08*s+sub.asc
+                    math_place(mut out,sub,(wide-sub.w)/2.0,base)
+                    out.desc = base+sub.desc
+                }
+                x = wide
+            }
+            x += 0.12*s
+            math_place(mut out,body,x,0.0)
+            out.asc = std.num.max(out.asc,body.asc)
+            out.desc = std.num.max(out.desc,body.desc)
+            out.w = x+body.w
+            return out
+        },
+        "func" => {
+            let name = math_layout(t,node.kids[0],s,widths,depth+1)
+            let arg = math_layout(t,node.kids[1],s,widths,depth+1)
+            let out = MathBox { w: name.w+0.16*s+arg.w,asc: std.num.max(name.asc,arg.asc),desc: std.num.max(name.desc,arg.desc) }
+            math_place(mut out,name,0.0,0.0)
+            math_place(mut out,arg,name.w+0.16*s,0.0)
+            return out
+        },
+        _ => {
+            let out = MathBox {}
+            if node.kids.is_empty() { return MathBox { asc: 0.72*s,desc: 0.24*s } }
+            for k in node.kids {
+                let part = math_layout(t,k,s,widths,depth+1)
+                math_place(mut out,part,out.w,0.0)
+                out.w += part.w
+                out.asc = std.num.max(out.asc,part.asc)
+                out.desc = std.num.max(out.desc,part.desc)
+            }
+            return out
+        },
+    }
+}
+
+// Parentheses, brackets and bars are strokes as tall as the content;
+// other fences are glyphs.
+priv fn math_fence(c: str,pw: f32,asc: f32,desc: f32,s: f32,widths: Map<str,f32>,closing: bool) -> MathBox {
+    let out = MathBox { w: pw,asc,desc }
+    let mid = (desc-asc)/2.0
+    let near = if closing { pw*0.25 } else { pw*0.75 }
+    let far = if closing { pw*1.15 } else { 0.0-pw*0.15 }
+    if c=="(" || c==")" {
+        out.rules.push(MathRule { x1: near,y1: 0.0-asc,x2: near,y2: desc,cx: far,cy: mid,curve: true })
+    } else if c=="[" || c=="]" || c=="⌈" || c=="⌉" || c=="⌊" || c=="⌋" {
+        let edge = if closing { pw*0.7 } else { pw*0.3 }
+        let tip = if closing { pw*0.2 } else { pw*0.8 }
+        out.rules.push(math_line(edge,0.0-asc,edge,desc))
+        if c!="⌊" && c!="⌋" { out.rules.push(math_line(edge,0.0-asc,tip,0.0-asc)) }
+        if c!="⌈" && c!="⌉" { out.rules.push(math_line(edge,desc,tip,desc)) }
+    } else if c=="|" || c=="‖" {
+        out.rules.push(math_line(pw/2.0,0.0-asc,pw/2.0,desc))
+        if c=="‖" { out.rules.push(math_line(pw/2.0+0.1*s,0.0-asc,pw/2.0+0.1*s,desc)) }
+    } else {
+        return math_text_box(c,s,widths,0.04*s,0.04*s)
+    }
+    out
+}
+
+// Every glyph's text, for measuring.
+priv fn math_glyph_texts(b: MathBox) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in b.glyphs { if !out.contains(g.text) { out.push(g.text.clone()) } }
+    out
+}
+
+// The size a new equation's box needs, in EMU, with estimated widths.
+priv fn equation_extent(linear: str) -> (u64,u64) {
+    let t = math_parse(if linear.trim().is_empty() { EQUATION_HINT } else { linear })
+    let b = math_layout(t,t.root,11.0,Map.new(),0)
+    let w = std.num.max(b.w,40.0)+16.0
+    let h = b.asc+b.desc+12.0
+    ((w*12700.0).to_u64(),(h*12700.0).to_u64())
+}
+
+// The equation in a bw by bh box, centred across and from the top as
+// Excel's display equations are.
+priv fn equation_content(mut v: ui.View<Msg>,linear: str,bw: f32,bh: f32,zoom: f32) {
+    let size = 11.0*zoom
+    if linear.trim().is_empty() {
+        let hint = v.style(ui.Style { color: color(0x7f7f7f),font: ui.Font { size_pt: size,align: .Center },clip_children: true })
+        v.row("hint",ui.Box { w: .Fill,h: .Fill,align: .Center,justify: .Center }) { mut v => v.text("words",EQUATION_HINT,hint) }
+        return
+    }
+    let t = math_parse(linear)
+    let rough = math_layout(t,t.root,size,Map.new(),0)
+    let widths: Map<str,f32> = Map.new()
+    for text in math_glyph_texts(rough) {
+        if widths.len()>=400 { break }
+        widths.insert(text.clone(),v.measure_text(text,ui.Font { size_pt: 100.0 })/100.0)
+    }
+    let b = math_layout(t,t.root,size,widths,0)
+    let ox = std.num.max(4.0*zoom,(bw-b.w)/2.0)
+    let oy = std.num.max(3.0*zoom+b.asc,(bh-b.asc-b.desc)/2.0+b.asc)
+    let ink = ui.Color.from_rgb(0x000000,1.0)
+    let pen = ui.canvas.StrokeStyle { width: std.num.max(0.9,0.06*size),ink }
+    if !b.rules.is_empty() {
+        v.canvas_static("rules",ui.Size { w: bw,h: bh }) { mut ctx =>
+            for r in b.rules {
+                let a = ui.canvas.Pt { x: ox+r.x1,y: oy+r.y1 }
+                let z = ui.canvas.Pt { x: ox+r.x2,y: oy+r.y2 }
+                if r.curve { ctx.quad_bezier(a,ui.canvas.Pt { x: ox+r.cx,y: oy+r.cy },z,pen) } else { ctx.line(a,z,pen) }
+            }
+        }
+    }
+    let styles: Map<u64,ui.StyleId> = Map.new()
+    for i in 0..std.num.min(b.glyphs.len(),600) {
+        let g = b.glyphs[i]
+        let key = (g.size*10.0).to_u64()
+        if !styles.contains(key) { styles.insert(key,v.style(ui.Style { color: color(0x000000),font: ui.Font { size_pt: g.size } })) }
+        let look = styles.get(key) ?? v.style(ui.Style {})
+        let x = ox+g.x
+        let y = oy+g.y-0.92*g.size
+        if x<0.0 || y<0.0 || x>=bw || y>=bh { continue }
+        v.row("g$i",ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { left: x,top: y,specified: true } }) { mut v => v.text("t",g.text,look) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OMML text boxes.
+
+priv fn equation_sp(names: str,xfrm: str,para: str) -> str {
+    "<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr>$names<xdr:cNvSpPr txBox=\"1\"/></xdr:nvSpPr><xdr:spPr>$xfrm<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></xdr:spPr><xdr:txBody><a:bodyPr vertOverflow=\"clip\" horzOverflow=\"clip\" wrap=\"none\" rtlCol=\"0\" anchor=\"t\"><a:spAutoFit/></a:bodyPr><a:lstStyle/><a:p>$para<a:endParaRPr lang=\"en-US\" sz=\"1100\"/></a:p></xdr:txBody></xdr:sp>"
+}
+
+// An equation as Excel writes one: mc:AlternateContent with the OMML text
+// box for a14 readers and the same box with linear text as the fallback.
+priv fn equation_object_xml(s: FloatShape,names: str,xfrm: str) -> str {
+    let t = math_parse(s.math)
+    let latin = "<a:latin typeface=\"Cambria Math\" panose=\"02040503050406030204\" pitchFamily=\"18\" charset=\"0\"/>"
+    let fallback = "<a:r><a:rPr lang=\"en-US\" sz=\"1100\" b=\"0\" i=\"0\">$latin</a:rPr><a:t>${note_text_xml(math_fallback_text(t))}</a:t></a:r>"
+    "<mc:AlternateContent xmlns:mc=\"$MC_NS\"><mc:Choice xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\" Requires=\"a14\">${equation_sp(names,xfrm,math_para_xml(t,1100))}</mc:Choice><mc:Fallback>${equation_sp(names,xfrm,fallback)}</mc:Fallback></mc:AlternateContent>"
+}
+
+// An edited equation from the file: its mc:AlternateContent is written
+// again, keeping the object's cNvPr (id, name and alt text).
+priv fn set_equation_xml(body: str,p: Page,s: FloatShape) -> str fails { Invalid } {
+    let ac = element(body,"AlternateContent")?
+    let obj = shape_object(body)?
+    let part = body[obj.tag.start..obj.end]
+    let names_at = first_element(part,"cNvPr")?
+    let names = part[names_at.tag.start..names_at.end].clone()
+    let f = placed_frame(p,s)
+    let xfrm = xfrm_xml(s,0,0,shape_width_emu(p,f),shape_height_emu(p,f),"")
+    splice(body,ac.tag.start,ac.end,equation_object_xml(s,names,xfrm))
+}
+
+// ---------------------------------------------------------------------------
+// Insert → Equation.
+
+priv fn insert_equation(mut b: Book,linear: str) {
+    let p = b.pages[b.tab]
+    if p.locked { b.info = "Protected sheet"
+        return }
+    if p.shapes.len()>=256 { b.info = "This sheet has too many objects"
+        return }
+    let (cx,cy) = equation_extent(linear)
+    let l = std.num.min(p.selected%16384,16380)
+    let t = std.num.min(p.selected/16384,1048568)
+    let (r,right) = emu_walk(p,true,l,0,cx)
+    let (bottom_row,bottom) = emu_walk(p,false,t,0,cy)
+    let s = new_shape(p,"rect",true,move ChartFrame { area: Rect { l,t,r,b: bottom_row },right,bottom,changed: true })
+    s.fill = .None
+    s.line = .None
+    s.equation = true
+    s.math = linear.clone()
+    s.text = linear.clone()
+    place_shape(mut b,move s)
+    b.info = if linear.is_empty() { "Type the equation in linear format, such as x^2+y^2=r^2 or a/b, then Apply Equation" } else { "Equation inserted" }
+}
+
+// Shape Format → Apply Equation: the linear format typed in the Equation
+// field becomes the selected equation.
+priv fn apply_equation(mut b: Book) {
+    if !shape_active(b) { return }
+    let tab = b.tab
+    let n = b.shape_index
+    let s = b.pages[tab].shapes[n]
+    if !s.equation { return }
+    if b.pages[tab].locked || s.locked { b.info = "Protected object"
+        return }
+    let linear = math_linear(math_parse(b.shape_text))
+    if linear==s.math { return }
+    let next = b.pages[tab].shapes.clone()
+    next[n].math = linear.clone()
+    next[n].text = linear.clone()
+    next[n].text_changed = true
+    let gone = b.pages[tab].deleted_shapes.clone()
+    commit_shapes(mut b,move next,move gone,"Equation updated")
+    b.shape_text = linear
+}
+
+priv fn equation_command(mut b: Book,op: str) -> bool {
+    if !op.starts_with("eq:") { return false }
+    let rest = op[3..op.len()]
+    if rest=="new" { insert_equation(mut b,"")
+        return true }
+    if rest=="apply" { apply_equation(mut b)
+        return true }
+    if rest.starts_with("gallery:") {
+        let key = rest[8..rest.len()]
+        for e in equation_gallery() {
+            if e.key==key { insert_equation(mut b,e.linear)
+                b.info = "${e.name} inserted" }
+        }
+        return true
+    }
+    true
+}
+
+priv fn equation_buttons(mut strip: RibbonStrip,normal: ui.StyleId,accent: ui.StyleId) {
+    ribbon_button(mut strip,"newEquation","Insert New Equation",accent,.Run { op: "eq:new" })
+    for e in equation_gallery() { ribbon_button(mut strip,"eq_${e.key}",e.name,normal,.Run { op: "eq:gallery:${e.key}" }) }
+}
