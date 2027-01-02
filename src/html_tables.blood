@@ -1,0 +1,309 @@
+namespace sheets
+
+// The <table> elements of an HTML page, for Data → From Web and Web.Page.
+// This is a text scan, not a browser: scripts, styles and comments are
+// skipped and nothing on the page runs. thead, tbody, tfoot, th, td,
+// colspan, rowspan and character references are handled; a table nested in
+// a cell is left out, along with its text.
+
+priv const HTML_SPAN_LIMIT: u64 = 1000
+priv const HTML_CELL_LIMIT: u64 = 2000000
+
+@derive(std.Default)
+priv struct HtmlTable {
+    caption: str = "",
+    id: str = "",
+    class_name: str = "",
+    // The header row came from thead or a first row of th cells.
+    headed: bool = false,
+    rows: Vec<Vec<str>> = [],
+}
+
+priv struct HtmlCarry { col: u64, left: u64, text: str, fresh: bool = true }
+
+priv struct HtmlBuild {
+    table: HtmlTable = HtmlTable {},
+    row: Vec<str> = [],
+    row_open: bool = false,
+    row_all_th: bool = true,
+    row_in_head: bool = false,
+    cell: str = "",
+    cell_open: bool = false,
+    cell_th: bool = false,
+    colspan: u64 = 1,
+    rowspan: u64 = 1,
+    carry: Vec<HtmlCarry> = [],
+    in_head: bool = false,
+    in_caption: bool = false,
+    first_row_head: bool = false,
+    rows_done: u64 = 0,
+    cells: u64 = 0,
+}
+
+priv fn html_name_char(c: u8) -> bool { std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c==45 || c==58 }
+
+// The lower-case tag name at `at` (just after '<' or '</').
+priv fn html_tag_name(s: str, at: u64) -> str {
+    let end = at
+    while end<s.len() && html_name_char(s.byte(end)) { end += 1 }
+    std.text.ascii_lower_str(s[at..end].clone())
+}
+
+// The end of a tag starting at `at` ('<'), honouring quoted attribute values.
+priv fn html_tag_end(s: str, at: u64) -> u64 {
+    let i = at+1
+    let quote: u8 = 0
+    while i<s.len() {
+        let c = s.byte(i)
+        if quote!=0 { if c==quote { quote = 0 } }
+        else if c==34 || c==39 { quote = c }
+        else if c==62 { return i+1 }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn html_attr(tag: str, name: str) -> str {
+    let lower = std.text.ascii_lower_str(tag)
+    let i: u64 = 1
+    while i<tag.len() {
+        let c = lower.byte(i)
+        if !html_name_char(c) { i += 1
+            continue }
+        let start = i
+        while i<tag.len() && html_name_char(lower.byte(i)) { i += 1 }
+        let key = lower[start..i].clone()
+        while i<tag.len() && lower.byte(i)==32 { i += 1 }
+        if i>=tag.len() || lower.byte(i)!=61 { if key==name { return "" }
+            continue }
+        i += 1
+        while i<tag.len() && lower.byte(i)==32 { i += 1 }
+        let value = ""
+        if i<tag.len() && (tag.byte(i)==34 || tag.byte(i)==39) {
+            let q = tag.byte(i)
+            let end = i+1
+            while end<tag.len() && tag.byte(end)!=q { end += 1 }
+            value = tag[i+1..std.num.min(end,tag.len())].clone()
+            i = end+1
+        } else {
+            let end = i
+            while end<tag.len() && tag.byte(end)>32 && tag.byte(end)!=62 { end += 1 }
+            value = tag[i..end].clone()
+            i = end
+        }
+        if key==name { return html.decode_entities(value) }
+    }
+    ""
+}
+
+priv fn html_span(tag: str, name: str) -> u64 {
+    let n = std.num.parse_u64(html_attr(tag,name).trim()) ?? 1
+    std.num.clamp(n,1,HTML_SPAN_LIMIT)
+}
+
+// Text with entities decoded and runs of white space collapsed.
+priv fn html_clean(raw: str) -> str {
+    let decoded = html.decode_entities(raw)
+    let out = ""
+    let space = false
+    for c in decoded.chars() {
+        if c==32 || c==9 || c==10 || c==13 || c==12 || c==160 {
+            space = true
+            continue
+        }
+        if space && !out.is_empty() { out.push(" ") }
+        space = false
+        out.push(std.text.from_scalar(c))
+    }
+    out
+}
+
+// Skip to just after `</name>`, or the end of the page.
+priv fn html_skip_to_close(s: str, lower: str, at: u64, name: str) -> u64 {
+    let needle = "</$name"
+    let found = lower.find_from(needle,at) ?? s.len()
+    if found>=s.len() { return s.len() }
+    html_tag_end(s,found)
+}
+
+priv fn html_close_cell(mut t: HtmlBuild) {
+    if !t.cell_open { return }
+    t.cell_open = false
+    let text = html_clean(t.cell)
+    t.cell = ""
+    if !t.cell_th { t.row_all_th = false }
+    html_fill_carry(mut t)
+    let col = t.row.len()
+    for k in 0..t.colspan {
+        if t.cells>=HTML_CELL_LIMIT { break }
+        t.row.push(text.clone())
+        t.cells += 1
+        if t.rowspan>1 { t.carry.push(HtmlCarry { col: col+k, left: t.rowspan-1, text: text.clone() }) }
+        html_fill_carry(mut t)
+    }
+}
+
+// Cells that an earlier row's rowspan still covers at the current column.
+priv fn html_fill_carry(mut t: HtmlBuild) {
+    let again = true
+    while again {
+        again = false
+        for i in 0..t.carry.len() {
+            if t.carry[i].left>0 && !t.carry[i].fresh && t.carry[i].col==t.row.len() {
+                t.row.push(t.carry[i].text.clone())
+                again = true
+            }
+        }
+    }
+}
+
+priv fn html_close_row(mut t: HtmlBuild) {
+    html_close_cell(mut t)
+    if !t.row_open { return }
+    t.row_open = false
+    // Columns a rowspan covers at the end of the row.
+    let width: u64 = t.row.len()
+    for c in t.carry { if c.left>0 && c.col+1>width { width = c.col+1 } }
+    while t.row.len()<width {
+        let before = t.row.len()
+        html_fill_carry(mut t)
+        if t.row.len()==before { t.row.push("") }
+    }
+    // Spans from earlier rows lose a row; spans started here apply from the next row.
+    let next: Vec<HtmlCarry> = []
+    for c in t.carry {
+        if c.fresh { next.push(HtmlCarry { col: c.col, left: c.left, text: c.text.clone(), fresh: false }) }
+        else if c.left>1 { next.push(HtmlCarry { col: c.col, left: c.left-1, text: c.text.clone(), fresh: false }) }
+    }
+    t.carry = move next
+    if t.row.is_empty() { return }
+    if t.rows_done==0 && (t.row_in_head || t.row_all_th) { t.first_row_head = true }
+    t.rows_done += 1
+    t.table.rows.push(std.mem.take(mut t.row))
+}
+
+priv fn html_open_row(mut t: HtmlBuild) {
+    html_close_row(mut t)
+    t.row_open = true
+    t.row_all_th = true
+    t.row_in_head = t.in_head
+}
+
+priv fn html_finish(mut t: HtmlBuild) -> HtmlTable {
+    html_close_row(mut t)
+    let out = std.mem.take(mut t.table)
+    out.headed = t.first_row_head
+    let width: u64 = 0
+    for r in out.rows { width = std.num.max(width,r.len()) }
+    for r in mut out.rows { while r.len()<width { r.push("") } }
+    out
+}
+
+// Every top-level <table> on the page, in document order, with at least one cell.
+priv fn html_tables(page: str) -> Vec<HtmlTable> {
+    let lower = std.text.ascii_lower_str(page)
+    let out: Vec<HtmlTable> = []
+    let stack: Vec<HtmlBuild> = []
+    // Depth of tables nested inside a cell that are being skipped.
+    let skipping: u64 = 0
+    let i: u64 = 0
+    while i<page.len() {
+        let c = page.byte(i)
+        if c!=60 {
+            let next = page.find_from("<",i) ?? page.len()
+            if skipping==0 && !stack.is_empty() {
+                let top = stack.len()-1
+                if stack[top].cell_open { stack[top].cell.push(page[i..next]) }
+                else if stack[top].in_caption { stack[top].table.caption.push(page[i..next]) }
+            }
+            i = next
+            continue
+        }
+        if i+4<=lower.len() && lower[i..i+4]=="<!--" {
+            let end = lower.find_from("-->",i+4) ?? page.len()
+            i = std.num.min(end+3,page.len())
+            continue
+        }
+        let end = html_tag_end(page,i)
+        let closing = i+1<page.len() && page.byte(i+1)==47
+        let name = html_tag_name(lower,if closing { i+2 } else { i+1 })
+        let tag = page[i..end].clone()
+        i = end
+        if name.is_empty() { continue }
+        if !closing && (name=="script" || name=="style" || name=="template" || name=="noscript" || name=="textarea" || name=="iframe" || name=="svg" || name=="math") {
+            i = html_skip_to_close(page,lower,i,name)
+            continue
+        }
+        if name=="table" {
+            if closing {
+                if skipping>0 { skipping -= 1
+                    continue }
+                if stack.is_empty() { continue }
+                let done = stack.pop() ?? HtmlBuild {}
+                let table = html_finish(mut done)
+                if !table.rows.is_empty() { out.push(move table) }
+                continue
+            }
+            if skipping>0 || (!stack.is_empty() && stack[stack.len()-1].cell_open) { skipping += 1
+                continue }
+            if !stack.is_empty() { continue }
+            stack.push(HtmlBuild { table: HtmlTable { id: html_attr(tag,"id"), class_name: html_attr(tag,"class") } })
+            continue
+        }
+        if skipping>0 || stack.is_empty() { continue }
+        let top = stack.len()-1
+        if name=="caption" { stack[top].in_caption = !closing
+            if closing { stack[top].table.caption = html_clean(stack[top].table.caption) }
+            continue }
+        if name=="thead" { html_close_row(mut stack[top])
+            stack[top].in_head = !closing
+            continue }
+        if name=="tbody" || name=="tfoot" { html_close_row(mut stack[top])
+            stack[top].in_head = false
+            continue }
+        if name=="tr" {
+            if closing { html_close_row(mut stack[top]) } else { html_open_row(mut stack[top]) }
+            continue
+        }
+        if name=="td" || name=="th" {
+            if closing { html_close_cell(mut stack[top])
+                continue }
+            html_close_cell(mut stack[top])
+            if !stack[top].row_open { html_open_row(mut stack[top]) }
+            stack[top].cell_open = true
+            stack[top].cell_th = name=="th"
+            stack[top].colspan = html_span(tag,"colspan")
+            stack[top].rowspan = html_span(tag,"rowspan")
+            continue
+        }
+        if stack[top].cell_open && (name=="br" || name=="p" || name=="div" || name=="li") { stack[top].cell.push(" ") }
+    }
+    while !stack.is_empty() {
+        let done = stack.pop() ?? HtmlBuild {}
+        let table = html_finish(mut done)
+        if !table.rows.is_empty() { out.push(move table) }
+    }
+    out
+}
+
+// The table as Power Query's Web.Page gives it: a header row becomes the
+// column names, otherwise Column1, Column2 and so on.
+priv fn html_mtable(t: HtmlTable) -> MTable {
+    let out = MTable {}
+    if t.rows.is_empty() { return out }
+    let width = t.rows[0].len()
+    let first: u64 = 0
+    if t.headed {
+        for j in 0..width {
+            let name = t.rows[0][j].clone()
+            out.columns.push(m_unique(out.columns,if name.is_empty() { "Column${j+1}" } else { name }))
+        }
+        first = 1
+    } else { for j in 0..width { out.columns.push("Column${j+1}") } }
+    for i in first..t.rows.len() {
+        let row: Vec<MValue> = []
+        for j in 0..width { row.push(.Text(t.rows[i][j].clone())) }
+        out.rows.push(move row)
+    }
+    out
+}
