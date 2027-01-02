@@ -14,3 +14,6 @@ if [ "${1:-all}" = windows ] || [ "${1:-all}" = all ]; then
     sh scripts/windows.sh
 fi
 if [ "${1:-all}" = linux ] || [ "${1:-all}" = all ]; then sh scripts/linux.sh; fi
+# Full release builds check both target runtimes. Single-target builds
+# remain available for local development without a Windows lab.
+if [ "${1:-all}" = all ]; then python3 benchmarks/vba/gate.py all; fi

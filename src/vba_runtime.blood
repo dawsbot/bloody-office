@@ -10,18 +10,22 @@ priv enum VbaPlace { Stack(u64), Heap(u64), Element { array: u64, index: u64 } }
 // String * n keeps its length in `fixed`.
 // `auto` marks Dim x As New Class: the object is created on first use, and
 // again after Set x = Nothing.
-priv struct VbaSlot { value: VbaValue = VbaValue {}, decl: str = "", fixed: u64 = 0, constant: bool = false, auto: bool = false }
+priv struct VbaSlot { data: VbaPayload, decl: str = "", fixed: u64 = 0, constant: bool = false, auto: bool = false }
 
 // Arrays are stored row-major by their first dimension varying slowest,
 // matching the subscript order. Array variables own their handle, so
 // assignment copies and procedure exit releases it.
-priv struct VbaArray { decl: str = "", lower: Vec<i64> = [], upper: Vec<i64> = [], items: Vec<VbaValue> = [], fixed: bool = false, live: bool = true }
+priv struct VbaArray { decl: str = "", lower: Vec<i64> = [], upper: Vec<i64> = [],
+    longs: Vec<i32> = [], doubles: Vec<f64> = [], items: Vec<VbaValue> = [], fixed: bool = false, live: bool = true }
 
 // One object for every reference type: user class instances, Collection,
 // Dictionary, the Err object and host objects (Excel) identified by `class`.
 priv struct VbaObject {
     class: str, module: u64 = 0,
     fields: Map<str,u64> = Map.new(),
+    // Dictionary lookup uses normalized keys. Enumeration returns the
+    // original values in insertion order, including their Variant subtype.
+    key_index: Map<str,u64> = Map.new(), originals: Vec<VbaValue> = [],
     keys: Vec<str> = [], items: Vec<VbaValue> = [], text_keys: bool = true,
     host: VbaHostRef = VbaHostRef {},
     // Set once Class_Terminate has run (or the object became unreachable).
@@ -42,6 +46,8 @@ priv struct VbaProc { module: u64, stmt: u64 }
 // branch of each If or Select Case arm, the owner of each closer and the
 // end of single-line If statements.
 priv struct VbaPlan {
+    bindings: Map<u64,VbaBinding> = Map.new(),
+    members: Map<str,VbaProc> = Map.new(),
     code: Vec<VbaInstruction> = [],
     next_branch: Map<u64,u64> = Map.new(),
     inline_end: Map<u64,u64> = Map.new(),
@@ -87,6 +93,7 @@ priv struct VbaFrame {
 priv struct VbaProgram {
     modules: Vec<VbaModule> = [],
     plans: Vec<VbaPlan> = [],
+    has_getters: bool = false,
     procs: Map<str,Vec<VbaProc>> = Map.new(),
     module_index: Map<str,u64> = Map.new(),
     compare_text: Vec<bool> = [],
@@ -100,6 +107,7 @@ priv struct VbaProgram {
 }
 
 priv struct VbaRuntime {
+    spare_frames: Vec<VbaFrameStorage> = [],
     public_vars: Map<str,VbaPlace> = Map.new(),
     module_vars: Vec<Map<str,VbaPlace>> = [],
     constants: Map<str,VbaValue> = Map.new(),
@@ -166,9 +174,9 @@ priv fn vba_key_of(name: str) -> str {
 
 priv fn vba_slot_get(rt: VbaRuntime,p: VbaPlace) -> VbaValue {
     match p {
-        .Stack(i) => rt.stack[i].value.clone(),
-        .Heap(i) => rt.heap[i].value.clone(),
-        .Element { array, index } => rt.arrays[array].items[index].clone(),
+        .Stack(i) => vba_unpack(rt.stack[i]),
+        .Heap(i) => vba_unpack(rt.heap[i]),
+        .Element { array, index } => vba_array_read(rt.arrays[array],index),
     }
 }
 
@@ -193,6 +201,8 @@ priv fn vba_release(mut rt: VbaRuntime,v: VbaValue) {
     let h = v.i.to_u64()
     if h>=rt.arrays.len() || !rt.arrays[h].live { return }
     let items = std.mem.take(mut rt.arrays[h].items)
+    rt.arrays[h].longs = []
+    rt.arrays[h].doubles = []
     rt.arrays[h].live = false
     rt.arrays[h].lower.clear()
     rt.arrays[h].upper.clear()
@@ -204,9 +214,12 @@ priv fn vba_release(mut rt: VbaRuntime,v: VbaValue) {
 // is the same array.
 priv fn vba_slot_put(mut rt: VbaRuntime,p: VbaPlace,move v: VbaValue) {
     let (old_tag,old_i) = match p {
-        .Stack(i) => (rt.stack[i].value.tag,rt.stack[i].value.i),
-        .Heap(i) => (rt.heap[i].value.tag,rt.heap[i].value.i),
-        .Element { array, index } => (rt.arrays[array].items[index].tag,rt.arrays[array].items[index].i),
+        .Stack(i) => vba_slot_reference(rt.stack[i]),
+        .Heap(i) => vba_slot_reference(rt.heap[i]),
+        .Element { array, index } => {
+            let a = rt.arrays[array]
+            if a.items.is_empty() { (VbaTag.Empty,0i64) } else { (a.items[index].tag,a.items[index].i) }
+        },
     }
     if old_tag==.Object && old_i!=0 && !(v.tag==.Object && v.i==old_i) { rt.dirty = true }
     if old_tag==.Array && !(v.tag==.Array && v.i==old_i) {
@@ -214,9 +227,9 @@ priv fn vba_slot_put(mut rt: VbaRuntime,p: VbaPlace,move v: VbaValue) {
         vba_release(mut rt,VbaValue { tag: .Array, i: old_i })
     }
     match p {
-        .Stack(i) => { rt.stack[i].value = v },
-        .Heap(i) => { rt.heap[i].value = v },
-        .Element { array, index } => { rt.arrays[array].items[index] = v },
+        .Stack(i) => { vba_write_slot(mut rt.stack[i],move v) },
+        .Heap(i) => { vba_write_slot(mut rt.heap[i],move v) },
+        .Element { array, index } => { vba_array_write(mut rt.arrays[array],index,move v) },
     }
 }
 
@@ -241,6 +254,10 @@ priv fn vba_temp_array(mut rt: VbaRuntime,move a: VbaArray) -> VbaValue fails { 
 
 priv fn vba_copy_array(mut rt: VbaRuntime,h: u64) -> u64 fails { VbaError } {
     let src = rt.arrays[h].clone()
+    if !src.longs.is_empty() || !src.doubles.is_empty() {
+        src.fixed = false
+        return vba_new_array(mut rt,move src)?
+    }
     let items: Vec<VbaValue> = Vec.with_capacity(src.items.len())
     for item in src.items {
         if item.tag==.Array { items.push(VbaValue { tag: .Array, i: vba_copy_array(mut rt,item.i.to_u64())?.to_i64() }) }
@@ -265,9 +282,9 @@ priv fn vba_clone_record(mut rt: VbaRuntime,h: u64) -> u64 fails { VbaError } {
     let fields: Map<str,u64> = Map.new()
     for (k,slot) in names {
         let copy = rt.heap[slot].clone()
-        let v = copy.value.clone()
-        if vba_is_record(rt,v) { copy.value = vba_object(vba_clone_record(mut rt,v.i.to_u64())?) }
-        else if v.tag==.Array && v.i>=0 { copy.value = VbaValue { tag: .Array, i: vba_copy_array(mut rt,v.i.to_u64())?.to_i64() } }
+        let v = vba_unpack(copy)
+        if vba_is_record(rt,v) { vba_write_slot(mut copy,vba_object(vba_clone_record(mut rt,v.i.to_u64())?)) }
+        else if v.tag==.Array && v.i>=0 { vba_write_slot(mut copy,VbaValue { tag: .Array, i: vba_copy_array(mut rt,v.i.to_u64())?.to_i64() }) }
         rt.heap.push(copy)
         fields.insert(k.clone(),rt.heap.len()-1)
     }
@@ -408,24 +425,25 @@ priv fn vba_coerce(decl: str,fixed: u64,move v: VbaValue) -> VbaValue fails { Vb
 priv fn vba_alloc_stack(mut rt: VbaRuntime,decl: str,fixed: u64) -> VbaPlace {
     let value = vba_default_of(decl)
     if fixed>0 { value.s = std.text.repeat("\u{0}",fixed) }
-    rt.stack.push(VbaSlot { value, decl: decl.clone(), fixed, auto: decl.starts_with("RECORD:") })
+    rt.stack.push(VbaSlot { data: vba_pack(decl,move value), decl: decl.clone(), fixed, auto: decl.starts_with("RECORD:") })
     .Stack(rt.stack.len()-1)
 }
 
 priv fn vba_alloc_heap(mut rt: VbaRuntime,decl: str,fixed: u64) -> VbaPlace {
     let value = vba_default_of(decl)
     if fixed>0 { value.s = std.text.repeat("\u{0}",fixed) }
-    rt.heap.push(VbaSlot { value, decl: decl.clone(), fixed, auto: decl.starts_with("RECORD:") })
+    rt.heap.push(VbaSlot { data: vba_pack(decl,move value), decl: decl.clone(), fixed, auto: decl.starts_with("RECORD:") })
     .Heap(rt.heap.len()-1)
 }
 
 priv fn vba_truncate_stack(mut rt: VbaRuntime,base: u64) {
     while rt.stack.len()>base {
         let .Some(slot): Option<VbaSlot> = try rt.stack.pop() else { break }
-        if slot.value.tag==.Object && slot.value.i!=0 { rt.dirty = true }
-        if slot.value.tag==.Array {
+        let (tag,id) = vba_slot_reference(slot)
+        if tag==.Object && id!=0 { rt.dirty = true }
+        if tag==.Array {
             rt.dirty = true
-            vba_release(mut rt,slot.value)
+            vba_release(mut rt,vba_unpack(slot))
         }
     }
 }
@@ -439,6 +457,8 @@ priv fn vba_array_value(decl: str,move lower: Vec<i64>,move upper: Vec<i64>) -> 
         count = count*n
     }
     if lower.is_empty() { count = 0 }
+    if decl=="LONG" { return VbaArray { decl: "LONG", lower, upper, longs: Vec.filled(count,0) } }
+    if decl=="DOUBLE" { return VbaArray { decl: "DOUBLE", lower, upper, doubles: Vec.filled(count,0.0) } }
     let fill = vba_default_of(decl)
     let items: Vec<VbaValue> = Vec.with_capacity(count)
     for _ in 0..count { items.push(fill.clone()) }

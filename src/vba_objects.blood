@@ -9,17 +9,6 @@ priv fn vba_member_call(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u
     vba_member_args(prog,mut rt,mut f,h,key,args)?
 }
 
-priv fn vba_dictionary_key(rt: VbaRuntime,h: u64,k: u64) -> VbaValue {
-    let o = rt.objects[h]
-    if k<o.fields.len() { }
-    if h<rt.objects.len() && k<rt.objects[h].keys.len() {
-        // Keys keep their original Variant; text form is in `keys`, values in the key store.
-        if rt.objects[h].fields.lookup("#KEY$k") is .Some(slot) { return rt.heap[slot].value.clone() }
-        return vba_str(rt.objects[h].keys[k])
-    }
-    vba_empty()
-}
-
 // A comparable key: strings fold case for Collection (and Dictionary in
 // text mode); numbers use their value so 1 and 1.0 match.
 priv fn vba_key_text(v: VbaValue,text: bool) -> str fails { VbaError } {
@@ -35,6 +24,7 @@ priv fn vba_key_text(v: VbaValue,text: bool) -> str fails { VbaError } {
 
 priv fn vba_find_key(rt: VbaRuntime,h: u64,key: str) -> Option<u64> {
     let o = rt.objects[h]
+    if o.class=="DICTIONARY" { return o.key_index.lookup(key) }
     for k in 0..o.keys.len() { if o.keys[k]==key { return .Some(k) } }
     .None
 }
@@ -133,8 +123,7 @@ priv fn vba_dictionary(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u6
             vba_empty()
         },
         "KEYS" => {
-            let items: Vec<VbaValue> = []
-            for i in 0..rt.objects[h].items.len() { items.push(vba_dictionary_key(rt,h,i)) }
+            let items = rt.objects[h].originals.clone()
             let n = items.len().to_i64()
             vba_temp_array(mut rt,VbaArray { lower: [0], upper: [n-1], items })?
         },
@@ -166,24 +155,22 @@ priv fn vba_dictionary_put(mut rt: VbaRuntime,h: u64,key: VbaValue,kt: str,move 
     let stored = vba_adopt(mut rt,item)?
     rt.objects[h].keys.push(kt.clone())
     rt.objects[h].items.push(stored)
-    let place = vba_alloc_heap(mut rt,"",0)
-    let .Heap(slot) = place else { return }
-    rt.heap[slot].value = key.clone()
-    rt.objects[h].fields.insert("#KEY$k",slot)
+    rt.objects[h].key_index.insert(kt.clone(),k)
+    rt.objects[h].originals.push(key.clone())
 }
 
 priv fn vba_dictionary_remove(mut rt: VbaRuntime,h: u64,i: u64) {
-    let n = rt.objects[h].items.len()
-    let slots: Vec<u64> = []
-    for k in 0..n { slots.push(rt.objects[h].fields.lookup("#KEY$k") ?? 0) }
-    let .Some(old): Option<VbaValue> = try rt.objects[h].items.remove(i) else { return }
+    let .Ok(old) = try rt.objects[h].items.remove(i) else { return }
     rt.dirty = true
     vba_release(mut rt,old)
-    let _ = try rt.objects[h].keys.remove(i)
-    let _ = try slots.remove(i)
-    let fields: Map<str,u64> = Map.new()
-    for k in 0..slots.len() { fields.insert("#KEY$k",slots[k]) }
-    rt.objects[h].fields = fields
+    let .Ok(_) = try rt.objects[h].originals.remove(i) else { return }
+    let .Ok(key) = try rt.objects[h].keys.remove(i) else { return }
+    let _ = rt.objects[h].key_index.remove(key)
+    // Only the suffix moves. Removing from the end (RemoveAll) is O(1).
+    for k in i..rt.objects[h].keys.len() {
+        let moved = rt.objects[h].keys[k].clone()
+        rt.objects[h].key_index.insert(moved,k)
+    }
 }
 
 priv fn vba_dictionary_set(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u64,key: str,args: Vec<VbaArg>,move value: VbaValue) fails { VbaError } {
@@ -211,8 +198,11 @@ priv fn vba_dictionary_set(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h
         let .Some(i) = vba_find_key(rt,h,vba_key_text(k,text)?) else { fail vba_fail(32811) }
         let nt = vba_key_text(value,text)?
         if vba_find_key(rt,h,nt).is_some() { fail vba_fail(457) }
-        rt.objects[h].keys[i] = nt
-        if rt.objects[h].fields.lookup("#KEY$i") is .Some(slot) { rt.heap[slot].value = value }
+        let old = std.mem.replace(mut rt.objects[h].keys[i],nt.clone())
+        let _ = rt.objects[h].key_index.remove(old)
+        rt.objects[h].key_index.insert(nt,i)
+        rt.objects[h].originals[i] = value
+        rt.dirty = true
         return
     }
     fail vba_fail(438)
@@ -252,7 +242,7 @@ priv fn vba_class_member(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: 
         if rt.objects[h].form>0 { return vba_form_member(prog,mut rt,mut f,h,"",args)? }
         fail vba_fail(438)
     }
-    let found: Option<VbaProc> = if vba_find_in(prog,module,"GET:$name") is .Some(p) { .Some(p) } else { vba_find_in(prog,module,name) }
+    let found = prog.plans[module].members.lookup(name)
     if found is .Some(p) {
         let s = prog.modules[module].statements[p.stmt]
         if std.text.ascii_upper_str(s.visibility)=="PRIVATE" && f.me!=h { fail vba_fail(438) }
@@ -265,7 +255,7 @@ priv fn vba_class_member(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: 
         return vba_invoke(prog,mut rt,p,h,args)?
     }
     if vba_class_field(prog,rt,h,name) is .Some(slot) {
-        let v = rt.heap[slot].value.clone()
+        let v = vba_unpack(rt.heap[slot])
         v.boxed = rt.heap[slot].decl.is_empty()
         if args.is_empty() { return v }
         return vba_apply(prog,mut rt,mut f,v,args)?
@@ -336,7 +326,7 @@ priv fn vba_member_args(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u
     if class.starts_with("RECORD:") {
         let .Some(slot) = rt.objects[h].fields.lookup(key) else { fail vba_compile_error("Method or data member not found") }
         vba_auto_new(prog,mut rt,.Heap(slot))?
-        let v = rt.heap[slot].value.clone()
+        let v = vba_unpack(rt.heap[slot])
         v.boxed = rt.heap[slot].decl.is_empty() || rt.heap[slot].decl=="VARIANT"
         if args.is_empty() { return v }
         return vba_apply(prog,mut rt,mut f,v,args)?
@@ -362,7 +352,7 @@ priv fn vba_member_set(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u6
         let decl = rt.heap[slot].decl.clone()
         let is_set = value.tag==.Object && !vba_is_record(rt,value) && (decl.is_empty() || decl=="VARIANT" || vba_is_object_decl(decl))
         if args.len()>0 {
-            let arr = rt.heap[slot].value.clone()
+            let arr = vba_unpack(rt.heap[slot])
             if arr.tag!=.Array { fail vba_fail(13) }
             let place = vba_element(prog,mut rt,mut f,arr,vba_arg_values(args))?
             vba_store(prog,mut rt,mut f,place,value,is_set)?
@@ -398,7 +388,7 @@ priv fn vba_member_set(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,h: u6
                 if args.len()>0 {
                     // obj.Field(i) = x assigns into a copy of the field's
                     // array, so the field is unchanged.
-                    let arr = rt.heap[slot].value.clone()
+                    let arr = vba_unpack(rt.heap[slot])
                     if arr.tag!=.Array { fail vba_fail(13) }
                     let _ = vba_element(prog,mut rt,mut f,arr,vba_arg_values(args))?
                     return

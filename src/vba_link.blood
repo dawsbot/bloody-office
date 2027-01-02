@@ -1,0 +1,58 @@
+namespace sheets
+
+// Only reuse cleared containers. Error handlers, loop state, pins and
+// ByRef aliases must never survive from the previous activation.
+priv struct VbaFrameStorage { slots: Vec<VbaPlace>, locals: Map<str,VbaPlace> }
+priv struct VbaBinding {
+    keys: Vec<str> = [], decls: Vec<str> = [],
+    key: str, result: str,
+}
+
+// Resolve after all class modules, enums and user-defined types are known.
+priv fn vba_link(mut prog: VbaProgram) {
+    for m in 0..prog.modules.len() {
+        for i in 0..prog.modules[m].statements.len() {
+            let s = prog.modules[m].statements[i]
+            if !prog.plans[m].active[i] || !vba_is_proc(s.kind) { continue }
+            let key = vba_key_of(s.name)
+            let result = vba_type_decl(prog,s.type_name)
+            if result.ends_with("()") { result = "" }
+            let binding = VbaBinding { key: key.clone(), result }
+            for param in s.parameters {
+                binding.keys.push(vba_key_of(param.name))
+                binding.decls.push(if param.array { "" } else { vba_type_decl(prog,param.type_name) })
+            }
+            prog.plans[m].bindings.insert(i,move binding)
+            if prog.modules[m].class_module {
+                let member: Option<VbaProc> = if vba_find_in(prog,m,"GET:$key") is .Some(p) { .Some(p) } else { vba_find_in(prog,m,key) }
+                if member is .Some(p) { prog.plans[m].members.insert(key,p) }
+            }
+        }
+    }
+}
+
+// A compiled Cells(row, column).Value access needs no temporary Range.
+// Resolve shadows before evaluating either argument. Keep resumable calls
+// on the ordinary path so they retain their expression memo entries.
+priv fn vba_fast_cell(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExpression,id: u64) -> Option<(u64,Rect)> fails { VbaError } {
+    let n = e.nodes[id]
+    if n.key.is_empty() || rt.nest || rt.excel.pages.is_empty() { return .None }
+    if vba_scope_find(rt,f,"CELLS").is_some() || rt.constants.contains("CELLS") || vba_find_callable(prog,f,"CELLS",false).is_some() { return .None }
+    let call = e.nodes[n.children[0]]
+    for i in 1..3 {
+        let child = e.nodes[call.children[i]]
+        if child.kind is .String | .Number { continue }
+        if child.kind!=.Name || child.local.is_none() { return .None }
+        let .Some(p) = vba_bound_place(rt,f,child) else { return .None }
+        let .Stack(slot) = p else { return .None }
+        if rt.stack[slot].auto || !(vba_stored_tag(rt.stack[slot]) is .Integer | .Long | .String | .Double) { return .None }
+    }
+    let row = vba_eval_arg(prog,mut rt,mut f,e,call.children[1])?
+    let col = vba_eval_arg(prog,mut rt,mut f,e,call.children[2])?
+    let tab = rt.excel.active
+    let y = vba_xl_long(prog,mut rt,row.value)?
+    let x = vba_xl_column_arg(prog,mut rt,col.value)?
+    let r = vba_xl_shift(vba_xl_whole(),y-1,x-1,1,1)?
+    if tab>=rt.excel.ids.len() { fail vba_fail(9) }
+    .Some((tab,r))
+}

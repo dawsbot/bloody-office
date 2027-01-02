@@ -1,0 +1,81 @@
+namespace sheets
+
+test "VBA storage indexes dictionaries without losing spelling, key type or insertion order" {
+    let code = "Function T()\nDim d As Object, k, s As String\nSet d = CreateObject(\"Scripting.Dictionary\")\nd.CompareMode = 1\nd.Add \"First\", 1\nd.Add \"Second\", 2\nd.Add 3, 30\nd.Add \"3\", 40\nd.Remove \"SECOND\"\nd.Key(\"first\") = \"Changed\"\nd.Add \"Second\", 20\nFor Each k In d\ns = s & TypeName(k) & k & d(k)\nNext\nd.RemoveAll\nd.Add \"First\", 5\nT = s & d.Count & d(\"FIRST\")\nEnd Function"
+    assert vba_test_value(code)=="String:StringChanged1Integer330String340StringSecond2015"
+    let dup = vba_test_run("Sub T()\nDim d As Object\nSet d = CreateObject(\"Scripting.Dictionary\")\nd.CompareMode = 1\nd.Add \"Blue\", 1\nd.Add \"BLUE\", 2\nEnd Sub","T")
+    assert dup.error_number==457
+}
+
+test "VBA storage keeps typed slots primitive and Variant arithmetic dynamic" {
+    let rt = VbaRuntime {}
+    let a = vba_alloc_stack(mut rt,"LONG",0)
+    let b = vba_alloc_heap(mut rt,"DOUBLE",0)
+    let c = vba_alloc_stack(mut rt,"VARIANT",0)
+    vba_slot_put(mut rt,a,vba_long(-2147483648))
+    vba_slot_put(mut rt,b,vba_double(1.25))
+    vba_slot_put(mut rt,c,vba_long(2147483647))
+    assert rt.stack[0].data is .Long(n) && n.to_i64()== -2147483648
+    assert rt.heap[0].data is .Double(x) && x==1.25
+    assert rt.stack[1].data is .Dynamic(_)
+    assert vba_read(rt,c).boxed && !vba_read(rt,a).boxed && !vba_read(rt,b).boxed
+    assert vba_test_value("Function T()\nDim n As Variant\nn = 2147483647\nT = n + 1\nEnd Function")=="Double:2147483648"
+}
+
+test "VBA storage packs Long and Double arrays, including copies, ReDim and Erase" {
+    let rt = VbaRuntime {}
+    let a = vba_array_value("LONG",[-1],[2])?
+    assert a.items.is_empty() && a.longs.len()==4 && a.doubles.is_empty()
+    let h = vba_new_array(mut rt,move a)?
+    vba_slot_put(mut rt,.Element { array: h, index: 0 },vba_long(-2147483648))
+    let copy = vba_copy_array(mut rt,h)?
+    vba_slot_put(mut rt,.Element { array: h, index: 0 },vba_long(22))
+    assert rt.arrays[copy].longs[0].to_i64()== -2147483648
+    let b = vba_array_value("DOUBLE",[1,-1],[2,1])?
+    assert b.items.is_empty() && b.doubles.len()==6 && b.longs.is_empty()
+    let code = "Sub Scale(ByRef v As Double)\nv = v * 2\nEnd Sub\nFunction T() As Double\nDim a() As Double, b(1 To 3) As Long, v\nReDim a(1 To 2, -1 To 1)\na(1,-1) = 0.25\na(2,0) = 3.5\nScale a(2,0)\nReDim Preserve a(1 To 2, -1 To 2)\nFor Each v In a\nT = T + v\nNext\nb(1) = 3\nErase b\nT = T + b(1)\nEnd Function"
+    assert vba_test_value(code)=="Double:7.25"
+}
+
+test "VBA storage string operations preserve Unicode, Null and user-defined calls" {
+    assert vba_substr("aé猫🍊",1,2)=="é猫"
+    assert vba_substr("é猫",2,10)==""
+    assert vba_test_value("Function T()\nT = Mid(\"aé猫🍊\", 2, 2) & Right(\"aé\",1) & UCase(\"abc\") & AscW(\"A\")\nEnd Function")=="String:é猫éABC65"
+    assert vba_test_value("Function T()\nT = IsNull(Mid(Null,1))\nEnd Function")=="Boolean:True"
+    assert vba_test_value("Function UCase(ByVal s As String) As String\nUCase = s & \"!\"\nEnd Function\nFunction T()\nT = UCase(\"a\")\nEnd Function")=="String:a!"
+    let bad = vba_test_run("Sub T()\nDim s As String\ns = Mid(\"a\",0,1)\nEnd Sub","T")
+    assert bad.error_number==5
+}
+
+test "VBA compiled cell properties respect shadows, column letters and errors" {
+    let s = vba_xl_session("Sheet1",vba_xl_fn("Cells(1,\"B\").Value2 = 12\nT = Cells(1,2).Value"),"T")
+    assert s.out.ok && s.out.value.f==12.0
+    assert vba_xl_shown(s,0,"B1")=="12"
+    let code = "Function Cells(ByVal i As Long, ByVal j As Long) As Object\nSet Cells = Range(\"B1\")\nEnd Function\nFunction T()\nT = Cells(1,1).Value\nEnd Function"
+    let shadow = vba_xl_session("Sheet1\nA1=3\nB1=7",code,"T")
+    assert shadow.out.ok && shadow.out.value.f==7.0
+    let bad = vba_xl_session("Sheet1",vba_xl_fn("T = Cells(0,1).Value"),"T")
+    assert !bad.out.ok && bad.out.error_number==1004
+}
+
+test "VBA fused array loops resume mid-body and report the failing line" {
+    let prog = vba_session_program("Function T() As Long\nDim i As Long, a(1 To 2) As Long\nFor i = 1 To 3\na(i) = i\nT = T + a(i)\nNext i\nEnd Function")
+    assert prog.plans[0].code[3].fused==3
+    let rt = vba_start(prog)?
+    let s = vba_session_start(prog,mut rt,"T",[])
+    assert vba_session_resume(prog,mut rt,mut s,6)==.Running
+    assert rt.steps==6 && s.frames[0].pc==4
+    let _ = vba_session_resume(prog,mut rt,mut s,20)
+    assert !s.outcome.ok && s.outcome.error_number==9 && s.outcome.error_line==4 && rt.steps==9
+}
+
+test "VBA reused frame maps discard old names and preserve ByRef and optional parameters" {
+    let prog = vba_session_program("Sub AddN(ByRef x As Long, Optional ByVal n As Long = 2)\nx = x + n\nEnd Sub\nFunction T() As Long\nDim x As Long\nAddN x\nAddN x, 3\nT = x\nEnd Function")
+    let rt = vba_start(prog)?
+    for i in 0..3 {
+        let out = vba_call_macro(prog,mut rt,"T",[])
+        assert out.ok && out.value.i==5
+        assert rt.spare_frames.len()==2 && rt.stack.is_empty()
+        for spare in rt.spare_frames { assert spare.locals.is_empty() && spare.slots.is_empty() }
+    }
+}

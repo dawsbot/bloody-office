@@ -347,6 +347,6 @@ On Apple Silicon, install Blood 0.0.26, Xcode Command Line Tools, `fd` and `ripg
 open dist/Sheets.app
 ```
 
-Run `./scripts/build.sh` for all three targets. Windows uses `uv` to install Zig 0.15.2. Linux needs Docker with amd64 support. Both x64 builds require x86-64-v3.
+Run `./scripts/build.sh` for all three targets. Windows uses `uv` to install Zig 0.15.2. Linux needs Docker with amd64 support. Both x64 builds require x86-64-v3. The full build also runs the [VBA regression gate](benchmarks/vba/README.md#release-regression-gate) and requires local release tags and a configured Windows lab. Single-target builds skip this gate.
 
 On Ubuntu 24.04, keep `libwgpu_native.so` beside `Sheets`. You’ll need Vulkan and the desktop libraries. Enter full file paths in the File tab.

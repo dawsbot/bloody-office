@@ -24,7 +24,7 @@ priv fn vba_scope_find(rt: VbaRuntime,f: VbaFrame,key: str) -> Option<VbaPlace> 
 // Procedures visible from a module: its own first, then public ones in
 // standard modules.
 priv fn vba_find_proc(prog: VbaProgram,module: u64,key: str) -> Option<VbaProc> {
-    let .Some(list) = prog.procs.lookup(key) else { return .None }
+    let .Some(list) = prog.procs.get_view(key) else { return .None }
     for p in list { if p.module==module { return .Some(p) } }
     for p in list {
         let m = prog.modules[p.module]
@@ -35,14 +35,14 @@ priv fn vba_find_proc(prog: VbaProgram,module: u64,key: str) -> Option<VbaProc> 
 }
 
 priv fn vba_find_in(prog: VbaProgram,module: u64,key: str) -> Option<VbaProc> {
-    let .Some(list) = prog.procs.lookup(key) else { return .None }
+    let .Some(list) = prog.procs.get_view(key) else { return .None }
     for p in list { if p.module==module { return .Some(p) } }
     .None
 }
 
 // Create the object of an As New variable that is still Nothing.
 priv fn vba_auto_new(prog: VbaProgram,mut rt: VbaRuntime,p: VbaPlace) fails { VbaError } {
-    let auto = match p { .Stack(i) => rt.stack[i].auto && rt.stack[i].value.i==0, .Heap(i) => rt.heap[i].auto && rt.heap[i].value.i==0, _ => false }
+    let auto = match p { .Stack(i) => rt.stack[i].auto && vba_unpack(rt.stack[i]).i==0, .Heap(i) => rt.heap[i].auto && vba_unpack(rt.heap[i]).i==0, _ => false }
     if !auto { return }
     let obj = vba_create(prog,mut rt,vba_slot_decl(rt,p))?
     vba_slot_put(mut rt,p,obj)
@@ -89,30 +89,39 @@ priv fn vba_element(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,array: V
     .Element { array: h, index }
 }
 
+priv fn vba_eval_arg(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExpression,id: u64) -> VbaArg fails { VbaError } {
+    let node = e.nodes[id]
+    if node.kind==.Name && node.local is .Some(slot) && slot<f.slots.len() && f.slots[slot] is .Stack(i) {
+        let s = rt.stack[i]
+        if !s.auto && !s.constant {
+            if s.data is .Long(n) { return VbaArg { value: vba_long(n.to_i64()), place: .Some(.Stack(i)) } }
+            if s.data is .Double(x) { return VbaArg { value: vba_double(x), place: .Some(.Stack(i)) } }
+        }
+    }
+    if node.kind==.Omitted { return VbaArg { omitted: true, value: vba_missing() } }
+    let name = ""
+    let target = id
+    if node.kind==.Named {
+        name = vba_node_key(node)
+        target = node.children[0]
+    }
+    let tn = e.nodes[target]
+    if tn.kind==.Unary && tn.text=="BYVAL" {
+        return VbaArg { name, value: vba_eval(prog,mut rt,mut f,e,tn.children[0])? }
+    }
+    let place = vba_place_of(prog,mut rt,mut f,e,target)?
+    if place is .Some(p) {
+        vba_auto_new(prog,mut rt,p)?
+        return VbaArg { name, value: vba_read(rt,p), place }
+    }
+    VbaArg { name, value: vba_eval(prog,mut rt,mut f,e,target)? }
+}
+
 priv fn vba_eval_args(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExpression,call: u64) -> Vec<VbaArg> fails { VbaError } {
-    let out: Vec<VbaArg> = []
     let n = e.nodes[call]
+    let out: Vec<VbaArg> = Vec.with_capacity(n.children.len()-1)
     for k in 1..n.children.len() {
-        let id = n.children[k]
-        let node = e.nodes[id]
-        if node.kind==.Omitted { out.push(VbaArg { omitted: true, value: vba_missing() })
-            continue }
-        let name = ""
-        let target = id
-        if node.kind==.Named { name = vba_node_key(node)
-            target = node.children[0] }
-        let tn = e.nodes[target]
-        if tn.kind==.Unary && tn.text=="BYVAL" {
-            out.push(VbaArg { name, value: vba_eval(prog,mut rt,mut f,e,tn.children[0])? })
-            continue
-        }
-        let place = vba_place_of(prog,mut rt,mut f,e,target)?
-        if place is .Some(p) {
-            vba_auto_new(prog,mut rt,p)?
-            out.push(VbaArg { name, value: vba_read(rt,p), place })
-        } else {
-            out.push(VbaArg { name, value: vba_eval(prog,mut rt,mut f,e,target)? })
-        }
+        out.push(vba_eval_arg(prog,mut rt,mut f,e,n.children[k])?)
     }
     out
 }
@@ -219,7 +228,7 @@ priv fn vba_invoke_nested(prog: VbaProgram,mut rt: VbaRuntime,f: VbaFrame,p: Vba
 priv fn vba_eval_node(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExpression,id: u64) -> VbaValue fails { VbaError } {
     let n = e.nodes[id]
     match n.kind {
-        .Number => vba_number_literal(n.text)?,
+        .Number => if n.integer is .Some(i) { vba_int(i) } else { vba_number_literal(n.text)? },
         .String => vba_str(n.text),
         .Date => {
             let .Some(d) = vba_parse_date(n.text,vba_year(rt)) else { fail vba_fail(13) }
@@ -340,6 +349,7 @@ priv fn vba_explicit(prog: VbaProgram,module: u64) -> bool {
 // A callable name from the current scope: class methods resolve against
 // the instance's own module first.
 priv fn vba_find_callable(prog: VbaProgram,f: VbaFrame,key: str,property_set: bool) -> Option<VbaProc> {
+    if !prog.has_getters { return vba_find_proc(prog,f.module,key) }
     if vba_find_in(prog,f.module,key) is .Some(p) { return .Some(p) }
     if vba_find_in(prog,f.module,"GET:$key") is .Some(p) { return .Some(p) }
     if vba_find_proc(prog,f.module,key) is .Some(p) { return .Some(p) }
@@ -359,14 +369,21 @@ priv fn vba_module_ref(prog: VbaProgram,rt: VbaRuntime,f: VbaFrame,e: VbaExpress
 
 priv fn vba_eval_member(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExpression,id: u64,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
     let n = e.nodes[id]
-    let name = e.nodes[n.children[n.children.len()-1]].text
-    let key = vba_key_of(name)
+    if args.is_empty() && vba_fast_cell(prog,mut rt,mut f,e,id)? is .Some((tab,r)) {
+        return vba_xl_read_area(mut rt,tab,r,if n.key=="VALUE2" { .Value2 } else { .Value })?
+    }
+    let key = vba_node_key(e.nodes[n.children[n.children.len()-1]])
     if n.children.len()==1 {
         if f.with.is_empty() { fail vba_compile_error("Invalid or unqualified reference") }
         let target = f.with[f.with.len()-1].clone()
         return vba_member_value(prog,mut rt,mut f,target,n.text,key,args)?
     }
     let object = n.children[0]
+    // A bound local shadows modules, enums and library names.
+    if e.nodes[object].local is .Some(slot) && slot<f.slots.len() {
+        let target = vba_eval(prog,mut rt,mut f,e,object)?
+        return vba_member_value(prog,mut rt,mut f,target,n.text,key,args)?
+    }
     if vba_module_ref(prog,rt,f,e,object) is .Some(m) {
         if rt.module_vars[m].lookup(key) is .Some(p) {
             let v = vba_read(rt,p)
@@ -456,6 +473,26 @@ priv fn vba_eval_call(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: Vba
                 return vba_apply(prog,mut rt,mut f,v,args)?
             }
         }
+        // Keep a single argument on the stack for typed functions and
+        // string intrinsics. Evaluate once even on a fallback.
+        if n.children.len()==2 {
+            let arg = vba_eval_arg(prog,mut rt,mut f,e,n.children[1])?
+            if vba_find_callable(prog,f,key,false) is .Some(p) {
+                if !rt.nest && f.me==0 {
+                    let single: [VbaArg;1] = [arg]
+                    if vba_scalar_call(prog,mut rt,p,single[0..1]) is .Some(v) { return v }
+                    return vba_invoke_nested(prog,mut rt,f,p,f.me,[single[0].clone()])?
+                }
+                return vba_invoke_nested(prog,mut rt,f,p,f.me,[arg])?
+            }
+            if key=="CSTR" && arg.value.tag is .Long | .Integer && !rt.constants.contains(key) {
+                return vba_str(vba_text(arg.value)?)
+            }
+            if arg.value.tag==.String && (key=="ASC" || key=="ASCW" || key=="LEN" || key=="UCASE" || key=="LCASE") && !rt.constants.contains(key) {
+                return vba_unary_string(key,arg.value.s)?
+            }
+            return vba_call_other(prog,mut rt,mut f,key,[arg])?
+        }
         let args = vba_eval_args(prog,mut rt,mut f,e,id)?
         return vba_call_named(prog,mut rt,mut f,key,args)?
     }
@@ -470,10 +507,15 @@ priv fn vba_eval_call(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: Vba
 
 priv fn vba_call_named(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
     if vba_find_callable(prog,f,key,false) is .Some(p) { return vba_invoke_nested(prog,mut rt,f,p,f.me,args)? }
+    vba_call_other(prog,mut rt,mut f,key,args)?
+}
+
+priv fn vba_call_other(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
     if rt.constants.lookup(key) is .Some(v) { return vba_apply(prog,mut rt,mut f,v,args)? }
     if key=="ERR" { return vba_member_args(prog,mut rt,mut f,rt.err_object,"",args)? }
     if key=="ME" && f.me!=0 { return vba_member_args(prog,mut rt,mut f,f.me,"",args)? }
     if vba_form_statement(prog,mut rt,mut f,key,args)? { return vba_empty() }
+    if vba_direct_string(key,args)? is .Some(v) { return v }
     let values = vba_arg_values(args)
     if vba_builtin(prog,mut rt,mut f,key,values)? is .Some(v) { return v }
     if vba_excel_global(prog,mut rt,key,values)? is .Some(v) { return v }
