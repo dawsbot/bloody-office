@@ -26,7 +26,8 @@ priv fn vba_xl_column_arg(prog: VbaProgram,mut rt: VbaRuntime,v: VbaValue) -> i6
     vba_to_tag(s,.Long)?.i
 }
 
-// Cells(row, col), Cells(n) or Item relative to an area.
+// Cells(row, col), Cells(n) or Item relative to an area. An item of Rows
+// or Columns is still a row or column list, so Rows(1).Count is 1.
 priv fn vba_xl_item(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,r: Rect,kind: u64,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
     let .Some(first) = vba_arg(args,0,"ROWINDEX") else { fail vba_fail(449) }
     let second = vba_arg(args,1,"COLUMNINDEX")
@@ -38,10 +39,10 @@ priv fn vba_xl_item(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,r: Rect,kind: u
     }
     if kind==VBA_XL_COLUMN_LIST {
         let col = vba_xl_column_arg(prog,mut rt,first)?
-        return vba_xl_range(mut rt,tab,vba_xl_shift(r,0,col-1,r.b-r.t+1,1)?,VBA_XL_CELLS)?
+        return vba_xl_range(mut rt,tab,vba_xl_shift(r,0,col-1,r.b-r.t+1,1)?,VBA_XL_COLUMN_LIST)?
     }
     let n = vba_xl_long(prog,mut rt,first)?
-    if kind==VBA_XL_ROW_LIST { return vba_xl_range(mut rt,tab,vba_xl_shift(r,n-1,0,1,r.r-r.l+1)?,VBA_XL_CELLS)? }
+    if kind==VBA_XL_ROW_LIST { return vba_xl_range(mut rt,tab,vba_xl_shift(r,n-1,0,1,r.r-r.l+1)?,VBA_XL_ROW_LIST)? }
     if n<1 { fail vba_xl_fail() }
     let index = n-1
     vba_xl_range(mut rt,tab,vba_xl_shift(r,index/width,index%width,1,1)?,VBA_XL_CELLS)?
@@ -171,7 +172,8 @@ priv fn vba_xl_range_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,
         "VALUE" => vba_xl_read_area(mut rt,tab,r,.Value)?,
         "VALUE2" => vba_xl_read_area(mut rt,tab,r,.Value2)?,
         "TEXT" => vba_xl_read_area(mut rt,tab,r,.Text)?,
-        "FORMULA" | "FORMULA2" | "FORMULALOCAL" | "FORMULA2LOCAL" => vba_xl_read_area(mut rt,tab,r,.Formula)?,
+        "FORMULA" | "FORMULALOCAL" => vba_xl_read_area(mut rt,tab,r,.Formula)?,
+        "FORMULA2" | "FORMULA2LOCAL" => vba_xl_read_area(mut rt,tab,r,.Formula2)?,
         "FORMULAR1C1" | "FORMULA2R1C1" | "FORMULAR1C1LOCAL" => vba_xl_read_area(mut rt,tab,r,.FormulaR1C1)?,
         "HASFORMULA" => vba_xl_has_formula(rt,tab,r),
         "NUMBERFORMAT" | "NUMBERFORMATLOCAL" => vba_xl_number_format(rt,tab,r),
@@ -222,14 +224,10 @@ priv fn vba_xl_range_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,
         "ENTIREROW" => vba_xl_range(mut rt,tab,Rect { l: 0, r: VBA_XL_COLS-1, t: r.t, b: r.b },VBA_XL_ROW_LIST)?,
         "ENTIRECOLUMN" => vba_xl_range(mut rt,tab,Rect { l: r.l, r: r.r, t: 0, b: VBA_XL_ROWS-1 },VBA_XL_COLUMN_LIST)?,
         "AREAS" => {
-            let areas = vba_xl_all_areas(rt,h)
-            if args.is_empty() {
-                if areas.len()==1 { return vba_xl_range(mut rt,tab,r,VBA_XL_CELLS)? }
-                return vba_object(h)
-            }
-            let n = vba_xl_long(prog,mut rt,args[0].value)?
-            if n<1 || n.to_u64()>areas.len() { fail vba_fail(9) }
-            vba_xl_range(mut rt,tab,areas[(n-1).to_u64()],VBA_XL_CELLS)?
+            // The Areas collection keeps its range's handle in `module`.
+            let areas = vba_xl_object(mut rt,"AREAS",h,rt.objects[h].host)?
+            if args.is_empty() { return areas }
+            vba_xl_areas_member(prog,mut rt,areas.i.to_u64(),"ITEM",args)?
         },
         "WORKSHEET" | "PARENT" => vba_xl_sheet(mut rt,tab)?,
         "APPLICATION" => vba_xl_app(mut rt)?,
@@ -282,7 +280,7 @@ priv fn vba_xl_range_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,
             vba_bool(true)
         },
         "INSERT" | "DELETE" => {
-            vba_xl_lines(mut rt,tab,r,kind,key=="INSERT",args)?
+            vba_xl_lines(prog,mut rt,tab,r,kind,key=="INSERT",args)?
             vba_bool(true)
         },
         "SORT" => {
@@ -320,9 +318,28 @@ priv fn vba_xl_range_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,
             vba_bool(p.data.manual_hidden.contains(r.t))
         },
         "FILLDOWN" | "FILLRIGHT" => {
-            vba_xl_tool(mut rt.excel,tab,r,r.t*16384+r.l,if key=="FILLDOWN" { Tool.FillDown } else { Tool.FillRight })?
+            vba_xl_tool(mut rt.excel,tab,r,r.t*16384+r.l,if key=="FILLDOWN" { Tool.FillDown } else { Tool.FillRight },"")?
             vba_bool(true)
         },
+        _ => fail vba_fail(438),
+    }
+}
+
+// Areas: Count is the number of areas and Item(n) is the nth as a Range.
+priv fn vba_xl_areas_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let range = rt.objects[h].module
+    let areas = vba_xl_all_areas(rt,range)
+    match key {
+        "COUNT" => vba_long(areas.len().to_i64()),
+        "" | "ITEM" => {
+            let .Some(index) = vba_arg(args,0,"INDEX") else { fail vba_fail(449) }
+            let n = vba_xl_long(prog,mut rt,index)?
+            if n<1 || n.to_u64()>areas.len() { fail vba_fail(9) }
+            vba_xl_range(mut rt,vba_xl_tab_of(rt,rt.objects[h].host.sheet)?,areas[(n-1).to_u64()],VBA_XL_CELLS)?
+        },
+        "PARENT" => vba_object(range),
+        "APPLICATION" => vba_xl_app(mut rt)?,
+        "CREATOR" => vba_long(1480803660),
         _ => fail vba_fail(438),
     }
 }
@@ -336,8 +353,11 @@ priv fn vba_xl_range_set(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,arg
         return
     }
     match key {
-        "" | "VALUE" | "VALUE2" | "FORMULA" | "FORMULA2" | "FORMULALOCAL" | "FORMULA2LOCAL" => {
+        "" | "VALUE" | "VALUE2" | "FORMULA" | "FORMULALOCAL" => {
             for a in vba_xl_all_areas(rt,h) { vba_xl_write_area(prog,mut rt,tab,a,value.clone(),.Value)? }
+        },
+        "FORMULA2" | "FORMULA2LOCAL" => {
+            for a in vba_xl_all_areas(rt,h) { vba_xl_write_area(prog,mut rt,tab,a,value.clone(),.Formula2)? }
         },
         "FORMULAR1C1" | "FORMULA2R1C1" | "FORMULAR1C1LOCAL" => {
             for a in vba_xl_all_areas(rt,h) { vba_xl_write_area(prog,mut rt,tab,a,value.clone(),.FormulaR1C1)? }
@@ -355,6 +375,7 @@ priv fn vba_xl_range_set(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,arg
                         if mask=="General" { let _ = rt.excel.pages[tab].formats.remove(k) }
                         else { rt.excel.pages[tab].formats.insert(k,mask.clone()) }
                         let _ = rt.excel.pages[tab].format_edits.insert(k)
+                        if occupied(rt.excel.pages[tab],k) { widen_for_format(mut rt.excel.pages[tab],k) }
                     }
                 }
             }
@@ -465,8 +486,10 @@ priv fn vba_xl_paste(mut rt: VbaRuntime,tab: u64,r: Rect,mode: i64) fails { VbaE
     if cut { rt.excel.cut_copy = 0 }
 }
 
-// Run one of the app's grid tools on an area through a temporary Book.
-priv fn vba_xl_tool(mut x: VbaExcel,tab: u64,r: Rect,active: u64,tool: Tool) fails { VbaError } {
+// Run one of the app's grid tools on an area through a temporary Book, or
+// with `shift` (shiftDown, shiftRight, shiftUp, shiftLeft) its Insert or
+// Delete Cells move.
+priv fn vba_xl_tool(mut x: VbaExcel,tab: u64,r: Rect,active: u64,tool: Tool,shift: str) fails { VbaError } {
     vba_xl_flush(mut x)
     x.dirty.clear()
     let saved_sel = x.pages[tab].selected
@@ -477,26 +500,39 @@ priv fn vba_xl_tool(mut x: VbaExcel,tab: u64,r: Rect,active: u64,tool: Tool) fai
     x.pages[tab].anchor = .Some(r.t*16384+r.l)
     x.pages[tab].selected = active
     let b = Book { pages: std.mem.take(mut x.pages), tab }
-    grid_tool(mut b,tool)
+    if shift.is_empty() { grid_tool(mut b,tool) } else { shift_cells(mut b,shift) }
     x.pages = std.mem.take(mut b.pages)
     x.pages[tab].selected = saved_sel
     x.pages[tab].anchor = saved_anchor
     x.pages[tab].walk = saved_walk
     x.pages[tab].extra_ranges = saved_extra
-    if b.info!="Ready" && !b.info.starts_with("Sorted") { fail vba_xl_error(1004,b.info) }
+    // A shift over blank cells moves nothing and leaves the paste's message.
+    let done = b.info=="Ready" || b.info.starts_with("Sorted") || !shift.is_empty() && (b.info.ends_with(" cells") || b.info.starts_with("Pasted"))
+    if !done { fail vba_xl_error(1004,b.info) }
 }
 
 // Insert or delete entire rows or columns with the app's structural edit,
-// which rewrites references like Excel.
-priv fn vba_xl_lines(mut rt: VbaRuntime,tab: u64,r: Rect,kind: u64,insert: bool,args: Vec<VbaArg>) fails { VbaError } {
+// or shift cells as the Insert and Delete Cells dialogs do. Both rewrite
+// references like Excel.
+priv fn vba_xl_lines(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,r: Rect,kind: u64,insert: bool,args: Vec<VbaArg>) fails { VbaError } {
     let whole_rows = r.l==0 && r.r==VBA_XL_COLS-1
     let whole_cols = r.t==0 && r.b==VBA_XL_ROWS-1
     let rows_first = kind==VBA_XL_ROW_LIST || whole_rows && kind!=VBA_XL_COLUMN_LIST
-    if !rows_first && !whole_cols {
-        fail vba_xl_error(1004,"${if insert { "Insert" } else { "Delete" }} method of Range class failed: only entire rows or columns can be shifted")
-    }
     let tool = if rows_first { if insert { Tool.InsertRow } else { Tool.RemoveRow } } else { if insert { Tool.InsertCol } else { Tool.RemoveCol } }
-    vba_xl_tool(mut rt.excel,tab,r,r.t*16384+r.l,tool)?
+    if rows_first || whole_cols {
+        vba_xl_tool(mut rt.excel,tab,r,r.t*16384+r.l,tool,"")?
+        return
+    }
+    // Part of a sheet shifts cells. Without Shift, Excel moves a block
+    // wider than it is tall down (or up), and any other block sideways.
+    let vertical = r.r-r.l>r.b-r.t
+    if vba_arg(args,0,"SHIFT") is .Some(v) {
+        let code = vba_xl_long(prog,mut rt,v)?
+        vertical = code== -4121 || code== -4162
+        if !vertical && code!= -4161 && code!= -4159 { fail vba_xl_error(1004,"${if insert { "Insert" } else { "Delete" }} method of Range class failed") }
+    }
+    let shift = if vertical { if insert { "shiftDown" } else { "shiftUp" } } else { if insert { "shiftRight" } else { "shiftLeft" } }
+    vba_xl_tool(mut rt.excel,tab,r,r.t*16384+r.l,tool,shift)?
 }
 
 // Range.Sort with up to three keys and an optional header row.
