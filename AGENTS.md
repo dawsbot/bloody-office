@@ -12,3 +12,8 @@ macOS and Windows before publishing. For Windows deployments run
 `scripts/deploy-lab.ps1 -Candidate <staged-exe-path> -Digest <sha256>` on the
 interactive lab desktop. Check older builds for unsaved work visually before
 deploying since versions before 0.2.4 lack the title marker. Never force quit.
+
+A release bumps the version in three places: `package.blood`, the bundle
+versions in `scripts/mac.sh`, and `APP_VERSION`/`APP_BUILD` in
+`src/cloud_pages.blood` (File > Account and `INFO("release")`). A test fails
+if they disagree.
