@@ -1,0 +1,134 @@
+namespace sheets
+
+// Each operation defines one immutable Long register. The condition and
+// return arms are separate blocks so unselected expressions never run.
+@derive(Copy, Eq)
+priv enum VbaLongOp { Argument, Constant, Add, Sub, Mul, Lt, Le, Eq, Ne, Gt, Ge, Recur }
+@derive(Copy)
+priv struct VbaLongDef {
+    op: VbaLongOp, a: u64 = 0, b: u64 = 0, value: i64 = 0, narrow: bool = false,
+}
+priv struct VbaPureLong { condition: Vec<VbaLongDef>, yes: Vec<VbaLongDef>, no: Vec<VbaLongDef> }
+
+priv fn vba_lower_long(e: VbaExpression,id: u64,mut defs: Vec<VbaLongDef>,predicate: bool) -> Option<u64> {
+    if e.nodes.len()>32 { return .None }
+    let n = e.nodes[id]
+    let inst = VbaLongDef { op: .Argument }
+    if n.kind==.Group { return vba_lower_long(e,n.children[0],mut defs,predicate) }
+    if n.kind==.Binary {
+        inst.op = match n.text {
+            "+" => .Add, "-" => .Sub, "*" => .Mul, "<" => .Lt, "<=" => .Le, "=" => .Eq,
+            "<>" => .Ne, ">" => .Gt, ">=" => .Ge, _ => return .None,
+        }
+        if predicate==(inst.op is .Add | .Sub | .Mul) { return .None }
+        let .Some(a) = vba_lower_long(e,n.children[0],mut defs,false) else { return .None }
+        let .Some(b) = vba_lower_long(e,n.children[1],mut defs,false) else { return .None }
+        inst.a = a
+        inst.b = b
+        inst.narrow = !predicate && defs[a].narrow && defs[b].narrow
+    } else if predicate { return .None }
+    else if n.kind==.Call && n.children.len()==2 && e.nodes[n.children[0]].local==.Some(1) {
+        let .Some(arg) = vba_lower_long(e,n.children[1],mut defs,false) else { return .None }
+        inst.op = .Recur
+        inst.a = arg
+    } else if n.kind==.Number {
+        let .Ok(v) = try vba_number_literal(n.text) else { return .None }
+        if !(v.tag is .Long | .Integer) { return .None }
+        inst.op = .Constant
+        inst.value = v.i
+        inst.narrow = v.tag==.Integer
+    } else if n.kind!=.Name || n.local!=.Some(0) { return .None }
+    defs.push(inst)
+    .Some(defs.len()-1)
+}
+
+priv fn vba_long_block(s: VbaStatement,predicate: bool) -> Option<Vec<VbaLongDef>> {
+    if predicate {
+        if s.kind!="If" || s.expressions.len()!=1 { return .None }
+    } else {
+        if s.kind!="Assignment" || s.expressions.len()!=2 { return .None }
+        let lhs = s.expressions[0]
+        if lhs.nodes[lhs.root].local!=.Some(1) { return .None }
+    }
+    let e = s.expressions[s.expressions.len()-1]
+    let defs: Vec<VbaLongDef> = []
+    if vba_lower_long(e,e.root,mut defs,predicate).is_none() { return .None }
+    .Some(defs)
+}
+
+priv fn vba_compile_long(prog: VbaProgram,m: u64,i: u64) -> Option<VbaPureLong> {
+    let mod = prog.modules[m]
+    let s = mod.statements[i]
+    if mod.class_module || s.kind!="Function" || s.mate!=.Some(i+6) || s.parameters.len()!=1 { return .None }
+    let arg = s.parameters[0]
+    if arg.mode!="ByVal" || arg.array || arg.variadic || vba_decl_name(arg.type_name)!="LONG" || vba_decl_name(s.type_name)!="LONG" { return .None }
+    let .Some(p) = vba_find_in(prog,m,vba_key_of(s.name)) else { return .None }
+    if p.stmt!=i || mod.statements[i+3].kind!="Else" || mod.statements[i+5].kind!="End If" { return .None }
+    for k in i+1..i+6 { if !prog.plans[m].active[k] { return .None } }
+    let .Some(condition) = vba_long_block(mod.statements[i+1],true) else { return .None }
+    let .Some(yes) = vba_long_block(mod.statements[i+2],false) else { return .None }
+    let .Some(no) = vba_long_block(mod.statements[i+4],false) else { return .None }
+    .Some(VbaPureLong { condition, yes, no })
+}
+
+// Per-evaluation memoization is safe only for these closed, pure blocks.
+// Include logical calls and subtree depth so a hit cannot bypass limits.
+@derive(Copy)
+priv struct VbaLongResult { arg: i64 = 0, value: i64 = 0, calls: u64 = 0, depth: u64 = 0 }
+priv struct VbaLongRun { cache: [VbaLongResult;64] = [VbaLongResult {};64], fuel: u64 = 4096 }
+
+priv fn vba_long_eval(plan: VbaPureLong,mut run: VbaLongRun,defs: Vec<VbaLongDef>,mut result: VbaLongResult,depth: u64,limit: u64) -> Option<i64> {
+    let regs: [i64;32] = [0;32]
+    for k in 0..defs.len() {
+        let op = defs[k]
+        let a = regs[op.a]
+        let b = regs[op.b]
+        let n = match op.op {
+            .Argument => result.arg, .Constant => op.value,
+            .Add => a+b, .Sub => a-b, .Mul => a*b,
+            .Lt => if a<b { -1i64 } else { 0i64 },
+            .Le => if a<=b { -1i64 } else { 0i64 },
+            .Gt => if a>b { -1i64 } else { 0i64 },
+            .Ge => if a>=b { -1i64 } else { 0i64 },
+            .Eq => if a==b { -1i64 } else { 0i64 },
+            .Ne => if a!=b { -1i64 } else { 0i64 },
+            .Recur => {
+                let .Some(child) = vba_long_run(plan,mut run,a,depth-1,limit-result.calls) else { return .None }
+                result.calls += child.calls
+                result.depth = std.num.max(result.depth,child.depth+1)
+                child.value
+            },
+        }
+        if n< -2147483648 || n>2147483647 || (op.narrow && (n< -32768 || n>32767)) { return .None }
+        regs[k] = n
+    }
+    .Some(regs[defs.len()-1])
+}
+
+priv fn vba_long_run(plan: VbaPureLong,mut run: VbaLongRun,arg: i64,depth: u64,limit: u64) -> Option<VbaLongResult> {
+    if depth==0 || limit==0 || run.fuel==0 { return .None }
+    run.fuel -= 1
+    let index = (arg+2147483648).to_u64()%64
+    let hit = run.cache[index]
+    if hit.calls!=0 && hit.arg==arg {
+        if hit.depth>depth || hit.calls>limit { return .None }
+        return .Some(hit)
+    }
+    let result = VbaLongResult { arg, calls: 1, depth: 1 }
+    let .Some(cond) = vba_long_eval(plan,mut run,plan.condition,mut result,depth,limit) else { return .None }
+    let .Some(v) = vba_long_eval(plan,mut run,if cond!=0 { plan.yes } else { plan.no },mut result,depth,limit) else { return .None }
+    result.value = v
+    run.cache[index] = result
+    .Some(result)
+}
+
+priv fn vba_pure_call(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,args: [VbaArg]) -> Option<VbaValue> {
+    if args.len()!=1 || args[0].omitted || !args[0].name.is_empty() || !(args[0].value.tag is .Integer | .Long) || rt.nest { return .None }
+    let .Some(plan) = prog.plans[p.module].pure.get_view(p.stmt) else { return .None }
+    let run = VbaLongRun {}
+    // If + assignment + Else (or End If) execute in each activation.
+    let .Some(r) = vba_long_run(plan,mut run,args[0].value.i,std.num.min(128,rt.depth_limit-rt.depth),(rt.step_limit-rt.steps)/3) else { return .None }
+    rt.steps += 3*r.calls
+    rt.calls += r.calls
+    .Some(vba_long(r.value))
+}
