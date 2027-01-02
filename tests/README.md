@@ -166,7 +166,7 @@ Each `tests/vba_run/*.bas` fixture holds `Case_<Name>` functions. `python3 scrip
 
 ### Verify exported workbooks
 
-Run `./scripts/verify-workbook.sh --fonts` to check typefaces, emphasis, colors, shared styles and permissions. Run `./scripts/verify-workbook.sh --slicers` to change a multi-selection in desktop Excel and check totals and GETPIVOTDATA after reopening.
+Run `./scripts/verify-workbook.sh --fonts` to check typefaces, emphasis, colors, shared styles and permissions. Run `./scripts/verify-workbook.sh --slicers` to change a multi-selection in desktop Excel and check totals and GETPIVOTDATA after reopening. Run `./scripts/verify-workbook.sh --slicers2` for the slicer and timeline fixture Sheets filters (Region shared by two PivotTables, Product on one, a table slicer and a timeline): Excel must open it without repair and report four `SlicerCaches`, each cache's `PivotTables.Count` or `ListObject`, the `SlicerItems` Selected states, both PivotTable totals, the `TimelineState` start and end dates and two visible table rows, then clear Product and save a copy that Sheets reads back. This probe has not been run yet.
 
 Run `./scripts/verify-workbook.sh --tabs` to check hidden worksheets, the active tab, renamed sources, worksheet formulas, table references and report links in Excel.
 
