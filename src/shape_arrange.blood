@@ -1,0 +1,471 @@
+namespace sheets
+
+// Arrange: Bring Forward, Send Backward, Bring to Front, Send to Back,
+// Align and Distribute, Group and Ungroup, Rotate and Flip, Select Objects
+// and the Selection Pane. The z-order is the order of p.shapes, which is
+// the anchor order in the drawing part (drawing_shapes.blood). Every
+// command is one undo step through commit_shapes.
+
+priv const TURN_QUARTER: i64 = 5400000
+priv const TURN_FULL: i64 = 21600000
+
+// The selected objects, bottom first. One object selected by a click is
+// b.shape_index while Shape Format is open; Ctrl or Shift+click and
+// Select Objects fill b.shape_picks, which stays until a cell is clicked.
+priv fn shape_picks(b: Book) -> Vec<u64> {
+    if b.tab>=b.pages.len() { return [] }
+    let n = b.pages[b.tab].shapes.len()
+    let out: Vec<u64> = []
+    for i in b.shape_picks { if i<n && !out.contains(i) { out.push(i) } }
+    if out.is_empty() && shape_active(b) { out.push(b.shape_index) }
+    out.sort()
+    out
+}
+
+priv fn shape_held(b: Book,n: u64) -> bool { shape_picks(b).contains(n) }
+
+priv fn pick_shape(mut b: Book,n: u64) {
+    let p = b.pages[b.tab]
+    if n>=p.shapes.len() { return }
+    b.shape_index = n
+    b.shape_text = p.shapes[n].text.clone()
+    b.shape_name = p.shapes[n].name.clone()
+    if !b.shape_picks.contains(n) { b.shape_picks.push(n) }
+}
+
+// Ctrl or Shift+click adds an object to the selection, or takes it out.
+priv fn shape_pick_more(mut b: Book,n: u64) {
+    let p = b.pages[b.tab]
+    if p.editing || n>=p.shapes.len() { return }
+    let picks = shape_picks(b)
+    b.chart_drag = .None
+    if picks.contains(n) && picks.len()>1 {
+        let rest: Vec<u64> = []
+        for i in picks { if i!=n { rest.push(i) } }
+        b.shape_picks = rest.clone()
+        b.shape_index = rest[rest.len()-1]
+    } else {
+        b.shape_picks = picks
+        pick_shape(mut b,n)
+    }
+    b.ribbon = "Shape Format"
+    b.ribbon_page = 0
+    b.info = "${shape_picks(b).len()} objects selected"
+}
+
+// Home → Find & Select → Select Objects picks every visible object.
+priv fn select_objects(mut b: Book) {
+    let p = b.pages[b.tab]
+    let all: Vec<u64> = []
+    for i in 0..p.shapes.len() { if !p.shapes[i].hidden { all.push(i) } }
+    if all.is_empty() { b.info = "This sheet has no objects"
+        return }
+    b.shape_picks = all.clone()
+    pick_shape(mut b,all[all.len()-1])
+    b.ribbon = "Shape Format"
+    b.ribbon_page = 0
+    b.info = "${all.len()} objects selected"
+}
+
+// The new order of p.shapes (old indices) for a z-order command.
+priv fn z_order(count: u64,picks: Vec<u64>,how: str) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..count { order.push(i) }
+    if how=="front" || how=="back" {
+        let rest: Vec<u64> = []
+        let moved: Vec<u64> = []
+        for i in order { if picks.contains(i) { moved.push(i) } else { rest.push(i) } }
+        if how=="front" {
+            for i in moved { rest.push(i) }
+            return rest
+        }
+        for i in rest { moved.push(i) }
+        return moved
+    }
+    if count<2 { return order }
+    if how=="forward" {
+        let k = count-1
+        while k>0 {
+            k -= 1
+            if picks.contains(order[k]) && !picks.contains(order[k+1]) {
+                let t = order[k]
+                order[k] = order[k+1]
+                order[k+1] = t
+            }
+        }
+        return order
+    }
+    for k in 1..count {
+        if picks.contains(order[k]) && !picks.contains(order[k-1]) {
+            let t = order[k]
+            order[k] = order[k-1]
+            order[k-1] = t
+        }
+    }
+    order
+}
+
+// Reorder the objects; the moved objects are marked so the save writes
+// the anchors in the new order.
+priv fn reordered_shapes(shapes: Vec<FloatShape>,order: Vec<u64>) -> Vec<FloatShape> {
+    let out: Vec<FloatShape> = []
+    for i in order {
+        let s = shapes[i].clone()
+        s.arranged = true
+        out.push(move s)
+    }
+    out
+}
+
+priv fn arrange_ready(mut b: Book,least: u64) -> Vec<u64> {
+    let picks = shape_picks(b)
+    if b.pages[b.tab].locked { b.info = "Protected sheet"
+        return [] }
+    if picks.len()<least {
+        b.info = if least<=1 { "Select an object first" } else { "Select $least or more objects" }
+        return []
+    }
+    for i in picks {
+        if b.pages[b.tab].shapes[i].locked { b.info = "Protected object"
+            return [] }
+    }
+    picks
+}
+
+// Keep the same objects selected after their indices change.
+priv fn follow_picks(mut b: Book,order: Vec<u64>,picks: Vec<u64>) {
+    let primary = b.shape_index
+    let next: Vec<u64> = []
+    for k in 0..order.len() {
+        if picks.contains(order[k]) { next.push(k) }
+        if order[k]==primary { b.shape_index = k }
+    }
+    b.shape_picks = next
+}
+
+priv fn shape_z(mut b: Book,how: str) {
+    let picks = arrange_ready(mut b,1)
+    if picks.is_empty() { return }
+    let shapes = b.pages[b.tab].shapes.clone()
+    let order = z_order(shapes.len(),picks,how)
+    let same = for k in 0..order.len() { if order[k]!=k { break false } } else { true }
+    if same { b.info = if how=="front" || how=="forward" { "Already in front" } else { "Already at the back" }
+        return }
+    let gone = b.pages[b.tab].deleted_shapes.clone()
+    commit_shapes(mut b,reordered_shapes(shapes,order),move gone,match how { "front" => "Brought to front","back" => "Sent to back","forward" => "Brought forward",_ => "Sent backward" })
+    follow_picks(mut b,order,picks)
+}
+
+// New EMU positions for Align and Distribute, in pick order.
+priv fn aligned_boxes(boxes: Vec<(u64,u64,u64,u64)>,how: str) -> Vec<(u64,u64)> {
+    let left = std.u64.MAX
+    let top = std.u64.MAX
+    let right: u64 = 0
+    let bottom: u64 = 0
+    for (x,y,cx,cy) in boxes {
+        left = std.num.min(left,x)
+        top = std.num.min(top,y)
+        right = std.num.max(right,x+cx)
+        bottom = std.num.max(bottom,y+cy)
+    }
+    let out: Vec<(u64,u64)> = []
+    for (x,y,cx,cy) in boxes {
+        let mid_x = (left+right)/2
+        let mid_y = (top+bottom)/2
+        out.push(match how {
+            "left" => (left,y),
+            "center" => (if mid_x>cx/2 { mid_x-cx/2 } else { 0 },y),
+            "right" => (right-cx,y),
+            "top" => (x,top),
+            "middle" => (x,if mid_y>cy/2 { mid_y-cy/2 } else { 0 }),
+            "bottom" => (x,bottom-cy),
+            _ => (x,y),
+        })
+    }
+    if how!="horizontal" && how!="vertical" { return out }
+    // Distribute: the outer objects stay, the gaps between all become equal.
+    let across = how=="horizontal"
+    let n = boxes.len()
+    let rank: Vec<u64> = []
+    for i in 0..n { rank.push(i) }
+    rank.sort_by { a,b => (if across { boxes[a].0 } else { boxes[a].1 }).cmp(if across { boxes[b].0 } else { boxes[b].1 }) }
+    let sizes: i64 = 0
+    for (_,_,cx,cy) in boxes { sizes += (if across { cx } else { cy }).to_i64() }
+    let span = (if across { right-left } else { bottom-top }).to_i64()
+    let gap = (span-sizes)/(n.to_i64()-1)
+    let at = (if across { left } else { top }).to_i64()
+    for i in rank {
+        let (x,y,cx,cy) = boxes[i]
+        let spot = std.num.max(at,0).to_u64()
+        out[i] = if across { (spot,y) } else { (x,spot) }
+        at += (if across { cx } else { cy }).to_i64()+gap
+    }
+    out
+}
+
+priv fn shape_align(mut b: Book,how: str) {
+    let distribute = how=="horizontal" || how=="vertical"
+    let picks = arrange_ready(mut b,if distribute { 3 } else { 2 })
+    if picks.is_empty() { return }
+    let p = b.pages[b.tab]
+    let boxes: Vec<(u64,u64,u64,u64)> = []
+    for i in picks { boxes.push(shape_box_emu(p,p.shapes[i])) }
+    let spots = aligned_boxes(boxes,how)
+    let next = p.shapes.clone()
+    for k in 0..picks.len() {
+        let (_,_,cx,cy) = boxes[k]
+        let (x,y) = spots[k]
+        place_shape_emu(p,mut next[picks[k]],x,y,cx,cy)
+    }
+    let gone = p.deleted_shapes.clone()
+    commit_shapes(mut b,move next,move gone,if distribute { "Objects distributed" } else { "Objects aligned" })
+    b.shape_picks = picks
+}
+
+// Rotate Right 90, Rotate Left 90, Flip Vertical and Flip Horizontal. A
+// flip of a turned object mirrors its angle too, as in Excel.
+priv fn turned(s: FloatShape,how: str) -> FloatShape {
+    let t = s.clone()
+    match how {
+        "right" => t.rot = normal_turn(s.rot+TURN_QUARTER),
+        "left" => t.rot = normal_turn(s.rot-TURN_QUARTER),
+        "vertical" => {
+            t.flip_v = !s.flip_v
+            t.rot = normal_turn(0-s.rot)
+        },
+        _ => {
+            t.flip_h = !s.flip_h
+            t.rot = normal_turn(0-s.rot)
+        },
+    }
+    t.arranged = true
+    t
+}
+
+priv fn shape_rotate(mut b: Book,how: str) {
+    let picks = arrange_ready(mut b,1)
+    if picks.is_empty() { return }
+    let next = b.pages[b.tab].shapes.clone()
+    for i in picks { next[i] = turned(next[i],how) }
+    let gone = b.pages[b.tab].deleted_shapes.clone()
+    commit_shapes(mut b,move next,move gone,match how { "right" => "Rotated right 90°","left" => "Rotated left 90°","vertical" => "Flipped vertically",_ => "Flipped horizontally" })
+    b.shape_picks = picks
+}
+
+// Group: one grpSp holding the picked objects at their places, at the
+// z-order of the topmost one. Groups inside groups are not made.
+priv fn grouped_shapes(p: Page,picks: Vec<u64>) -> (Vec<FloatShape>,Vec<ChartFrame>,u64) {
+    let boxes: Vec<(u64,u64,u64,u64)> = []
+    for i in picks { boxes.push(shape_box_emu(p,p.shapes[i])) }
+    let left = std.u64.MAX
+    let top = std.u64.MAX
+    let right: u64 = 0
+    let bottom: u64 = 0
+    for (x,y,cx,cy) in boxes {
+        left = std.num.min(left,x)
+        top = std.num.min(top,y)
+        right = std.num.max(right,x+cx)
+        bottom = std.num.max(bottom,y+cy)
+    }
+    let w = std.num.max(right-left,1).to_f64()
+    let h = std.num.max(bottom-top,1).to_f64()
+    let count: u64 = 1
+    for s in p.shapes { if s.kind=="group" { count += 1 } }
+    let g = FloatShape { kind: "group",name: "Group $count",added: true,anchor: "two",fill: .None,line: .None }
+    for k in 0..picks.len() {
+        let (x,y,cx,cy) = boxes[k]
+        g.members.push(group_member(p.shapes[picks[k]],(x-left).to_f64()/w,(y-top).to_f64()/h,cx.to_f64()/w,cy.to_f64()/h))
+    }
+    place_shape_emu(p,mut g,left,top,right-left,bottom-top)
+    let top_pick = picks[picks.len()-1]
+    let out: Vec<FloatShape> = []
+    let gone = p.deleted_shapes.clone()
+    let at: u64 = 0
+    for i in 0..p.shapes.len() {
+        if picks.contains(i) {
+            if !p.shapes[i].added { gone.push(p.shapes[i].frame.clone()) }
+            if i==top_pick {
+                at = out.len()
+                out.push(g.clone())
+            }
+            continue
+        }
+        out.push(p.shapes[i].clone())
+    }
+    (out,gone,at)
+}
+
+priv fn shape_group(mut b: Book) {
+    let picks = arrange_ready(mut b,2)
+    if picks.is_empty() { return }
+    let p = b.pages[b.tab]
+    for i in picks { if p.shapes[i].kind=="group" { b.info = "Ungroup the groups first"
+        return } }
+    let (next,gone,at) = grouped_shapes(p,picks)
+    commit_shapes(mut b,move next,move gone,"Objects grouped")
+    b.shape_picks = [at]
+    b.shape_index = at
+}
+
+// Ungroup: the members become objects of their own at their places in
+// the group's box, in the group's z-order slot.
+priv fn ungrouped_shapes(p: Page,n: u64) -> (Vec<FloatShape>,Vec<ChartFrame>) {
+    let g = p.shapes[n]
+    let (x,y,cx,cy) = shape_box_emu(p,g)
+    let out: Vec<FloatShape> = []
+    let gone = p.deleted_shapes.clone()
+    if !g.added { gone.push(g.frame.clone()) }
+    for i in 0..p.shapes.len() {
+        if i!=n {
+            out.push(p.shapes[i].clone())
+            continue
+        }
+        for m in g.members {
+            let c = member_shape(m)
+            c.hidden = g.hidden
+            c.frame.edit_as = g.frame.edit_as.clone()
+            let w = m.fw*cx.to_f64()
+            let h = m.fh*cy.to_f64()
+            // A turned group turns each member about the group's center.
+            let a = g.rot.to_f64()/60000.0*3.14159265358979/180.0
+            let dx = x.to_f64()+m.fx*cx.to_f64()+w/2.0-(x.to_f64()+cx.to_f64()/2.0)
+            let dy = y.to_f64()+m.fy*cy.to_f64()+h/2.0-(y.to_f64()+cy.to_f64()/2.0)
+            let mx = x.to_f64()+cx.to_f64()/2.0+dx*std.f64.cos(a)-dy*std.f64.sin(a)-w/2.0
+            let my = y.to_f64()+cy.to_f64()/2.0+dx*std.f64.sin(a)+dy*std.f64.cos(a)-h/2.0
+            c.rot = normal_turn(m.rot+g.rot)
+            place_shape_emu(p,mut c,std.num.max(mx,0.0).to_u64(),std.num.max(my,0.0).to_u64(),w.to_u64(),h.to_u64())
+            out.push(move c)
+        }
+    }
+    (out,gone)
+}
+
+priv fn shape_ungroup(mut b: Book) {
+    let picks = arrange_ready(mut b,1)
+    if picks.is_empty() { return }
+    let p = b.pages[b.tab]
+    let groups: Vec<u64> = []
+    for i in picks { if p.shapes[i].kind=="group" { groups.push(i) } }
+    if groups.is_empty() { b.info = "Select a group"
+        return }
+    let n = groups[groups.len()-1]
+    let size = p.shapes[n].members.len()
+    let (next,gone) = ungrouped_shapes(p,n)
+    commit_shapes(mut b,move next,move gone,"Objects ungrouped")
+    b.shape_picks = []
+    for k in n..n+size { b.shape_picks.push(k) }
+    b.shape_index = n+size-1
+}
+
+// Selection Pane: show or hide one object or all of them, and rename.
+priv fn shape_visibility(mut b: Book,index: Option<u64>,hidden: bool) {
+    let p = b.pages[b.tab]
+    if p.locked { b.info = "Protected sheet"
+        return }
+    let next = p.shapes.clone()
+    let changed = false
+    for i in 0..next.len() {
+        if index is .Some(k) && k!=i { continue }
+        let h = if index.is_some() { !next[i].hidden } else { hidden }
+        if next[i].hidden==h { continue }
+        next[i].hidden = h
+        next[i].arranged = true
+        changed = true
+    }
+    if !changed { return }
+    let gone = p.deleted_shapes.clone()
+    commit_shapes(mut b,move next,move gone,if index.is_some() { "Object visibility changed" } else if hidden { "All objects hidden" } else { "All objects shown" })
+}
+
+priv fn shape_rename(mut b: Book) {
+    let picks = arrange_ready(mut b,1)
+    if picks.is_empty() { return }
+    let name = b.shape_name.trim()
+    if name.is_empty() || name.len()>255 { b.info = "Enter a name of 1 to 255 characters"
+        return }
+    let n = b.shape_index
+    let next = b.pages[b.tab].shapes.clone()
+    if n>=next.len() || next[n].name==name { return }
+    next[n].name = name.clone()
+    next[n].arranged = true
+    let gone = b.pages[b.tab].deleted_shapes.clone()
+    commit_shapes(mut b,move next,move gone,"Renamed to $name")
+}
+
+priv fn arrange_command(mut b: Book,name: str) -> bool {
+    if name.starts_with("shapeZ:") { shape_z(mut b,name[7..name.len()])
+        return true }
+    if name.starts_with("shapeAlign:") { shape_align(mut b,name[11..name.len()])
+        return true }
+    if name.starts_with("shapeRotate:") { shape_rotate(mut b,name[12..name.len()])
+        return true }
+    if name.starts_with("shapePick:") {
+        let n = std.num.parse_u64(name[10..name.len()]) ?? std.u64.MAX
+        if n<b.pages[b.tab].shapes.len() {
+            b.shape_picks = []
+            pick_shape(mut b,n)
+        }
+        return true
+    }
+    if name.starts_with("shapeToggle:") {
+        let n = std.num.parse_u64(name[12..name.len()]) ?? std.u64.MAX
+        if n<b.pages[b.tab].shapes.len() { shape_visibility(mut b,.Some(n),false) }
+        return true
+    }
+    match name {
+        "shapeGroup" => shape_group(mut b),
+        "shapeUngroup" => shape_ungroup(mut b),
+        "shapeShowAll" => shape_visibility(mut b,.None,false),
+        "shapeHideAll" => shape_visibility(mut b,.None,true),
+        "shapeRename" => shape_rename(mut b),
+        "shapeSelectAll" => select_objects(mut b),
+        _ => return false,
+    }
+    true
+}
+
+// The Arrange group, on Page Layout and Shape Format.
+priv fn arrange_buttons(mut strip: RibbonStrip,normal: ui.StyleId) {
+    ribbon_button(mut strip,"bringForward","Bring Forward",normal,.ViewOption { name: "shapeZ:forward" })
+    ribbon_button(mut strip,"sendBackward","Send Backward",normal,.ViewOption { name: "shapeZ:backward" })
+    ribbon_button(mut strip,"bringFront","Bring to Front",normal,.ViewOption { name: "shapeZ:front" })
+    ribbon_button(mut strip,"sendBack","Send to Back",normal,.ViewOption { name: "shapeZ:back" })
+    ribbon_button(mut strip,"selectionPane","Selection Pane",normal,.Ribbon { name: "Selection Pane" })
+    ribbon_button(mut strip,"alignObjects","Align",normal,.Ribbon { name: "Align Objects" })
+    ribbon_button(mut strip,"groupObjects","Group",normal,.ViewOption { name: "shapeGroup" })
+    ribbon_button(mut strip,"ungroupObjects","Ungroup",normal,.ViewOption { name: "shapeUngroup" })
+    ribbon_button(mut strip,"rotateObjects","Rotate",normal,.Ribbon { name: "Rotate Objects" })
+}
+
+priv fn arrange_page(name: str) -> bool { name=="Selection Pane" || name=="Align Objects" || name=="Rotate Objects" }
+
+priv fn arrange_commands(b: Book,mut v: ui.View<Msg>,mut strip: RibbonStrip,input: ui.StyleId,normal: ui.StyleId,marked: ui.StyleId,accent: ui.StyleId) {
+    if b.ribbon=="Align Objects" {
+        let keys = ["alignLeft","alignCenter","alignRight","alignTop","alignMiddle","alignBottom","distributeH","distributeV"]
+        let labels = ["Align Left","Align Center","Align Right","Align Top","Align Middle","Align Bottom","Distribute Horizontally","Distribute Vertically"]
+        let ops = ["left","center","right","top","middle","bottom","horizontal","vertical"]
+        for i in 0..keys.len() { ribbon_button(mut strip,keys[i],labels[i],normal,.ViewOption { name: "shapeAlign:${ops[i]}" }) }
+        return
+    }
+    if b.ribbon=="Rotate Objects" {
+        ribbon_button(mut strip,"rotateRight","Rotate Right 90°",normal,.ViewOption { name: "shapeRotate:right" })
+        ribbon_button(mut strip,"rotateLeft","Rotate Left 90°",normal,.ViewOption { name: "shapeRotate:left" })
+        ribbon_button(mut strip,"flipVertical","Flip Vertical",normal,.ViewOption { name: "shapeRotate:vertical" })
+        ribbon_button(mut strip,"flipHorizontal","Flip Horizontal",normal,.ViewOption { name: "shapeRotate:horizontal" })
+        return
+    }
+    // Selection Pane: the top object first, as in Excel.
+    let p = b.pages[b.tab]
+    v.field("objectName","Name",b.shape_name,ui.FieldSpec { style: input,h: .Fixed(30.0) }) { move text => .Setting { key: "shapeName",text } }
+    ribbon_button(mut strip,"renameObject","Rename",accent,.ViewOption { name: "shapeRename" })
+    ribbon_button(mut strip,"showAll","Show All",normal,.ViewOption { name: "shapeShowAll" })
+    ribbon_button(mut strip,"hideAll","Hide All",normal,.ViewOption { name: "shapeHideAll" })
+    let i = p.shapes.len()
+    while i>0 {
+        i -= 1
+        let s = p.shapes[i]
+        let label = if s.name.is_empty() { shape_label(s) } else { s.name.clone() }
+        ribbon_button(mut strip,"paneItem$i",label,if shape_held(b,i) { marked } else { normal },.ViewOption { name: "shapePick:$i" })
+        ribbon_button(mut strip,"paneEye$i",if s.hidden { "Show" } else { "Hide" },if s.hidden { marked } else { normal },.ViewOption { name: "shapeToggle:$i" })
+    }
+}

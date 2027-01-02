@@ -25,13 +25,14 @@ priv fn shape_boxes(b: Book,xs: Vec<Edge>,ys: Vec<Edge>,width: f32,height: f32) 
     for n in 0..p.shapes.len() {
         let s = p.shapes[n]
         let f = if b.chart_drag is .Some(d) && d.shape && d.index==n && d.tab==b.tab && d.moved { ChartFrame { area: d.area,left: d.left,top: d.top,right: d.right,bottom: d.bottom } } else { placed_frame(p,s) }
+        if s.hidden { continue }
         let r = shape_rect(xs,ys,f.area,f,zoom)
         if r.x>=width || r.y>=height { continue }
         r.w = std.num.min(r.w,width-r.x)
         r.h = std.num.min(r.h,height-r.y)
         let line = s.kind=="line" || s.kind=="arrow"
         if r.w<1.0 && r.h<1.0 || !line && (r.w<2.0 || r.h<2.0) { continue }
-        boxes.push(ChartBox { index: n,rect: ui.Rect { w: std.num.max(r.w,2.0),h: std.num.max(r.h,2.0),..r } })
+        boxes.push(ChartBox { index: n,rect: ui.Rect { w: std.num.max(r.w,2.0),h: std.num.max(r.h,2.0),..r },rot: if s.kind=="group" { 0 } else { s.rot } })
         if boxes.len()>=64 { break }
     }
     boxes
@@ -55,12 +56,23 @@ priv fn shape_handle(r: ui.Rect,x: f32,y: f32) -> u64 {
     0
 }
 
+// The box a turned object covers: its frame turned about its center.
+priv fn turned_rect(r: ui.Rect,rot: i64) -> ui.Rect {
+    if rot==0 { return r }
+    let a = rot.to_f32()/60000.0*3.14159265/180.0
+    let c = std.f32.cos(a).abs()
+    let sn = std.f32.sin(a).abs()
+    let w = r.w*c+r.h*sn
+    let h = r.w*sn+r.h*c
+    ui.Rect { x: r.x+(r.w-w)/2.0,y: r.y+(r.h-h)/2.0,w,h }
+}
+
 priv fn shape_hit(boxes: Vec<ChartBox>,x: f32,y: f32) -> Option<ChartBox> {
     let pad: f32 = 4.0
     let i = boxes.len()
     while i>0 {
         i -= 1
-        let r = boxes[i].rect
+        let r = turned_rect(boxes[i].rect,boxes[i].rot)
         if x>=r.x-pad && x<r.x+r.w+pad && y>=r.y-pad && y<r.y+r.h+pad { return .Some(boxes[i]) }
     }
     .None
@@ -151,7 +163,9 @@ priv fn shape_press_at(mut b: Book,index: u64,cell: u64,dx: u64,dy: u64,handle: 
     b.picker = ""
     b.gesture = .None
     b.shape_index = index
+    b.shape_picks = [index]
     b.shape_text = s.text.clone()
+    b.shape_name = s.name.clone()
     b.ribbon = "Shape Format"
     b.ribbon_page = 0
     b.info = if s.name.is_empty() { shape_label(s) } else { s.name.clone() }
@@ -226,6 +240,8 @@ priv fn place_shape(mut b: Book,move s: FloatShape) {
     let gone = b.pages[tab].deleted_shapes.clone()
     commit_shapes(mut b,move next,move gone,"${s.name} inserted")
     b.shape_index = b.pages[tab].shapes.len()-1
+    b.shape_picks = [b.shape_index]
+    b.shape_name = s.name.clone()
     b.shape_text = s.text.clone()
     b.ribbon = "Shape Format"
     b.ribbon_page = 0
@@ -302,15 +318,21 @@ priv fn pick_picture(mut b: Book) needs { std.sys.Fs, ui.desktop.Host } {
 priv fn delete_shape(mut b: Book) {
     if !shape_active(b) { return }
     let tab = b.tab
-    let n = b.shape_index
-    let s = b.pages[tab].shapes[n].clone()
-    if b.pages[tab].locked || s.locked { b.info = "Protected object"
-        return }
+    let picks = shape_picks(b)
+    if !picks.contains(b.shape_index) { picks = [b.shape_index] }
+    for n in picks {
+        if b.pages[tab].locked || b.pages[tab].shapes[n].locked { b.info = "Protected object"
+            return }
+    }
     let next: Vec<FloatShape> = []
-    for i in 0..b.pages[tab].shapes.len() { if i!=n { next.push(b.pages[tab].shapes[i].clone()) } }
     let gone = b.pages[tab].deleted_shapes.clone()
-    if !s.added { gone.push(s.frame.clone()) }
-    commit_shapes(mut b,move next,move gone,"Object deleted")
+    for i in 0..b.pages[tab].shapes.len() {
+        let s = b.pages[tab].shapes[i]
+        if !picks.contains(i) { next.push(s.clone()) }
+        else if !s.added { gone.push(s.frame.clone()) }
+    }
+    commit_shapes(mut b,move next,move gone,if picks.len()>1 { "Objects deleted" } else { "Object deleted" })
+    b.shape_picks = []
     b.ribbon = "Home"
     b.ribbon_page = 0
 }
@@ -382,7 +404,7 @@ priv fn shape_clipboard(mut b: Book,msg: Msg) -> bool {
     false
 }
 
-priv fn shape_has_text(s: FloatShape) -> bool { s.kind!="pic" && s.kind!="line" && s.kind!="arrow" }
+priv fn shape_has_text(s: FloatShape) -> bool { s.kind!="pic" && s.kind!="line" && s.kind!="arrow" && s.kind!="group" }
 
 priv fn apply_shape_text(mut b: Book) {
     if !shape_active(b) { return }
@@ -408,7 +430,11 @@ priv fn shape_command(mut b: Book,name: str) {
         return }
     if name=="shapeDelete" { delete_shape(mut b)
         return }
-    if name=="shapeTextApply" { apply_shape_text(mut b) }
+    if name=="shapeTextApply" { apply_shape_text(mut b)
+        return }
+    if name=="shapeSelectObjects" { select_objects(mut b)
+        return }
+    let _ = arrange_command(mut b,name)
 }
 
 priv fn shape_buttons(mut strip: RibbonStrip,normal: ui.StyleId) {
@@ -427,6 +453,7 @@ priv fn shape_format_commands(b: Book,mut v: ui.View<Msg>,mut strip: RibbonStrip
         ribbon_button(mut strip,"applyShapeText","Apply Text",accent,.ViewOption { name: "shapeTextApply" })
     }
     ribbon_button(mut strip,"deleteShape","Delete",normal,.ViewOption { name: "shapeDelete" })
+    arrange_buttons(mut strip,normal)
 }
 
 priv fn replay_shapes(mut p: Page,before: Vec<FloatShape>,after: Vec<FloatShape>,gone_before: Vec<ChartFrame>,gone_after: Vec<ChartFrame>,undo: bool) {
@@ -435,13 +462,44 @@ priv fn replay_shapes(mut p: Page,before: Vec<FloatShape>,after: Vec<FloatShape>
     p.shapes_changed = true
 }
 
-// Preset geometry that a styled box cannot draw.
-priv fn paint_geometry(mut ctx: ui.canvas.Ctx,s: FloatShape,w: f32,h: f32) {
+// A whole number of quarter turns, or none for other angles.
+priv fn quarter_turns(rot: i64) -> Option<u64> {
+    if rot%5400000!=0 { return .None }
+    .Some((normal_turn(rot)/5400000).to_u64())
+}
+
+// Rectangles and text boxes draw as a styled box when level or turned by
+// quarter turns; other presets and angles are painted on a canvas.
+priv fn boxed_kind(s: FloatShape) -> bool {
+    s.kind=="rect" || s.kind=="roundRect" || s.text_box || !(s.kind=="pic" || s.kind=="ellipse" || s.kind=="line" || s.kind=="arrow" || s.kind=="rightArrow" || s.kind=="group")
+}
+
+priv fn styled_box(s: FloatShape) -> bool { boxed_kind(s) && quarter_turns(s.rot).is_some() }
+
+@derive(Copy)
+priv struct Turn { w: f32,h: f32,dx: f32,dy: f32,turn: f32,flip_h: bool,flip_v: bool }
+
+priv fn turn_point(t: Turn,q: ui.canvas.Pt) -> ui.canvas.Pt {
+    let x = if t.flip_h { t.w-q.x } else { q.x }
+    let y = if t.flip_v { t.h-q.y } else { q.y }
+    ui.canvas.Pt { x,y }.rotate(ui.canvas.Pt { x: t.w/2.0,y: t.h/2.0 },t.turn).translate(t.dx,t.dy)
+}
+
+// Preset geometry that a styled box cannot draw. Points are laid out in
+// the w by h frame, flipped, turned about its center and moved into the
+// bw by bh box the turned frame covers.
+priv fn paint_geometry(mut ctx: ui.canvas.Ctx,s: FloatShape,w: f32,h: f32,bw: f32,bh: f32) {
     let fill: Option<ui.Color> = if s.fill is .Some(c) { .Some(ui.Color.from_rgb(c,1.0)) } else { .None }
     let stroke: Option<ui.canvas.StrokeStyle> = if s.line is .Some(c) { .Some(ui.canvas.StrokeStyle { width: 1.5,ink: ui.Color.from_rgb(c,1.0) }) } else { .None }
-    if s.kind=="line" || s.kind=="arrow" {
-        let a = ui.canvas.Pt { x: if s.flip_h { w } else { 0.0 },y: if s.flip_v { h } else { 0.0 } }
-        let z = ui.canvas.Pt { x: if s.flip_h { 0.0 } else { w },y: if s.flip_v { 0.0 } else { h } }
+    let center = ui.canvas.Pt { x: w/2.0,y: h/2.0 }
+    let turn = s.rot.to_f32()/60000.0*3.14159265/180.0
+    let dx = (bw-w)/2.0
+    let dy = (bh-h)/2.0
+    let line = s.kind=="line" || s.kind=="arrow"
+    let turn_at = Turn { w,h,dx,dy,turn,flip_h: s.flip_h && !line,flip_v: s.flip_v && !line }
+    if line {
+        let a = turn_point(turn_at,ui.canvas.Pt { x: if s.flip_h { w } else { 0.0 },y: if s.flip_v { h } else { 0.0 } })
+        let z = turn_point(turn_at,ui.canvas.Pt { x: if s.flip_h { 0.0 } else { w },y: if s.flip_v { 0.0 } else { h } })
         let st = stroke ?? ui.canvas.StrokeStyle { width: 1.5,ink: ui.Color.from_rgb(0x4472c4,1.0) }
         ctx.line(a,z,st)
         if s.kind=="arrow" {
@@ -457,70 +515,115 @@ priv fn paint_geometry(mut ctx: ui.canvas.Ctx,s: FloatShape,w: f32,h: f32) {
     }
     let points: Vec<ui.canvas.Pt> = []
     if s.kind=="ellipse" {
-        let c = ui.canvas.Pt { x: w/2.0,y: h/2.0 }
         for i in 0..48 {
             let a = 6.2831853*i.to_f32()/48.0
-            points.push(ui.canvas.Pt { x: c.x+(w/2.0-1.0)*std.f32.cos(a),y: c.y+(h/2.0-1.0)*std.f32.sin(a) })
+            points.push(turn_point(turn_at,ui.canvas.Pt { x: center.x+(w/2.0-1.0)*std.f32.cos(a),y: center.y+(h/2.0-1.0)*std.f32.sin(a) }))
         }
-    } else {
+        if fill is .Some(ink) {
+            let c = turn_point(turn_at,center)
+            for i in 0..points.len() { ctx.tri_solid(c,points[i],points[(i+1)%points.len()],ink,0) }
+        }
+    } else if s.kind=="rightArrow" {
         let head = std.num.min(w*0.5,h*0.5)
-        points = [ui.canvas.Pt { x: 0.0,y: h*0.25 },ui.canvas.Pt { x: w-head,y: h*0.25 },ui.canvas.Pt { x: w-head,y: 0.0 },
-            ui.canvas.Pt { x: w,y: h/2.0 },ui.canvas.Pt { x: w-head,y: h },ui.canvas.Pt { x: w-head,y: h*0.75 },ui.canvas.Pt { x: 0.0,y: h*0.75 }]
+        for q in [ui.canvas.Pt { x: 0.0,y: h*0.25 },ui.canvas.Pt { x: w-head,y: h*0.25 },ui.canvas.Pt { x: w-head,y: 0.0 },
+            ui.canvas.Pt { x: w,y: h/2.0 },ui.canvas.Pt { x: w-head,y: h },ui.canvas.Pt { x: w-head,y: h*0.75 },ui.canvas.Pt { x: 0.0,y: h*0.75 }] { points.push(turn_point(turn_at,q)) }
         if fill is .Some(ink) {
             ctx.tri_solid(points[0],points[1],points[5],ink,0)
             ctx.tri_solid(points[0],points[5],points[6],ink,0)
             ctx.tri_solid(points[2],points[3],points[4],ink,0)
         }
-    }
-    if s.kind=="ellipse" && fill is .Some(ink) {
-        let c = ui.canvas.Pt { x: w/2.0,y: h/2.0 }
-        for i in 0..points.len() { ctx.tri_solid(c,points[i],points[(i+1)%points.len()],ink,0) }
+    } else {
+        for q in [ui.canvas.Pt { x: 0.0,y: 0.0 },ui.canvas.Pt { x: w,y: 0.0 },ui.canvas.Pt { x: w,y: h },ui.canvas.Pt { x: 0.0,y: h }] { points.push(turn_point(turn_at,q)) }
+        if fill is .Some(ink) {
+            ctx.tri_solid(points[0],points[1],points[2],ink,0)
+            ctx.tri_solid(points[0],points[2],points[3],ink,0)
+        }
     }
     if stroke is .Some(st) {
         for i in 0..points.len() { ctx.line(points[i],points[(i+1)%points.len()],st) }
     }
 }
 
+// The texture key of a picture: its media, or a turned or flipped copy.
+priv fn media_variant(s: FloatShape) -> str {
+    let q = quarter_turns(s.rot) ?? ((normal_turn(s.rot)+2700000)/5400000%4).to_u64()
+    if q==0 && !s.flip_h && !s.flip_v { return s.media.clone() }
+    "${s.media}#$q${if s.flip_h { "h" } else { "" }}${if s.flip_v { "v" } else { "" }}"
+}
+
+priv fn shape_look(mut v: ui.View<Msg>,s: FloatShape,w: f32,h: f32) -> ui.StyleId {
+    if !styled_box(s) { return v.style(ui.Style { clip_children: true }) }
+    let radius = if s.kind=="roundRect" { std.num.min(w,h)*0.1667 } else { 0.0 }
+    v.style(ui.Style { bg: if s.fill is .Some(c) { color(c) } else { .None },border: if s.line is .Some(c) { color(c) } else { .None },
+        border_w: if s.line.is_some() { 1.0 } else { 0.0 },radius,clip_children: true })
+}
+
+// The picture, painted geometry and text of one object in a bw by bh box.
+// Glyphs cannot turn, so text turned near 90 or 270 degrees stacks its
+// characters upright, and other angles keep the text level.
+priv fn shape_content(mut v: ui.View<Msg>,b: Book,s: FloatShape,w: f32,h: f32,bw: f32,bh: f32) {
+    if s.kind=="pic" {
+        if b.shape_textures.lookup(media_variant(s)) is .Some(texture) && !texture.is_none() {
+            v.image("pixels",ui.Size { w: bw,h: bh },texture)
+            v.describe_image(s.name)
+        } else {
+            let empty = v.style(ui.Style { bg: color(0xf3f3f3),border: color(0xaab7bf),border_w: 1.0,color: color(0x516256) })
+            v.text_box("placeholder","Picture",.Fill,.Fill,empty)
+        }
+    } else if !styled_box(s) {
+        v.canvas_static("geometry",ui.Size { w: bw,h: bh }) { mut ctx => paint_geometry(mut ctx,s,w,h,bw,bh) }
+    }
+    if shape_has_text(s) && !s.text.is_empty() {
+        let ink = s.ink ?? (if s.text_box { 0x000000 } else { 0xffffff })
+        let words = v.style(ui.Style { color: color(ink),pad: ui.Insets.xy(6.0,4.0),clip_children: true,font: ui.Font { size_pt: 11.0*magnification(b.pages[b.tab]) } })
+        let degrees = normal_turn(s.rot)/60000%180
+        let upright = degrees>=45 && degrees<135
+        let text = if upright { std.text.join(stacked_text(s.text.replace("\n"," ")),"\n") } else { s.text.clone() }
+        let lead = s.text_box && !upright
+        v.row("words",ui.Box { w: .Fill,h: .Fill,align: if lead { .Start } else { .Center },justify: if lead { .Start } else { .Center } }) { mut v =>
+            v.text("label",text,words)
+        }
+    }
+}
+
+priv fn selection_marks(mut v: ui.View<Msg>,handles: bool) {
+    v.rect("outline",ui.Box { w: .Fill,h: .Fill,style: v.style(ui.Style { border: color(0x107c41),border_w: 1.5 }) })
+    if !handles { return }
+    let ink = ui.Color.from_rgb(0x107c41,1.0)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0,y: 0.0,w: 7.0,h: 7.0 },fill: ink })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0,y: 0.0,w: 7.0,h: 7.0 },pin_x: .End,fill: ink })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0,y: 0.0,w: 7.0,h: 7.0 },pin_y: .End,fill: ink })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0,y: 0.0,w: 7.0,h: 7.0 },pin_x: .End,pin_y: .End,fill: ink })
+}
+
+// A group draws its members at their fractions of its box.
+priv fn group_members(mut v: ui.View<Msg>,b: Book,s: FloatShape,w: f32,h: f32) {
+    for k in 0..s.members.len() {
+        let m = s.members[k]
+        let c = member_shape(m)
+        let cr = ui.Rect { x: m.fx.to_f32()*w,y: m.fy.to_f32()*h,w: m.fw.to_f32()*w,h: m.fh.to_f32()*h }
+        if cr.w<1.0 && cr.h<1.0 { continue }
+        let tr = turned_rect(cr,c.rot)
+        let look = shape_look(mut v,c,tr.w,tr.h)
+        v.row("member$k",ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { left: std.num.max(0.0,tr.x),top: std.num.max(0.0,tr.y),specified: true } }) { mut v =>
+            v.stack("object",ui.Box { w: .Fixed(std.num.max(tr.w,1.0)),h: .Fixed(std.num.max(tr.h,1.0)),style: look }) { mut v => shape_content(mut v,b,c,cr.w,cr.h,tr.w,tr.h) }
+        }
+    }
+}
+
 priv fn floating_shape(mut v: ui.View<Msg>,b: Book,item: ChartBox) {
     let n = item.index
-    let r = item.rect
+    let frame = item.rect
+    let r = turned_rect(frame,item.rot)
     let s = b.pages[b.tab].shapes[n]
-    let selected = shape_active(b) && b.shape_index==n
-    let boxed = s.kind=="rect" || s.kind=="roundRect" || s.text_box || !(s.kind=="pic" || s.kind=="ellipse" || s.kind=="line" || s.kind=="arrow" || s.kind=="rightArrow")
-    let radius = if s.kind=="roundRect" { std.num.min(r.w,r.h)*0.1667 } else { 0.0 }
-    let look = if boxed { v.style(ui.Style { bg: if s.fill is .Some(c) { color(c) } else { .None },border: if s.line is .Some(c) { color(c) } else { .None },
-        border_w: if s.line.is_some() { 1.0 } else { 0.0 },radius,clip_children: true }) } else { v.style(ui.Style { clip_children: true }) }
-    let container = ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { left: r.x,top: r.y,specified: true } }
+    let held = shape_held(b,n)
+    let primary = held && b.shape_index==n
+    let look = shape_look(mut v,s,r.w,r.h)
+    let container = ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { left: std.num.max(0.0,r.x),top: std.num.max(0.0,r.y),specified: true } }
     v.row("shape$n",container) { mut v =>
         v.stack("object",ui.Box { w: .Fixed(r.w),h: .Fixed(r.h),style: look }) { mut v =>
-            if s.kind=="pic" {
-                if b.shape_textures.lookup(s.media) is .Some(texture) && !texture.is_none() {
-                    v.image("pixels",ui.Size { w: r.w,h: r.h },texture)
-                    v.describe_image(s.name)
-                } else {
-                    let empty = v.style(ui.Style { bg: color(0xf3f3f3),border: color(0xaab7bf),border_w: 1.0,color: color(0x516256) })
-                    v.text_box("placeholder","Picture",.Fill,.Fill,empty)
-                }
-            } else if !boxed {
-                let w = r.w
-                let h = r.h
-                v.canvas_static("geometry",ui.Size { w,h }) { mut ctx => paint_geometry(mut ctx,s,w,h) }
-            }
-            if shape_has_text(s) && !s.text.is_empty() {
-                let ink = s.ink ?? (if s.text_box { 0x000000 } else { 0xffffff })
-                let words = v.style(ui.Style { color: color(ink),pad: ui.Insets.xy(6.0,4.0),clip_children: true,font: ui.Font { size_pt: 11.0*magnification(b.pages[b.tab]) } })
-                v.row("words",ui.Box { w: .Fill,h: .Fill,align: if s.text_box { .Start } else { .Center },justify: if s.text_box { .Start } else { .Center } }) { mut v =>
-                    v.text("label",s.text,words)
-                }
-            }
-            if selected {
-                v.rect("outline",ui.Box { w: .Fill,h: .Fill,style: v.style(ui.Style { border: color(0x107c41),border_w: 1.5 }) })
-                let ink = ui.Color.from_rgb(0x107c41,1.0)
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0,y: 0.0,w: 7.0,h: 7.0 },fill: ink })
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0,y: 0.0,w: 7.0,h: 7.0 },pin_x: .End,fill: ink })
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0,y: 0.0,w: 7.0,h: 7.0 },pin_y: .End,fill: ink })
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0,y: 0.0,w: 7.0,h: 7.0 },pin_x: .End,pin_y: .End,fill: ink })
-            }
+            if s.kind=="group" { group_members(mut v,b,s,r.w,r.h) } else { shape_content(mut v,b,s,frame.w,frame.h,r.w,r.h) }
+            if held { selection_marks(mut v,primary) }
         }
     }
 }
@@ -533,14 +636,45 @@ priv fn decode_media(media: Map<str,Vec<u8>>,key: str) -> Option<image.Image> {
     .Some(pic)
 }
 
+// Flip, then turn clockwise by quarter turns, as DrawingML applies them.
+priv fn turned_image(pic: image.Image,q: u64,flip_h: bool,flip_v: bool) -> image.Image {
+    let w = pic.w.to_u64()
+    let h = pic.h.to_u64()
+    let side = q%2==1
+    let ow = if side { h } else { w }
+    let oh = if side { w } else { h }
+    let pixels: Vec<u8> = []
+    for y in 0..oh {
+        for x in 0..ow {
+            let (sx,sy) = match q%4 { 1 => (y,h-1-x), 2 => (w-1-x,h-1-y), 3 => (w-1-y,x), _ => (x,y) }
+            let fx = if flip_h { w-1-sx } else { sx }
+            let fy = if flip_v { h-1-sy } else { sy }
+            let at = ((fy*w+fx)*4)
+            for c in 0..4 { pixels.push(pic.pixels[at+c]) }
+        }
+    }
+    image.Image { w: ow.to_u32(),h: oh.to_u32(),pixels }
+}
+
+// Pictures of the sheet, at top level and in groups, with the turn each needs.
+priv fn shown_pictures(p: Page) -> Vec<FloatShape> {
+    let out: Vec<FloatShape> = []
+    for s in p.shapes {
+        if s.hidden { continue }
+        if s.kind=="pic" { out.push(s.clone()) }
+        for m in s.members { if m.kind=="pic" { out.push(member_shape(m)) } }
+    }
+    out
+}
+
 // Decode each picture once, then upload it with the IMAGE() textures' code.
+// A turned or flipped picture gets its own copy of the pixels.
 priv fn decode_shape_media(mut b: Book) {
     if b.tab>=b.pages.len() { return }
-    let keys: Vec<str> = []
-    for s in b.pages[b.tab].shapes {
-        if s.kind=="pic" && !b.shape_images.contains(s.media) && !b.shape_invalid.contains(s.media) && !keys.contains(s.media) { keys.push(s.media.clone()) }
-    }
-    for key in keys {
+    let pics = shown_pictures(b.pages[b.tab])
+    for s in pics {
+        let key = s.media.clone()
+        if b.shape_images.contains(key) || b.shape_invalid.contains(key) { continue }
         let _ = b.shape_invalid.insert(key.clone())
         let .Some(pic) = decode_media(b.pages[b.tab].shape_media,key) else { continue }
         let px = pic.w.to_u64()*pic.h.to_u64()
@@ -548,6 +682,17 @@ priv fn decode_shape_media(mut b: Book) {
         b.shape_pixels += px
         let _ = b.shape_invalid.remove(key)
         b.shape_images.insert(key.clone(),move pic)
+    }
+    for s in pics {
+        let key = media_variant(s)
+        if key==s.media || b.shape_images.contains(key) { continue }
+        let .Some(base) = b.shape_images.get_view(s.media) else { continue }
+        let px = base.w.to_u64()*base.h.to_u64()
+        if b.shape_pixels+px>33554432 { continue }
+        b.shape_pixels += px
+        let q = quarter_turns(s.rot) ?? ((normal_turn(s.rot)+2700000)/5400000%4).to_u64()
+        let copy = turned_image(base,q,s.flip_h,s.flip_v)
+        b.shape_images.insert(key,move copy)
     }
 }
 
