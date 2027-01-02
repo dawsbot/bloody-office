@@ -1,0 +1,230 @@
+namespace sheets
+
+// From Web tests. Every test uses the fake network in WebAccess, so no
+// request ever leaves the machine.
+
+priv fn web_test_page() -> str {
+    let s = ""
+    s.push("<html><head><title>T</title><script>document.write('<table><tr><td>evil</td></tr></table>')</script><style>td{}</style></head><body>")
+    s.push("<!-- <table><tr><td>hidden</td></tr></table> -->")
+    s.push("<table id=\"stock\" class=\"data wide\"><caption>Stock &amp; prices</caption><thead><tr><th>Item</th><th>Qty</th><th>Price</th></tr></thead>")
+    s.push("<tbody><tr><td>Pens &lt;blue&gt;</td><td>3</td><td>1.5</td></tr><tr><td rowspan=\"2\">Ink</td><td colspan=\"2\">n/a</td></tr>")
+    s.push("<tr><td>4</td><td>2.25<table><tr><td>nested</td></tr></table></td></tr><tr><TD>Caf&eacute;&nbsp;au&#32;lait</TD><td>1</td><td>&#x33;</td></tr></tbody></table>")
+    s.push("<table><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table></body></html>")
+    s
+}
+
+priv fn web_fake(urls: Vec<(str,str,str)>) -> WebAccess {
+    let a = WebAccess { fake: true }
+    for (url,kind,body) in urls { a.responses.insert(url.clone(),WebResponse { content_type: kind.clone(), body: std.bytes.of_str(body) }) }
+    a
+}
+
+priv fn web_book(urls: Vec<(str,str,str)>) -> Book {
+    let b = Book { pages: [page("Sheet1")] }
+    b.queries.access.net = web_fake(urls)
+    b
+}
+
+// Open From Web, enter the URL and press OK; runs the pump like `on` does.
+priv fn web_open(mut b: Book, url: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let cmds = ui.Cmds.new<Msg>()
+    let _ = conn_command(mut b,"conn:web",mut cmds)
+    let _ = conn_setting(mut b,"webUrl",url)
+    web_op(mut b,"conn:webOk")
+}
+
+priv fn web_op(mut b: Book, op: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let cmds = ui.Cmds.new<Msg>()
+    let _ = conn_command(mut b,op,mut cmds)
+    web_pump(mut b)
+}
+
+priv fn web_stage(b: Book) -> str { if b.conn_dialog is .Some(d) { d.stage.clone() } else { "" } }
+
+test "HTML tables handle thead, spans, entities and skip scripts, comments and nested tables" {
+    let tables = html_tables(web_test_page())
+    assert tables.len()==2
+    let t = tables[0]
+    assert t.caption=="Stock & prices" && t.id=="stock" && t.class_name=="data wide" && t.headed
+    assert t.rows.len()==5
+    assert t.rows[1]==["Pens <blue>","3","1.5"]
+    assert t.rows[2]==["Ink","n/a","n/a"]
+    assert t.rows[3]==["Ink","4","2.25"]
+    assert t.rows[4]==["Café au lait","1","3"]
+    assert !tables[1].headed && tables[1].rows==[["a","b"],["c",""]]
+    let m = html_mtable(t)
+    assert m.columns==["Item","Qty","Price"] && m.rows.len()==4
+    assert html_mtable(tables[1]).columns==["Column1","Column2"]
+    assert html_tables("<table><tr><td>x").len()==1 && html_tables("<p>no tables</p>").is_empty()
+}
+
+test "Web.Page and Json.Document read fetched bytes" {
+    let page = m_web_page(.Text(web_test_page()))?
+    let .Table(t) = page else { assert false
+        return }
+    assert t.columns==["Caption","Source","ClassName","Id","Data"] && t.rows.len()==2
+    assert (m_to_text(t.rows[0][0]) ?? "")=="Stock & prices"
+    let json = m_json_document(.Text("[{\"a\":1,\"b\":\"x\\u00e9\"},{\"a\":2.5,\"c\":true,\"d\":null}]"))?
+    let .List(items) = json else { assert false
+        return }
+    assert items.len()==2
+    assert (try m_json_document(.Text("[1,"))).is_err()
+}
+
+test "From Web writes Excel's M for HTML, CSV and JSON sources" {
+    let html = web_choices("https://example.org/stock",WebResponse { content_type: "text/html", body: std.bytes.of_str(web_test_page()) })
+    assert html.len()==2 && html[0].title=="Stock & prices" && html[1].title=="Table 1"
+    assert html[0].formula=="let\r\n    Source = Web.Page(Web.Contents(\"https://example.org/stock\")),\r\n    Data0 = Source{0}[Data],\r\n    #\"Changed Type\" = Table.TransformColumnTypes(Data0,{{\"Item\", type text}, {\"Qty\", type text}, {\"Price\", type text}})\r\nin\r\n    #\"Changed Type\""
+    assert html[1].formula.contains("Data1 = Source{1}[Data]")
+    let csv = web_choices("https://example.org/files/sales.csv",WebResponse { content_type: "text/csv", body: std.bytes.of_str("Region,Units\nEast,4\nWest,7\n") })
+    assert csv.len()==1 && csv[0].title=="sales"
+    assert csv[0].formula=="let\r\n    Source = Csv.Document(Web.Contents(\"https://example.org/files/sales.csv\"),[Delimiter=\",\", Columns=2, Encoding=65001, QuoteStyle=QuoteStyle.None]),\r\n    #\"Promoted Headers\" = Table.PromoteHeaders(Source, [PromoteAllScalars=true]),\r\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Promoted Headers\",{{\"Region\", type text}, {\"Units\", Int64.Type}})\r\nin\r\n    #\"Changed Type\""
+    let json = web_choices("https://api.example.org/v1/rates",WebResponse { content_type: "application/json", body: std.bytes.of_str("[{\"code\":\"EUR\",\"rate\":1.1},{\"code\":\"GBP\",\"rate\":1.3}]") })
+    assert json.len()==1 && json[0].title=="rates"
+    assert json[0].formula.starts_with("let\r\n    Source = Json.Document(Web.Contents(\"https://api.example.org/v1/rates\")),\r\n    #\"Converted to Table\" = Table.FromRecords(Source),\r\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Converted to Table\",{{\"code\", type text}, {\"rate\", type number}})")
+}
+
+test "the first connection to a host asks, and Cancel makes no request" {
+    provide { std.sys.Host } {
+        let b = web_book([("https://example.org/stock","text/html",web_test_page())])
+        web_open(mut b,"https://example.org/stock")
+        assert web_stage(b)=="permission" && b.queries.access.net.calls.is_empty()
+        web_op(mut b,"conn:webDeny")
+        assert web_stage(b)=="url" && b.queries.access.net.calls.is_empty()
+        web_open(mut b,"ftp://example.org/x")
+        assert b.conn_dialog is .Some(d) && d.message=="Enter a URL that starts with https://"
+        web_open(mut b,"https://user:pw@example.org/x")
+        assert b.conn_dialog is .Some(e) && e.message.contains("passwords")
+        assert b.queries.access.net.calls.is_empty()
+    }
+}
+
+test "Allow once loads the table and a later refresh asks again" {
+    provide { std.sys.Host } {
+        let b = web_book([("https://example.org/stock","text/html",web_test_page())])
+        web_open(mut b,"https://example.org/stock")
+        web_op(mut b,"conn:webOnce")
+        assert web_stage(b)=="navigator" && b.queries.access.net.calls==["https://example.org/stock"]
+        web_op(mut b,"conn:webPick:0")
+        web_op(mut b,"conn:webLoad")
+        assert b.conn_dialog.is_none() && b.info=="Refreshed 1 query"
+        assert b.pages.len()==2 && shown(b.pages[1],0)=="Item" && shown(b.pages[1],16384)=="Pens <blue>" && shown(b.pages[1],4*16384+2)=="3"
+        let q = b.queries.items[0]
+        assert q.web && q.name=="Stock & prices" && q.formula.contains("Web.Page(Web.Contents(\"https://example.org/stock\"))")
+        // The page was fetched once; loading reused it.
+        assert b.queries.access.net.calls.len()==1 && b.queries.access.net.once.is_empty()
+        query_run(mut b,"refresh",0)
+        assert b.queries.access.pending=="web:https://example.org" && b.queries.access.net.calls.len()==1
+        query_run(mut b,"deny",0)
+        assert b.queries.items[0].status.starts_with("Blocked") && b.queries.access.net.calls.len()==1
+        query_run(mut b,"refresh",0)
+        query_run(mut b,"allow",0)
+        assert b.queries.access.pending=="fetch:https://example.org/stock"
+        web_pump(mut b)
+        assert b.info=="Refreshed 1 query" && b.queries.access.net.calls.len()==2
+    }
+}
+
+test "Always allow for this host is kept in the preferences and covers only that host over HTTPS" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        let a = WebAccess {}
+        load_web_hosts(mut a,"/prefs/recent.txt")
+        assert always_allow_host(mut a,"/prefs/recent.txt","https://example.org")
+        assert !always_allow_host(mut a,"/prefs/recent.txt","http://example.org")
+        assert std.sys.Fs.read_text("/prefs/web-hosts-v1.txt")?=="https://example.org\n"
+        let again = WebAccess {}
+        load_web_hosts(mut again,"/prefs/recent.txt")
+        assert web_allowed(again,"https://example.org") && !web_allowed(again,"http://example.org") && !web_allowed(again,"https://other.example.org")
+    }
+    provide { std.sys.Host } {
+        let b = web_book([("https://example.org/a","text/html",web_test_page()),("http://example.org/b","text/html",web_test_page())])
+        web_open(mut b,"https://example.org/a")
+        web_op(mut b,"conn:webAlways")
+        assert web_stage(b)=="navigator"
+        web_op(mut b,"conn:close")
+        web_open(mut b,"https://example.org/a")
+        assert web_stage(b)=="navigator" && b.queries.access.net.calls.len()==2
+        // http:// needs its own confirmation and cannot be always allowed.
+        web_open(mut b,"http://example.org/b")
+        assert web_stage(b)=="permission" && web_prompt("http://example.org").contains("not encrypted")
+        // The dialog offers no Always button for http://; the op counts as Allow once.
+        web_op(mut b,"conn:webAlways")
+        assert web_stage(b)=="navigator" && !b.queries.access.net.always.contains("http://example.org") && b.queries.access.net.always.contains("https://example.org")
+    }
+}
+
+test "a redirect to another host is not followed without asking" {
+    provide { std.sys.Host } {
+        let b = web_book([("https://example.org/new","text/html",web_test_page())])
+        b.queries.access.net.responses.insert("https://example.org/old",WebResponse { status: 301, location: "/new" })
+        b.queries.access.net.responses.insert("https://example.org/away",WebResponse { status: 302, location: "https://elsewhere.example.net/t" })
+        web_open(mut b,"https://example.org/old")
+        web_op(mut b,"conn:webOnce")
+        assert web_stage(b)=="navigator" && b.queries.access.net.calls==["https://example.org/old","https://example.org/new"]
+        web_op(mut b,"conn:webBack")
+        web_op(mut b,"conn:webOk")
+        let _ = b.queries.access.net.once.insert("https://example.org")
+        let .Some(d) = b.conn_dialog.clone() else { assert false
+            return }
+        d.url = "https://example.org/away"
+        d.stage = "fetching"
+        b.conn_dialog = .Some(d)
+        web_pump(mut b)
+        assert b.conn_dialog is .Some(e) && e.redirect=="https://elsewhere.example.net/t" && e.message.contains("another host")
+        assert !b.queries.access.net.calls.contains("https://elsewhere.example.net/t")
+        web_op(mut b,"conn:webFollow")
+        assert web_stage(b)=="permission"
+        let big = WebResponse { body: [] }
+        for _ in 0..WEB_LIMIT+1 { big.body.push(32) }
+        b.queries.access.net.responses.insert("https://example.org/big",big)
+        let r = web_get(mut b.queries.access.net,"https://example.org/big")
+        assert r.error=="The response is larger than 10 MB."
+    }
+}
+
+test "a saved From Web query reopens as a Power Query query and never refreshes on open" {
+    provide { std.sys.Host } {
+        let b = web_book([("https://example.org/files/sales.csv","text/csv","Region,Units\nEast,4\nWest,7\n")])
+        web_open(mut b,"https://example.org/files/sales.csv")
+        web_op(mut b,"conn:webOnce")
+        web_op(mut b,"conn:webLoad")
+        assert b.info=="Refreshed 1 query" && shown(b.pages[1],32769)=="7"
+        let saved = workbook_bytes(b)?
+        let z = zip.Archive.from_bytes(saved)?
+        let conns = xml_part(z,"xl/connections.xml")?
+        assert conns.contains("name=\"Query - sales\"") && conns.contains("Location=&quot;sales&quot;")
+        let table = xml_part(z,"xl/tables/table1.xml")?
+        assert table.contains("tableType=\"queryTable\"") && table.contains("queryTableFieldId=\"2\"")
+        assert xml_part(z,"xl/queryTables/queryTable1.xml")?.contains("<queryTableField id=\"2\" name=\"Units\" tableColumnId=\"2\"/>")
+        assert xml_part(z,"xl/workbook.xml")?.contains("ExternalData_1")
+        let pages = unpack(saved)?
+        let q = read_queries(saved,pages)
+        assert q.problem=="" && q.items.len()==1
+        assert q.items[0].name=="sales" && q.items[0].load=="Table" && q.items[0].target==b.queries.items[0].target
+        assert q.items[0].formula==b.queries.items[0].formula && q.items[0].connection=="Query - sales"
+        assert q.items[0].destination=="sales!A1:B3" && shown(pages[1],32769)=="7"
+        // Saving again leaves the DataMashup part alone.
+        let again = Book { pages: unpack(saved)?, original_xlsx: saved.clone() }
+        again.queries = read_queries(saved,again.pages)
+        let _ = workbook_bytes(again)?
+        // Opening with refreshOnLoad and the host always allowed makes no request.
+        let dir = std.test.TempDir.with_prefix("sheets-web")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(),"web.xlsx")
+        let marked = xml_part(z,"xl/connections.xml")?.replace("background=\"1\"","background=\"1\" refreshOnLoad=\"1\"")
+        store_part(mut z,"xl/connections.xml",marked)?
+        std.sys.Fs.write(path,z.to_bytes())?
+        let opened = web_book([("https://example.org/files/sales.csv","text/csv","Region,Units\nNorth,1\n")])
+        let _ = opened.queries.access.net.always.insert("https://example.org")
+        opened.queries.access.net.loaded = true
+        load(mut opened,path)
+        assert opened.queries.items.len()==1 && opened.queries.connections[0].refresh_on_load
+        assert opened.queries.access.net.calls.is_empty() && opened.queries.access.pending=="" && shown(opened.pages[1],32769)=="7"
+        // Refresh All with permission downloads and loads the new data.
+        query_run(mut opened,"refreshAll",0)
+        web_pump(mut opened)
+        assert opened.queries.access.net.calls==["https://example.org/files/sales.csv"] && shown(opened.pages[1],16384)=="North" && shown(opened.pages[1],32768)==""
+    }
+}
