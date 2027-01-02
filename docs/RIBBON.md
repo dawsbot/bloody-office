@@ -22,8 +22,19 @@ Review menus.
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
 | Ribbon commands (below) | 94 | 74 | 0 |
-| Windows shortcuts | 137 | 4 | 9 |
-| Mac shortcuts | 96 | 8 | 3 |
+| Windows shortcuts | 141 | 7 | 2 |
+| Mac shortcuts | 98 | 9 | 0 |
+
+New shortcuts: Alt+Q opens a Tell Me box that filters ribbon command names
+(Enter runs the first match), Ctrl+Shift+F3 opens Create from Selection,
+Ctrl+Shift+A fills in argument names after `=NAME(`, and Ctrl+6 hides or
+shows objects. F1 (offline Help strip), Ctrl+Q (Quick Analysis strip that
+opens the existing commands) and F6 (ribbon, formula bar, grid and sheet
+tabs, but not task panes) are partial. On the Mac, Command+T toggles
+absolute references while editing and Command+Shift+X is strikethrough;
+Command+Shift+Z stays Redo, so "select visible cells" is partial.
+Ctrl+Shift+Enter and Ctrl+Shift+PageDown are still missing. Before it the
+shortcut counts were 137 / 4 / 9 on Windows and 96 / 8 / 3 on the Mac.
 
 The cloud rows now work offline: File → Share, Publish, Account and
 Feedback, Home → Analyze Data and Review → Translate. Each moved from
