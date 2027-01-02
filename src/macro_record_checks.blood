@@ -1,0 +1,211 @@
+namespace sheets
+
+// The workbook state the recorder round trip compares, one tab-separated
+// line per fact: the active sheet and selection, each sheet in order with
+// the range compared, custom column widths (Excel characters) and row
+// heights (points; sizes Sheets keeps only to save them, such as a number
+// column it widened, are not custom), then every cell in the range with a value, formula or
+// format. Fields equal to Excel's defaults are left out, so desktop Excel
+// (scripts/verify-recorder.ps1) can write the same text from a fresh book.
+// Border weights are 1 thin, 2 medium, 3 thick and 4 double, for the left,
+// top, right and bottom edges; an edge shared by two cells counts for both.
+priv fn recorder_state(pages: Vec<Page>,active: u64) -> str {
+    let area = Rect { l: 0, t: 0, r: 9, b: 13 }
+    let out = ""
+    if active<pages.len() { out.push("active\t${pages[active].name}\t${macro_record_address(selection(pages[active]))}\n") }
+    for i in 0..pages.len() { out.push("sheet\t${i+1}\t${pages[i].name}\t${macro_record_address(area)}\n") }
+    for p in pages {
+        for c in area.l..=area.r {
+            if p.resized_cols.contains(c) && p.widths.lookup(c) is .Some(w) { out.push("width\t${p.name}\t${column(c)}\t${macro_record_number((w.to_f64()-5.0)/7.0)}\n") }
+        }
+        for y in area.t..=area.b {
+            if p.resized_rows.contains(y) && p.heights.lookup(y) is .Some(h) { out.push("height\t${p.name}\t${y+1}\t${macro_record_number(h.to_f64()*0.75)}\n") }
+        }
+        for y in area.t..=area.b {
+            for c in area.l..=area.r {
+                let fields = recorder_cell_fields(p,y,c)
+                if !fields.is_empty() { out.push("cell\t${p.name}\t${label(y*16384+c)}$fields\n") }
+            }
+        }
+    }
+    out
+}
+
+// The weight of one edge: 0 none, 1 thin, 2 medium, 3 thick, 4 double.
+priv fn recorder_edge(p: Page,y: u64,c: u64,side: u64) -> u64 {
+    (p.edges.get(y*16384+c) ?? CellEdges {}).visible/[1u64,5,25,125][side]%5
+}
+
+priv fn recorder_cell_fields(p: Page,y: u64,c: u64) -> str {
+    let k = y*16384+c
+    let out = ""
+    match value_at(p,k) {
+        .Blank => {},
+        .Num(n) => out.push("\tvalue=${vba_general_number(n,15)}"),
+        .Text(t) => out.push("\tvalue=$t"),
+        .Bool(on) => out.push("\tvalue=${if on { "TRUE" } else { "FALSE" }}"),
+        .Error(e) => out.push("\tvalue=${fault_text(e)}"),
+        _ => out.push("\tvalue=${shown(p,k)}"),
+    }
+    let raw = p.data.raw.get(k) ?? ""
+    if raw.starts_with("=") { out.push("\tformula=$raw") }
+    let face = p.fonts.get(k) ?? CellFont {}
+    if p.bold.contains(k) { out.push("\tbold=1") }
+    if face.italic { out.push("\titalic=1") }
+    if face.underline { out.push("\tunderline=1") }
+    if face.strike { out.push("\tstrike=1") }
+    if face.family!=0 { out.push("\tfont=${family_name(face.family)}") }
+    if face.half_points!=22 { out.push("\tsize=${macro_record_number(face.half_points.to_f64()/2.0)}") }
+    if face.ink is .Some(rgb) { out.push("\tcolor=${rule_hex(rgb)}") }
+    if p.fill.contains(k) { out.push("\tfill=${rule_hex(face.paper ?? 0xffedcb)}") }
+    let mask = p.formats.get(k) ?? ""
+    if !mask.is_empty() && mask!="General" { out.push("\tformat=$mask") }
+    let align = p.alignments.get(k) ?? 0
+    if align>=1 && align<=3 { out.push("\talign=${["left","center","right"][align-1]}") }
+    // Left, top, right, bottom, each the heavier of the cell's own edge and
+    // its neighbour's facing edge.
+    let left = recorder_edge(p,y,c,0)
+    if c>0 { left = std.num.max(left,recorder_edge(p,y,c-1,1)) }
+    let top = recorder_edge(p,y,c,2)
+    if y>0 { top = std.num.max(top,recorder_edge(p,y-1,c,3)) }
+    let right = std.num.max(recorder_edge(p,y,c,1),recorder_edge(p,y,c+1,0))
+    let bottom = std.num.max(recorder_edge(p,y,c,3),recorder_edge(p,y+1,c,2))
+    if left+top+right+bottom>0 { out.push("\tborder=$left$top$right$bottom") }
+    out
+}
+
+priv fn recorder_size(mut b: Book,column: bool,index: u64,size: f32,mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let from = axis_size(b.pages[b.tab],column,index)
+    on(mut b,.SizeStart { column,index,point: 100.0 },mut cmds)
+    on(mut b,.SizeMove { point: 100.0+size-from,commit: true },mut cmds)
+}
+
+priv fn recorder_rename(mut b: Book,title: str,mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    on(mut b,.Ribbon { name: "Rename Sheet" },mut cmds)
+    on(mut b,.Setting { key: "sheetName",text: title.clone() },mut cmds)
+    on(mut b,.Locate,mut cmds)
+}
+
+priv fn recorder_pick(mut b: Book,cell: str,mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    on(mut b,.Choose { id: address(cell) ?? 0 },mut cmds)
+}
+
+// Every kind of action docs/VBA.md lists as recorded, on a fresh one-sheet
+// book, as desktop Excel starts from.
+priv fn recorder_script(mut b: Book,mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    on(mut b,.Macro { op: .Record },mut cmds)
+    on(mut b,.Macro { op: .RecordName("RecorderRoundTrip") },mut cmds)
+    on(mut b,.Macro { op: .RecordOk },mut cmds)
+    // Values and formulas, with relative and absolute references.
+    recorder_pick(mut b,"B2",mut cmds)
+    for text in ["Item","5","7","=SUM(B3:B4)"] { record_type(mut b,text,mut cmds) }
+    recorder_pick(mut b,"C3",mut cmds)
+    record_type(mut b,"=B3*2",mut cmds)
+    record_type(mut b,"=$$B$$4+1",mut cmds)
+    recorder_pick(mut b,"D2",mut cmds)
+    record_type(mut b,"Say \"hi\"",mut cmds)
+    // Bold, fill, fonts, alignment and a thick box on B2:D2.
+    recorder_pick(mut b,"B2",mut cmds)
+    on(mut b,.Extend { key: .Right,edge: false },mut cmds)
+    on(mut b,.Extend { key: .Right,edge: false },mut cmds)
+    on(mut b,.Bold,mut cmds)
+    on(mut b,.Fill,mut cmds)
+    for op in ["fontItalic","fontUnderline","fontTimes","fontSize:14","fontInk:#C00000","center","borderThick"] { on(mut b,.Decorate { op: op.clone() },mut cmds) }
+    // Number format, right alignment, a fill colour and all borders on B3:C5.
+    recorder_pick(mut b,"B3",mut cmds)
+    on(mut b,.Extend { key: .Right,edge: false },mut cmds)
+    on(mut b,.Extend { key: .Down,edge: false },mut cmds)
+    on(mut b,.Extend { key: .Down,edge: false },mut cmds)
+    on(mut b,.Format { pattern: "0.00" },mut cmds)
+    for op in ["right","borderAll","fontFill:#DDEBF7"] { on(mut b,.Decorate { op: op.clone() },mut cmds) }
+    recorder_pick(mut b,"B5",mut cmds)
+    on(mut b,.Decorate { op: "borderDouble" },mut cmds)
+    recorder_pick(mut b,"D2",mut cmds)
+    for op in ["borderNone","fontStrike","fontAuto","left"] { on(mut b,.Decorate { op: op.clone() },mut cmds) }
+    // Clearing a range.
+    recorder_pick(mut b,"E3",mut cmds)
+    record_type(mut b,"x",mut cmds)
+    record_type(mut b,"y",mut cmds)
+    recorder_pick(mut b,"E3",mut cmds)
+    on(mut b,.Extend { key: .Down,edge: false },mut cmds)
+    on(mut b,.Clear,mut cmds)
+    // Use Relative References for a few steps.
+    on(mut b,.Macro { op: .RecordRelative },mut cmds)
+    recorder_pick(mut b,"F3",mut cmds)
+    record_type(mut b,"10",mut cmds)
+    record_type(mut b,"=F3+1",mut cmds)
+    recorder_pick(mut b,"F3",mut cmds)
+    on(mut b,.Extend { key: .Down,edge: false },mut cmds)
+    on(mut b,.Bold,mut cmds)
+    on(mut b,.Macro { op: .RecordRelative },mut cmds)
+    // A whole row deleted, with a value below it that moves up.
+    recorder_pick(mut b,"A9",mut cmds)
+    record_type(mut b,"gone",mut cmds)
+    record_type(mut b,"keep",mut cmds)
+    on(mut b,.Header { column: false,index: 8,add: false,extend: false,menu: false },mut cmds)
+    on(mut b,.Action { tool: .RemoveRow },mut cmds)
+    // Column width and row height (row 2 has the 14 point font).
+    recorder_size(mut b,true,1,110.0,mut cmds)
+    recorder_size(mut b,false,1,40.0,mut cmds)
+    // A row and a column inserted at A1, then a whole column deleted.
+    recorder_pick(mut b,"J1",mut cmds)
+    record_type(mut b,"right",mut cmds)
+    recorder_pick(mut b,"A1",mut cmds)
+    on(mut b,.Action { tool: .InsertRow },mut cmds)
+    on(mut b,.Action { tool: .InsertCol },mut cmds)
+    on(mut b,.Header { column: true,index: 8,add: false,extend: false,menu: false },mut cmds)
+    on(mut b,.Action { tool: .RemoveCol },mut cmds)
+    // A new sheet with a formula on the first, renamed; then both renamed.
+    on(mut b,.Add,mut cmds)
+    recorder_pick(mut b,"B2",mut cmds)
+    record_type(mut b,"=Sheet1!D4*10",mut cmds)
+    recorder_rename(mut b,"Data",mut cmds)
+    on(mut b,.Tab { i: 0 },mut cmds)
+    recorder_rename(mut b,"Inputs",mut cmds)
+    recorder_pick(mut b,"A1",mut cmds)
+    on(mut b,.Macro { op: .Record },mut cmds)
+}
+
+// Unverified in desktop Excel until ./scripts/verify-recorder.sh runs in
+// the lab: it runs the recorded module in a fresh workbook and compares the
+// state Excel ends with.
+test "Excel recorder round trip" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let b = Book { pages: [page("Sheet1")] }
+            let cmds = ui.Cmds.new<Msg>()
+            recorder_script(mut b,mut cmds)
+            assert !b.macros.recorder.active && macro_names(b)==["RecorderRoundTrip"]
+            let module = record_source(b)
+            let expected = recorder_state(b.pages,b.tab)
+            if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(dir) {
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.Fs.write_atomic(std.path.join(dir,"Recorder.bas"),std.bytes.of_str(module))?
+                std.sys.Fs.write_atomic(std.path.join(dir,"expected.txt"),std.bytes.of_str(expected))?
+            }
+            for line in ["    Range(\"B2\").Select\r\n    ActiveCell.FormulaR1C1 = \"Item\"\r\n","ActiveCell.FormulaR1C1 = \"=SUM(R[-2]C:R[-1]C)\"",
+                "ActiveCell.FormulaR1C1 = \"=R4C2+1\"","Selection.Font.Size = 14","Selection.Borders(xlEdgeLeft).Weight = xlThick","Selection.NumberFormat = \"0.00\"",
+                "Selection.Interior.Color = 16247773","Selection.Borders(xlEdgeBottom).LineStyle = xlDouble","Selection.Font.Strikethrough = True",
+                "Selection.Font.ColorIndex = xlAutomatic","Selection.HorizontalAlignment = xlLeft","    Range(\"E3:E4\").Select\r\n    Selection.ClearContents\r\n",
+                "    ActiveCell.Offset(-2, 0).Range(\"A1\").Select\r\n    ActiveCell.Range(\"A1:A2\").Select\r\n","    Rows(\"9:9\").Select\r\n    Selection.Delete Shift:=xlUp\r\n",
+                "    Columns(\"B:B\").ColumnWidth = 15\r\n    Rows(\"2:2\").RowHeight = 30\r\n","Selection.EntireRow.Insert","Selection.EntireColumn.Insert",
+                "    Columns(\"I:I\").Select\r\n    Selection.Delete Shift:=xlToLeft\r\n",
+                "    Sheets.Add After:=ActiveSheet\r\n    ActiveSheet.Name = \"Sheet 2\"\r\n","ActiveCell.FormulaR1C1 = \"=Sheet1!R[2]C[2]*10\"",
+                "    Sheets(\"Sheet 2\").Name = \"Data\"\r\n    Sheets(\"Sheet1\").Select\r\n    Sheets(\"Sheet1\").Name = \"Inputs\"\r\n"] {
+                assert module.contains(line)
+            }
+            for line in ["active\tInputs\tA1\n","sheet\t2\tData\tA1:J14\n","width\tInputs\tC\t15\n","height\tInputs\t3\t30\n",
+                "cell\tInputs\tC3\tvalue=Item\tbold=1\titalic=1\tunderline=1\tfont=Times New Roman\tsize=14\tcolor=C00000\tfill=",
+                "cell\tInputs\tC6\tvalue=12\tformula==SUM(C4:C5)\tfill=DDEBF7\tformat=0.00\talign=right\tborder=1114\n",
+                "cell\tInputs\tE3\tvalue=Say \"hi\"\tbold=1\titalic=1\tunderline=1\tstrike=1\tfont=Times New Roman\tsize=14\tfill=","\talign=left\n",
+                "cell\tInputs\tB10\tvalue=keep\n","cell\tInputs\tJ2\tvalue=right\n","cell\tData\tB2\tvalue=100\tformula==Inputs!D4*10\n"] {
+                assert expected.contains(line)
+            }
+            assert !expected.contains("gone") && !expected.contains("\tvalue=x")
+            // Sheets' own interpreter replays the module on a fresh book and
+            // reaches the same state.
+            let assert .Some(x) = record_replay(b,"RecorderRoundTrip",[page("Sheet1")])
+            assert recorder_state(x.pages,x.active)==expected
+        }
+    }
+}

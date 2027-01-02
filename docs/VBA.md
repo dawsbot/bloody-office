@@ -32,9 +32,10 @@ Macro runs from the Macros dialog, **F5** and the Immediate Window use the code 
 - Align Left, Center and Right become `Selection.HorizontalAlignment = xlLeft`, `xlCenter` or `xlRight`.
 - The ribbon border commands (All, None, Outside, Thick Box, Inside, Bottom, Top, Left, Right, Medium and Double Bottom) become `Selection.Borders(xlEdgeBottom).LineStyle = xlContinuous` lines for each edge they set, with `.Weight = xlThick` or `xlMedium` and `.LineStyle = xlDouble` where needed.
 - Inserting or deleting rows and columns becomes `Selection.EntireRow.Insert` or `Selection.EntireColumn.Delete`, or `Selection.Insert Shift:=xlDown` and `Selection.Delete Shift:=xlUp` (xlToRight and xlToLeft for columns) when whole rows or columns are selected.
-- Switching sheets becomes `Sheets("Sheet2").Select`.
+- Dragging a column or row border becomes `Columns("B:B").ColumnWidth = 15` in characters or `Rows("3:3").RowHeight = 30` in points. Both use absolute references, even with Use Relative References on.
+- Switching sheets becomes `Sheets("Sheet2").Select`. A new sheet becomes `Sheets.Add After:=ActiveSheet`, followed by `ActiveSheet.Name = "Sheet 3"` because Excel would name it differently. Renaming a sheet becomes `Sheets("Sheet1").Name = "Data"`.
 
-Other commands are not recorded yet, among them sorting, filtering, fill, copy and paste, vertical alignment, wrap, indent and rotation, merged cells, cell styles, the Format Cells dialog and border colors. Stop Recording adds `Sub MacroN()` ... `End Sub` to a new standard module (Module1 when the workbook has none), creating the VBA project if needed. Later recordings in the session go to the same module. The macro then appears in the Macros dialog and Visual Basic and is saved with the workbook as .xlsm.
+Other commands are not recorded yet, among them AutoFit, sorting, filtering, fill, copy and paste, vertical alignment, wrap, indent and rotation, merged cells, cell styles, the Format Cells dialog and border colors. Stop Recording adds `Sub MacroN()` ... `End Sub` to a new standard module (Module1 when the workbook has none), creating the VBA project if needed. Later recordings in the session go to the same module. The macro then appears in the Macros dialog and Visual Basic and is saved with the workbook as .xlsm.
 
 ## Run macros
 
