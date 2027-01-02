@@ -8,6 +8,7 @@
 # LIBREOFFICE_TIMEOUT=3600  seconds a batch LIBREOFFICE_REPORT=file  mismatches as TSV
 # LIBREOFFICE_GRAMMAR=ooxml|english         LIBREOFFICE_ENTRY=array|cell
 # LIBREOFFICE_PROGRAM=dir   lab folder holding LibreOffice's python.exe
+# LIBREOFFICE_CASE_TIMEOUT=60  seconds one formula may run before soffice restarts
 # LIBREOFFICE_SOFFICE, LIBREOFFICE_PYTHON   local soffice and its UNO Python
 set -eu
 cd "$(dirname "$0")/.."
@@ -35,7 +36,8 @@ import lab_fixtures as lab
 host = sys.argv[1]
 limit = int(os.environ.get('LIBREOFFICE_TIMEOUT', '3600'))
 options = {'grammar': os.environ.get('LIBREOFFICE_GRAMMAR', 'ooxml'),
-           'entry': os.environ.get('LIBREOFFICE_ENTRY', 'array')}
+           'entry': os.environ.get('LIBREOFFICE_ENTRY', 'array'),
+           'case_timeout': float(os.environ.get('LIBREOFFICE_CASE_TIMEOUT', '60'))}
 if options['grammar'] not in ('ooxml', 'english') or options['entry'] not in ('array', 'cell'):
     sys.exit('LIBREOFFICE_GRAMMAR is ooxml or english; LIBREOFFICE_ENTRY is array or cell')
 runnable = lab.select(lab.manifest(), 'LIBREOFFICE_FIXTURES', 'LibreOffice')

@@ -17,6 +17,7 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 import sys
 import tempfile
 import time
@@ -278,7 +279,57 @@ class Calc:
             pass
 
 
-def check(calc, name, text):
+class Session:
+    """A soffice and its Calc document. A formula that runs past the case
+    limit kills this soffice; the next one starts a fresh soffice."""
+
+    def __init__(self, job):
+        self.job = job
+        self.limit = float(job.get('case_timeout', 60))
+        self.proc = self.calc = None
+
+    def start(self, name=None):
+        self.proc, ctx, self.desktop, self.profile = start_office(soffice_path(self.job))
+        self.calc = Calc(self.desktop, self.job)
+        got = self.calc.evaluate(HEALTH[0])
+        if not same(str(HEALTH[1]), got):
+            raise RuntimeError('LibreOffice health check %s returned %r' % (HEALTH[0], got))
+        if name is None:
+            info('LibreOffice %s passed health check (%s grammar, %s entry)' % (
+                office_version(ctx), self.job.get('grammar', 'ooxml'), self.job.get('entry', 'array')))
+        else:
+            self.calc.prepare(name)
+
+    def evaluate(self, name, formula):
+        if self.calc is None:
+            self.start(name)
+        fired = []
+
+        def hung():
+            fired.append(True)
+            kill_tree(self.proc)
+        timer = threading.Timer(self.limit, hung)
+        timer.start()
+        try:
+            return self.calc.evaluate(formula)
+        except Exception:
+            if not fired:
+                raise
+        finally:
+            timer.cancel()
+        info('%s: %s ran past %g seconds; restarting soffice' % (name, formula, self.limit))
+        self.stop()
+        return 'timed out'
+
+    def stop(self):
+        if self.calc is not None:
+            self.calc.close()
+        if self.proc is not None:
+            stop_office(self.proc, self.desktop, self.profile)
+        self.proc = self.calc = None
+
+
+def check(session, name, text):
     total = matched = 0
     for line in text.splitlines():
         if not line:
@@ -288,7 +339,7 @@ def check(calc, name, text):
             expected = rest[0]  # Excel's own result, where Sheets differs
         total += 1
         try:
-            actual = calc.evaluate(formula)
+            actual = session.evaluate(name, formula)
         except Exception as e:
             actual = 'failed: %s' % (getattr(e, 'Message', '') or e)
         if same(expected, actual):
@@ -302,23 +353,17 @@ def check(calc, name, text):
 
 
 def run(job):
-    proc, ctx, desktop, profile = start_office(soffice_path(job))
-    calc = None
+    session = Session(job)
     try:
-        calc = Calc(desktop, job)
-        got = calc.evaluate(HEALTH[0])
-        if not same(str(HEALTH[1]), got):
-            raise RuntimeError('LibreOffice health check %s returned %r' % (HEALTH[0], got))
-        info('LibreOffice %s passed health check (%s grammar, %s entry)' % (
-            office_version(ctx), job.get('grammar', 'ooxml'), job.get('entry', 'array')))
+        session.start()
         for name, text in job['fixtures'].items():
-            calc.prepare(name)
-            check(calc, name, text)
-            calc.finish(name)
+            if session.calc is not None:
+                session.calc.prepare(name)
+            check(session, name, text)
+            if session.calc is not None:
+                session.calc.finish(name)
     finally:
-        if calc is not None:
-            calc.close()
-        stop_office(proc, desktop, profile)
+        session.stop()
     print('DONE', flush=True)
 
 
