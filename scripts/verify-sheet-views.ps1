@@ -22,20 +22,27 @@ try {
         $order = (2..5 | ForEach-Object { $sheet.Range("A$_").Text }) -join ','
         if ($order -ne 'West,East,North,South') { throw "Default order: $order" }
         if (-not $sheet.AutoFilterMode) { throw 'Worksheet filter missing' }
-        if ($sheet.AutoFilter.Filters.Item(2).On) { throw 'Default filter on Stage' }
+        # Some COM collections here have no Item method in PowerShell; enumerate them.
+        if (@($sheet.AutoFilter.Filters)[1].On) { throw 'Default filter on Stage' }
         $views = $sheet.NamedSheetViews
         if ($views.Count -ne 1) { throw "Sheet views: $($views.Count)" }
-        $view = $views.Item(1)
+        $view = @($views)[0]
         if ($view.Name -ne 'View1') { throw "Sheet view name: $($view.Name)" }
-        $view.Activate()
-        $stage = $sheet.AutoFilter.Filters.Item(2)
-        if (-not $stage.On -or $stage.Criteria1 -ne '=Open') { throw "View1 Stage filter: $($stage.On) $($stage.Criteria1)" }
-        $shown = (2..5 | ForEach-Object { $sheet.Range("A$_").Text }) -join ','
-        $hidden = (2..5 | Where-Object { $sheet.Rows.Item($_).Hidden }) -join ','
-        Write-Output "View1 rows $shown, hidden rows $hidden, E1 $($sheet.Range('E1').Text)"
-        if ($shown -ne 'East,North,South,West' -or $hidden -ne '3') { throw 'View1 sort or filter not applied' }
-        Write-Output 'Verified View1 sorts Amount descending and filters Stage to Open; Default unchanged'
-        foreach ($obj in @($stage,$view,$views,$sheet)) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($obj) }
+        # Excel for Windows activates a sheet view only in a co-authored file
+        # (OneDrive or SharePoint); on a local file it fails with 0x80070BE0.
+        $stage = $null
+        $active = $true
+        try { $view.Activate() } catch { $active = $false; Write-Output "KNOWN: Excel cannot activate View1 in a local file: $($_.Exception.Message)" }
+        if ($active) {
+            $stage = @($sheet.AutoFilter.Filters)[1]
+            if (-not $stage.On -or $stage.Criteria1 -ne '=Open') { throw "View1 Stage filter: $($stage.On) $($stage.Criteria1)" }
+            $shown = (2..5 | ForEach-Object { $sheet.Range("A$_").Text }) -join ','
+            $hidden = (2..5 | Where-Object { $sheet.Rows.Item($_).Hidden }) -join ','
+            Write-Output "View1 rows $shown, hidden rows $hidden, E1 $($sheet.Range('E1').Text)"
+            if ($shown -ne 'East,North,South,West' -or $hidden -ne '3') { throw 'View1 sort or filter not applied' }
+            Write-Output 'Verified View1 sorts Amount descending and filters Stage to Open; Default unchanged'
+        }
+        foreach ($obj in @($stage,$view,$views,$sheet) | Where-Object { $_ }) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($obj) }
         if ($file -eq $inputFile) { $book.SaveAs($savedFile,51) }
         $book.Close($false)
         $book = $null

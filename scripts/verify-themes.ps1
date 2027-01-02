@@ -33,7 +33,7 @@ try {
         $sheet = $book.Worksheets.Item(1)
         $fill = $sheet.Range('A1').Interior
         if ($fill.ThemeColor -ne 5 -or [Math]::Abs($fill.TintAndShade - 0.4) -gt 0.001) { throw "Theme fill: $($fill.ThemeColor) $($fill.TintAndShade)" }
-        Write-Output "A1 fill $('{0:X6}' -f $fill.Color) (BGR)"
+        Write-Output "A1 fill $('{0:X6}' -f [int]$fill.Color) (BGR)"
         Write-Output 'Verified Facet colours and fonts and the theme-bound fill'
         foreach ($obj in @($fill,$sheet,$colors,$theme)) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($obj) }
         if ($file -eq $inputFile) { $book.SaveAs($savedFile,51) }
