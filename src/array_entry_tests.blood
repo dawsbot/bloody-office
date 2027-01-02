@@ -1,0 +1,155 @@
+namespace sheets
+
+priv fn array_book() -> Book {
+    let b = Book { pages: [page("Arrays")] }
+    put(mut b.pages[0],0,"1")
+    put(mut b.pages[0],16384,"2")
+    put(mut b.pages[0],32768,"3")
+    recalc(mut b.pages[0])
+    b
+}
+
+// Types `text` with `area` selected and presses Ctrl+Shift+Enter.
+priv fn enter_array(mut b: Book,area: str,text: str) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let cmds = ui.Cmds.new<Msg>()
+    navigate(mut b,area)
+    begin_entry(mut b)
+    draft(mut b,text)
+    on(mut b,.Run { op: "cse:enter" },mut cmds)
+}
+
+test "Ctrl+Shift+Enter enters, broadcasts, refuses partial edits and clears whole arrays" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } { provide { ui.desktop.Host.Live } { assert check_array_entry() } }
+}
+
+test "array results broadcast: a scalar fills, a row repeats down, extra cells get #N/A" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } { provide { ui.desktop.Host.Live } {
+        let b = array_book()
+        enter_array(mut b,"C1:D2","=SUM(A1:A3)")
+        assert b.pages[0].data.arrays.contains(2)
+        for k in [2u64,3u64,16386u64,16387u64] { assert shown(b.pages[0],k)=="6" }
+        enter_array(mut b,"F1:H2","={1,2}")
+        assert shown(b.pages[0],5)=="1" && shown(b.pages[0],6)=="2" && shown(b.pages[0],7)=="#N/A"
+        assert shown(b.pages[0],16389)=="1" && shown(b.pages[0],16390)=="2" && shown(b.pages[0],16391)=="#N/A"
+        enter_array(mut b,"J1:J4","=A1:A3*2")
+        assert shown(b.pages[0],9)=="2" && shown(b.pages[0],32777)=="6" && shown(b.pages[0],49161)=="#N/A"
+        // A single cell is a one-cell array and shows braces too.
+        enter_array(mut b,"L1","=SUM(A1:A3*A1:A3)")
+        assert shown(b.pages[0],11)=="14" && array_bar_text(b.pages[0],11)==.Some("{=SUM(A1:A3*A1:A3)}")
+        // The anchor's error reaches every cell.
+        enter_array(mut b,"N1:N2","=1/0")
+        assert shown(b.pages[0],13)=="#DIV/0!" && shown(b.pages[0],16397)=="#DIV/0!"
+    } }
+}
+
+test "editing part of an array is refused; Ctrl+Shift+Enter re-enters it; undo restores it" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } { provide { ui.desktop.Host.Live } {
+        let b = array_book()
+        let cmds = ui.Cmds.new<Msg>()
+        enter_array(mut b,"C1:C3","=A1:A3+1")
+        assert shown(b.pages[0],32770)=="4" && b.pages[0].undo.len()==2
+        // Typing in a child edits the whole array from its anchor.
+        navigate(mut b,"C2")
+        on(mut b,.Start { text: "9" },mut cmds)
+        assert b.pages[0].selected==2 && b.pages[0].entry.is_some()
+        on(mut b,.Traverse { vertical: true,reverse: false },mut cmds)
+        assert b.info==PART_OF_ARRAY && b.pages[0].entry.is_some()
+        on(mut b,.Collapse,mut cmds)
+        assert b.pages[0].entry.is_none() && visible_input(b.pages[0],2)=="=A1:A3+1" && shown(b.pages[0],16386)=="3"
+        // Delete on one cell of the array is refused.
+        navigate(mut b,"C2")
+        on(mut b,.Clear,mut cmds)
+        assert b.info==PART_OF_ARRAY && shown(b.pages[0],16386)=="3"
+        // F2 on a child, a new formula, then Ctrl+Shift+Enter over the same range.
+        navigate(mut b,"C3")
+        begin_entry(mut b)
+        draft(mut b,"=A1:A3*100")
+        on(mut b,.Run { op: "cse:enter" },mut cmds)
+        let r = b.pages[0].data.arrays.get(2) ?? Rect { l: 0,t: 0,r: 0,b: 0 }
+        assert r.l==2 && r.r==2 && r.t==0 && r.b==2
+        assert shown(b.pages[0],32770)=="300"
+        on(mut b,.Undo,mut cmds)
+        assert shown(b.pages[0],32770)=="4" && visible_input(b.pages[0],2)=="=A1:A3+1"
+        on(mut b,.Undo,mut cmds)
+        assert b.pages[0].data.arrays.is_empty() && shown(b.pages[0],16386).is_empty() && !b.pages[0].data.raw.contains(2)
+        on(mut b,.Redo,mut cmds)
+        assert shown(b.pages[0],16386)=="3" && b.pages[0].data.arrays.contains(2)
+        // A new array cannot cut through an existing one.
+        enter_array(mut b,"B2:C2","=1")
+        assert b.info==PART_OF_ARRAY && b.pages[0].data.arrays.len()==1
+    } }
+}
+
+test "array formulas save as t=array with a ref and cached values, and reopen intact" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } { provide { ui.desktop.Host.Live } {
+        let b = array_book()
+        enter_array(mut b,"C1:D3","=A1:A3*{1,10}")
+        assert shown(b.pages[0],32771)=="30"
+        let data = pack(b.pages)?
+        let z = zip.Archive.from_bytes(data)?
+        let xml = xml_part(z,"xl/worksheets/sheet1.xml")?
+        assert xml.contains("<c r=\"C1\" s=\"0\"><f t='array' ref='C1:D3'>A1:A3*{1,10}</f><v>1</v></c>")
+        assert xml.contains("<c r=\"D3\" s=\"0\"><v>30</v></c>")
+        assert !xml.contains("cm=")
+        let pages = unpack(data)?
+        let r = pages[0].data.arrays.get(2) ?? Rect { l: 0,t: 0,r: 0,b: 0 }
+        assert r.l==2 && r.r==3 && r.t==0 && r.b==2
+        assert !pages[0].data.raw.contains(32771) && shown(pages[0],32771)=="30" && shown(pages[0],16386)=="2"
+        assert array_bar_text(pages[0],32771)==.Some("{=A1:A3*{1,10}}")
+        // Opened from a file, the array still recalculates and saves again.
+        let again = Book { pages,original_xlsx: data }
+        edit(mut again.pages[0],"5")
+        recalc_links(mut again.pages,false)
+        assert shown(again.pages[0],2)=="5"
+        let saved = workbook_bytes(again)?
+        let third = unpack(saved)?
+        assert third[0].data.arrays.contains(2) && shown(third[0],32771)=="30" && shown(third[0],3)=="50"
+    } }
+}
+
+test "Excel legacy array XML opens with its ref, drops cached children and keeps values" {
+    let sheet = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\"><v>4</v></c><c r=\"B1\"><f t=\"array\" ref=\"B1:B2\">A1*{1;2}</f><v>4</v></c></row><row r=\"2\"><c r=\"B2\"><v>8</v></c></row></sheetData></worksheet>"
+    let p = page("Legacy")
+    let strings: Vec<str> = []
+    scan_readings(sheet,mut p,mut strings,"worksheet",Map.new())?
+    detach_legacy_arrays(mut p)
+    assert p.data.arrays.contains(1) && !p.data.raw.contains(16385)
+    recalc(mut p)
+    assert shown(p,16385)=="8"
+}
+
+test "Ctrl+Shift+Enter reaches the array entry command" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } { provide { ui.desktop.Host.Live } {
+        assert shortcut_failures(["cmd+shift+enter\tRun:cse:enter"]).is_empty()
+    } }
+}
+
+// The workbook scripts/verify-array-formulas.ps1 checks in desktop Excel.
+priv fn array_probe_book() -> Book needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let b = array_book()
+    enter_array(mut b,"C1:D3","=A1:A3*{1,10}")
+    enter_array(mut b,"F1:F4","=A1:A3*2")
+    enter_array(mut b,"H1:I2","=SUM(A1:A3)")
+    enter_array(mut b,"K1","=SUM(A1:A3*A1:A3)")
+    b
+}
+
+priv fn array_range(p: Page,anchor: u64) -> str {
+    let .Some(r) = p.data.arrays.lookup(anchor) else { return "" }
+    area_text(r)
+}
+
+test "Excel legacy array formulas round trip" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } { provide { ui.desktop.Host.Live } {
+        let b = array_probe_book()
+        let bytes = workbook_bytes(b)?
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,bytes)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { bytes = std.sys.Fs.read(path)? }
+        let pages = unpack(bytes)?
+        let p = pages[0]
+        assert array_range(p,2)=="C1:D3" && array_range(p,5)=="F1:F4" && array_range(p,7)=="H1:I2"
+        assert p.data.arrays.contains(10) && p.data.arrays.len()==4
+        assert shown(p,32771)=="30" && shown(p,49157)=="#N/A" && shown(p,16392)=="6" && shown(p,10)=="14"
+        assert array_bar_text(p,16387)==.Some("{=A1:A3*{1,10}}")
+    } }
+}

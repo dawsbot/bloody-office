@@ -1,0 +1,278 @@
+namespace sheets
+
+// Legacy array formulas (Ctrl+Shift+Enter). One formula, kept on the
+// top-left cell, fills every cell of its p.data.arrays range. Each cell gets
+// its element of the result, broadcast as Excel does: a scalar fills every
+// cell, one row or one column repeats, and cells past the result show #N/A.
+// The formula bar shows {=...}. Editing or clearing part of a multi-cell
+// array is refused; Ctrl+Shift+Enter re-enters it. Saved as
+// <f t="array" ref="A1:B3"> on the anchor with cached values in every cell.
+
+priv const PART_OF_ARRAY: str = "You can't change part of an array."
+
+// Element (dy,dx) of `grid` over a larger legacy array range.
+priv fn array_element(grid: Grid,dy: u64,dx: u64) -> Atom {
+    let w = std.num.max(grid.width,1)
+    let h = grid.items.len()/w
+    let y = if h==1 { 0 } else { dy }
+    let x = if w==1 { 0 } else { dx }
+    if y>=h || x>=w { return .Error(.Missing) }
+    grid.items[y*w+x].clone()
+}
+
+// Publishes the anchor's result to the other cells of its array range.
+// `id` can carry a tab offset (links.blood); only the range's size is used.
+priv fn fill_array(mut sh: Sheet,id: u64,area: Rect,grid: Grid) {
+    sh.array_formula = true
+    forget_memo(mut sh)
+    for dy in 0..=area.b-area.t {
+        for dx in 0..=area.r-area.l {
+            if dy==0 && dx==0 { continue }
+            let k = id+dy*16384+dx
+            let occupied = if sh.sources.is_empty() { sh.raw.contains(k) } else { sh.sources[k/TAB_SIZE].contains(k%TAB_SIZE) }
+            if !occupied { sh.spills.insert(k,array_element(grid,dy,dx)) }
+        }
+    }
+}
+
+// The legacy array range holding `k`, if its anchor still has a formula.
+priv fn array_at(p: Page,k: u64) -> Option<Rect> {
+    if p.data.arrays.is_empty() { return .None }
+    for a in p.data.arrays.keys_view() {
+        let .Some(r) = p.data.arrays.lookup(a) else { continue }
+        if contains_cell(r,k) && (p.data.raw.get(a) ?? "").starts_with("=") { return .Some(r) }
+    }
+    .None
+}
+
+// True when `k` lies in a legacy array of more than one cell.
+priv fn array_part(p: Page,k: u64) -> bool {
+    if array_at(p,k) is .Some(r) { return r.l!=r.r || r.t!=r.b }
+    false
+}
+
+// True when `id` anchors a multi-cell array whose formula was `original`
+// before the current draft replaced it.
+priv fn array_anchor(p: Page,id: u64,original: str) -> bool {
+    let .Some(r) = p.data.arrays.lookup(id) else { return false }
+    original.starts_with("=") && (r.l!=r.r || r.t!=r.b)
+}
+
+// The formula bar text for a cell of a legacy array: {=...}.
+priv fn array_bar_text(p: Page,k: u64) -> Option<str> {
+    if p.entry.is_some() { return .None }
+    let .Some(r) = array_at(p,k) else { return .None }
+    let raw = visible_input(p,r.t*16384+r.l)
+    if raw.is_empty() { return .None }
+    .Some("{$raw}")
+}
+
+// Editing any cell of a multi-cell array edits the whole array: move to its
+// anchor and select the range, as Excel shows the array while editing.
+priv fn array_edit_anchor(mut p: Page) {
+    let .Some(r) = array_at(p,p.selected) else { return }
+    if r.l==r.r && r.t==r.b { return }
+    p.walk = .None
+    p.extra_ranges.clear()
+    p.selected = r.t*16384+r.l
+    p.anchor = .Some(r.b*16384+r.r)
+}
+
+// Legacy arrays read from a file keep their cached values only as results:
+// the anchor's formula refills them on every calculation.
+priv fn detach_legacy_arrays(mut p: Page) {
+    let budget: u64 = 1000000
+    for a in p.data.arrays.keys_view() {
+        let .Some(r) = p.data.arrays.lookup(a) else { continue }
+        let n = (r.b-r.t+1)*(r.r-r.l+1)
+        if n>budget || r.t*16384+r.l!=a || !(p.data.raw.get(a) ?? "").starts_with("=") { continue }
+        budget -= n
+        for y in r.t..=r.b {
+            for x in r.l..=r.r {
+                let id = y*16384+x
+                if id==a || (p.data.raw.get(id) ?? "").starts_with("=") { continue }
+                let _ = p.data.raw.remove(id)
+            }
+        }
+    }
+    let stale: Vec<u64> = []
+    for a in p.data.arrays.keys_view() {
+        if !(p.data.raw.get(a) ?? "").starts_with("=") { stale.push(a) }
+    }
+    for a in stale { let _ = p.data.arrays.remove(a) }
+}
+
+// The legacy arrays `areas` cut through, or .None when every array they
+// touch lies inside one of them (those arrays are returned).
+priv fn arrays_inside(p: Page,areas: Vec<Rect>) -> Option<Vec<u64>> {
+    let inside: Vec<u64> = []
+    for a in p.data.arrays.keys_view() {
+        let .Some(r) = p.data.arrays.lookup(a) else { continue }
+        if !(p.data.raw.get(a) ?? "").starts_with("=") { continue }
+        let touched = false
+        let whole = false
+        for s in areas {
+            if s.l>r.r || s.r<r.l || s.t>r.b || s.b<r.t { continue }
+            touched = true
+            if s.l<=r.l && s.r>=r.r && s.t<=r.t && s.b>=r.b { whole = true }
+        }
+        if touched && !whole { return .None }
+        if touched { inside.push(a) }
+    }
+    .Some(inside)
+}
+
+priv fn selected_areas(p: Page) -> Vec<Rect> {
+    let areas = p.extra_ranges.clone()
+    areas.push(selection(p))
+    areas
+}
+
+// Puts one undo entry that restores the array ranges, in the same step as
+// the entries pushed since `start`.
+priv fn record_arrays(mut p: Page,start: u64,move before: Map<u64,Rect>) {
+    let n = p.undo.len()
+    if n==start { return }
+    let last = p.undo[n-1].clone()
+    let batch = last.batch
+    if batch==0 || last.move_id==0 && p.undo[start].batch!=batch {
+        p.batch += 1
+        batch = p.batch
+        for k in start..n { p.undo[k].batch = batch }
+    }
+    let after = p.data.arrays.clone()
+    p.undo.push(Edit { id: p.selected,before: "",after: "",batch,move_id: last.move_id,participants: last.participants,layout: boxed_layout(.ArrayChange { before,after }) })
+}
+
+// Delete and Clear remove a whole array and refuse to cut through one.
+priv fn array_dispatch(mut b: Book,msg: Msg,mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    if b.tab>=b.pages.len() { return false }
+    // Before route_entry, which would commit the draft as an ordinary formula.
+    if msg is .Run { op } && op=="cse:enter" {
+        array_enter(mut b,mut cmds)
+        return true
+    }
+    if b.pages[b.tab].data.arrays.is_empty() || b.pages[b.tab].entry.is_some() { return false }
+    let clearing = msg is .Clear || msg is .Run { op } && (op=="clear:all" || op=="clear:contents")
+    if !clearing { return false }
+    let tab = b.tab
+    let .Some(inside) = arrays_inside(b.pages[tab],selected_areas(b.pages[tab])) else {
+        b.info = PART_OF_ARRAY
+        b.clip_notice = true
+        return true
+    }
+    if inside.is_empty() { return false }
+    let before = std.mem.take(mut b.pages[tab].data.arrays)
+    let start = b.pages[tab].undo.len()
+    on(mut b,msg.clone(),mut cmds)
+    if b.pages[tab].undo.len()==start {
+        b.pages[tab].data.arrays = before
+        return true
+    }
+    let kept = before.clone()
+    for a in inside { let _ = kept.remove(a) }
+    b.pages[tab].data.arrays = kept
+    record_arrays(mut b.pages[tab],start,move before)
+    recalc(mut b.pages[tab])
+    recalc_links(mut b.pages,false)
+    true
+}
+
+// Ctrl+Shift+Enter: enter the draft as one array formula over the selection
+// (or over the array being edited).
+priv fn array_enter(mut b: Book,mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let tab = b.tab
+    b.clip_notice = true
+    let .Some(item) = b.pages[tab].entry.clone() else {
+        b.info = "Type a formula, then press Ctrl+Shift+Enter"
+        return
+    }
+    let p = b.pages[tab]
+    let text = p.data.raw.get(item.id) ?? ""
+    if !text.starts_with("=") {
+        b.info = "Array formulas start with ="
+        return
+    }
+    if !p.extra_ranges.is_empty() {
+        b.info = "Select one continuous range"
+        return
+    }
+    let sel = selection(p)
+    let target = if array_at(p,item.id) is .Some(r) && sel.l>=r.l && sel.r<=r.r && sel.t>=r.t && sel.b<=r.b { r } else { sel }
+    let cells = (target.b-target.t+1)*(target.r-target.l+1)
+    if cells>65536 {
+        b.info = "Select up to 65,536 cells for an array formula"
+        return
+    }
+    let .Some(inside) = arrays_inside(p,[target]) else {
+        b.info = PART_OF_ARRAY
+        return
+    }
+    // The draft itself may spill over the range: check without it.
+    let _ = finish_entry(mut b,true)
+    let blocked = for y in target.t..=target.b {
+        let row = for x in target.l..=target.r {
+            let k = y*16384+x
+            let q = b.pages[tab]
+            if !can_edit(q,k) || q.data.shapes.contains(k) && !q.data.arrays.contains(k) || merge_at(q,k).is_some() ||
+                q.data.spills.contains(k) && array_at(q,k).is_none() { break true }
+        } else { false }
+        if row { break true }
+    } else { false }
+    if blocked {
+        begin_entry(mut b)
+        draft(mut b,text)
+        b.info = "Cannot enter an array formula over protected, merged or spilled cells"
+        return
+    }
+    let anchor = target.t*16384+target.l
+    let before = b.pages[tab].data.arrays.clone()
+    let after = before.clone()
+    for a in inside { let _ = after.remove(a) }
+    after.insert(anchor,target)
+    let edits: Vec<Edit> = [Edit { id: anchor,before: "",after: "",layout: boxed_layout(.ArrayChange { before,after }) }]
+    for y in target.t..=target.b {
+        for x in target.l..=target.r {
+            let k = y*16384+x
+            let old = b.pages[tab].data.raw.get(k) ?? ""
+            let new = if k==anchor { text.clone() } else { "" }
+            if old!=new { edits.push(Edit { id: k,before: old,after: new }) }
+        }
+    }
+    apply_clip_edits(mut b,tab,edits,0,0,false)
+    recalc_links(mut b.pages,false)
+    b.pages[tab].selected = anchor
+    b.pages[tab].anchor = if cells>1 { .Some(target.b*16384+target.r) } else { .None }
+    b.pages[tab].walk = .None
+    b.pages[tab].editing = false
+    b.pages[tab].highlights.clear()
+    cmds.focus(ui.key("root").child("grid"))
+    b.info = if cells>1 { "Array formula entered in ${area_text(target)}" } else { "Array formula entered in ${label(anchor)}" }
+}
+
+// Release check: entry, broadcast, the partial-edit refusal and save.
+priv fn check_array_entry() -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let b = Book { pages: [page("Arrays")] }
+    let cmds = ui.Cmds.new<Msg>()
+    put(mut b.pages[0],0,"1")
+    put(mut b.pages[0],16384,"2")
+    navigate(mut b,"B1:C3")
+    begin_entry(mut b)
+    draft(mut b,"=A1:A2*10")
+    on(mut b,.Run { op: "cse:enter" },mut cmds)
+    let p = b.pages[0]
+    if shown(p,1)!="10" || shown(p,2)!="10" || shown(p,16385)!="20" || shown(p,32769)!="#N/A" { return false }
+    if array_bar_text(p,16386)!=.Some("{=A1:A2*10}") || p.data.raw.contains(2) { return false }
+    b.pages[0].selected = 16386
+    b.pages[0].anchor = .None
+    on(mut b,.Clear,mut cmds)
+    if b.info!=PART_OF_ARRAY || shown(b.pages[0],16386)!="20" { return false }
+    let .Ok(data) = try pack(b.pages) else { return false }
+    let .Ok(pages) = try unpack(data) else { return false }
+    if !(pages[0].data.arrays.lookup(1) is .Some(r) && r.r==2 && r.b==2) || shown(pages[0],32770)!="#N/A" { return false }
+    navigate(mut b,"B1:C3")
+    on(mut b,.Clear,mut cmds)
+    if b.pages[0].data.raw.contains(1) || !b.pages[0].data.arrays.is_empty() || !shown(b.pages[0],2).is_empty() { return false }
+    on(mut b,.Undo,mut cmds)
+    shown(b.pages[0],2)=="10" && b.pages[0].data.arrays.contains(1)
+}

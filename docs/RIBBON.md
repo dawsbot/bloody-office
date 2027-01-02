@@ -22,7 +22,7 @@ Review menus.
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
 | Ribbon commands (below) | 95 | 73 | 0 |
-| Windows shortcuts | 141 | 8 | 1 |
+| Windows shortcuts | 143 | 7 | 0 |
 | Mac shortcuts | 98 | 9 | 0 |
 
 New shortcuts: Alt+Q opens a Tell Me box that filters ribbon command names
@@ -33,10 +33,16 @@ opens the existing commands) and F6 (ribbon, formula bar, grid and sheet
 tabs, but not task panes) are partial. On the Mac, Command+T toggles
 absolute references while editing and Command+Shift+X is strikethrough;
 Command+Shift+Z stays Redo, so "select visible cells" is partial.
-Ctrl+Shift+PageDown (group sheets) is now partial: grouping, entry, Clear and
-formatting work, tab Ctrl+click and the Ungroup Sheets menu do not.
-Ctrl+Shift+Enter (legacy array entry) is still missing. Before it the Windows
-shortcut counts were 141 / 7 / 2. Before that the shortcut counts were 137 / 4 / 9 on Windows and 96 / 8 / 3 on the Mac.
+Ctrl+Shift+Enter enters a legacy array formula over the selection: each cell
+gets its element, a scalar fills every cell, one row or column repeats, and
+cells past the result show #N/A. The formula bar shows `{=...}`, editing or
+clearing part of an array is refused with "You can't change part of an
+array.", and it saves as `<f t="array" ref="...">` with cached values.
+Ctrl+Shift+PageDown (group sheets) is now complete: Ctrl+click and
+Shift+click on tabs group them, the tab menu has Select All Sheets and
+Ungroup Sheets, a grouped edit is one undo step that restores every sheet,
+and groups reopen from `tabSelected`. Before these the Windows shortcut
+counts were 141 / 8 / 1, and before that 141 / 7 / 2. Before that the shortcut counts were 137 / 4 / 9 on Windows and 96 / 8 / 3 on the Mac.
 
 View → Zoom now allows 10% to 400% as Excel does, so Zoom to Selection
 moved from partial to yes, and View → Window → Split gives four panes
@@ -392,7 +398,7 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 |---|---|---|
 | Cell context menu (Shift+F10) | yes | Cut, Copy, Paste, Paste Special, Insert, Delete, Hide, Clear, Format Cells, Sort, Filter |
 | Row and column header menus | yes | |
-| Sheet tab menu (Insert, Delete, Rename, Move, Hide, Tab Color) | partial | Rename, move and hide are on **Home → Cells** |
+| Sheet tab menu (Insert, Delete, Rename, Move, Hide, Tab Color) | partial | New. Right-click a tab for Insert Sheet, Rename, Move or Copy, Tab Color, Hide, Unhide, Select All Sheets and Ungroup Sheets (when sheets are grouped). Delete, View Code and Protect Sheet are not on it. Before it, rename, move and hide were only on **Home → Cells** |
 | Quick Access Toolbar | yes | Customizable pins with key tips 1–9 |
 | Collapse the Ribbon | yes | New. Ctrl+F1 (Command+Option+R on the Mac). A tab click shows its commands until the next cell click |
 | Status bar modes (Extend Selection, Add to Selection, End Mode) | yes | New. F8, Shift+F8 and End, then an arrow. Escape or the same key ends the mode |
