@@ -145,8 +145,8 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Styles | Conditional Formatting | yes | Color scales, data bars, icons, top/bottom, duplicates, formulas, Manage Rules |
 | Styles | Format as Table | partial | Table styles from **Insert → Table** |
 | Styles | Cell Styles | partial | 16 built-in styles (Good, Bad, Neutral, headings, Input, Output, Note and more) applied as direct formatting and saved in cellStyles; no custom or modified styles |
-| Cells | Insert Cells (shift right or down, entire row or column) | yes | New. Moves the block with Cut and Paste, so formulas follow the cells |
-| Cells | Delete Cells (shift left or up, entire row or column) | partial | New. References to deleted cells are not changed to #REF! |
+| Cells | Insert Cells (shift right or down, entire row or column) | partial | New. Moves the block with Cut and Paste, so formulas follow the cells. A shift that would move cells of a table is refused with Excel's message; Excel refuses this for part of a table but moves a whole table, which Sheets cannot yet |
+| Cells | Delete Cells (shift left or up, entire row or column) | partial | New. References to deleted cells become #REF!, and ranges in the shifted band shrink or move, as in Excel. A shift that would move cells of a table is refused with Excel's message; Excel refuses this for part of a table but moves a whole table, which Sheets cannot yet |
 | Cells | Insert or delete sheet rows and columns | yes | |
 | Cells | Row Height, Column Width | partial | Taller, Shorter, Wider, Narrower steps and header drag |
 | Cells | AutoFit Row Height and Column Width | yes | Under **Cells**, or double-click a header border. Widths use the grid's font metrics |
