@@ -21,9 +21,14 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 87 | 51 | 21 |
+| Ribbon commands (below) | 87 | 54 | 19 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
+
+Review gained Check Accessibility and Allow Edit Ranges, and Data →
+Queries & Connections gained Edit Links. The Queries & Connections row
+was split (Properties is still missing), so the totals differ. Before it
+the ribbon counts were 87 / 51 / 21.
 
 Developer → Controls gained Insert (Form Controls) and Format Control
 with Assign Macro. The Controls row was split, so the totals differ.
@@ -221,7 +226,8 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Get & Transform | From Text/CSV, From Table/Range | partial | See [Get & Transform](EXTERNAL_DATA.md#get--transform-power-query) |
 | Get & Transform | From Web, From Picture, Recent Sources, Existing Connections | missing | |
 | Queries & Connections | Refresh All, Queries & Connections | partial | |
-| Queries & Connections | Properties, Edit Links | missing | |
+| Queries & Connections | Edit Links | partial | New. **Data → Queries & Connections → Edit Links** lists the workbook's links to other workbooks with Source, Type (Worksheet, DDE or OLE), Update (M: Sheets uses the values saved with the workbook) and Status, and the location of the selected source. **Change Source** points the link at another path, saved as the link part's externalLinkPath target; the saved values stay until the file is refreshed in Excel. **Break Link** asks first, then turns every formula that uses the link, on every sheet and including spilled results, into its saved value in one undo step; once nothing uses the link it leaves the list and is removed from the file on save. **Open Source** opens the linked workbook in place of this one (after the save prompt). **Check Status** shows OK or Error: Source not found. Sheets reads no other file, and does not look whether one exists, until you allow that file, as Power Query asks; the permission lasts for the session. Update Values, Startup Prompt and changing a DDE or OLE link are missing. A broken link with other links after it stays in the file unused, because removing it would renumber the others; defined names that use a link are kept as they are |
+| Queries & Connections | Properties | missing | |
 | Data Types | Stocks, Geography | partial | Saved entity values and fields |
 | Sort & Filter | Sort A to Z, Sort Z to A, Sort | yes | |
 | Sort & Filter | Filter, Clear, Reapply | yes | |
@@ -245,14 +251,14 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 |---|---|---|---|
 | Proofing | Workbook Statistics | yes | End of sheet, cells with data, tables, PivotTables, formulas, charts, sparklines and notes for the sheet; sheets, the same totals, defined names and macros for the workbook |
 | Proofing | Spelling, Thesaurus | missing | |
-| Accessibility | Check Accessibility | missing | |
+| Accessibility | Check Accessibility | partial | New. **Review → Check Accessibility** opens a pane that checks every sheet and groups the issues as Excel does. Errors: Missing alternative text on pictures, shapes, groups and charts that are not marked decorative, and No header row specified for tables. Warnings: Merged cells, Default sheet name (Sheet1, Sheet2 and so on, for sheets with content) and Hard-to-read text contrast, the font colour against the fill below the WCAG 2 ratio (4.5:1, or 3:1 for 18 pt or 14 pt bold text). Clicking an issue selects the object or cells on its sheet. Quick fixes: Add alt text (the Alt Text dialog, also on Shape Format and Chart Design), Mark as decorative, Unmerge and Rename sheet. Alt text is saved as the object's cNvPr descr and decorative objects as Office's adec:decorative extension; both load and round trip. Hard-to-read fonts are not checked, as there is no agreed measure for them, nor are hyperlink text, conditional formats, table styles or hidden objects, and there are no Tips yet |
 | Language | Translate | missing | |
 | Comments | New Comment, Delete, Previous, Next, Show Comments | partial | Built on notes. New Comment opens the note editor, Delete removes every note in the selection in one undo step, Previous and Next walk notes row by row, and Show Comments toggles a pane listing the sheet's notes in that order. Threads have their own commands (next row) |
 | Comments | New Threaded Comment, Reply, Resolve or Reopen, Delete Thread, Convert to Comments | partial | New. At the end of the Review tab. A purple corner marks a thread (grey when resolved) and the red one a note. Selecting the cell opens a card under the formula bar with each comment's author, time (UTC) and text, and Reply, Resolve or Reopen and Delete Thread buttons. New Threaded Comment (Reply to Comment on a thread) opens a box; Enter posts. Delete Thread removes every thread in the selection, and Convert to Comments turns the sheet's notes into threads by their authors, each in one undo step. Comments carry the **File → Options → User name** (default "Author"), never the computer's account name. A cell holds a note or a thread, not both. Threads move with row and column inserts and deletes and with sort, not with cut and paste or Move or Copy Sheet. Editing a comment's text in the app, @mentions and Previous or Next for threads are missing |
 | Notes | New, Edit, Delete, Previous, Next, Show or Hide | yes | |
 | Protect | Protect Sheet, Unprotect Sheet | yes | |
 | Protect | Protect Workbook | partial | Workbook structure locks are respected, not set |
-| Protect | Allow Edit Ranges | missing | |
+| Protect | Allow Edit Ranges | partial | New. **Review → Allow Edit Ranges** (while the sheet is unprotected) lists the sheet's ranges and adds, modifies and deletes them, each with a Title, Refers to cells (such as `=$B$2:$C$5,$E$1`) and an optional password entered twice. Once the sheet is protected, locked cells in a range without a password can be edited; a range with a password asks for it the first time and stays open for the session. Passwords are stored as Excel 2013 and later store them: SHA-512 with a random 16-byte salt and 100,000 spins; files with the older 16-bit password are checked with that hash. Ranges are saved as `<protectedRanges>` right after `<sheetProtection>`, and ranges you do not change keep their XML byte for byte. Permissions for Windows users and groups and Paste permissions into a new workbook are missing |
 | Protect | Lock Cell, Hide Formula | yes | Excel puts these on Format Cells → Protection |
 
 ## View
