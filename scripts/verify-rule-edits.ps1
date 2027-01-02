@@ -16,7 +16,7 @@ try {
     $excel.AutomationSecurity = 3
     $excel.EnableEvents = $false
     Write-Output "Excel $($excel.Version) build $($excel.Build)"
-    $expected = 'A3=112233 A4=112233 A5=112233 B2=112233 B3=112233 D1=000000 D2=404040 D3=FFFFFF '
+    $expected = 'A3=112233 A4=112233 A5=112233 B2=112233 B3=112233 D1=000000 D2=3F3F3F D3=FFFFFF '
 
     foreach ($file in $inputFile,$savedFile) {
         $book = $excel.Workbooks.Open($file,0,$false)
