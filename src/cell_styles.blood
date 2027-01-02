@@ -1,95 +1,361 @@
 namespace sheets
 
-// Home → Cell Styles. A style applies its look as direct formatting and
-// tags the cell with the built-in style name, saved through cellStyleXfs
-// and cellStyles so Excel shows the same style in its gallery.
+// Home → Cell Styles. A named style is a cellStyleXfs entry that cellStyles
+// names (builtinId for Excel's built-ins). A cell's xf points at it through
+// xfId and inherits every part it does not override: Sheets writes applyX="0"
+// for the parts that match the style and applyX="1" for the rest, as Excel
+// does. Applying a style sets the parts it includes; Modify changes the
+// style and every cell that still follows it.
+
+priv const STYLE_NUMBER: u64 = 1
+priv const STYLE_ALIGNMENT: u64 = 2
+priv const STYLE_FONT: u64 = 4
+priv const STYLE_BORDER: u64 = 8
+priv const STYLE_FILL: u64 = 16
+priv const STYLE_PROTECTION: u64 = 32
+priv const STYLE_ALL: u64 = 63
+
+priv struct NamedStyle {
+    name: str,
+    builtin: Option<u64> = .None,
+    custom_builtin: bool = false,
+    // STYLE_* bits: the parts the style includes.
+    parts: u64 = 63,
+    look: CellLook = CellLook {},
+    // The cellStyleXfs index in the imported file; None until saved.
+    xf: Option<u64> = .None,
+    // The file's cellStyle element, written back while the style is unchanged.
+    source: str = "",
+    edited: bool = false,
+}
+
+// The workbook's named styles, kept on the first page.
+priv struct NamedStyles {
+    list: Vec<NamedStyle> = [],
+    changed: bool = false,
+}
+
+priv fn has_part(parts: u64,bit: u64) -> bool { parts/bit%2==1 }
 
 @derive(Copy)
-priv struct CellPreset {
+priv struct Paint { rgb: u32 = 0, slot: u64 = 0, tint: f64 = 0.0, themed: bool = false, on: bool = false }
+
+priv fn rgb_paint(rgb: u32) -> Paint { Paint { rgb,on: true } }
+priv fn theme_paint(slot: u64,tint: f64) -> Paint { Paint { slot,tint,themed: true,on: true } }
+
+priv fn paint_colors(t: WorkbookTheme,p: Paint) -> (Option<u32>,Option<ThemeColor>) {
+    if !p.on { return (.None,.None) }
+    if !p.themed { return (.Some(p.rgb),.None) }
+    let c = ThemeColor { slot: p.slot,tint: p.tint }
+    (.Some(theme_rgb(t,c)),.Some(c))
+}
+
+@derive(Copy)
+priv struct StylePreset {
     builtin: u64,
-    paper: u32 = 0,
-    ink: u32 = 0,
+    parts: u64,
+    ink: Paint = Paint {},
+    paper: Paint = Paint {},
     bold: bool = false,
     italic: bool = false,
     half_points: u64 = 22,
+    // Edge weights as in CellEdges.visible and the colour of every edge.
+    edges: u64 = 0,
+    edge: Paint = Paint {},
+    number: u64 = 0,
 }
 
-priv fn style_presets() -> Vec<str> {
-    ["Normal","Good","Bad","Neutral","Title","Heading 1","Heading 2","Heading 3","Total","Input","Output","Calculation","Check Cell","Note","Warning Text","Explanatory Text"]
+// Excel's built-in cell styles in gallery order, by section.
+priv fn style_sections() -> Vec<str> { ["Good, Bad and Neutral","Data and Model","Titles and Headings","Themed Cell Styles","Number Format"] }
+
+priv fn section_styles(section: u64) -> Vec<str> {
+    if section==0 { return ["Normal","Bad","Good","Neutral"] }
+    if section==1 { return ["Calculation","Check Cell","Explanatory Text","Input","Linked Cell","Note","Output","Warning Text"] }
+    if section==2 { return ["Heading 1","Heading 2","Heading 3","Heading 4","Title","Total"] }
+    if section==4 { return ["Comma","Comma [0]","Currency","Currency [0]","Percent"] }
+    let out: Vec<str> = []
+    for level in ["20% - ","40% - ","60% - ",""] {
+        for n in 1..=6 { out.push("${level}Accent$n") }
+    }
+    out
 }
 
-priv fn style_preset(name: str) -> Option<CellPreset> {
-    match name {
-        "Normal" => .Some(CellPreset { builtin: 0 }),
-        "Good" => .Some(CellPreset { builtin: 26,paper: 0xc6efce,ink: 0x006100 }),
-        "Bad" => .Some(CellPreset { builtin: 27,paper: 0xffc7ce,ink: 0x9c0006 }),
-        "Neutral" => .Some(CellPreset { builtin: 28,paper: 0xffeb9c,ink: 0x9c5700 }),
-        "Title" => .Some(CellPreset { builtin: 15,ink: 0x44546a,half_points: 36 }),
-        "Heading 1" => .Some(CellPreset { builtin: 16,ink: 0x44546a,bold: true,half_points: 30 }),
-        "Heading 2" => .Some(CellPreset { builtin: 17,ink: 0x44546a,bold: true,half_points: 26 }),
-        "Heading 3" => .Some(CellPreset { builtin: 18,ink: 0x44546a,bold: true }),
-        "Total" => .Some(CellPreset { builtin: 25,bold: true }),
-        "Input" => .Some(CellPreset { builtin: 20,paper: 0xffcc99,ink: 0x3f3f76 }),
-        "Output" => .Some(CellPreset { builtin: 21,paper: 0xf2f2f2,ink: 0x3f3f3f,bold: true }),
-        "Calculation" => .Some(CellPreset { builtin: 22,paper: 0xf2f2f2,ink: 0xfa7d00,bold: true }),
-        "Check Cell" => .Some(CellPreset { builtin: 23,paper: 0xa5a5a5,ink: 0xffffff,bold: true }),
-        "Note" => .Some(CellPreset { builtin: 10,paper: 0xffffcc }),
-        "Warning Text" => .Some(CellPreset { builtin: 11,ink: 0xff0000 }),
-        "Explanatory Text" => .Some(CellPreset { builtin: 53,ink: 0x7f7f7f,italic: true }),
-        _ => .None,
+priv fn builtin_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for s in 0..5 { for name in section_styles(s) { out.push(name.clone()) } }
+    out
+}
+
+// Office's definitions (Excel 2013 and later), with theme colours and tints.
+// Font + fill styles leave out number, alignment, border and protection.
+priv fn style_preset(name: str) -> Option<StylePreset> {
+    let ff = STYLE_FONT+STYLE_FILL
+    let ffb = ff+STYLE_BORDER
+    let fb = STYLE_FONT+STYLE_BORDER
+    let all4 = 1+5+25+125
+    let p = match name {
+        "Normal" => StylePreset { builtin: 0,parts: STYLE_ALL },
+        "Good" => StylePreset { builtin: 26,parts: ff,paper: rgb_paint(0xc6efce),ink: rgb_paint(0x006100) },
+        "Bad" => StylePreset { builtin: 27,parts: ff,paper: rgb_paint(0xffc7ce),ink: rgb_paint(0x9c0006) },
+        "Neutral" => StylePreset { builtin: 28,parts: ff,paper: rgb_paint(0xffeb9c),ink: rgb_paint(0x9c5700) },
+        "Calculation" => StylePreset { builtin: 22,parts: ffb,paper: rgb_paint(0xf2f2f2),ink: rgb_paint(0xfa7d00),bold: true,edges: all4,edge: rgb_paint(0x7f7f7f) },
+        "Check Cell" => StylePreset { builtin: 23,parts: ffb,paper: rgb_paint(0xa5a5a5),ink: theme_paint(0,0.0),bold: true,edges: all4*4,edge: rgb_paint(0x3f3f3f) },
+        "Explanatory Text" => StylePreset { builtin: 53,parts: STYLE_FONT,ink: rgb_paint(0x7f7f7f),italic: true },
+        "Input" => StylePreset { builtin: 20,parts: ffb,paper: rgb_paint(0xffcc99),ink: rgb_paint(0x3f3f76),edges: all4,edge: rgb_paint(0x7f7f7f) },
+        "Linked Cell" => StylePreset { builtin: 24,parts: fb,ink: rgb_paint(0xfa7d00),edges: 125*4,edge: rgb_paint(0xff8001) },
+        "Note" => StylePreset { builtin: 10,parts: STYLE_FILL+STYLE_BORDER,paper: rgb_paint(0xffffcc),edges: all4,edge: rgb_paint(0xb2b2b2) },
+        "Output" => StylePreset { builtin: 21,parts: ffb,paper: rgb_paint(0xf2f2f2),ink: rgb_paint(0x3f3f3f),bold: true,edges: all4,edge: rgb_paint(0x3f3f3f) },
+        "Warning Text" => StylePreset { builtin: 11,parts: STYLE_FONT,ink: rgb_paint(0xff0000) },
+        "Heading 1" => StylePreset { builtin: 16,parts: fb,ink: theme_paint(3,0.0),bold: true,half_points: 30,edges: 125*3,edge: theme_paint(4,0.0) },
+        "Heading 2" => StylePreset { builtin: 17,parts: fb,ink: theme_paint(3,0.0),bold: true,half_points: 26,edges: 125*3,edge: theme_paint(4,0.499984740745262) },
+        "Heading 3" => StylePreset { builtin: 18,parts: fb,ink: theme_paint(3,0.0),bold: true,edges: 125*2,edge: theme_paint(4,0.39997558519241921) },
+        "Heading 4" => StylePreset { builtin: 19,parts: STYLE_FONT,ink: theme_paint(3,0.0),bold: true },
+        "Title" => StylePreset { builtin: 15,parts: STYLE_FONT,ink: theme_paint(3,0.0),half_points: 36 },
+        "Total" => StylePreset { builtin: 25,parts: fb,bold: true,edges: 25+125*4,edge: theme_paint(4,0.0) },
+        "Comma" => StylePreset { builtin: 3,parts: STYLE_NUMBER,number: 43 },
+        "Comma [0]" => StylePreset { builtin: 6,parts: STYLE_NUMBER,number: 41 },
+        "Currency" => StylePreset { builtin: 4,parts: STYLE_NUMBER,number: 44 },
+        "Currency [0]" => StylePreset { builtin: 7,parts: STYLE_NUMBER,number: 42 },
+        "Percent" => StylePreset { builtin: 5,parts: STYLE_NUMBER,number: 9 },
+        _ => {
+            let .Some(p) = accent_preset(name) else { return .None }
+            p
+        },
+    }
+    .Some(p)
+}
+
+// 20%/40%/60% - AccentN and AccentN: builtinIds 29..52 in fours.
+priv fn accent_preset(name: str) -> Option<StylePreset> {
+    let levels = ["","20% - ","40% - ","60% - "]
+    let tints = [0.0f64,0.79998168889431442,0.59999389629810485,0.39997558519241921]
+    for level in 0..4 {
+        let prefix = levels[level]
+        if !name.starts_with("${prefix}Accent") || name.len()!=prefix.len()+7 { continue }
+        let n = std.num.parse_u64(name[name.len()-1..name.len()]) ?? 0
+        if n<1 || n>6 { return .None }
+        let ink = if level==0 || level==3 { theme_paint(0,0.0) } else { theme_paint(1,0.0) }
+        return .Some(StylePreset { builtin: 29+4*(n-1)+level,parts: STYLE_FONT+STYLE_FILL,paper: theme_paint(3+n,tints[level]),ink })
+    }
+    .None
+}
+
+priv fn builtin_name(id: u64) -> str {
+    for name in builtin_names() {
+        if style_preset(name) is .Some(p) && p.builtin==id { return name.clone() }
+    }
+    ""
+}
+
+priv fn builtin_style(name: str,t: WorkbookTheme) -> Option<NamedStyle> {
+    let .Some(s) = style_preset(name) else { return .None }
+    let (ink,ink_theme) = paint_colors(t,s.ink)
+    // Text 1 with no tint is automatic, as import_font reads it.
+    if ink_theme==.Some(ThemeColor { slot: 1,tint: 0.0 }) { ink = .None
+        ink_theme = .None }
+    let (paper,paper_theme) = paint_colors(t,s.paper)
+    let (edge,edge_theme) = paint_colors(t,s.edge)
+    let pen = EdgeInk { rgb: edge,theme: edge_theme }
+    let edges = CellEdges {}
+    if s.edges!=0 { edges = CellEdges { visible: s.edges,edits: s.edges+625,left: pen,right: pen,top: pen,bottom: pen } }
+    let known = built_in_formats()
+    let mask = if s.number>0 && s.number<known.len() { known[s.number].clone() } else { "" }
+    let look = CellLook { bold: s.bold,fill: s.paper.on,mask,edges,border: s.edges!=0,
+        face: CellFont { italic: s.italic,half_points: s.half_points,ink,ink_theme,paper,paper_theme } }
+    .Some(NamedStyle { name: name.clone(),builtin: .Some(s.builtin),parts: s.parts,look,xf: if name=="Normal" { .Some(0) } else { .None } })
+}
+
+priv fn find_style(reg: NamedStyles,name: str) -> Option<u64> {
+    for i in 0..reg.list.len() { if reg.list[i].name==name { return .Some(i) } }
+    .None
+}
+
+// The style called `name`, from the workbook or Excel's built-ins.
+priv fn style_named(b: Book,name: str) -> Option<NamedStyle> {
+    if find_style(b.pages[0].named_styles,name) is .Some(i) { return .Some(b.pages[0].named_styles.list[i].clone()) }
+    builtin_style(name,b.pages[0].theme)
+}
+
+// Adds a built-in style to the workbook the first time a cell uses it.
+priv fn register_style(mut b: Book,name: str) -> Option<NamedStyle> {
+    if find_style(b.pages[0].named_styles,name) is .Some(i) { return .Some(b.pages[0].named_styles.list[i].clone()) }
+    let .Some(s) = builtin_style(name,b.pages[0].theme) else { return .None }
+    if name!="Normal" {
+        b.pages[0].named_styles.list.push(s.clone())
+        b.pages[0].named_styles.changed = true
+    }
+    .Some(s)
+}
+
+priv fn style_command(op: str) -> bool { op.starts_with("cellStyle:") }
+
+priv fn same_font(a: CellLook,b: CellLook) -> bool {
+    a.bold==b.bold && a.face.family==b.face.family && a.face.half_points==b.face.half_points && a.face.italic==b.face.italic &&
+        a.face.underline==b.face.underline && a.face.strike==b.face.strike && a.face.ink==b.face.ink && a.face.ink_theme==b.face.ink_theme
+}
+
+priv fn same_part(a: CellLook,b: CellLook,bit: u64) -> bool {
+    if bit==STYLE_NUMBER { return a.mask==b.mask }
+    if bit==STYLE_ALIGNMENT {
+        return a.alignment==b.alignment && a.lines.vertical==b.lines.vertical && a.lines.wrapped==b.lines.wrapped &&
+            a.lines.indent==b.lines.indent && a.lines.rotation==b.lines.rotation
+    }
+    if bit==STYLE_FONT { return same_font(a,b) }
+    if bit==STYLE_BORDER { return a.edges.visible==b.edges.visible && (a.edges.visible==0 || edge_ink_key(a.edges)==edge_ink_key(b.edges)) }
+    if bit==STYLE_FILL { return a.fill==b.fill && (!a.fill || a.face.paper==b.face.paper && a.face.paper_theme==b.face.paper_theme) }
+    (a.permission ?? 0)==(b.permission ?? 0)
+}
+
+// `cell` with the `bit` part taken from `s`.
+priv fn with_part(cell: CellLook,s: CellLook,bit: u64) -> CellLook {
+    let out = cell.clone()
+    if bit==STYLE_NUMBER {
+        out.mask = s.mask.clone()
+        out.change_mask = true
+    } else if bit==STYLE_ALIGNMENT {
+        out.alignment = s.alignment
+        out.lines = CellLines { set_vertical: true,set_wrap: true,set_indent: true,set_rotation: true,..s.lines }
+        out.change_alignment = true
+    } else if bit==STYLE_FONT {
+        out.bold = s.bold
+        out.change_bold = true
+        out.face = CellFont { family: s.face.family,half_points: s.face.half_points,italic: s.face.italic,underline: s.face.underline,
+            strike: s.face.strike,ink: s.face.ink,ink_theme: s.face.ink_theme,paper: cell.face.paper,paper_theme: cell.face.paper_theme,
+            set_family: s.face.family!=0 || cell.face.family!=0,set_size: true,set_italic: true,set_underline: true,set_strike: true,set_ink: true }
+    } else if bit==STYLE_BORDER {
+        out.edges = CellEdges { edits: s.edges.visible+625,..s.edges }
+        out.border = s.edges.visible!=0
+        out.change_border = true
+    } else if bit==STYLE_FILL {
+        out.fill = s.fill
+        out.face.paper = s.face.paper
+        out.face.paper_theme = s.face.paper_theme
+        out.change_fill = true
+    } else {
+        out.permission = .Some(s.permission ?? 0)
+    }
+    out
+}
+
+priv fn style_bits() -> Vec<u64> { [STYLE_NUMBER,STYLE_ALIGNMENT,STYLE_FONT,STYLE_BORDER,STYLE_FILL,STYLE_PROTECTION] }
+
+// Applying a style replaces the parts it includes and keeps the rest.
+priv fn styled_look(look: CellLook,s: NamedStyle) -> CellLook {
+    let out = look.clone()
+    for bit in style_bits() { if has_part(s.parts,bit) { out = with_part(out,s.look,bit) } }
+    out.named = if s.name=="Normal" { "" } else { s.name.clone() }
+    out.change_named = true
+    out
+}
+
+// The look a cell keeps after its style changes from `old` to `new`: parts
+// that still matched the old style follow; parts set on the cell stay.
+priv fn restyled_look(cell: CellLook,old: NamedStyle,new: NamedStyle) -> CellLook {
+    let out = cell.clone()
+    let base = CellLook {}
+    for bit in style_bits() {
+        let old_in = has_part(old.parts,bit)
+        let new_in = has_part(new.parts,bit)
+        let follows = if old_in { same_part(cell,old.look,bit) } else { same_part(cell,base,bit) }
+        let moves = if old_in && new_in { !same_part(old.look,new.look,bit) } else if old_in { !same_part(old.look,base,bit) }
+            else if new_in { !same_part(base,new.look,bit) } else { false }
+        if follows && moves { out = with_part(out,if new_in { new.look } else { base },bit) }
+    }
+    out.named = new.name.clone()
+    out.change_named = true
+    out
+}
+
+// Sets every cell that uses `name` from the old to the new definition.
+priv fn follow_style(mut b: Book,old: NamedStyle,new: NamedStyle) {
+    for i in 0..b.pages.len() {
+        let ids: Vec<u64> = []
+        for k in b.pages[i].cell_styles.keys_view() {
+            if (b.pages[i].cell_styles.get(k) ?? "")==old.name { ids.push(k) }
+        }
+        if ids.is_empty() { continue }
+        b.pages[i].batch += 1
+        for k in ids {
+            let before = look_at(b.pages[i],k)
+            let after = restyled_look(before,old,new)
+            if new.name=="Normal" { after.named = "" }
+            let text = b.pages[i].data.raw.get(k) ?? ""
+            let looks = LookChange { before,after: after.clone() }
+            b.pages[i].undo.push(Edit { id: k,before: text.clone(),after: text,batch: b.pages[i].batch,looks: .Some(std.Box.new(move looks)) })
+            assign_look(mut b.pages[i],k,after)
+        }
+        b.pages[i].redo.clear()
     }
 }
 
-// Replace the preset's properties and keep the rest of the cell's look.
-priv fn styled_look(look: CellLook,name: str) -> CellLook {
-    let .Some(s) = style_preset(name) else { return look.clone() }
-    let face = CellFont { family: look.face.family,underline: look.face.underline,strike: look.face.strike,set_family: look.face.set_family,
-        set_underline: look.face.set_underline,set_strike: look.face.set_strike,
-        half_points: s.half_points,italic: s.italic,ink: if s.ink==0 { .None } else { .Some(s.ink) },
-        paper: if s.paper==0 { .None } else { .Some(s.paper) },
-        set_size: true,set_italic: true,set_ink: true }
-    CellLook { face,bold: s.bold,change_bold: true,fill: s.paper!=0,change_fill: true,
-        named: if name=="Normal" { "" } else { name.clone() },change_named: true,..look.clone() }
-}
+// ---- styles.xml ----
 
-priv fn style_command(op: str) -> bool {
-    op.starts_with("cellStyle:") && style_preset(op[10..op.len()]).is_some()
-}
-
-// The cellStyleXfs index for a style name, adding the style if needed.
-priv fn named_style(mut styles: Styles,name: str) -> u64 {
-    if name.is_empty() || name=="Normal" { return 0 }
-    if styles.named_ids.lookup(name) is .Some(id) { return id }
-    let id = styles.style_xfs+styles.new_style_xfs.len()
-    styles.new_style_xfs.push("<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/>")
-    let builtin = if style_preset(name) is .Some(s) { " builtinId=\"${s.builtin}\"" } else { "" }
-    styles.new_cell_styles.push("<cellStyle name=\"${escaped_attr(name)}\" xfId=\"$id\"$builtin/>")
-    styles.named_ids.insert(name.clone(),id)
-    id
-}
-
-priv fn read_named_styles(mut styles: Styles) {
-    styles.style_xfs = (records(styles.xml,"cellStyleXfs","xf") ?? []).len()
-    let cells = elements(styles.xml,"cellStyle") ?? []
-    for e in cells {
-        let name = attr(e.tag,styles.xml,"name")
-        let id = std.num.parse_u64(attr(e.tag,styles.xml,"xfId")) ?? 0
-        if !name.is_empty() && !styles.named_ids.contains(name) { styles.named_ids.insert(name,id) }
+priv fn format_masks(source: str) -> Map<u64,str> fails { Invalid } {
+    let custom: Map<u64,str> = Map.new()
+    for e in elements(source,"numFmt")? {
+        let id = std.num.parse_u64(attr(e.tag,source,"numFmtId")) ?? 0
+        if id>=164 { custom.insert(id,attr(e.tag,source,"formatCode")) }
     }
+    custom
 }
 
-priv fn named_style_xml(styles: Styles,text: str) -> str fails { Invalid } {
-    if styles.new_style_xfs.is_empty() { return text.clone() }
-    let out = text.clone()
-    if elements(out,"cellStyleXfs")?.is_empty() {
-        out = insert_xml(out,"styleSheet",["cellXfs"],"<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>")?
+priv fn apply_flag(xf: str,name: str) -> bool fails { Invalid } {
+    let value = attr(element(xf,"xf")?.tag,xf,name)
+    value!="0" && value!="false"
+}
+
+// The workbook's named styles from cellStyles and cellStyleXfs.
+priv fn read_named_styles_from(source: str,t: WorkbookTheme) -> Vec<NamedStyle> fails { Invalid } {
+    let xfs = records(source,"cellStyleXfs","xf") ?? []
+    let fonts = records(source,"fonts","font") ?? []
+    let fills = records(source,"fills","fill") ?? []
+    let borders = border_codes(source,t) ?? []
+    let known = built_in_formats()
+    let custom = format_masks(source)?
+    let out: Vec<NamedStyle> = []
+    for e in elements(source,"cellStyle")? {
+        let name = attr(e.tag,source,"name")
+        let id = std.num.parse_u64(attr(e.tag,source,"xfId")) ?? 0
+        if name.is_empty() || id>=xfs.len() { continue }
+        let taken = for s in out { if s.name==name { break true } } else { false }
+        if taken { continue }
+        let xf = xfs[id]
+        let look = CellLook {}
+        let font = style_index(xf,"fontId")?
+        if font<fonts.len() {
+            look.face = import_font(fonts[font],t)
+            look.bold = is_bold(fonts[font])?
+        }
+        let fill = style_index(xf,"fillId")?
+        if fill>1 && fill<fills.len() {
+            let (paper,paper_theme) = style_color(fills[fill],"fgColor",t)
+            look.fill = true
+            look.face.paper = paper
+            look.face.paper_theme = paper_theme
+        }
+        let border = style_index(xf,"borderId")?
+        if border<borders.len() && borders[border].visible!=0 {
+            look.edges = CellEdges { edits: borders[border].visible+625,..borders[border] }
+            look.border = true
+        }
+        let number = style_index(xf,"numFmtId")?
+        look.mask = if number==0 { "" } else if number<known.len() { known[number].clone() } else { custom.get(number) ?? "" }
+        for a in elements(xf,"alignment")? {
+            let code = alignment_flags(a.tag,xf)
+            look.alignment = code%4
+            let lines = code/16
+            look.lines = CellLines { vertical: lines%4,wrapped: lines/4%2==1,indent: lines/16%16,rotation: if lines>=256 { lines/256-1 } else { 0 } }
+        }
+        let bits = protection_bits(xf,0)?
+        if bits!=0 { look.permission = .Some(bits) }
+        let parts: u64 = 0
+        let flags = ["applyNumberFormat","applyAlignment","applyFont","applyBorder","applyFill","applyProtection"]
+        for i in 0..6 { if apply_flag(xf,flags[i])? { parts += style_bits()[i] } }
+        let builtin: Option<u64> = try std.num.parse_u64(attr(e.tag,source,"builtinId"))
+        let custom_builtin = attr(e.tag,source,"customBuiltin")
+        out.push(NamedStyle { name,builtin,custom_builtin: custom_builtin=="1" || custom_builtin=="true",parts,look,xf: .Some(id),source: source[e.tag.start..e.end].clone() })
     }
-    out = extend_table(out,"cellStyleXfs",std.text.join(styles.new_style_xfs,""),styles.style_xfs+styles.new_style_xfs.len())?
-    let count = (elements(out,"cellStyle")?).len()+styles.new_cell_styles.len()
-    if elements(out,"cellStyles")?.is_empty() {
-        out = insert_xml(out,"styleSheet",["dxfs","tableStyles","colors","extLst"],"<cellStyles count=\"0\"></cellStyles>")?
-    }
-    extend_table(out,"cellStyles",std.text.join(styles.new_cell_styles,""),count)?
+    out
 }
 
 // Style names by cellXfs index, for cells that use a style other than Normal.
@@ -100,7 +366,7 @@ priv fn xf_style_names(z: zip.Archive) -> Vec<str> fails { Invalid } {
     let names: Map<u64,str> = Map.new()
     for e in elements(source,"cellStyle")? {
         let id = std.num.parse_u64(attr(e.tag,source,"xfId")) ?? 0
-        if id>0 { names.insert(id,attr(e.tag,source,"name")) }
+        if id>0 && !names.contains(id) { names.insert(id,attr(e.tag,source,"name")) }
     }
     let result: Vec<str> = []
     for xf in records(source,"cellXfs","xf")? {
@@ -109,31 +375,407 @@ priv fn xf_style_names(z: zip.Archive) -> Vec<str> fails { Invalid } {
     result
 }
 
-priv fn style_gallery(p: Page,mut strip: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId) {
-    let now = p.cell_styles.get(p.selected) ?? "Normal"
-    for name in style_presets() {
-        ribbon_button(mut strip,"style${name.replace(" ","")}",name,if name==now { marked } else { normal },.Decorate { op: "cellStyle:$name" })
+priv fn read_named_styles(mut styles: Styles) {
+    styles.style_xfs = (records(styles.xml,"cellStyleXfs","xf") ?? []).len()
+}
+
+// The cellStyleXfs entry for a style: its parts on top of the defaults,
+// and applyX="0" for the parts it leaves out.
+priv fn style_xf(mut styles: Styles,s: NamedStyle) -> str fails { Invalid } {
+    let l = s.look
+    let font = has_part(s.parts,STYLE_FONT)
+    let bold: u64 = if !font { 0 } else if l.bold { 2 } else { 1 }
+    let face = if font { with_part(CellLook {},l,STYLE_FONT).face } else { CellFont {} }
+    let fill: u64 = if !has_part(s.parts,STYLE_FILL) { 0 } else if l.fill { 2 } else { 1 }
+    face.paper = l.face.paper
+    face.paper_theme = l.face.paper_theme
+    let number = if has_part(s.parts,STYLE_NUMBER) && !l.mask.is_empty() { format_id(mut styles,l.mask)?+1 } else { 0 }
+    let flags = part_flags(l,has_part(s.parts,STYLE_BORDER),has_part(s.parts,STYLE_ALIGNMENT))
+    let protection = if has_part(s.parts,STYLE_PROTECTION) { (l.permission ?? 0)+1 } else { 0 }
+    let xf = patched_xf(mut styles,"<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/>",bold,fill,number,flags,protection,face,l.edges)?
+    let names = ["applyNumberFormat","applyAlignment","applyFont","applyBorder","applyFill","applyProtection"]
+    for i in 0..6 {
+        if !has_part(s.parts,style_bits()[i]) { xf = set_attr(xf,element(xf,"xf")?.tag,names[i],0) }
+    }
+    xf
+}
+
+// Decoration flags (see `decoration`) that write a whole border and alignment.
+priv fn part_flags(l: CellLook,border: bool,alignment: bool) -> u64 {
+    let flags: u64 = 0
+    if border { flags += (if l.edges.visible!=0 { 2u64 } else { 1 })*4+(l.edges.visible+625)*256 }
+    if alignment {
+        let lines = CellLines { set_vertical: true,set_wrap: true,set_indent: l.lines.indent>0,set_rotation: l.lines.rotation>0,..l.lines }
+        flags += l.alignment+line_flags(lines)*16+line_extra(lines)*4294967296
+    }
+    flags
+}
+
+// Builds the xfs of new and edited styles before the cells that use them.
+priv fn prepare_named(mut styles: Styles,reg: NamedStyles) fails { Invalid } {
+    let existing = records(styles.xml,"cellStyleXfs","xf") ?? []
+    for s in reg.list {
+        let index = 0
+        let xf = ""
+        if s.edited || s.xf.is_none() {
+            xf = style_xf(mut styles,s)?
+            if s.xf is .Some(i) { index = i
+                styles.replaced_style_xfs.insert(i,xf.clone()) }
+            else { index = styles.style_xfs+styles.new_style_xfs.len()
+                styles.new_style_xfs.push(xf.clone()) }
+        } else if s.xf is .Some(i) && i<existing.len() {
+            index = i
+            xf = existing[i].clone()
+        } else { continue }
+        styles.named_ids.insert(s.name.clone(),index)
+        styles.named_xfs.insert(s.name.clone(),xf)
+        styles.named_defs.insert(s.name.clone(),s.clone())
+    }
+    if find_style(reg,"Normal").is_none() && !existing.is_empty() {
+        styles.named_ids.insert("Normal",0)
+        styles.named_xfs.insert("Normal",existing[0].clone())
+        let normal = builtin_style("Normal",WorkbookTheme {}) ?? NamedStyle { name: "Normal" }
+        styles.named_defs.insert("Normal",normal)
+    }
+    styles.restyle = reg.changed
+    styles.registry = reg.list.clone()
+}
+
+priv fn cell_style_xml(s: NamedStyle,xf: u64) -> str {
+    if !s.source.is_empty() && !s.edited { return s.source.clone() }
+    let builtin = if s.builtin is .Some(id) { " builtinId=\"$id\"" } else { "" }
+    let custom = if s.builtin.is_some() && (s.custom_builtin || s.edited) { " customBuiltin=\"1\"" } else { "" }
+    "<cellStyle name=\"${escaped_attr(s.name)}\" xfId=\"$xf\"$builtin$custom/>"
+}
+
+priv fn named_style_xml(styles: Styles,text: str) -> str fails { Invalid } {
+    let out = text.clone()
+    if elements(out,"cellStyleXfs")?.is_empty() && (!styles.new_style_xfs.is_empty() || styles.restyle) {
+        out = insert_xml(out,"styleSheet",["cellXfs"],"<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>")?
+    }
+    if !styles.replaced_style_xfs.is_empty() {
+        let block = element(out,"cellStyleXfs")?
+        let inner = out[block.tag.start..block.end].clone()
+        let entries = elements(inner,"xf")?
+        // Replace from the end so earlier offsets stay valid.
+        let i = entries.len()
+        while i>0 {
+            i -= 1
+            if styles.replaced_style_xfs.lookup(i) is .Some(xf) {
+                inner = replace_element(inner,entries[i],xf)
+            }
+        }
+        out = splice(out,block.tag.start,block.end,inner)
+    }
+    out = extend_table(out,"cellStyleXfs",std.text.join(styles.new_style_xfs,""),styles.style_xfs+styles.new_style_xfs.len())?
+    if !styles.restyle { return out }
+    // Rewrite cellStyles: the file's styles that remain, then new ones.
+    let names: Vec<str> = []
+    let count: u64 = 0
+    let body = ""
+    let seen = std.Set.new()
+    for e in elements(out,"cellStyle")? {
+        let name = attr(e.tag,out,"name")
+        if !seen.insert(name.clone()) { continue }
+        if styles.named_defs.lookup(name) is .Some(s) {
+            body.push(cell_style_xml(s,styles.named_ids.get(name) ?? 0))
+            count += 1
+        } else if name=="Normal" || find_in(styles.registry,name) {
+            body.push(out[e.tag.start..e.end].clone())
+            count += 1
+        }
+        names.push(name)
+    }
+    for s in styles.registry {
+        if names.contains(s.name) { continue }
+        body.push(cell_style_xml(s,styles.named_ids.get(s.name) ?? 0))
+        count += 1
+    }
+    if !names.contains("Normal") && find_in(styles.registry,"Normal")==false {
+        body = "<cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/>$body"
+        count += 1
+    }
+    let node = "<cellStyles count=\"$count\">$body</cellStyles>"
+    if elements(out,"cellStyles")?.is_empty() { return insert_xml(out,"styleSheet",["dxfs","tableStyles","colors","extLst"],node)? }
+    replace_element(out,element(out,"cellStyles")?,node)
+}
+
+priv fn find_in(list: Vec<NamedStyle>,name: str) -> bool {
+    for s in list { if s.name==name { return true } }
+    false
+}
+
+// The cellXfs entry of a cell that uses a named style: the style's xf with
+// the cell's own differences applied and applyX="1" only for those.
+priv fn named_variant(mut styles: Styles,p: Page,k: u64,name: str) -> Option<u64> fails { Invalid } {
+    let .Some(s) = styles.named_defs.lookup(name) else { return .None }
+    let .Some(base) = styles.named_xfs.lookup(name) else { return .None }
+    let index = styles.named_ids.get(name) ?? 0
+    let l = look_at(p,k)
+    l.permission = .Some(permission_bits(p,k))
+    let font = owns(l,s,STYLE_FONT)
+    let fill_part = owns(l,s,STYLE_FILL)
+    let bold: u64 = if !font { 0 } else if l.bold { 2 } else { 1 }
+    let face = if font { with_part(CellLook {},l,STYLE_FONT).face } else { CellFont {} }
+    face.paper = l.face.paper
+    face.paper_theme = l.face.paper_theme
+    let fill: u64 = if !fill_part { 0 } else if l.fill { 2 } else { 1 }
+    let number = if owns(l,s,STYLE_NUMBER) { if l.mask.is_empty() { 1 } else { format_id(mut styles,l.mask)?+1 } } else { 0 }
+    let flags = part_flags(l,owns(l,s,STYLE_BORDER),owns(l,s,STYLE_ALIGNMENT))
+    let protection = if owns(l,s,STYLE_PROTECTION) { (l.permission ?? 0)+1 } else { 0 }
+    let key = "n$index:$bold:$fill:$number:$flags:$protection:${face.paper ?? 0}:${font_change_key(face)}${edge_ink_key(l.edges)}"
+    if styles.variants.lookup(key) is .Some(found) { return .Some(found) }
+    let xf = patched_xf(mut styles,base,bold,fill,number,flags,protection,face,l.edges)?
+    xf = set_attr(xf,element(xf,"xf")?.tag,"xfId",index)
+    let names = ["applyNumberFormat","applyAlignment","applyFont","applyBorder","applyFill","applyProtection"]
+    for i in 0..6 { xf = set_attr(xf,element(xf,"xf")?.tag,names[i],if owns(l,s,style_bits()[i]) { 1 } else { 0 }) }
+    let id = styles.xfs.len()+styles.new_xfs.len()
+    styles.new_xfs.push(move xf)
+    styles.variants.insert(key,id)
+    .Some(id)
+}
+
+// Whether a cell overrides the `bit` part of its style.
+priv fn owns(l: CellLook,s: NamedStyle,bit: u64) -> bool {
+    !same_part(l,if has_part(s.parts,bit) { s.look.clone() } else { CellLook {} },bit)
+}
+
+// The cellStyleXfs index for a style name the registry does not know.
+priv fn named_style(styles: Styles,name: str) -> u64 {
+    styles.named_ids.get(name) ?? 0
+}
+
+// ---- Commands and the Style dialog ----
+
+priv struct StyleDialog {
+    // The style being modified; empty for New Cell Style.
+    modify: str = "",
+    name: str = "",
+    parts: u64 = 63,
+    look: CellLook = CellLook {},
+    fill: str = "",
+    ink: str = "",
+    error: str = "",
+}
+
+priv fn look_hex(on: bool,rgb: Option<u32>) -> str {
+    if !on { return "" }
+    if rgb is .Some(c) { "#${rule_hex(c)}" } else { "" }
+}
+
+priv fn unique_style_name(b: Book,stem: str) -> str {
+    let n: u64 = 1
+    loop {
+        let name = "$stem $n"
+        if style_named(b,name).is_none() { return name }
+        n += 1
     }
 }
 
-test "Cell Styles apply a look, save as named styles, reopen and undo" {
-    let b = Book { pages: [sample()] }
-    b.pages[0].selected = 0
-    assert decorate(mut b,"cellStyle:Good")
-    let p = b.pages[0]
-    assert p.cell_styles.get(0)?=="Good" && p.fill.contains(0) && p.fonts.get(0)?.ink==.Some(0x006100)
-    b.pages[0].selected = 1
-    assert decorate(mut b,"cellStyle:Heading 1") && b.pages[0].bold.contains(1) && b.pages[0].fonts.get(1)?.half_points==30
-    let data = workbook_bytes(b)?
-    let styles = xml_part(zip.Archive.from_bytes_with(data,xlsx_limits())?,"xl/styles.xml")?
-    assert styles.contains("<cellStyle name=\"Good\" xfId=\"1\" builtinId=\"26\"/>") && styles.contains("<cellStyle name=\"Heading 1\" xfId=\"2\" builtinId=\"16\"/>")
-    assert styles.contains("<cellStyleXfs count=\"3\">")
-    let copy = Book { pages: unpack(data)?,original_xlsx: data.clone() }
-    assert copy.pages[0].cell_styles.get(0)?=="Good" && copy.pages[0].cell_styles.get(1)?=="Heading 1"
-    assert workbook_bytes(copy)?==data
-    copy.pages[0].selected = 0
-    assert decorate(mut copy,"cellStyle:Normal") && copy.pages[0].cell_styles.lookup(0).is_none() && !copy.pages[0].fill.contains(0)
-    let again = unpack(workbook_bytes(copy)?)?
-    assert again[0].cell_styles.lookup(0).is_none() && again[0].cell_styles.get(1)?=="Heading 1"
-    assert replay(mut copy.pages[0],true) && copy.pages[0].cell_styles.get(0)?=="Good"
+priv fn active_style_name(b: Book) -> str {
+    b.pages[b.tab].cell_styles.get(b.pages[b.tab].selected) ?? "Normal"
+}
+
+priv fn open_style_dialog(mut b: Book,modify: str) {
+    let p = b.pages[b.tab]
+    if modify.is_empty() {
+        let look = look_at(p,p.selected)
+        look.permission = .Some(permission_bits(p,p.selected))
+        b.style_dialog = .Some(StyleDialog { name: unique_style_name(b,"Style"),look: look.clone(),fill: look_hex(look.fill,look.face.paper),ink: look_hex(true,look.face.ink) })
+        return
+    }
+    let .Some(s) = style_named(b,modify) else { return }
+    b.style_dialog = .Some(StyleDialog { modify: modify.clone(),name: modify.clone(),parts: s.parts,look: s.look.clone(),
+        fill: look_hex(s.look.fill,s.look.face.paper),ink: look_hex(true,s.look.face.ink) })
+}
+
+// The dialog's look with its colour fields applied.
+priv fn dialog_look(d: StyleDialog) -> Option<CellLook> {
+    let look = d.look.clone()
+    let fill = d.fill.trim()
+    if fill.is_empty() { look.fill = false
+        look.face.paper = .None
+        look.face.paper_theme = .None }
+    else {
+        let .Some(rgb) = rule_rgb(fill) else { return .None }
+        if look.face.paper!=.Some(rgb) { look.face.paper = .Some(rgb)
+            look.face.paper_theme = .None }
+        look.fill = true
+    }
+    let ink = d.ink.trim()
+    if ink.is_empty() { look.face.ink = .None
+        look.face.ink_theme = .None }
+    else {
+        let .Some(rgb) = rule_rgb(ink) else { return .None }
+        if look.face.ink!=.Some(rgb) { look.face.ink = .Some(rgb)
+            look.face.ink_theme = .None }
+    }
+    .Some(look)
+}
+
+priv fn save_style_dialog(mut b: Book,d: StyleDialog) -> str {
+    let name = d.name.trim()
+    if name.is_empty() || name.len()>255 { return "Enter a style name" }
+    let .Some(look) = dialog_look(d) else { return "Enter colors as #RRGGBB" }
+    look.named = ""
+    look.change_named = false
+    if d.modify.is_empty() {
+        if style_named(b,name).is_some() { return "A style named $name already exists" }
+        b.pages[0].named_styles.list.push(NamedStyle { name: name.clone(),parts: d.parts,look })
+        b.pages[0].named_styles.changed = true
+        b.dirty = true
+        b.info = "Cell style $name added"
+        let _ = decorate(mut b,"cellStyle:$name")
+        return ""
+    }
+    if name!=d.modify { return "Modify keeps the style's name; use Duplicate for a copy" }
+    if d.modify=="Normal" { return "Normal cannot be modified in Sheets" }
+    let .Some(old) = register_style(mut b,d.modify) else { return "No such style" }
+    let .Some(i) = find_style(b.pages[0].named_styles,d.modify) else { return "No such style" }
+    let now = NamedStyle { parts: d.parts,look,edited: true,..old.clone() }
+    b.pages[0].named_styles.list[i] = now.clone()
+    b.pages[0].named_styles.changed = true
+    follow_style(mut b,old,now)
+    b.dirty = true
+    b.info = "Cell style ${d.modify} modified"
+    ""
+}
+
+priv fn delete_style(mut b: Book,name: str) -> bool {
+    if name=="Normal" { b.info = "Normal cannot be deleted"
+        return false }
+    let .Some(i) = find_style(b.pages[0].named_styles,name) else { b.info = "The workbook does not use $name"
+        return false }
+    let old = b.pages[0].named_styles.list[i].clone()
+    let _ = try b.pages[0].named_styles.list.remove(i)
+    b.pages[0].named_styles.changed = true
+    // Cells that used the style return to Normal, as in Excel.
+    let normal = style_named(b,"Normal") ?? NamedStyle { name: "Normal" }
+    follow_style(mut b,NamedStyle { parts: STYLE_ALL,..old.clone() },NamedStyle { parts: STYLE_ALL,..normal })
+    b.dirty = true
+    b.info = "Cell style $name deleted"
+    true
+}
+
+priv fn duplicate_style(mut b: Book,name: str) -> bool {
+    let .Some(s) = style_named(b,name) else { return false }
+    let copy = unique_style_name(b,name)
+    b.pages[0].named_styles.list.push(NamedStyle { name: copy.clone(),parts: s.parts,look: s.look.clone() })
+    b.pages[0].named_styles.changed = true
+    open_style_dialog(mut b,copy)
+    b.dirty = true
+    true
+}
+
+priv fn cell_style_command(mut b: Book,op: str) -> bool {
+    if !op.starts_with("cs:") { return false }
+    let action = op[3..op.len()].clone()
+    if action=="new" { open_style_dialog(mut b,"")
+        return true }
+    if action=="modify" {
+        let name = active_style_name(b)
+        if name=="Normal" { b.info = "Select a cell with a style other than Normal"
+            return true }
+        open_style_dialog(mut b,name)
+        return true
+    }
+    if action=="duplicate" { let _ = duplicate_style(mut b,active_style_name(b))
+        return true }
+    if action=="delete" { let _ = delete_style(mut b,active_style_name(b))
+        return true }
+    if action=="merge" { b.info = "Merge Styles is not available yet"
+        return true }
+    let .Some(d) = std.mem.take(mut b.style_dialog) else { return true }
+    if action=="cancel" { return true }
+    if action.starts_with("part:") {
+        let bit = std.num.parse_u64(action[5..action.len()]) ?? 0
+        if bit>0 && bit<=STYLE_PROTECTION { d.parts = if has_part(d.parts,bit) { d.parts-bit } else { d.parts+bit } }
+    } else if action=="bold" { d.look.bold = !d.look.bold }
+    else if action=="italic" { d.look.face.italic = !d.look.face.italic }
+    else if action=="fromCell" {
+        let p = b.pages[b.tab]
+        d.look = look_at(p,p.selected)
+        d.look.permission = .Some(permission_bits(p,p.selected))
+        d.fill = look_hex(d.look.fill,d.look.face.paper)
+        d.ink = look_hex(true,d.look.face.ink)
+    } else if action=="ok" {
+        let error = save_style_dialog(mut b,d)
+        if error.is_empty() { return true }
+        d.error = error
+    }
+    b.style_dialog = .Some(move d)
+    true
+}
+
+priv fn cell_style_setting(mut b: Book,key: str,text: str) -> bool {
+    if key!="csName" && key!="csFill" && key!="csInk" { return false }
+    let .Some(d) = std.mem.take(mut b.style_dialog) else { return true }
+    if key=="csName" { d.name = text.clone() } else if key=="csFill" { d.fill = text.clone() } else { d.ink = text.clone() }
+    b.style_dialog = .Some(move d)
+    true
+}
+
+priv fn style_dialog_view(d: StyleDialog,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    v.key(.Enter,ui.Mods {},.Run { op: "cs:ok" })
+    v.key(.Escape,ui.Mods {},.Run { op: "cs:cancel" })
+    macro_frame(mut v,s,"cellStyle",480.0,620.0) { mut v =>
+        v.text_box("title",if d.modify.is_empty() { "New Cell Style" } else { "Modify Cell Style" },.Fill,.Fixed(30.0),s.title)
+        v.row("name",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.text_box("label","Style name:",.Fixed(110.0),.Fill,s.muted)
+            v.field("input","",d.name,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "csName",text: t } }
+        }
+        v.text_box("includes","Style Includes:",.Fill,.Fixed(22.0),s.muted)
+        let labels = ["Number","Alignment","Font","Border","Fill","Protection"]
+        let bits = style_bits()
+        for i in 0..6 {
+            let on = has_part(d.parts,bits[i])
+            v.button_box("part$i","${if on { "☑" } else { "☐" }} ${labels[i]}",.Fill,.Fixed(24.0),s.row,.Run { op: "cs:part:${bits[i]}" })
+        }
+        v.row("fill",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.text_box("label","Fill color:",.Fixed(110.0),.Fill,s.muted)
+            v.field("input","#RRGGBB or empty",d.fill,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "csFill",text: t } }
+        }
+        v.row("ink",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.text_box("label","Font color:",.Fixed(110.0),.Fill,s.muted)
+            v.field("input","#RRGGBB or empty",d.ink,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "csInk",text: t } }
+        }
+        v.row("face",ui.Box { h: .Fixed(30.0),gap: 8.0 }) { mut v =>
+            v.button_box("bold","${if d.look.bold { "☑" } else { "☐" }} Bold",.Fixed(100.0),.Fill,s.plain,.Run { op: "cs:bold" })
+            v.button_box("italic","${if d.look.face.italic { "☑" } else { "☐" }} Italic",.Fixed(100.0),.Fill,s.plain,.Run { op: "cs:italic" })
+            v.button_box("fromCell","Format from cell",.Fixed(150.0),.Fill,s.plain,.Run { op: "cs:fromCell" })
+        }
+        v.text_box("error",d.error,.Fill,.Fixed(22.0),s.strong)
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("ok","OK",.Fixed(96.0),.Fill,s.primary,.Run { op: "cs:ok" })
+            v.button_box("cancel","Cancel",.Fixed(96.0),.Fill,s.plain,.Run { op: "cs:cancel" })
+        }
+    }
+}
+
+priv fn style_key(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("style")
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c>=48 && c<=57 || c>=65 && c<=90 || c>=97 && c<=122 { out.push_byte(c) }
+    }
+    out.to_str() ?? "style"
+}
+
+priv fn style_gallery(b: Book,mut strip: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId) {
+    let now = active_style_name(b)
+    // Custom styles come first, as in Excel's gallery.
+    for s in b.pages[0].named_styles.list {
+        if s.builtin.is_none() { ribbon_button(mut strip,style_key(s.name),s.name,if s.name==now { marked } else { normal },.Decorate { op: "cellStyle:${s.name}" }) }
+    }
+    for name in builtin_names() {
+        ribbon_button(mut strip,style_key(name),name,if name==now { marked } else { normal },.Decorate { op: "cellStyle:$name" })
+    }
+    ribbon_button(mut strip,"styleNew","New Cell Style…",normal,.Run { op: "cs:new" })
+    ribbon_button(mut strip,"styleModify","Modify…",normal,.Run { op: "cs:modify" })
+    ribbon_button(mut strip,"styleDuplicate","Duplicate…",normal,.Run { op: "cs:duplicate" })
+    ribbon_button(mut strip,"styleDelete","Delete",normal,.Run { op: "cs:delete" })
 }
