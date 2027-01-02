@@ -29,6 +29,13 @@ cat > "$bundle/Info.plist" <<'PLIST'
 <key>CFBundleTypeExtensions</key><array><string>xlsm</string></array>
 </dict>
 <dict>
+<key>CFBundleTypeName</key><string>OpenDocument spreadsheet</string>
+<key>CFBundleTypeRole</key><string>Editor</string>
+<key>LSHandlerRank</key><string>Alternate</string>
+<key>LSItemContentTypes</key><array><string>org.oasis-open.opendocument.spreadsheet</string></array>
+<key>CFBundleTypeExtensions</key><array><string>ods</string></array>
+</dict>
+<dict>
 <key>CFBundleTypeName</key><string>Delimited text</string>
 <key>CFBundleTypeRole</key><string>Editor</string>
 <key>LSHandlerRank</key><string>Alternate</string>

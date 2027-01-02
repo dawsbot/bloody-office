@@ -38,7 +38,7 @@ Large workbooks have their own benchmarks: 200,000 × 20 values, 50,000 chained 
 
 ## 🧮 Give it a workout
 
-Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit right away.
+Open a CSV, TSV, simple XLSX or OpenDocument (.ods) spreadsheet. Or click **Example** for a budget you can edit right away.
 
 | Try this | Formula |
 |---|---|
@@ -93,7 +93,7 @@ The [function inventory](tests/functions.md) lists the supported and missing fun
 - **Workbook Info** displays the saved location, size, sheet counts and protection state. Use Copy Path or open the file location in the native file manager.
 - **File** lives in the macOS menu bar. On Windows and Linux, click the **File** tab or press Alt+F. Press Escape to return to the grid.
 - **Print** with ⌘P or Ctrl+P. Choose **Print Selection** for the highlighted cells or **Entire Workbook** for visible worksheets. Disjoint areas start on separate pages. Page Layout saves print areas, repeating titles, paper, margins, orientation, headings and gridlines per worksheet in XLSX. Browser preview repeats top rows and fits the columns to the page. The browser controls final pagination.
-- **Save** as XLSX to keep formulas and sheets. Choose **Save a Copy** under File → Save As on Windows or directly in File on Mac to write an XLSX without switching workbooks or clearing unsaved changes. CSV and TSV export the active sheet’s values.
+- **Save** as XLSX to keep formulas and sheets. Choose **Save a Copy** under File → Save As on Windows or directly in File on Mac to write an XLSX without switching workbooks or clearing unsaved changes. CSV and TSV export the active sheet’s values. Choose .ods in the Save As dialog to write an OpenDocument spreadsheet.
 
 ### ⚠️ Keep your originals
 
@@ -312,6 +312,7 @@ In implementation order. Each box covers the full item.
 - Use `TIME(hour, minute, second)` to build a time and `HOUR`, `MINUTE` or `SECOND` to read numeric date/time serials. **Home → Number Format → Time** displays hours, minutes and seconds. Custom formats include `hh:mm` and `h:mm:ss AM/PM`. Use `TIMEVALUE("1:05 PM")` to convert English clock text to a fraction of a day. The time functions accept hours and minutes with optional whole seconds, AM or PM and an optional ISO date prefix. Other locales and fractional seconds in text are unsupported.
 - `VLOOKUP`, `HLOOKUP`, `MATCH`, `XLOOKUP` and `XMATCH` support exact, approximate and wildcard searches. `XLOOKUP` can return a whole row or column and both modern functions accept arrays of search keys, regular expressions and reverse searches. For example, `=XLOOKUP("West",A:A,B:D)` spills three values. Use sorted inputs for classic approximate lookups. `INDIRECT` supports A1 references and R1C1 addresses such as `=INDIRECT("R[-1]C",FALSE)`. `OFFSET` accepts negative heights and widths. Range endpoints can use INDEX, XLOOKUP, INDIRECT and OFFSET, as in `=SUM(A1:INDEX(A1:A10,5))`.
 - XLSX import follows worksheet relationships, including reordered sheets. New tabs get their own worksheet files and relationships.
+- **OpenDocument (.ods)** files open and save from File → Open and Save As. Sheets reads and writes sheets, values, OpenFormula formulas (translated to and from Excel syntax, with cached results), merged cells, column widths, row heights, hidden rows and columns, hidden sheets, workbook and sheet names, bold, italic, fill colours and number, currency, percentage, date and time formats. Repeated rows and cells expand up to 4 million cells. Array formulas come back as one anchor that spills again. Charts, images, comments, borders, fonts other than bold and italic, conditional formats, validation, filters, print settings and protection are not read, and a save writes a new package without them. Saves keep a numbered backup, as for XLSX. Function names outside Excel's and LibreOffice's shared set, format conditions other than the sign, and Excel tables, structured references and external links may not survive. Tests cover hand-written LibreOffice-style files. `./scripts/verify-ods.sh` checks a Sheets-written file against LibreOffice or Excel on the Windows lab; until that has been run, treat compatibility as unverified.
 - Bold and fill edits keep the cell’s number format, border and alignment. Other cells sharing its original style stay unchanged. Merged ranges, validation rules and drawings survive these edits.
 - Sheets refreshes cached results for supported scalar formulas on edited sheets. Other formulas may need recalculation in Excel.
 - Reference another tab with `=SUM('Q1 Sales'!B2:B10)`. Changes to source cells update linked tabs and their saved formula results.
