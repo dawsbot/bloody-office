@@ -21,13 +21,13 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 87 | 48 | 23 |
+| Ribbon commands (below) | 87 | 51 | 21 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
 
 Developer → Controls gained Insert (Form Controls) and Format Control
 with Assign Macro. The Controls row was split, so the totals differ.
-Before the change the ribbon counts were 87 / 46 / 23.
+Before the change the ribbon counts were 87 / 49 / 21.
 
 The Arrange commands (Bring Forward, Send Backward, Selection Pane, Align,
 Group, Rotate) and Home → Find → Select Objects and Selection Pane moved
@@ -85,6 +85,10 @@ A later change added threaded comments: Review → New Threaded Comment,
 Reply, Resolve or Reopen, Delete Thread and Convert to Comments, and moved
 Insert → Comment (threaded) from missing to partial. Before it the ribbon
 counts were 87 / 44 / 24.
+
+A later change added Data → Forecast Sheet, Insert → Timeline and Insert →
+Symbol. The Symbols row was split (Equation is still missing), so the totals
+differ. Before it the ribbon counts were 87 / 46 / 23.
 
 ## File (Backstage)
 
@@ -161,13 +165,14 @@ counts were 87 / 44 / 24.
 | Charts | PivotChart | partial | Chart view of a PivotTable |
 | Sparklines | Line, Column, Win/Loss | partial | **Insert → Sparklines** uses the selection as the data range and puts one sparkline per row just right of it (below a single column). **Clear Sparklines** removes those in the selection. Both undo in one step. Saved and read as x14 sparklineGroups. Sparklines and their data ranges move with row and column inserts and deletes, Insert and Delete Cells, and cut and paste (also to another sheet); one whose cell or whole data range is deleted is removed. Data on another sheet is drawn. High, low, first, last, negative and marker points, the axis and rgb, indexed and theme colors (with tints) from the file are drawn and kept; the Sparkline tab to edit them, axis scaling, line weight and empty-cell options are missing |
 | Filters | Slicer | partial | One linked PivotTable slicer |
-| Filters | Timeline | missing | |
+| Filters | Timeline | partial | New. **Insert → Timeline** (at the end of the tab) on a PivotTable Sheets made whose first field is dates adds a timeline. It shows under the ribbon with YEARS, QUARTERS, MONTHS and DAYS, period tiles with ‹ and ›, **Extend** (the next tile widens the range) and **Clear Filter**; a pick filters the PivotTable's source rows by date, with undo. Timelines in a file are read and drawn, and their parts are kept byte for byte until the level or selection changes; then the timeline and its cache are rewritten. Sheets does not refilter an imported PivotTable, new timelines are not saved to the file yet, and there is one timeline per sheet. See [FIDELITY.md](FIDELITY.md#timelines) |
 | Links | Link | yes | |
 | Comments | Comment (threaded) | partial | **Review → New Threaded Comment** adds one; there is no Insert tab button yet |
 | Text | Text Box | partial | Inserts a white box with a gray outline at the selected cell; type its text in **Shape Format**. Text is one font and size; rich text and fonts from the file are drawn plain |
 | Text | Header & Footer | partial | New. Opens the editor (and Page Layout view, as in Excel) with left, centre and right boxes for the header, footer and, when turned on, the first-page and even-page versions. Buttons insert Page Number, Number of Pages, Date, Time, File Path, File Name, Sheet Name, Bold, Italic and Underline, and common presets; fields show as `&[Page]` like Excel's dialog. Different First Page, Different Odd & Even Pages, Scale with Document and Align with Page Margins. OK is one undo step. Saved and read as `<headerFooter>` with Excel's codes (`&L &C &R`, `&P &N &D &T &F &A &Z`, `&"font,style"`, size, `&B &I &U &S`, `&K` colours). Print preview and printed or PDF pages draw them in the page margins with live page numbers; the Print pane sample shows them. Pictures in headers (`&G`) and theme colours are not drawn, and a whole section prints in its first run's font |
 | Text | WordArt, Signature Line, Object | missing | |
-| Symbols | Equation, Symbol | missing | |
+| Symbols | Symbol | partial | New. **Insert → Symbol** (at the end of the tab) opens a grid of Latin-1, Greek, Currency, Arrows, Math Operators, Box Drawing and Dingbats, searchable by name (for the named characters), the character, its code (U+00E9 or 00e9) or block, with paging and the last 16 symbols used. Insert puts the symbol at the cursor in the cell editor, or replaces the active cell (one undo step). Fonts and subsets, the Special Characters tab, character code entry in other bases, AutoCorrect and Shortcut Key are missing |
+| Symbols | Equation | missing | |
 | Cells | Row Above, Column Left, Worksheet | partial | Excel puts these on Home → Cells |
 
 ## Page Layout
@@ -229,7 +234,7 @@ counts were 87 / 44 / 24.
 | Data Tools | Consolidate | partial | Sum, Count, Average, Max, Min and Product over ranges on any sheet, by position or by top-row and left-column labels; values are written at the active cell in one undo step. Create links to source data is missing |
 | Data Tools | Relationships, Manage Data Model | missing | |
 | Forecast | What-If Analysis (Scenario Manager, Goal Seek, Data Table) | yes | |
-| Forecast | Forecast Sheet | missing | FORECAST.ETS functions work |
+| Forecast | Forecast Sheet | partial | New. **Data → Forecast Sheet** (at the end of the tab) reads the timeline and values from a two-column selection and opens Create Forecast Worksheet: Forecast End (default a third of the history past the last point), Timeline and Values ranges, Confidence Interval (95%), Seasonality (Detect Automatically or Set Manually), Fill Missing Points Using (Interpolation or Zeros), Aggregate Duplicates Using (Average, Count, CountA, Max, Median, Min, Sum) and Include forecast statistics. Create adds a sheet named like Excel's (Sheet2) with Table1: the timeline and values sorted by time, Forecast, Lower and Upper Confidence Bound columns with `=FORECAST.ETS(A14,$B$2:$B$13,$A$2:$A$13,1,1)` and `=C14-FORECAST.ETS.CONFINT(A14,$B$2:$B$13,$A$2:$A$13,0.95,1,1)` as Excel writes them, the statistics table (`FORECAST.ETS.STAT`, Alpha to RMSE) in G:H and a line chart with the four series. Undo on the new sheet removes it in one step. The column chart, Forecast Start and the live preview are missing; see [FIDELITY.md](FIDELITY.md#forecast-sheets) |
 | Outline | Group, Ungroup | yes | |
 | Outline | Subtotal | yes | Inserts SUBTOTAL rows and a grand total, builds the outline; Replace and Remove All |
 | Analyze | Solver | partial | Linear, integer and bounded nonlinear models |
