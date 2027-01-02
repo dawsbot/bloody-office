@@ -1,0 +1,568 @@
+namespace sheets
+
+// Developer → Add-ins → Excel Add-ins. The add-in list is a Sheets
+// preference (addins-v1.txt beside the Recent list), never part of a
+// workbook. It holds only local .xlam and .xla paths with two flags:
+// installed (the add-in loads when Sheets starts) and trusted (the user
+// checked it in the Excel Add-ins dialog). Only a trusted add-in's
+// Workbook_Open and Auto_Open run, and only its code gets the file,
+// process, network and native access the Trust Center allows. An add-in
+// a macro installed (AddIn.Installed = True) loads its functions and
+// macros but runs nothing on its own until the user checks it.
+//
+// A loaded add-in's public Functions become worksheet functions in every
+// workbook (addin_call, from expression.blood). They run in the macro
+// interpreter without a workbook, so, as in Excel, they cannot change
+// cells; arguments arrive as values and ranges as arrays of values.
+
+priv const ADDIN_FILE_LIMIT: u64 = 64000000
+priv const ADDIN_LIMIT: u64 = 64
+// Statements one worksheet call of an add-in function may run.
+priv const ADDIN_UDF_STEPS: u64 = 1000000
+
+priv struct AddinEntry { path: str, installed: bool = false, trusted: bool = false }
+
+// One installed add-in as Sheets read it. `error` says why its project
+// could not be loaded; such an add-in provides nothing.
+priv struct AddinProject {
+    path: str,
+    name: str,
+    sources: Vec<VbaSource> = [],
+    // Public Functions in standard modules: the name and Module.Name.
+    functions: Vec<(str,str)> = [],
+    macros: Vec<MacroEntry> = [],
+    // The workbook module's code name, for Workbook_Open.
+    book: str = "ThisWorkbook",
+    trusted: bool = false,
+    error: str = "",
+}
+
+priv struct AddinState {
+    entries: Vec<AddinEntry> = [],
+    loaded: Vec<AddinProject> = [],
+    // Bumped when the loaded code changes, so pages pick it up (addins_sync).
+    rev: u64 = 0,
+    // The open dialog: "", "excel", "office" or "com", with the Excel
+    // Add-ins list as edited until OK.
+    dialog: str = "",
+    draft: Vec<AddinEntry> = [],
+    selected: u64 = 0,
+    status: str = "",
+    // Installed changes made by macros, applied outside the run.
+    pending: Vec<(str,bool)> = [],
+    // Files Browse… returns instead of showing a panel (--verify-ribbon).
+    probe: Vec<str> = [],
+}
+
+priv struct AddinFunction { project: u64, target: str }
+
+// What each page's evaluator needs: the compiled projects, the sandbox
+// permissions of each and the functions by upper-case name.
+priv struct AddinCode {
+    rev: u64 = 0,
+    mode: u64 = 0,
+    functions: Map<str,AddinFunction> = Map.new(),
+    programs: Vec<VbaProgram> = [],
+    permissions: Vec<VbaPermissions> = [],
+}
+
+// ---------------------------------------------------------------------------
+// The list in the preferences
+
+priv fn addins_path(store: str) -> str {
+    if store.is_empty() || !std.path.OsPath.from_str(store).is_absolute() { return "" }
+    let .Ok(dir) = try std.path.parent(store) else { return "" }
+    std.path.join(dir,"addins-v1.txt")
+}
+
+priv fn addin_path_ok(path: str) -> bool {
+    if path.is_empty() || path.len()>4096 || path.contains("\n") || path.contains("\r") || path.contains("\t") || path.contains("\0") || path.contains("://") { return false }
+    if !std.path.OsPath.from_str(path).is_absolute() { return false }
+    let lower = std.text.ascii_lower_str(path)
+    lower.ends_with(".xlam") || lower.ends_with(".xla")
+}
+
+priv fn addin_name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+// Excel lists an add-in by its title; Sheets uses the file name without
+// its extension.
+priv fn addin_title(path: str) -> str {
+    let name = addin_name(path)
+    let dot = std.text.rfind(name,".") ?? name.len()
+    if dot==0 { name } else { name[0..dot].clone() }
+}
+
+priv fn addins_text(entries: Vec<AddinEntry>) -> str {
+    let out = ""
+    for e in entries { out.push("${if e.installed { "1" } else { "0" }}\t${if e.trusted { "1" } else { "0" }}\t${e.path}\n") }
+    out
+}
+
+priv fn addins_decode(text: str) -> Vec<AddinEntry> {
+    let out: Vec<AddinEntry> = []
+    for row in text.split("\n") {
+        let fields = row.split("\t")
+        if fields.len()!=3 || !addin_path_ok(fields[2]) { continue }
+        let duplicate = for e in out { if same_recent(e.path,fields[2]) { break true } } else { false }
+        if duplicate { continue }
+        let installed = fields[0]=="1"
+        out.push(AddinEntry { path: fields[2].clone(),installed,trusted: installed && fields[1]=="1" })
+        if out.len()>=ADDIN_LIMIT { break }
+    }
+    out
+}
+
+priv fn load_addin_list(mut b: Book) needs { std.sys.Fs } {
+    let path = addins_path(b.recent.store)
+    if path.is_empty() { return }
+    let .Ok(meta) = try std.sys.Fs.lstat(path) else { return }
+    if !(meta.kind is .File) || meta.len>400000 { return }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(data) = text else { return }
+    b.addins.entries = addins_decode(data)
+}
+
+priv fn save_addin_list(b: Book) -> bool needs { std.sys.Fs } {
+    let path = addins_path(b.recent.store)
+    if path.is_empty() { return true }
+    let .Ok(dir) = try std.path.parent(path) else { return false }
+    (try std.sys.Fs.make_dir_all(dir)).is_ok() && (try std.sys.Fs.write_atomic(path,addins_text(b.addins.entries))).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Reading an add-in's project. Nothing runs here.
+
+priv fn addin_functions(sources: Vec<VbaSource>) -> Vec<(str,str)> {
+    let found: Vec<(str,str)> = []
+    for source in sources {
+        if source.class_module { continue }
+        let m = vba_parse(source.text)
+        let module = macro_module_name(m,source)
+        let hidden = false
+        for s in m.statements { if s.kind=="Option" && s.name=="PRIVATE" { hidden = true } }
+        if hidden { continue }
+        for id in m.procedures {
+            let s = m.statements[id]
+            if s.kind!="Function" || s.visibility=="PRIVATE" || s.name.is_empty() { continue }
+            found.push((s.name.clone(),"$module.${s.name}"))
+        }
+    }
+    found
+}
+
+// The add-in's macros as the Macros dialog lists them: 'Tools.xlam'!Name.
+priv fn addin_macros(name: str,sources: Vec<VbaSource>) -> Vec<MacroEntry> {
+    let list = macro_list(sources)
+    for i in 0..list.len() {
+        list[i].addin = name.clone()
+        list[i].name = "'$name'!${list[i].name}"
+    }
+    list
+}
+
+priv fn addin_read(path: str) -> AddinProject needs { std.sys.Fs } {
+    let a = AddinProject { path: path.clone(),name: addin_name(path) }
+    if !addin_path_ok(path) {
+        a.error = "Only .xlam and .xla add-ins can be loaded"
+        return a
+    }
+    let .Ok(meta) = try std.sys.Fs.lstat(path) else {
+        a.error = "The file was not found"
+        return a
+    }
+    if !(meta.kind is .File) || meta.len>ADDIN_FILE_LIMIT {
+        a.error = "The file is not an add-in Sheets can read"
+        return a
+    }
+    let .Ok(bytes) = try std.sys.Fs.read(path) else {
+        a.error = "The file cannot be read"
+        return a
+    }
+    let data = bytes
+    if std.text.ascii_lower_str(path).ends_with(".xla") {
+        let opened = try xls_to_xlsx(data)
+        let .Ok(converted) = opened else {
+            a.error = "The file is not an Excel 97-2003 add-in Sheets can read"
+            return a
+        }
+        data = converted.xlsx.clone()
+    }
+    let .Ok(z) = try zip.Archive.from_bytes_with(data,xlsx_limits()) else {
+        a.error = "The file is not an Excel add-in"
+        return a
+    }
+    let book = macro_code_name(xml_part(z,"xl/workbook.xml") ?? "","workbookPr")
+    if !book.is_empty() { a.book = book }
+    if package_has_vba(data) {
+        let .Ok(sources) = try vba_sources(data) else {
+            a.error = "Its VBA project cannot be read"
+            return a
+        }
+        a.sources = sources
+    }
+    a.functions = addin_functions(a.sources)
+    a.macros = addin_macros(a.name,a.sources)
+    a
+}
+
+// Read every installed add-in again.
+priv fn addins_reload(mut b: Book) needs { std.sys.Fs } {
+    let loaded: Vec<AddinProject> = []
+    for e in b.addins.entries {
+        if !e.installed { continue }
+        let a = addin_read(e.path)
+        a.trusted = e.trusted
+        loaded.push(move a)
+    }
+    if loaded.is_empty() && b.addins.loaded.is_empty() { return }
+    b.addins.loaded = move loaded
+    b.addins.rev += 1
+}
+
+// When Sheets starts: load the checked add-ins and run the opening code of
+// the trusted ones.
+priv fn addins_start(mut b: Book) needs { std.sys.Fs } {
+    load_addin_list(mut b)
+    addins_reload(mut b)
+    addins_sync(mut b)
+    for i in 0..b.addins.loaded.len() { addin_open_events(mut b,i) }
+}
+
+// ---------------------------------------------------------------------------
+// Worksheet functions
+
+priv fn addin_mode(p: Preferences) -> u64 { p.macros*16+p.allow }
+
+// "Disable all macros without notification" turns add-in code off too.
+priv fn addin_code(s: AddinState,p: Preferences) -> AddinCode {
+    let code = AddinCode { rev: s.rev,mode: addin_mode(p) }
+    if p.macros==MACRO_SILENT { return code }
+    for a in s.loaded {
+        if a.sources.is_empty() || !a.error.is_empty() { continue }
+        let index = code.programs.len()
+        code.programs.push(vba_program(a.sources))
+        code.permissions.push(if a.trusted { macro_permissions(p) } else { VbaPermissions {} })
+        for (name,target) in a.functions {
+            let key = std.text.ascii_upper_str(name)
+            if !code.functions.contains(key) { code.functions.insert(key,AddinFunction { project: index,target: target.clone() }) }
+        }
+    }
+    code
+}
+
+priv fn addin_page_stale(p: Page,s: AddinState,mode: u64) -> bool {
+    p.data.addins.rev!=s.rev || !s.loaded.is_empty() && p.data.addins.mode!=mode
+}
+
+// Give every page the current add-in code and recalculate those that
+// change. New sheets pick it up on the next pass of the main loop.
+priv fn addins_sync(mut b: Book) {
+    let mode = addin_mode(b.preferences)
+    let stale = for p in b.pages { if addin_page_stale(p,b.addins,mode) { break true } } else { false }
+    if !stale { return }
+    let code = addin_code(b.addins,b.preferences)
+    for i in 0..b.pages.len() {
+        if !addin_page_stale(b.pages[i],b.addins,mode) { continue }
+        b.pages[i].data.addins = code.clone()
+        recalc(mut b.pages[i])
+    }
+    recalc_links(mut b.pages,false)
+}
+
+priv fn addin_fault(code: i64) -> Fault {
+    match code {
+        2000 => .Null, 2007 => .DivZero, 2023 => .Ref, 2029 => .Name, 2036 => .Num, 2042 => .Missing,
+        2043 => .GettingData, 2045 => .Spill, 2047 => .Blocked, 2049 => .Field, 2050 => .Empty,
+        _ => .Value,
+    }
+}
+
+// A returned Variant as a cell value. Empty shows 0, as in Excel.
+priv fn addin_atom(v: VbaValue) -> Atom {
+    match v.tag {
+        .Empty => .Num(0.0),
+        .Boolean => .Bool(v.i!=0),
+        .String => .Text(v.s.clone()),
+        .Error => .Error(addin_fault(v.i)),
+        .Null | .Object | .Missing | .Array => .Error(.Value),
+        _ => {
+            let .Ok(d) = try vba_to_tag(v,.Double) else { return .Error(.Value) }
+            if d.f.is_finite() { .Num(d.f) } else { .Error(.Num) }
+        },
+    }
+}
+
+// An array result spills: one row for a one-dimensional array, rows by
+// columns for two dimensions.
+priv fn addin_grid(rt: VbaRuntime,v: VbaValue) -> Grid fails { Fault } {
+    if v.tag!=.Array { return scalar(addin_atom(v)) }
+    if v.i<0 || v.i.to_u64()>=rt.arrays.len() { fail .Value }
+    let a = rt.arrays[v.i.to_u64()]
+    if a.lower.is_empty() || a.lower.len()>2 || a.items.is_empty() { fail .Value }
+    let width = if a.lower.len()==1 { a.items.len() } else { std.num.max(a.upper[1]-a.lower[1]+1,1).to_u64() }
+    if width==0 || a.items.len()%width!=0 { fail .Value }
+    let items: Vec<Atom> = []
+    for item in a.items { items.push(addin_atom(item)) }
+    Grid { width,items,array_value: true }
+}
+
+// =NAME(args) for a function of an installed add-in. Arguments are worked
+// out first, then the function runs in a fresh interpreter with no
+// workbook attached.
+priv fn addin_call(mut sh: Sheet,name: str,parts: Vec<str>,depth: u64,mut env: Vec<Binding>) -> Grid fails { Fault } {
+    let .Some(f) = sh.addins.functions.lookup(name) else { fail .Name }
+    if f.project>=sh.addins.programs.len() { fail .Name }
+    let args: Vec<Option<Grid>> = []
+    for part in parts {
+        if part.trim().is_empty() {
+            args.push(.None)
+            continue
+        }
+        let result = try expr(mut sh,part,depth,mut env)
+        match move result {
+            .Ok(g) => args.push(.Some(g)),
+            .Err(e) => {
+                if e is .Limit | .Cycle { fail e }
+                args.push(.Some(scalar(.Error(e))))
+            },
+        }
+    }
+    let started = try vba_start(sh.addins.programs[f.project])
+    let .Ok(rt) = started else { fail .Value }
+    rt.step_limit = ADDIN_UDF_STEPS
+    rt.permissions = sh.addins.permissions[f.project]
+    let values: Vec<VbaValue> = []
+    for a in args {
+        if a is .Some(g) { values.push((try vba_xl_grid_value(mut rt,g)).ok() ?? vba_error_value(2015)) }
+        else { values.push(vba_missing()) }
+    }
+    let out = vba_call_macro(sh.addins.programs[f.project],mut rt,f.target,values)
+    if !out.ok { fail .Value }
+    addin_grid(rt,out.value)?
+}
+
+// ---------------------------------------------------------------------------
+// Running add-in code
+
+priv fn addin_has_handler(sources: Vec<VbaSource>,module: str,proc: str) -> bool {
+    for source in sources {
+        if !source.class_module { continue }
+        let m = vba_parse(source.text)
+        if vba_key_of(macro_module_name(m,source))!=vba_key_of(module) { continue }
+        for id in m.procedures {
+            let s = m.statements[id]
+            if s.kind=="Sub" && vba_key_of(s.name)==vba_key_of(proc) { return true }
+        }
+    }
+    false
+}
+
+// A trusted add-in's Workbook_Open, then its Auto_Open, as Excel runs them
+// when it loads the add-in. An untrusted add-in runs neither.
+priv fn addin_open_events(mut b: Book,i: u64) {
+    if i>=b.addins.loaded.len() || b.preferences.macros==MACRO_SILENT { return }
+    let a = b.addins.loaded[i].clone()
+    if !a.trusted || !a.error.is_empty() || a.sources.is_empty() { return }
+    if addin_has_handler(a.sources,a.book,"Workbook_Open") {
+        b.macros.queue.push(MacroJob { name: "'${a.name}'!${a.book}.Workbook_Open",target: "${a.book}.Workbook_Open",event: true,project: .Some(a.sources.clone()) })
+    }
+    for e in a.macros {
+        if vba_key_of(e.proc)=="AUTO_OPEN" {
+            b.macros.queue.push(MacroJob { name: e.name.clone(),target: e.qualified.clone(),event: true,project: .Some(a.sources.clone()) })
+            break
+        }
+    }
+    macro_pump(mut b)
+}
+
+// The workbook's macros, then each loaded add-in's.
+priv fn macro_choices(b: Book) -> Vec<MacroEntry> {
+    let list = b.macros.macros.clone()
+    for a in b.addins.loaded { for e in a.macros { list.push(e.clone()) } }
+    list
+}
+
+// Run an add-in macro the user chose in the Macros dialog. The add-in's
+// trust stands in for Enable Content; an add-in a macro installed must be
+// checked in Excel Add-ins first.
+priv fn addin_run_macro(mut b: Book,entry: MacroEntry,debug: bool) {
+    b.macros.picker = false
+    let blocked = macro_blocked(b)
+    if !blocked.is_empty() {
+        b.macros.report = .Some(MacroReport { title: entry.name.clone(),failed: true,description: "Cannot run the macro '${entry.name}'. $blocked" })
+        return
+    }
+    for a in b.addins.loaded {
+        if a.name!=entry.addin { continue }
+        if !a.trusted {
+            b.macros.status = "${a.name} was installed by a macro. Check it in Developer → Excel Add-ins to trust it before running its macros."
+            b.info = b.macros.status.clone()
+            return
+        }
+        if b.macros.run.is_some() {
+            b.macros.status = "A macro is already running. Continue it (F5) or stop it (Esc) first."
+            return
+        }
+        macro_enqueue(mut b,MacroJob { name: entry.name.clone(),target: entry.qualified.clone(),debug,project: .Some(a.sources.clone()) })
+        return
+    }
+    b.macros.status = "The add-in ${entry.addin} is no longer loaded"
+}
+
+// ---------------------------------------------------------------------------
+// Application.AddIns for macros
+
+priv fn addins_host(b: Book,mut x: VbaExcel) {
+    x.addins.clear()
+    x.addin_changes.clear()
+    for e in b.addins.entries {
+        x.addins.push(VbaAddin { name: addin_name(e.path),title: addin_title(e.path),installed: e.installed })
+    }
+    x.is_addin = b.is_addin
+}
+
+// Installed changes wait for the main loop (addins_apply_pending), which
+// may read files; IsAddin applies at once.
+priv fn addins_after_run(mut b: Book,x: VbaExcel) {
+    b.is_addin = x.is_addin
+    for (i,on) in x.addin_changes {
+        if i<b.addins.entries.len() { b.addins.pending.push((b.addins.entries[i].path.clone(),on)) }
+    }
+}
+
+// A macro may install an add-in, which then loads untrusted, or remove one.
+priv fn addins_apply_pending(mut b: Book) needs { std.sys.Fs } {
+    if b.addins.pending.is_empty() { return }
+    let changes = std.mem.take(mut b.addins.pending)
+    let changed = false
+    for (path,on) in changes {
+        for i in 0..b.addins.entries.len() {
+            if b.addins.entries[i].path!=path || b.addins.entries[i].installed==on { continue }
+            b.addins.entries[i].installed = on
+            if !on { b.addins.entries[i].trusted = false }
+            changed = true
+        }
+    }
+    if !changed { return }
+    let _ = save_addin_list(b)
+    addins_reload(mut b)
+    addins_sync(mut b)
+}
+
+// ---------------------------------------------------------------------------
+// The dialogs (addins_view.blood draws them)
+
+priv fn addins_pick(mut b: Book) -> str needs { ui.desktop.Host } {
+    if !b.addins.probe.is_empty() {
+        let path = b.addins.probe[0].clone()
+        let rest: Vec<str> = []
+        for i in 1..b.addins.probe.len() { rest.push(b.addins.probe[i].clone()) }
+        b.addins.probe = move rest
+        return path
+    }
+    if std.os.linux() { return b.file_path.clone() }
+    let .Some(paths) = ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: ["xlam","xla"] }) ?? .None else { return "" }
+    if paths.is_empty() { return "" }
+    paths[0].clone()
+}
+
+priv fn addin_checked(e: AddinEntry) -> bool { e.installed && e.trusted }
+
+// OK: keep the list, load what is checked and run the opening code of the
+// add-ins checked just now.
+priv fn addins_apply_draft(mut b: Book) needs { std.sys.Fs } {
+    let before = b.addins.entries.clone()
+    b.addins.entries = std.mem.take(mut b.addins.draft)
+    b.addins.dialog = ""
+    let saved = save_addin_list(b)
+    let fresh: Vec<str> = []
+    for e in b.addins.entries {
+        if !addin_checked(e) { continue }
+        let was = for old in before { if old.path==e.path { break addin_checked(old) } } else { false }
+        if !was { fresh.push(e.path.clone()) }
+    }
+    addins_reload(mut b)
+    addins_sync(mut b)
+    let problems: Vec<str> = []
+    for a in b.addins.loaded { if !a.error.is_empty() { problems.push("${a.name}: ${a.error}") } }
+    for i in 0..b.addins.loaded.len() {
+        if fresh.contains(b.addins.loaded[i].path) { addin_open_events(mut b,i) }
+    }
+    let count = b.addins.loaded.len()-problems.len()
+    b.info = if count==0 { "No add-ins loaded" } else if count==1 { "1 add-in loaded" } else { "$count add-ins loaded" }
+    if !problems.is_empty() { b.info = "${b.info}. ${std.text.join(problems,". ")}" }
+    if !saved { b.info = "${b.info}. The add-in list could not be saved" }
+}
+
+priv fn addins_command(mut b: Book,op: str) -> bool needs { std.sys.Fs, ui.desktop.Host } {
+    if op=="addins:browse" {
+        let path = addins_pick(mut b)
+        if !path.is_empty() { addins_browse(mut b,path) }
+        return true
+    }
+    addins_edit(mut b,op)
+}
+
+// Browse…: add a readable add-in to the list, unchecked.
+priv fn addins_browse(mut b: Book,path: str) needs { std.sys.Fs } {
+    let n = b.addins.draft.len()
+    if !addin_path_ok(path) {
+        b.addins.status = "Choose an Excel add-in (.xlam or .xla)"
+        return
+    }
+    for i in 0..n {
+        if same_recent(b.addins.draft[i].path,path) {
+            b.addins.selected = i
+            b.addins.status = "${addin_title(path)} is already in the list"
+            return
+        }
+    }
+    let a = addin_read(path)
+    if !a.error.is_empty() {
+        b.addins.status = "Cannot add ${a.name}. ${a.error}"
+        return
+    }
+    if n>=ADDIN_LIMIT {
+        b.addins.status = "The list holds up to $ADDIN_LIMIT add-ins"
+        return
+    }
+    b.addins.draft.push(AddinEntry { path: path.clone() })
+    b.addins.selected = n
+    b.addins.status = "Check ${addin_title(path)} to load it. Sheets runs an add-in's code only after you check it here."
+}
+
+// Every dialog command but Browse….
+priv fn addins_edit(mut b: Book,op: str) -> bool needs { std.sys.Fs } {
+    if !op.starts_with("addins:") { return false }
+    let rest = op[7..op.len()].clone()
+    let n = b.addins.draft.len()
+    if rest=="excel" {
+        b.addins.draft = b.addins.entries.clone()
+        b.addins.selected = 0
+        b.addins.status = ""
+        b.addins.dialog = "excel"
+    } else if rest=="office" || rest=="com" { b.addins.dialog = rest.clone() }
+    else if rest=="cancel" { b.addins.dialog = "" }
+    else if rest=="ok" {
+        if b.addins.dialog=="excel" { addins_apply_draft(mut b) } else { b.addins.dialog = "" }
+    } else if rest.starts_with("pick:") {
+        let i = std.num.parse_u64(rest[5..rest.len()]) ?? n
+        if i<n { b.addins.selected = i }
+    } else if rest.starts_with("toggle:") {
+        let i = std.num.parse_u64(rest[7..rest.len()]) ?? n
+        if i<n {
+            b.addins.selected = i
+            let on = !addin_checked(b.addins.draft[i])
+            b.addins.draft[i].installed = on
+            b.addins.draft[i].trusted = on
+            b.addins.status = if on { "${addin_title(b.addins.draft[i].path)} loads and runs its opening code when you choose OK" } else { "" }
+        }
+    } else if rest=="remove" {
+        if b.addins.selected<n {
+            let _ = try b.addins.draft.remove(b.addins.selected)
+            if b.addins.selected>0 && b.addins.selected>=b.addins.draft.len() { b.addins.selected -= 1 }
+            b.addins.status = ""
+        }
+    } else { return false }
+    true
+}

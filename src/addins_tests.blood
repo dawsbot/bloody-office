@@ -1,0 +1,216 @@
+namespace sheets
+
+priv fn addin_test_sources() -> Vec<VbaSource> { [VbaSource { name: "SheetsTools",text: addin_probe_code() }] }
+
+// A workbook whose A1:A3 hold 21, 1 and 2 and whose B1 and B2 call the
+// add-in, with the Recent list (and so the preferences) under /state.
+priv fn addin_test_book() -> Book {
+    let b = Book { pages: [page("Data")] }
+    b.recent.store = "/state/Blood Sheets/recent-v1.txt"
+    put(mut b.pages[0],0,"21")
+    put(mut b.pages[0],16384,"1")
+    put(mut b.pages[0],2*16384,"2")
+    put(mut b.pages[0],1,"=SheetsDouble(A1)")
+    put(mut b.pages[0],16385,"=SHEETSTOTAL(A1:A3)+1")
+    put(mut b.pages[0],2*16384+1,"=Hidden()")
+    recalc(mut b.pages[0])
+    b
+}
+
+// Browse… picks the next probe file.
+priv fn addin_test_browse(mut b: Book) -> bool needs { std.sys.Fs } {
+    let path = b.addins.probe[0].clone()
+    let _ = try b.addins.probe.remove(0)
+    addins_browse(mut b,path)
+    true
+}
+
+priv fn addin_test_install(flags: str) needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    std.sys.Fs.make_dir_all("/addins")?
+    std.sys.Fs.write_atomic("/addins/Tools.xlam",addin_probe_package(addin_test_sources())?)?
+    std.sys.Fs.make_dir_all("/state/Blood Sheets")?
+    std.sys.Fs.write_atomic("/state/Blood Sheets/addins-v1.txt","$flags\t/addins/Tools.xlam\n")?
+}
+
+test "A trusted add-in's functions work in another workbook and its Auto_Open runs at start" {
+    provide { std.sys.MemFs } {
+        addin_test_install("1\t1")?
+        let b = addin_test_book()
+        assert shown(b.pages[0],1)=="#NAME?"
+        addins_start(mut b)
+        assert b.addins.loaded.len()==1 && b.addins.loaded[0].error=="" && b.addins.loaded[0].trusted
+        assert shown(b.pages[0],1)=="42" && shown(b.pages[0],16385)=="25"
+        // Private functions stay private, as in Excel.
+        assert shown(b.pages[0],2*16384+1)=="#NAME?"
+        assert shown(b.pages[0],2)=="opened"
+        // Editing an input recalculates the add-in function.
+        put(mut b.pages[0],0,"5")
+        recalc(mut b.pages[0])
+        assert shown(b.pages[0],1)=="10"
+        // Sheets added later pick the functions up too.
+        let p = page("More")
+        put(mut p,0,"=SheetsDouble(4)")
+        b.pages.push(move p)
+        addins_sync(mut b)
+        assert shown(b.pages[1],0)=="8"
+        // Its macros are listed after the workbook's and run from the dialog.
+        let list = macro_choices(b)
+        assert list.len()==2 && list[1].name=="'Tools.xlam'!MarkD1"
+        let cmds = ui.Cmds.new<Msg>()
+        b.macros.selected = 1
+        macro_action(mut b,.Run,mut cmds)
+        assert shown(b.pages[0],3)=="marked"
+        // Evaluate in a macro sees the add-in's functions as well.
+        let out = book_run_sources(mut b,[VbaSource { name: "M",text: "Function T()\r\n    T = Evaluate(\"SheetsDouble(8)\")\r\nEnd Function\r\n" }],"T")
+        assert out.ok && out.value.f==16.0
+    }
+}
+
+test "An add-in installed but not trusted does not run Auto_Open until it is checked" {
+    provide { std.sys.MemFs } {
+        addin_test_install("1\t0")?
+        let b = addin_test_book()
+        addins_start(mut b)
+        assert b.addins.loaded.len()==1 && !b.addins.loaded[0].trusted
+        assert shown(b.pages[0],2)=="" && b.macros.report.is_none()
+        // Its functions calculate without any extra access, and its macros
+        // are listed but wait for trust.
+        assert shown(b.pages[0],1)=="42"
+        addin_run_macro(mut b,macro_choices(b)[1],false)
+        assert shown(b.pages[0],3)=="" && b.macros.status.contains("Check it in Developer")
+        // The dialog shows it unchecked; checking it and choosing OK trusts it.
+        assert addins_edit(mut b,"addins:excel") && !addin_checked(b.addins.draft[0])
+        assert addins_edit(mut b,"addins:toggle:0") && addin_checked(b.addins.draft[0])
+        assert addins_edit(mut b,"addins:ok") && b.addins.dialog==""
+        assert b.addins.loaded[0].trusted && shown(b.pages[0],2)=="opened"
+        assert std.sys.Fs.read_text("/state/Blood Sheets/addins-v1.txt")?=="1\t1\t/addins/Tools.xlam\n"
+    }
+}
+
+test "An unchecked add-in loads nothing and Disable all macros turns add-in code off" {
+    provide { std.sys.MemFs } {
+        addin_test_install("0\t0")?
+        let b = addin_test_book()
+        addins_start(mut b)
+        assert b.addins.loaded.is_empty() && shown(b.pages[0],1)=="#NAME?" && shown(b.pages[0],2)==""
+        addin_test_install("1\t1")?
+        let silent = addin_test_book()
+        silent.preferences.macros = MACRO_SILENT
+        addins_start(mut silent)
+        assert shown(silent.pages[0],1)=="#NAME?" && shown(silent.pages[0],2)==""
+        silent.preferences.macros = MACRO_NOTIFY
+        addins_sync(mut silent)
+        assert shown(silent.pages[0],1)=="42"
+    }
+}
+
+test "Excel Add-ins Browse adds an add-in unchecked and Cancel keeps the list" {
+    provide { std.sys.MemFs } {
+        addin_test_install("0\t0")?
+        std.sys.Fs.write_atomic("/state/Blood Sheets/addins-v1.txt","")?
+        std.sys.Fs.write_atomic("/addins/notes.txt","hello")?
+        std.sys.Fs.write_atomic("/addins/Broken.xlam","not a zip")?
+        let b = addin_test_book()
+        addins_start(mut b)
+        assert addins_edit(mut b,"addins:excel") && b.addins.dialog=="excel" && b.addins.draft.is_empty()
+        b.addins.probe = ["/addins/notes.txt","/addins/Broken.xlam","/addins/Tools.xlam","/addins/Tools.xlam"]
+        assert addin_test_browse(mut b) && b.addins.draft.is_empty() && b.addins.status.contains(".xlam")
+        assert addin_test_browse(mut b) && b.addins.draft.is_empty() && b.addins.status.contains("not an Excel add-in")
+        assert addin_test_browse(mut b) && b.addins.draft.len()==1 && !addin_checked(b.addins.draft[0])
+        assert b.addins.status.contains("Check Tools")
+        assert addin_test_browse(mut b) && b.addins.draft.len()==1 && b.addins.status.contains("already")
+        assert addins_edit(mut b,"addins:cancel") && b.addins.entries.is_empty()
+        assert addins_edit(mut b,"addins:excel") && addins_edit(mut b,"addins:office") && b.addins.dialog=="office"
+        assert addins_edit(mut b,"addins:com") && b.addins.dialog=="com" && addins_edit(mut b,"addins:ok") && b.addins.dialog==""
+        // Unchecked entries are kept in the preferences for next time.
+        b.addins.probe = ["/addins/Tools.xlam"]
+        assert addins_edit(mut b,"addins:excel") && addin_test_browse(mut b) && addins_edit(mut b,"addins:ok")
+        assert b.addins.loaded.is_empty() && shown(b.pages[0],1)=="#NAME?"
+        assert std.sys.Fs.read_text("/state/Blood Sheets/addins-v1.txt")?=="0\t0\t/addins/Tools.xlam\n"
+        assert addins_edit(mut b,"addins:excel") && addins_edit(mut b,"addins:remove") && addins_edit(mut b,"addins:ok")
+        assert b.addins.entries.is_empty()
+    }
+}
+
+test "The add-in list keeps only local add-in paths" {
+    let list = addins_decode("1\t1\t/a/Tools.xlam\n1\t1\t/a/Tools.xlam\n0\t1\t/a/Old.xla\n1\t1\trelative.xlam\n1\t1\thttps://example.org/x.xlam\n1\t1\t/a/book.xlsx\nbad\n")
+    assert list.len()==2 && list[0].trusted && !list[1].installed && !list[1].trusted
+    assert addins_text(list)=="1\t1\t/a/Tools.xlam\n0\t0\t/a/Old.xla\n"
+}
+
+test "Application.AddIns lists add-ins; Installed = False removes one and True loads it untrusted" {
+    provide { std.sys.MemFs } {
+        addin_test_install("1\t1")?
+        let b = addin_test_book()
+        addins_start(mut b)
+        let code = "Function T()\r\n    T = AddIns.Count & \"|\" & Application.AddIns(1).Name & \"|\" & AddIns(\"Tools\").Title & \"|\" & AddIns2(1).Installed & \"|\" & TypeName(AddIns) & \"|\" & TypeName(Application.AddIns2)\r\nEnd Function\r\nSub Off()\r\n    AddIns(\"Tools.xlam\").Installed = False\r\nEnd Sub\r\nSub OnAgain()\r\n    Dim a As Object\r\n    For Each a In AddIns\r\n        a.Installed = True\r\n    Next a\r\nEnd Sub\r\nSub AddOne()\r\n    AddIns.Add \"/addins/Other.xlam\"\r\nEnd Sub\r\n"
+        let sources: Vec<VbaSource> = [VbaSource { name: "M",text: code }]
+        let out = book_run_sources(mut b,sources,"T")
+        assert out.ok && out.value.s=="1|Tools.xlam|Tools|True|AddIns|AddIns2"
+        assert !book_run_sources(mut b,sources,"AddOne").ok
+        assert book_run_sources(mut b,sources,"Off").ok
+        addins_apply_pending(mut b)
+        assert b.addins.loaded.is_empty() && shown(b.pages[0],1)=="#NAME?"
+        assert book_run_sources(mut b,sources,"OnAgain").ok
+        addins_apply_pending(mut b)
+        assert b.addins.loaded.len()==1 && !b.addins.loaded[0].trusted && shown(b.pages[0],1)=="42"
+        assert std.sys.Fs.read_text("/state/Blood Sheets/addins-v1.txt")?=="1\t0\t/addins/Tools.xlam\n"
+    }
+}
+
+test "Save As Excel Add-in writes an .xlam that reads back as an add-in" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out")?
+        let b = Book { pages: [page("Tools")] }
+        b.macros.sources = addin_test_sources()
+        b.macros.macros = macro_list(b.macros.sources)
+        b.macros.edited = true
+        put(mut b.pages[0],0,"rate")
+        save_to(mut b,.SaveAs,"/out/Tools.xlam")
+        assert b.info=="Saved xlam" && b.is_addin
+        let bytes = std.sys.Fs.read("/out/Tools.xlam")?
+        assert package_is_addin(bytes) && package_main_type(bytes)=="application/vnd.ms-excel.addin.macroEnabled.main+xml"
+        let z = zip.Archive.from_bytes(bytes)?
+        let types = xml_part(z,"[Content_Types].xml")?
+        assert !types.contains("sheet.macroEnabled") && types.contains("application/vnd.ms-office.vbaProject")
+        assert xml_part(z,"xl/workbook.xml")?.contains("<workbookPr")
+        assert xml_part(z,"xl/_rels/workbook.xml.rels")?.contains("relationships/vbaProject")
+        let found = false
+        for m in vba_sources(bytes)? { if m.text.contains("Public Function SheetsDouble(x)") { found = true } }
+        assert found
+        // It opens again as an add-in, and IsAddin reads and sets it.
+        let other = Book { pages: [page("Start")] }
+        assert load_workbook(mut other,"/out/Tools.xlam") && other.is_addin && shown(other.pages[0],0)=="rate"
+        let sources: Vec<VbaSource> = [VbaSource { name: "M",text: "Function T()\r\n    T = ThisWorkbook.IsAddin\r\nEnd Function\r\nSub Plain()\r\n    ThisWorkbook.IsAddin = False\r\nEnd Sub\r\n" }]
+        assert book_run_sources(mut other,sources,"T").value.i==-1
+        assert book_run_sources(mut other,sources,"Plain").ok && !other.is_addin
+        // Saving it as .xlsm makes it a workbook again.
+        save_to(mut other,.SaveAs,"/out/Tools.xlsm")
+        let saved = std.sys.Fs.read("/out/Tools.xlsm")?
+        assert !package_is_addin(saved) && package_main_type(saved)=="application/vnd.ms-excel.sheet.macroEnabled.main+xml"
+        // A plain workbook is not an add-in.
+        assert !package_is_addin(workbook_bytes(Book { pages: [page("Plain")] })?)
+    }
+}
+
+test "Add-in functions take arrays, missing arguments and errors and may return arrays" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/addins")?
+        let code = "Attribute VB_Name = \"Extra\"\r\nPublic Function Pair(a, Optional b = 10)\r\n    Pair = Array(a, b)\r\nEnd Function\r\nPublic Function Grid2()\r\n    Dim g(1 To 2, 1 To 2)\r\n    g(1, 1) = 1: g(1, 2) = \"x\": g(2, 1) = True: g(2, 2) = CVErr(2042)\r\n    Grid2 = g\r\nEnd Function\r\nPublic Function Kind(v)\r\n    Kind = TypeName(v) & IIf(IsError(v), \"!\", \"\")\r\nEnd Function\r\nPublic Function Loop1()\r\n    Do\r\n    Loop\r\nEnd Function\r\n"
+        std.sys.Fs.write_atomic("/addins/Extra.xlam",addin_probe_package([VbaSource { name: "Extra",text: code }])?)?
+        let b = Book { pages: [page("Data")] }
+        b.addins.entries = [AddinEntry { path: "/addins/Extra.xlam",installed: true,trusted: true }]
+        put(mut b.pages[0],0,"=Pair(3)")
+        put(mut b.pages[0],16384,"=Grid2()")
+        put(mut b.pages[0],3*16384,"=Kind(1/0)")
+        put(mut b.pages[0],4*16384,"=Kind(\"a\")")
+        put(mut b.pages[0],5*16384,"=Loop1()")
+        put(mut b.pages[0],6*16384,"=SUM(1,2)")
+        addins_reload(mut b)
+        addins_sync(mut b)
+        assert shown(b.pages[0],0)=="3" && shown(b.pages[0],1)=="10"
+        assert shown(b.pages[0],16384)=="1" && shown(b.pages[0],16385)=="x" && shown(b.pages[0],2*16384)=="TRUE" && shown(b.pages[0],2*16384+1)=="#N/A"
+        assert shown(b.pages[0],3*16384)=="Error!" && shown(b.pages[0],4*16384)=="String"
+        assert shown(b.pages[0],5*16384)=="#VALUE!" && shown(b.pages[0],6*16384)=="3"
+    }
+}

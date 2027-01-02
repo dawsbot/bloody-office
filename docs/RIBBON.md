@@ -21,9 +21,14 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 94 | 60 | 10 |
+| Ribbon commands (below) | 94 | 62 | 9 |
 | Windows shortcuts | 137 | 4 | 9 |
 | Mac shortcuts | 96 | 8 | 3 |
+
+Developer gained the Add-ins group (Excel Add-ins, Add-ins and COM
+Add-ins), and File → Save As gained Excel Add-in (.xlam). The Add-ins row
+was split into two, so the totals differ. Before it the ribbon counts were
+94 / 60 / 10.
 
 Insert gained WordArt, Signature Line, Object and Equation. The Text row
 was split into three, so the totals differ. Before it the ribbon counts
@@ -331,7 +336,8 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Code | Macros | yes | |
 | Code | Record Macro, Use Relative References | partial | Records selecting cells, typing values and formulas (as R1C1), Bold, Fill Color, Number Format, Clear Contents and switching sheets into a Sub in a standard module; other commands, such as fonts, borders, fill series, sorting and inserting rows, are not recorded yet. The status bar shows Recording and stops it. Use Relative References records `ActiveCell.Offset(1, 0).Range("A1").Select` and can be turned on or off while recording |
 | Code | Macro Security | yes | Trust Center settings |
-| Add-ins | Add-ins, Excel Add-ins, COM Add-ins | missing | |
+| Add-ins | Excel Add-ins | partial | New. **Developer → Add-ins → Excel Add-ins** lists add-ins with check boxes; **Browse…** adds an `.xlam` or `.xla` file and **Remove** takes one off the list. The list is kept in Sheets' preferences (`addins-v1.txt`: paths and two flags), never in a workbook. A checked add-in loads when Sheets starts: its project goes into the macro sandbox, its public Functions work as worksheet functions in every workbook (`=SheetsDouble(A1)`), and its macros appear in the Macros dialog as `'Tools.xlam'!Name`. Its Workbook_Open and Auto_Open run when you check it and at each start, but only for an add-in you checked in this dialog: **Browse…** adds a file unchecked (Excel checks it), and an add-in a macro installed (`AddIn.Installed = True`) loads untrusted, so its functions work without file, process, network or native access, its macros do not run and nothing runs on its own. Add-in code gets the same Trust Center permissions as workbook macros, and "Disable all macros without notification" turns it off. `Application.AddIns` and `AddIns2` list the add-ins (Count, Item, For Each, Name, Title, Installed); `Installed` can be set, and `AddIns.Add` is refused. **File → Save As → .xlam** saves the workbook as an add-in: a macro-enabled package whose workbook part has the content type `application/vnd.ms-excel.addin.macroEnabled.main+xml`, the type Excel writes. ECMA-376 and [MS-OFFMACRO2] list only the sheet and template types, and `<workbookPr>` has no add-in attribute, so `Workbook.IsAddin` (readable and settable in VBA) follows the content type. An opened .xlam shows as a workbook. Limits: add-in functions get argument values, with ranges as arrays, not Range objects, and cannot read cells themselves (Excel lets them read cells but not change them); formulas are saved as typed, without a link to the add-in file; `Application.Run` from a workbook macro into an add-in and **Automation…** are not supported. `scripts/verify-workbook.sh --xlam` checks a Sheets .xlam in desktop Excel; it has not been run yet |
+| Add-ins | Add-ins (Office Store), COM Add-ins | partial | New. Both dialogs open and explain why they list nothing. Office Store add-ins are JavaScript web add-ins that need Office's add-in runtime and an online store. COM add-ins are native libraries that would run outside the macro sandbox, so Sheets does not load them |
 | Controls | Insert (Form Controls) | partial | New. Button, Check Box, Option Button, Combo Box, List Box, Spin Button, Scroll Bar, Group Box and Label, placed at the active cell. ActiveX controls are not offered |
 | Controls | Properties (Format Control), Assign Macro | partial | New. Format Control sets the caption, cell link, input range, minimum, maximum and step; Assign Macro steps through the project's macros. Ctrl+click (Command+click) selects a control; Delete removes it. Controls cannot be moved or resized yet |
 | Controls | Design Mode, View Code, Run Dialog | missing | These are for ActiveX controls; UserForms are in progress separately |
