@@ -22,7 +22,7 @@ Review menus.
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
 | Ribbon commands (below) | 94 | 74 | 0 |
-| Windows shortcuts | 141 | 7 | 2 |
+| Windows shortcuts | 141 | 8 | 1 |
 | Mac shortcuts | 98 | 9 | 0 |
 
 New shortcuts: Alt+Q opens a Tell Me box that filters ribbon command names
@@ -33,8 +33,10 @@ opens the existing commands) and F6 (ribbon, formula bar, grid and sheet
 tabs, but not task panes) are partial. On the Mac, Command+T toggles
 absolute references while editing and Command+Shift+X is strikethrough;
 Command+Shift+Z stays Redo, so "select visible cells" is partial.
-Ctrl+Shift+Enter and Ctrl+Shift+PageDown are still missing. Before it the
-shortcut counts were 137 / 4 / 9 on Windows and 96 / 8 / 3 on the Mac.
+Ctrl+Shift+PageDown (group sheets) is now partial: grouping, entry, Clear and
+formatting work, tab Ctrl+click and the Ungroup Sheets menu do not.
+Ctrl+Shift+Enter (legacy array entry) is still missing. Before it the Windows
+shortcut counts were 141 / 7 / 2. Before that the shortcut counts were 137 / 4 / 9 on Windows and 96 / 8 / 3 on the Mac.
 
 The cloud rows now work offline: File → Share, Publish, Account and
 Feedback, Home → Analyze Data and Review → Translate. Each moved from
