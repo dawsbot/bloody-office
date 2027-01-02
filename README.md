@@ -46,7 +46,7 @@ Open a CSV, TSV, simple XLSX, Excel 97-2003 XLS, Excel Binary XLSB or OpenDocume
 | Count distinct regions | `=ROWS(UNIQUE(A1:A5))` |
 | Add the three largest orders | `=SUM(LARGE(C1:C5,{1,2,3}))` |
 
-**[34,015 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. Use a space to intersect ranges, as in `=SUM(A1:B4 B2:C5)`. Parenthesized unions can include multiple areas, as in `=INDEX((A1:B4,D1:E4),2,1,2)`.
+**[34,015 formula results compared with Microsoft Excel for Windows](tests/README.md)** across the fixtures. For comparison, LibreOffice Calc 26.8 matches 40% of the Excel results these fixtures run on it, or 78% of the formulas that don't use ARRAYTOTEXT ([details](tests/README.md#compare-the-fixtures-with-libreoffice-calc)). Use a space to intersect ranges, as in `=SUM(A1:B4 B2:C5)`. Parenthesized unions can include multiple areas, as in `=INDEX((A1:B4,D1:E4),2,1,2)`.
 
 Use `=@C1:C5` for the cell in column C on the formula’s row. Some Excel files store implicit intersection without an explicit operator. Sheets recognizes direct multi-cell ranges, SEQUENCE and selected INDEX formulas in legacy cells. Ambiguous legacy expressions can still differ.
 
