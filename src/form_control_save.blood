@@ -1,0 +1,288 @@
+namespace sheets
+
+// Saving form controls the way Excel 2010 and later writes them: a VML
+// shape in the sheet's legacy drawing, a ctrlProps part and a <control>
+// entry in the worksheet. Sheets whose controls did not change keep every
+// part byte for byte; a changed control rewrites only its own values.
+
+priv const MC_NS: str = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+priv const XDR_NS: str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+
+// Set, replace or (for "") remove one attribute of the first `name` element.
+priv fn put_attr(source: str,name: str,key: str,value: str) -> str fails { Invalid } {
+    let found = elements(source,name)?
+    if found.is_empty() { return source.clone() }
+    let t = found[0].tag
+    if t.attr_qualified(source,key) is .Some(a) {
+        if value.is_empty() { return splice(source,a.name_start-1,a.value_end+1,"") }
+        return splice(source,a.value_start,a.value_end,xml_attr_text(value))
+    }
+    if value.is_empty() { return source.clone() }
+    splice(source,t.name_end,t.name_end," $key=\"${xml_attr_text(value)}\"")
+}
+
+// Set, replace or (for .None) remove one x:ClientData child.
+priv fn put_client(node: str,name: str,value: Option<str>) -> str fails { Invalid } {
+    let client = element(node,"ClientData")?
+    let prefix = node[client.tag.name_start..client.tag.local_start].clone()
+    let found = elements(node[client.tag.end..client.close],name)?
+    let base = client.tag.end
+    if found.len()>0 {
+        let e = found[0]
+        let .Some(v) = value else { return splice(node,base+e.tag.start,base+e.end,"") }
+        if e.tag.kind is .EmptyTag && v.is_empty() { return node.clone() }
+        return splice(node,base+e.tag.start,base+e.end,if v.is_empty() { "<$prefix$name/>" } else { "<$prefix$name>${note_text_xml(v)}</$prefix$name>" })
+    }
+    let .Some(v) = value else { return node.clone() }
+    if client.tag.kind is .EmptyTag { fail .File }
+    splice(node,client.close,client.close,if v.is_empty() { "<$prefix$name/>" } else { "<$prefix$name>${note_text_xml(v)}</$prefix$name>" })
+}
+
+priv fn text_or_none(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
+
+priv fn valued(c: FormControl) -> bool { c.kind=="Spin" || c.kind=="Scroll" }
+priv fn listed(c: FormControl) -> bool { c.kind=="Drop" || c.kind=="List" }
+
+// An edited control's VML shape with its new values.
+priv fn patch_control_shape(node: str,c: FormControl) -> str fails { Invalid } {
+    let out = put_client(node,"FmlaMacro",text_or_none(c.macro))?
+    if c.kind!="Button" && c.kind!="GBox" && c.kind!="Label" { out = put_client(out,"FmlaLink",text_or_none(c.link))? }
+    if listed(c) {
+        out = put_client(out,"FmlaRange",text_or_none(c.range))?
+        out = put_client(out,"Sel",.Some("${c.sel}"))?
+    }
+    if c.kind=="CheckBox" || c.kind=="Radio" { out = put_client(out,"Checked",if c.checked==0 { .None } else { .Some("${c.checked}") })? }
+    if valued(c) {
+        for (key,v) in [("Val",c.val),("Min",c.min),("Max",c.max),("Inc",c.inc),("Page",c.page)] { out = put_client(out,key,.Some("$v"))? }
+    }
+    if vml_caption(out)?!=c.text && (c.kind=="Button" || c.kind=="CheckBox" || c.kind=="Radio" || c.kind=="GBox" || c.kind=="Label") {
+        let boxes = elements(out,"textbox")?
+        if boxes.len()==1 && boxes[0].tag.kind is .StartTag {
+            let align = if c.kind=="Button" { "center" } else { "left" }
+            out = splice(out,boxes[0].tag.end,boxes[0].close,"<div style='text-align:$align'><font face='Calibri' size='220' color='#000000'>${note_text_xml(c.text)}</font></div>")
+        }
+    }
+    out
+}
+
+priv fn control_points(emu: u64) -> str {
+    let hundredths = (emu.to_f64()/127.0+0.5).to_u64()
+    let frac = hundredths%100
+    "${hundredths/100}${if frac==0 { "" } else if frac%10==0 { ".${frac/10}" } else if frac<10 { ".0$frac" } else { ".$frac" }}pt"
+}
+
+priv fn control_anchor(c: FormControl) -> str {
+    let f = c.frame
+    "${f.area.l}, ${f.left/9525}, ${f.area.t}, ${f.top/9525}, ${f.area.r}, ${f.right/9525}, ${f.area.b}, ${f.bottom/9525}"
+}
+
+priv fn client_children(c: FormControl) -> str {
+    let out = "<x:Anchor>${control_anchor(c)}</x:Anchor><x:PrintObject>False</x:PrintObject><x:AutoFill>False</x:AutoFill>"
+    let linked = c.kind!="Button" && c.kind!="GBox" && c.kind!="Label"
+    if c.kind=="CheckBox" || c.kind=="Radio" { out.push("<x:AutoLine>False</x:AutoLine><x:TextVAlign>Center</x:TextVAlign>") }
+    if !c.macro.is_empty() { out.push("<x:FmlaMacro>${note_text_xml(c.macro)}</x:FmlaMacro>") }
+    if c.kind=="Button" { out.push("<x:TextHAlign>Center</x:TextHAlign><x:TextVAlign>Center</x:TextVAlign>") }
+    if linked && !c.link.is_empty() { out.push("<x:FmlaLink>${note_text_xml(c.link)}</x:FmlaLink>") }
+    if listed(c) && !c.range.is_empty() { out.push("<x:FmlaRange>${note_text_xml(c.range)}</x:FmlaRange>") }
+    if (c.kind=="CheckBox" || c.kind=="Radio") && c.checked!=0 { out.push("<x:Checked>${c.checked}</x:Checked>") }
+    if c.kind=="CheckBox" || c.kind=="Radio" || c.kind=="GBox" { out.push("<x:NoThreeD/>") }
+    if listed(c) {
+        out.push("<x:Val>0</x:Val><x:Sel>${c.sel}</x:Sel><x:NoThreeD2/><x:SelType>Single</x:SelType><x:LCT>Normal</x:LCT>")
+        if c.kind=="Drop" { out.push("<x:DropStyle>Combo</x:DropStyle><x:DropLines>${c.lines}</x:DropLines>") }
+    }
+    if valued(c) {
+        out.push("<x:Val>${c.val}</x:Val><x:Min>${c.min}</x:Min><x:Max>${c.max}</x:Max><x:Inc>${c.inc}</x:Inc><x:Page>${c.page}</x:Page>")
+        if c.horiz { out.push("<x:Horiz/>") }
+        if c.kind=="Scroll" { out.push("<x:Dx>16</x:Dx>") }
+    }
+    out
+}
+
+// A new control's VML shape, as Excel writes one.
+priv fn control_shape_xml(p: Page,c: FormControl,z: u64) -> str {
+    let (x,y,w,h) = control_box_emu(p,c)
+    let style = "position:absolute;margin-left:${control_points(x)};margin-top:${control_points(y)};width:${control_points(w)};height:${control_points(h)};z-index:$z;mso-wrap-style:tight"
+    let head = "<v:shape $NOTE_NS id='_x0000_s${c.shape_id}' type='#_x0000_t201' style='$style'"
+    let caption = note_text_xml(c.text)
+    let body = match c.kind {
+        "Button" => " o:button='t' fillcolor='buttonFace [67]' strokecolor='windowText [64]' o:insetmode='auto'><v:fill color2='buttonFace [67]' o:detectmouseclick='t'/><o:lock v:ext='edit' rotation='t'/><v:textbox style='mso-direction-alt:auto' o:singleclick='f'><div style='text-align:center'><font face='Calibri' size='220' color='#000000'>$caption</font></div></v:textbox>",
+        "CheckBox" | "Radio" | "GBox" | "Label" => " filled='f' fillcolor='window [65]' stroked='f' strokecolor='windowText [64]' o:insetmode='auto'><v:path shadowok='t' strokeok='t' fillok='t'/><o:lock v:ext='edit' rotation='t'/><v:textbox style='mso-direction-alt:auto' o:singleclick='f'><div style='text-align:left'><font face='Calibri' size='220' color='#000000'>$caption</font></div></v:textbox>",
+        _ => " stroked='f' strokecolor='windowText [64]' o:insetmode='auto'><o:lock v:ext='edit' rotation='t' text='t'/>",
+    }
+    "$head$body<x:ClientData ObjectType='${vml_kind(c.kind)}'>${client_children(c)}</x:ClientData></v:shape>"
+}
+
+priv fn ctrl_prop_xml(c: FormControl) -> str {
+    let a = " objectType=\"${c.kind}\""
+    if c.kind=="CheckBox" || c.kind=="Radio" {
+        if c.checked==1 { a.push(" checked=\"Checked\"") } else if c.checked==2 { a.push(" checked=\"Mixed\"") }
+    }
+    if listed(c) || valued(c) { a.push(" dx=\"16\"") }
+    if !c.link.is_empty() && c.kind!="Button" && c.kind!="GBox" && c.kind!="Label" { a.push(" fmlaLink=\"${xml_attr_text(c.link)}\"") }
+    if listed(c) && !c.range.is_empty() { a.push(" fmlaRange=\"${xml_attr_text(c.range)}\"") }
+    if c.kind=="Radio" { a.push(" firstButton=\"1\"") }
+    if c.horiz && valued(c) { a.push(" horiz=\"1\"") }
+    if c.kind=="Button" || c.kind=="CheckBox" || c.kind=="Radio" || c.kind=="GBox" || c.kind=="Label" { a.push(" lockText=\"1\"") }
+    if valued(c) { a.push(" max=\"${c.max}\" min=\"${c.min}\" inc=\"${c.inc}\" page=\"${c.page}\" val=\"${c.val}\"") }
+    if listed(c) { a.push(" sel=\"${c.sel}\" val=\"0\"") }
+    if c.kind=="Drop" { a.push(" dropLines=\"${c.lines}\" dropStyle=\"combo\"") }
+    if c.kind=="CheckBox" || c.kind=="Radio" || c.kind=="GBox" || listed(c) { a.push(" noThreeD=\"1\"") }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<formControlPr xmlns=\"$FC_X14_NS\"$a/>"
+}
+
+priv fn patch_ctrl_prop(text: str,c: FormControl) -> str fails { Invalid } {
+    let out = text.clone()
+    if c.kind=="CheckBox" || c.kind=="Radio" { out = put_attr(out,"formControlPr","checked",if c.checked==1 { "Checked" } else if c.checked==2 { "Mixed" } else { "" })? }
+    if c.kind!="Button" && c.kind!="GBox" && c.kind!="Label" { out = put_attr(out,"formControlPr","fmlaLink",c.link)? }
+    if listed(c) {
+        out = put_attr(out,"formControlPr","fmlaRange",c.range)?
+        out = put_attr(out,"formControlPr","sel","${c.sel}")?
+    }
+    if valued(c) {
+        for (key,v) in [("val",c.val),("min",c.min),("max",c.max),("inc",c.inc),("page",c.page)] { out = put_attr(out,"formControlPr",key,"$v")? }
+    }
+    out
+}
+
+priv fn control_anchor_xml(c: FormControl) -> str {
+    let f = c.frame
+    "<anchor moveWithCells=\"1\"><from><xdr:col>${f.area.l}</xdr:col><xdr:colOff>${f.left}</xdr:colOff><xdr:row>${f.area.t}</xdr:row><xdr:rowOff>${f.top}</xdr:rowOff></from><to><xdr:col>${f.area.r}</xdr:col><xdr:colOff>${f.right}</xdr:colOff><xdr:row>${f.area.b}</xdr:row><xdr:rowOff>${f.bottom}</xdr:rowOff></to></anchor>"
+}
+
+priv fn control_entry_xml(c: FormControl,rid: str) -> str {
+    let macro = if c.macro.is_empty() { "" } else { " macro=\"${xml_attr_text(c.macro)}\"" }
+    let alt = if c.kind=="Button" || c.kind=="GBox" || c.kind=="Label" { "" } else { " altText=\"${xml_attr_text(c.name)}\"" }
+    "<mc:AlternateContent xmlns:mc=\"$MC_NS\" xmlns:x14=\"$FC_X14_NS\" xmlns:xdr=\"$XDR_NS\"><mc:Choice Requires=\"x14\"><control xmlns:r=\"$DOC_REL\" shapeId=\"${c.shape_id}\" r:id=\"$rid\" name=\"${xml_attr_text(c.name)}\"><controlPr defaultSize=\"0\" print=\"0\" autoFill=\"0\" autoPict=\"0\"$macro$alt>${control_anchor_xml(c)}</controlPr></control></mc:Choice></mc:AlternateContent>"
+}
+
+// The span of a <control> entry, with the mc:AlternateContent that wraps
+// only it when there is one.
+priv fn control_span(sheet: str,e: Element) -> (u64,u64) {
+    let start = e.tag.start
+    let end = e.end
+    let before = sheet[0..start]
+    let opening = "<mc:AlternateContent"
+    let closing = "</mc:Choice></mc:AlternateContent>"
+    let .Ok(open) = try std.text.rfind(before,opening) else { return (start,end) }
+    let between = sheet[open..start]
+    if between.contains("<control") || between.contains("</") { return (start,end) }
+    if !sheet[end..sheet.len()].starts_with(closing) { return (start,end) }
+    (open,end+closing.len())
+}
+
+priv fn save_page_controls(mut z: zip.Archive,pages: Vec<Page>,i: u64,path: str) fails { Invalid } {
+    let p = pages[i]
+    let controls = settled_controls(pages,i)
+    let sheet = xml_part(z,path)?
+    let parts = note_parts(z,path,sheet)?
+    let adding = false
+    for c in controls { if c.added { adding = true } }
+    if parts.vml.is_empty() {
+        if !adding { return }
+        let id = attach_note_part(mut z,mut parts,"vmlDrawing")?
+        let node = "<legacyDrawing xmlns:r='$DOC_REL' r:id='$id'/>"
+        sheet = insert_xml(sheet,"worksheet",["legacyDrawingHF","picture","oleObjects","controls","webPublishItems","tableParts","extLst"],node)?
+        store_part(mut z,parts.vml,note_vml_root())?
+    }
+    let vml = xml_part(z,parts.vml)?
+    let by_id: Map<u64,u64> = Map.new()
+    for n in 0..controls.len() { by_id.insert(controls[n].shape_id,n) }
+    let gone = std.Set.new()
+    for id in p.deleted_controls { let _ = gone.insert(id) }
+    // VML: drop deleted shapes, rewrite edited ones, append new ones.
+    let out = ""
+    let offset: u64 = 0
+    let z_index: u64 = 1
+    for shape in elements(vml,"shape")? {
+        let node = vml[shape.tag.start..shape.end].clone()
+        z_index += 1
+        let .Some(found) = vml_control(node)? else { continue }
+        if gone.contains(found.shape_id) {
+            out.push(vml[offset..shape.tag.start])
+            offset = shape.end
+            continue
+        }
+        let .Some(n) = by_id.lookup(found.shape_id) else { continue }
+        if !controls[n].edited || controls[n].added { continue }
+        out.push(vml[offset..shape.tag.start])
+        out.push(patch_control_shape(node,controls[n])?)
+        offset = shape.end
+    }
+    out.push(vml[offset..vml.len()])
+    let extra = ""
+    for c in controls {
+        if !c.added { continue }
+        extra.push(control_shape_xml(p,c,z_index))
+        z_index += 1
+    }
+    if !extra.is_empty() {
+        let typed = false
+        for t in elements(out,"shapetype")? { if attr(t.tag,out,"id")=="_x0000_t201" { typed = true } }
+        if !typed { extra = "<v:shapetype $NOTE_NS id='_x0000_t201' coordsize='21600,21600' o:spt='201' path='m,l,21600r21600,l21600,xe'><v:stroke joinstyle='miter'/><v:path shadowok='f' o:extrusionok='f' strokeok='f' fillok='f' o:connecttype='rect'/><o:lock v:ext='edit' shapetype='t'/></v:shapetype>$extra" }
+        out = append_xml(out,"xml",extra)?
+    }
+    if out!=vml { store_part(mut z,parts.vml,out)? }
+    // ctrlProps of edited controls keep their other attributes.
+    for c in controls {
+        if c.added || !c.edited || c.prop.is_empty() || z.find(c.prop).is_none() { continue }
+        let text = xml_part(z,c.prop)?
+        let next = patch_ctrl_prop(text,c)?
+        if next!=text { store_part(mut z,c.prop,next)? }
+    }
+    // Worksheet <control> entries: remove deleted ones, update macros.
+    let rels_changed = false
+    let cut = true
+    while cut {
+        cut = false
+        for e in elements(sheet,"control")? {
+            let id = std.num.parse_u64(attr(e.tag,sheet,"shapeId")) ?? 0
+            if gone.contains(id) {
+                let (a,z2) = control_span(sheet,e)
+                sheet = splice(sheet,a,z2,"")
+                cut = true
+                break
+            }
+        }
+    }
+    for c in controls {
+        if c.added || !c.edited { continue }
+        for e in elements(sheet,"control")? {
+            if (std.num.parse_u64(attr(e.tag,sheet,"shapeId")) ?? 0)!=c.shape_id || !(e.tag.kind is .StartTag) { continue }
+            let inner = sheet[e.tag.start..e.end].clone()
+            let next = put_attr(inner,"controlPr","macro",c.macro)?
+            if next!=inner { sheet = splice(sheet,e.tag.start,e.end,next) }
+            break
+        }
+    }
+    let entries = ""
+    let types = xml_part(z,"[Content_Types].xml")?
+    let types_before = types.clone()
+    for c in controls {
+        if !c.added { continue }
+        let part = free_part(z,types,"xl/ctrlProps/ctrlProp")?
+        store_part(mut z,part,ctrl_prop_xml(c))?
+        types = append_xml(types,"Types","<Override PartName=\"/$part\" ContentType=\"$CTRL_PROP_TYPE\"/>")?
+        let rid = free_rel(parts.rels)?
+        parts.rels = append_xml(parts.rels,"Relationships","<Relationship Id=\"$rid\" Type=\"$CTRL_PROP_REL\" Target=\"../ctrlProps/${part[13..part.len()]}\"/>")?
+        rels_changed = true
+        entries.push(control_entry_xml(c,rid))
+    }
+    if types!=types_before { store_part(mut z,"[Content_Types].xml",types)? }
+    if !entries.is_empty() {
+        if elements(sheet,"controls")?.len()==1 { sheet = append_xml(sheet,"controls",entries)? }
+        else {
+            let block = "<mc:AlternateContent xmlns:mc=\"$MC_NS\" xmlns:x14=\"$FC_X14_NS\"><mc:Choice Requires=\"x14\"><controls>$entries</controls></mc:Choice></mc:AlternateContent>"
+            sheet = insert_xml(sheet,"worksheet",["webPublishItems","tableParts","extLst"],block)?
+        }
+    }
+    let rels_now = if z.find(parts.rel_path).is_some() { xml_part(z,parts.rel_path)? } else { "" }
+    if rels_changed || rels_now!=parts.rels { store_part(mut z,parts.rel_path,parts.rels)? }
+    if sheet!=xml_part(z,path)? { store_part(mut z,path,sheet)? }
+}
+
+priv fn save_controls(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
+    for i in 0..pages.len() {
+        if !pages[i].controls_changed || pages[i].controls_blocked || i>=paths.len() { continue }
+        save_page_controls(mut z,pages,i,paths[i])?
+    }
+}

@@ -1,0 +1,254 @@
+namespace sheets
+
+// Form controls from VBA: Worksheet.Buttons, CheckBoxes, OptionButtons,
+// DropDowns, ListBoxes, Spinners, ScrollBars and GroupBoxes, the controls
+// among Worksheet.Shapes, Shape.OnAction and Shape.ControlFormat. A control
+// object keeps the control's `uid` in host.row; the collection keeps its
+// kind in host.col (0 for every control). Setting Value writes the linked
+// cell, as clicking the control would.
+
+priv fn vba_fc_kinds() -> Vec<str> { ["","Button","CheckBox","Radio","Drop","List","Spin","Scroll","GBox","Label"] }
+
+priv fn vba_fc_collection(key: str) -> u64 {
+    match key {
+        "BUTTONS" => 1, "CHECKBOXES" => 2, "OPTIONBUTTONS" => 3, "DROPDOWNS" => 4, "LISTBOXES" => 5,
+        "SPINNERS" => 6, "SCROLLBARS" => 7, "GROUPBOXES" => 8, "LABELS" => 9, _ => 0,
+    }
+}
+
+priv fn vba_fc_uids(mut p: Page) {
+    let next: u64 = 1
+    for c in p.controls { next = std.num.max(next,c.uid+1) }
+    for i in 0..p.controls.len() {
+        if p.controls[i].uid!=0 { continue }
+        p.controls[i].uid = next
+        next += 1
+    }
+}
+
+// The positions of the controls a collection holds.
+priv fn vba_fc_members(p: Page,kind: u64) -> Vec<u64> {
+    let kinds = vba_fc_kinds()
+    let out: Vec<u64> = []
+    for i in 0..p.controls.len() {
+        if kind==0 || kind<kinds.len() && p.controls[i].kind==kinds[kind] { out.push(i) }
+    }
+    out
+}
+
+priv fn vba_fc(mut rt: VbaRuntime,tab: u64,index: u64) -> VbaValue fails { VbaError } {
+    vba_fc_uids(mut rt.excel.pages[tab])
+    if index>=rt.excel.pages[tab].controls.len() { fail vba_fail(9) }
+    let uid = rt.excel.pages[tab].controls[index].uid
+    vba_xl_object(mut rt,"XLFORMCONTROL",0,VbaHostRef { book: 1, sheet: rt.excel.ids[tab], row: uid })?
+}
+
+priv fn vba_fc_at(rt: VbaRuntime,h: u64) -> (u64,u64) fails { VbaError } {
+    let o = rt.objects[h]
+    let tab = vba_xl_tab_of(rt,o.host.sheet)?
+    let list = rt.excel.pages[tab].controls
+    for i in 0..list.len() { if list[i].uid==o.host.row { return (tab,i) } }
+    fail vba_xl_error(-2147024809,"The item with the specified name wasn't found.")
+}
+
+// A control by name, for Shapes("Button 1") and Buttons("Button 1").
+priv fn vba_fc_named(p: Page,name: str) -> Option<u64> {
+    let want = std.text.upper(name)
+    for i in 0..p.controls.len() { if std.text.upper(p.controls[i].name)==want { return .Some(i) } }
+    .None
+}
+
+priv fn vba_fc_list(mut rt: VbaRuntime,tab: u64,kind: u64) -> VbaValue fails { VbaError } {
+    vba_xl_object(mut rt,"XLFORMCONTROLS",kind,VbaHostRef { book: 1, sheet: rt.excel.ids[tab], col: kind })?
+}
+
+// Worksheet.Buttons and the other collections, or one item of them.
+priv fn vba_fc_sheet_member(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,key: str,args: Vec<VbaArg>) -> Option<VbaValue> fails { VbaError } {
+    let kind = vba_fc_collection(key)
+    if kind==0 { return .None }
+    let list = vba_fc_list(mut rt,tab,kind)?
+    if args.is_empty() { return .Some(list) }
+    .Some(vba_fc_list_member(prog,mut rt,list.i.to_u64(),"ITEM",args)?)
+}
+
+priv fn vba_fc_item(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,kind: u64,key: VbaValue) -> VbaValue fails { VbaError } {
+    let v = vba_xl_scalar(prog,mut rt,key.clone())?
+    let members = vba_fc_members(rt.excel.pages[tab],kind)
+    if v.tag==.String {
+        let want = std.text.upper(v.s)
+        for i in members { if std.text.upper(rt.excel.pages[tab].controls[i].name)==want { return vba_fc(mut rt,tab,i)? } }
+        fail vba_xl_error(1004,"Unable to get the ${vba_fc_kinds()[kind]} property of the Worksheet class")
+    }
+    let n = vba_xl_long(prog,mut rt,v)?
+    if n<1 || n.to_u64()>members.len() { fail vba_xl_error(1004,"Unable to get the Item property of the collection") }
+    vba_fc(mut rt,tab,members[n.to_u64()-1])?
+}
+
+priv fn vba_fc_list_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let o = rt.objects[h]
+    let tab = vba_xl_tab_of(rt,o.host.sheet)?
+    let kind = o.host.col
+    match key {
+        "COUNT" => vba_long(vba_fc_members(rt.excel.pages[tab],kind).len().to_i64()),
+        "ITEM" | "" => {
+            let .Some(k) = vba_arg(args,0,"INDEX") else { fail vba_fail(449) }
+            vba_fc_item(prog,mut rt,tab,kind,k)?
+        },
+        "ADD" => vba_fc_add(prog,mut rt,tab,kind,args)?,
+        "PARENT" => vba_xl_sheet(mut rt,tab)?,
+        _ => fail vba_fail(438),
+    }
+}
+
+priv fn vba_fc_items(mut rt: VbaRuntime,h: u64) -> Vec<VbaValue> fails { VbaError } {
+    let o = rt.objects[h]
+    let tab = vba_xl_tab_of(rt,o.host.sheet)?
+    let out: Vec<VbaValue> = []
+    for i in vba_fc_members(rt.excel.pages[tab],o.host.col) { out.push(vba_fc(mut rt,tab,i)?) }
+    out
+}
+
+priv fn vba_fc_touch(mut p: Page) {
+    p.controls_changed = true
+    p.control_rev += 1
+}
+
+// Buttons.Add(Left, Top, Width, Height), in points from the top-left of A1.
+priv fn vba_fc_add(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,kind: u64,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let kinds = vba_fc_kinds()
+    if kind==0 || kind>=kinds.len() { fail vba_fail(438) }
+    let p = rt.excel.pages[tab]
+    if p.locked { fail vba_xl_error(1004,"The sheet is protected") }
+    if p.controls_blocked || p.controls.len()>=1024 { fail vba_xl_error(1004,"Unable to add the control") }
+    let x = vba_xl_points(prog,mut rt,args,0,"LEFT")?
+    let y = vba_xl_points(prog,mut rt,args,1,"TOP")?
+    let cx = vba_xl_points(prog,mut rt,args,2,"WIDTH")?
+    let cy = vba_xl_points(prog,mut rt,args,3,"HEIGHT")?
+    let p = rt.excel.pages[tab]
+    let c = new_control(p,kinds[kind],Rect { l: 0,t: 0,r: 0,b: 0 })
+    c.frame = control_frame_emu(p,x,y,cx,cy)
+    rt.excel.pages[tab].controls.push(move c)
+    vba_fc_touch(mut rt.excel.pages[tab])
+    vba_fc(mut rt,tab,rt.excel.pages[tab].controls.len()-1)?
+}
+
+priv fn control_frame_emu(p: Page,x: u64,y: u64,cx: u64,cy: u64) -> ChartFrame {
+    let (l,left) = emu_walk(p,true,0,0,x)
+    let (t,top) = emu_walk(p,false,0,0,y)
+    let (r,right) = emu_walk(p,true,l,0,left+cx)
+    let (b,bottom) = emu_walk(p,false,t,0,top+cy)
+    ChartFrame { area: Rect { l,t,r,b },left,top,right,bottom,changed: true }
+}
+
+// Excel's Value: xlOn (1), xlOff (-4146) or xlMixed (2) for check boxes
+// and option buttons, the item number for lists, the value otherwise.
+priv fn vba_fc_value(rt: VbaRuntime,tab: u64,n: u64) -> i64 {
+    let v = control_state(rt.excel.pages,tab,n)
+    let c = rt.excel.pages[tab].controls[n]
+    if c.kind=="CheckBox" || c.kind=="Radio" { return if v==1 { 1 } else if v==2 { 2 } else { -4146 } }
+    v
+}
+
+priv fn vba_fc_set_value(mut rt: VbaRuntime,tab: u64,n: u64,value: i64) fails { VbaError } {
+    let c = rt.excel.pages[tab].controls[n].clone()
+    let v = if c.kind=="CheckBox" || c.kind=="Radio" { if value==1 || value==-1 { 1 } else if value==2 { 2 } else { 0 } } else { value }
+    let m = control_next(rt.excel.pages,tab,n,v)
+    rt.excel.pages[tab].controls = move m.next
+    vba_fc_touch(mut rt.excel.pages[tab])
+    if m.link.is_empty() { return }
+    let .Some((t,k)) = control_cell(rt.excel.pages,tab,m.link) else { return }
+    vba_xl_put(mut rt.excel,t,k,m.text,"")?
+}
+
+priv fn vba_fc_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    vba_xl_flush(mut rt.excel)
+    let (tab,i) = vba_fc_at(rt,h)?
+    let p = rt.excel.pages[tab]
+    let c = p.controls[i]
+    let (x,y,w,hh) = control_box_emu(p,c)
+    match key {
+        "NAME" => vba_str(c.name),
+        "CAPTION" | "TEXT" => vba_str(c.text),
+        "ONACTION" => vba_str(control_target(c.macro)),
+        "VALUE" => vba_long(vba_fc_value(rt,tab,i)),
+        "LISTINDEX" => vba_long(control_state(rt.excel.pages,tab,i)),
+        "LINKEDCELL" => vba_str(c.link),
+        "LISTFILLRANGE" => vba_str(c.range),
+        "LISTCOUNT" => vba_long(control_items(rt.excel.pages,tab,c).len().to_i64()),
+        "LIST" => {
+            let items = control_items(rt.excel.pages,tab,c)
+            let .Some(k) = vba_arg(args,0,"INDEX") else { fail vba_fail(449) }
+            let n = vba_xl_long(prog,mut rt,k)?
+            if n<1 || n.to_u64()>items.len() { fail vba_fail(9) }
+            vba_str(items[n.to_u64()-1])
+        },
+        "MIN" => vba_long(c.min),
+        "MAX" => vba_long(c.max),
+        "SMALLCHANGE" => vba_long(c.inc),
+        "LARGECHANGE" => vba_long(c.page),
+        "DROPDOWNLINES" => vba_long(c.lines.to_i64()),
+        "LEFT" => vba_double(x.to_f64()/VBA_EMU_PER_POINT),
+        "TOP" => vba_double(y.to_f64()/VBA_EMU_PER_POINT),
+        "WIDTH" => vba_double(w.to_f64()/VBA_EMU_PER_POINT),
+        "HEIGHT" => vba_double(hh.to_f64()/VBA_EMU_PER_POINT),
+        // msoFormControl, and the xlFormControl type of each kind.
+        "TYPE" => vba_long(8),
+        "FORMCONTROLTYPE" => vba_long(match c.kind { "Button" => 0, "CheckBox" => 1, "Drop" => 2, "EditBox" => 3, "GBox" => 4, "Label" => 5, "List" => 6, "Radio" => 7, "Scroll" => 8, "Spin" => 9, _ => 0 }),
+        "CONTROLFORMAT" => vba_xl_object(mut rt,"XLFORMCONTROL",1,rt.objects[h].host)?,
+        "PARENT" => vba_xl_sheet(mut rt,tab)?,
+        "SELECT" => vba_empty(),
+        "DELETE" => {
+            if p.locked { fail vba_xl_error(1004,"The object is protected") }
+            let gone = c.clone()
+            let _ = rt.excel.pages[tab].controls.remove(i) catch { _ => fail vba_fail(9) }
+            if !gone.added { rt.excel.pages[tab].deleted_controls.push(gone.shape_id) }
+            vba_fc_touch(mut rt.excel.pages[tab])
+            vba_empty()
+        },
+        _ => fail vba_fail(438),
+    }
+}
+
+priv fn vba_fc_set(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,move value: VbaValue) fails { VbaError } {
+    vba_xl_flush(mut rt.excel)
+    let (tab,i) = vba_fc_at(rt,h)?
+    if rt.excel.pages[tab].locked { fail vba_xl_error(1004,"The object is protected") }
+    match key {
+        "VALUE" | "LISTINDEX" => {
+            let v = vba_xl_long(prog,mut rt,value)?
+            vba_fc_set_value(mut rt,tab,i,v)?
+            return
+        },
+        _ => {},
+    }
+    let text = vba_xl_text(prog,mut rt,value)?
+    let c = rt.excel.pages[tab].controls[i].clone()
+    match key {
+        "NAME" => {
+            if text.is_empty() || text.len()>255 { fail vba_fail(5) }
+            rt.excel.pages[tab].controls[i].name = text
+        },
+        "CAPTION" | "TEXT" => rt.excel.pages[tab].controls[i].text = text,
+        "ONACTION" => rt.excel.pages[tab].controls[i].macro = text,
+        "LINKEDCELL" => {
+            if !text.is_empty() && control_cell(rt.excel.pages,tab,text).is_none() { fail vba_xl_error(1004,"Unable to set the LinkedCell property") }
+            rt.excel.pages[tab].controls[i].link = text
+        },
+        "LISTFILLRANGE" => {
+            if !text.is_empty() && control_area(rt.excel.pages,tab,text).is_none() { fail vba_xl_error(1004,"Unable to set the ListFillRange property") }
+            rt.excel.pages[tab].controls[i].range = text
+        },
+        "MIN" | "MAX" | "SMALLCHANGE" | "LARGECHANGE" | "DROPDOWNLINES" => {
+            let .Some(n) = draft_number(text,0) else { fail vba_fail(5) }
+            if key=="MIN" { rt.excel.pages[tab].controls[i].min = n }
+            else if key=="MAX" { rt.excel.pages[tab].controls[i].max = n }
+            else if key=="SMALLCHANGE" { rt.excel.pages[tab].controls[i].inc = std.num.max(n,1) }
+            else if key=="LARGECHANGE" { rt.excel.pages[tab].controls[i].page = std.num.max(n,1) }
+            else { rt.excel.pages[tab].controls[i].lines = std.num.max(n,1).to_u64() }
+            rt.excel.pages[tab].controls[i].val = clamp_value(rt.excel.pages[tab].controls[i],c.val)
+        },
+        _ => fail vba_fail(438),
+    }
+    rt.excel.pages[tab].controls[i].edited = true
+    vba_fc_touch(mut rt.excel.pages[tab])
+}

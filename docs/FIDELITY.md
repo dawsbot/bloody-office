@@ -143,6 +143,18 @@ has not run.
 | [x] | VBA `Shapes` (Count, Item by index or name, AddShape, AddTextbox, Left, Top, Width, Height, Name, Type, Delete, `TextFrame2.TextRange.Text`, `TextFrame.Characters.Text`, ZOrder, ZOrderPosition, Rotation, IncrementRotation, Flip, Visible, `Shapes.Range(...)` with Count, Item, Group, Ungroup and ZOrder, and `Shape.Ungroup`); see [VBA.md](VBA.md) | Tested in Sheets |
 | [ ] | Drawing turned groups and turned text glyphs, pictures at angles other than quarter turns, groups in groups, effects, gradients, pictures from a URL, cropping, alt text editing, charts in the z-order, charts on copied sheets, copying and pasting charts, and keeping an object's unknown XML when it is copied (copies are rebuilt from the fields Sheets reads, so text formatting beyond the first run's color is dropped) | Not started |
 
+### Form controls
+
+| | Feature | Excel |
+|---|---|---|
+| [x] | Buttons, check boxes, option buttons, combo (drop-down) boxes, list boxes, spinners, scroll bars, group boxes and labels are read from the legacy VML drawing (`x:ClientData` ObjectType, `x:Anchor`, `x:FmlaMacro`, `x:FmlaLink`, `x:FmlaRange`, `x:Checked`, `x:Val`, `x:Min`, `x:Max`, `x:Inc`, `x:Page`, `x:Sel`, `x:DropLines`) and from `xl/ctrlProps/ctrlPropN.xml` with the worksheet's `<control>` names and `controlPr` macros; ctrlProps wins where the two disagree. Unreadable control markup leaves the controls undrawn and the parts untouched | Unverified |
+| [x] | Controls are drawn at their anchors in the flat Windows style: a button with its caption, a check box (checked, cleared or mixed), an option button, a combo box with its arrow and selected item, a list box, spinner arrows, a scroll bar with its thumb and a group box frame with its caption | Unverified |
+| [x] | A click operates the control and writes its linked cell (`TRUE`/`FALSE`, `#N/A` for mixed, the option's position in its group, the selected item or the value), then recalculates; a linked cell typed or calculated drives the control, as in Excel. Option buttons are grouped by the smallest group box that holds their top-left corner. Each click is one undo step with its cell | Tested in Sheets |
+| [x] | A button's (or any control's) assigned macro runs through the ordinary macro path: the Trust Center setting applies, a workbook whose content is not enabled asks first, and Application.Caller returns the control's name | Tested in Sheets |
+| [x] | Developer → Insert adds a Button, Check Box, Option Button, Combo Box, List Box, Spin Button, Scroll Bar, Group Box or Label at the active cell and opens Format Control (caption, cell link, input range, minimum, maximum, step and Assign Macro, which steps through the project's macros); Ctrl+click (Command+click on the Mac) selects a control for Format Control and Delete. Every change undoes | Tested in Sheets |
+| [x] | Saving writes new controls as Excel 2010 and later does: a VML shape (`_x0000_t201`), a ctrlProps part with its Override content type and relationship, and a `<control>` entry with `controlPr` and its anchor inside `mc:AlternateContent Requires="x14"`. An edited control rewrites only its `x:ClientData` values, caption and ctrlProps attributes; a deleted one drops its VML shape and `<control>` entry. Sheets whose controls did not change keep every part byte for byte | Unverified: Excel has not opened these files yet |
+| [ ] | Moving and resizing controls, dragging a scroll bar's thumb, scrolling a long list box, multi-select list boxes, edit boxes and dialog sheets, ActiveX controls (kept untouched), Design Mode, and copying controls with Move or Copy | Not started |
+
 ### Page headers, views and backgrounds
 
 | | Feature | Excel |
