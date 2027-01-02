@@ -1,0 +1,337 @@
+namespace sheets
+
+// Review → Spelling (F7), as Excel's Spelling dialog. The check reads text
+// constants (not formulas, numbers, logicals or errors) row by row from the
+// active cell to the end of the sheet and wraps to A1, or only the selected
+// cells when more than one is selected. Each word the bundled list
+// (lexicon.blood) and the custom dictionary do not know is shown with
+// suggestions. Change and Change All rewrite the word inside the cell text,
+// each in one undo step. Ignore All lasts while Sheets runs; Add to
+// Dictionary and the three options are saved with the app settings
+// (custom-dictionary-v1.txt and spelling-options-v1.txt beside the
+// preferences), never in the workbook. AutoCorrect is not offered.
+
+priv struct SpellCheck {
+    tab: u64 = 0,
+    // The cells to check, in order, and where the check has reached.
+    cells: Vec<u64> = [],
+    at: u64 = 0,
+    offset: u64 = 0,
+    // The word not in the dictionary: its byte span in the cell's text.
+    word: str = "",
+    start: u64 = 0,
+    end: u64 = 0,
+    suggestions: Vec<str> = [],
+    picked: u64 = 0,
+    // The "Not in Dictionary" box; Change uses it when edited.
+    typed: str = "",
+    selection: bool = false,
+    changed: bool = false,
+    done: bool = false,
+}
+
+priv const SPELL_SUGGESTIONS: u64 = 8
+priv const CUSTOM_WORD_LIMIT: u64 = 10000
+
+// The text a cell shows when it is a text constant.
+priv fn spell_text(p: Page,id: u64) -> Option<str> {
+    let raw = p.data.raw.get(id) ?? ""
+    if raw.is_empty() || p.formulas.contains(id) || raw.starts_with("=") || special_class(p,id)!=2 { return .None }
+    .Some(input_label(raw))
+}
+
+// The cell's new input for new text, keeping a leading apostrophe.
+priv fn spell_input(before: str,text: str) -> str {
+    if before.starts_with("'") { return "'$text" }
+    label_input(text)
+}
+
+// Text constants in check order: rows top to bottom, each left to right,
+// starting at the active cell and wrapping, in the selection when it is
+// more than one cell.
+priv fn spell_cells(p: Page,only: bool,area: Rect,start: u64) -> Vec<u64> {
+    let areas: Vec<Rect> = [area]
+    if only { for a in p.extra_ranges { areas.push(a) } }
+    let ids: Vec<u64> = []
+    for k in p.data.raw.keys_view() {
+        if spell_text(p,k).is_none() { continue }
+        if only && !(for a in areas { if contains_cell(a,k) { break true } } else { false }) { continue }
+        ids.push(k)
+    }
+    ids.sort()
+    let out: Vec<u64> = []
+    for k in ids { if k>=start { out.push(k) } }
+    for k in ids { if k<start { out.push(k) } }
+    out
+}
+
+// Open the check on the active sheet, or on `range` of sheet `tab` for
+// VBA's Range.CheckSpelling.
+priv fn spell_open(mut b: Book,range: Option<(u64,Rect)>) {
+    if b.pages[b.tab].editing { b.info = "Finish editing the cell to check spelling"
+        return }
+    load_spelling(mut b.lexicon)
+    let d = SpellCheck { tab: b.tab }
+    if range is .Some((tab,area)) && tab<b.pages.len() {
+        b.tab = tab
+        d.tab = tab
+        d.selection = area!=vba_xl_whole()
+        d.cells = spell_cells(b.pages[tab],true,area,area.t*16384+area.l)
+    } else {
+        let p = b.pages[b.tab]
+        let area = selection(p)
+        d.selection = area.l!=area.r || area.t!=area.b || !p.extra_ranges.is_empty()
+        d.cells = spell_cells(p,d.selection,area,p.selected)
+    }
+    spell_next(mut b,mut d)
+    b.spell = .Some(move d)
+}
+
+// Move to the next word not in a dictionary, or finish.
+priv fn spell_next(mut b: Book,mut d: SpellCheck) {
+    while d.at<d.cells.len() {
+        let id = d.cells[d.at]
+        if can_edit(b.pages[d.tab],id) && spell_text(b.pages[d.tab],id) is .Some(text) {
+            for s in spell_spans(text,b.spell_options) {
+                if s.start<d.offset { continue }
+                let w = text[s.start..s.end].clone()
+                if known_word(b.lexicon,b.custom_words,w) || b.spell_ignored.contains_str(std.text.lower(w)) { continue }
+                d.suggestions = spelling_suggestions(b.lexicon,b.custom_words,w,SPELL_SUGGESTIONS)
+                d.word = w.clone()
+                d.typed = w
+                d.start = s.start
+                d.end = s.end
+                d.picked = 0
+                if !d.selection {
+                    b.pages[d.tab].selected = id
+                    b.pages[d.tab].anchor = .None
+                    b.pages[d.tab].extra_ranges.clear()
+                    b.pages[d.tab].scroll_row = .None
+                }
+                return
+            }
+        }
+        d.at += 1
+        d.offset = 0
+    }
+    d.done = true
+}
+
+// Every word of `text` is in a dictionary, as Application.CheckSpelling
+// answers.
+priv fn spelled_right(lex: Lexicon,custom: std.Set<str>,text: str,o: SpellOptions) -> bool {
+    for s in spell_spans(text,o) { if !known_word(lex,custom,text[s.start..s.end]) { return false } }
+    true
+}
+
+priv fn spell_done_text(d: SpellCheck) -> str {
+    if d.selection { "The spelling check is complete for the selected cells." } else { "The spelling check is complete for the entire sheet." }
+}
+
+// `text` with each whole-word `word` (any case) changed to `to` in the
+// occurrence's case, and where the occurrence at `mark` ends afterwards.
+priv fn spell_replace_all(text: str,word: str,to: str,o: SpellOptions,mark: u64) -> (str,u64) {
+    let out = ""
+    let cursor: u64 = 0
+    let moved = mark
+    let key = std.text.lower(word)
+    for s in spell_spans(text,o) {
+        let w = text[s.start..s.end].clone()
+        if std.text.lower(w)!=key { continue }
+        out.push(text[cursor..s.start])
+        if w==word { out.push(to) } else { out.push(match_case(w,to)) }
+        if s.start==mark { moved = out.len() }
+        cursor = s.end
+    }
+    out.push(text[cursor..text.len()])
+    (out,moved)
+}
+
+priv fn spell_change(mut b: Book,mut d: SpellCheck,all: bool) {
+    let to = if d.typed!=d.word { d.typed.clone() } else if d.picked<d.suggestions.len() { d.suggestions[d.picked].clone() } else { "" }
+    if to.is_empty() || d.at>=d.cells.len() { b.info = "Type the word to change to"
+        return }
+    let tab = d.tab
+    let id = d.cells[d.at]
+    let text = spell_text(b.pages[tab],id) ?? ""
+    if d.end>text.len() || text[d.start..d.end]!=d.word { spell_next(mut b,mut d)
+        return }
+    let edits: Vec<Edit> = []
+    let offset = d.start+to.len()
+    if all {
+        for k in d.cells {
+            if !can_edit(b.pages[tab],k) { continue }
+            let .Some(old) = spell_text(b.pages[tab],k) else { continue }
+            let (next,moved) = spell_replace_all(old,d.word,to,b.spell_options,if k==id { d.start } else { std.u64.MAX })
+            if k==id { offset = moved }
+            if next!=old {
+                let before = b.pages[tab].data.raw.get(k) ?? ""
+                edits.push(Edit { id: k,before: before.clone(),after: spell_input(before,next) })
+            }
+        }
+    } else {
+        let before = b.pages[tab].data.raw.get(id) ?? ""
+        edits.push(Edit { id,before: before.clone(),after: spell_input(before,"${text[0..d.start]}$to${text[d.end..text.len()]}") })
+    }
+    let status = validate_changes(b,tab,edits)
+    if !status.error.is_empty() { b.info = status.error
+        return }
+    apply_clip_edits(mut b,tab,edits,0,0,false)
+    recalc_links(mut b.pages,false)
+    d.changed = true
+    d.offset = offset
+    spell_next(mut b,mut d)
+}
+
+priv fn spell_command(mut b: Book,op: str,mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs } {
+    if !op.starts_with("spell:") { return false }
+    let rest = op[6..op.len()].clone()
+    if rest=="open" { spell_open(mut b,.None)
+        if b.spell.is_some() { cmds.focus(ui.key("spelling").child("dialog").child("spellWord").child("field")) }
+        return true }
+    let .Some(d) = std.mem.take(mut b.spell) else { return true }
+    if d.done || rest=="cancel" {
+        b.info = if d.done { spell_done_text(d) } else { "Ready" }
+        cmds.focus(ui.key("root").child("grid"))
+        return true
+    }
+    if rest.starts_with("pick:") {
+        let n = std.num.parse_u64(rest[5..rest.len()]) ?? 0
+        if n<d.suggestions.len() { d.picked = n
+            d.typed = d.word.clone() }
+    } else if rest=="ignore" {
+        d.offset = d.end
+        spell_next(mut b,mut d)
+    } else if rest=="ignoreAll" {
+        let _ = b.spell_ignored.insert(std.text.lower(d.word))
+        d.offset = d.end
+        spell_next(mut b,mut d)
+    } else if rest=="add" {
+        if b.custom_words.len()<CUSTOM_WORD_LIMIT { let _ = b.custom_words.insert(d.word.clone()) }
+        b.info = if save_custom_words(b) { "Added ${d.word} to the dictionary" } else { "Added ${d.word} for this session; the dictionary could not be saved" }
+        d.offset = d.end
+        spell_next(mut b,mut d)
+    } else if rest=="change" || rest=="changeAll" {
+        spell_change(mut b,mut d,rest=="changeAll")
+    } else if rest=="upper" || rest=="numbers" || rest=="internet" {
+        let o = b.spell_options
+        if rest=="upper" { o.upper = !o.upper } else if rest=="numbers" { o.numbers = !o.numbers } else { o.internet = !o.internet }
+        b.spell_options = o
+        let _ = save_spell_options(b)
+        d.offset = d.start
+        spell_next(mut b,mut d)
+    }
+    b.spell = .Some(move d)
+    true
+}
+
+priv fn spell_setting(mut b: Book,key: str,text: str) -> bool {
+    if key!="spellWord" { return false }
+    if std.mem.take(mut b.spell) is .Some(d) { b.spell = .Some(SpellCheck { typed: text.clone(),..d }) }
+    true
+}
+
+// The custom dictionary and the options, beside the preferences file.
+priv fn proofing_path(store: str,name: str) -> str {
+    let settings = settings_path(store)
+    if settings.is_empty() { return "" }
+    let .Ok(dir) = try std.path.parent(settings) else { return "" }
+    std.path.join(dir,name)
+}
+
+priv fn custom_word_ok(w: str) -> bool {
+    if w.is_empty() || w.len()>128 { return false }
+    for c in w.chars() { if c<32 || c==127 || std.text.is_whitespace(c) { return false } }
+    true
+}
+
+priv fn load_proofing(mut b: Book) needs { std.sys.Fs } {
+    let path = proofing_path(b.recent.store,"custom-dictionary-v1.txt")
+    if !path.is_empty() {
+        if (try std.sys.Fs.lstat(path)) is .Ok(meta) && meta.kind is .File && meta.len<=2000000 {
+            for line in (std.sys.Fs.read_text(path) ?? "").lines() {
+                let w = line.trim().clone()
+                if custom_word_ok(w) && b.custom_words.len()<CUSTOM_WORD_LIMIT { let _ = b.custom_words.insert(w) }
+            }
+        }
+    }
+    let options = proofing_path(b.recent.store,"spelling-options-v1.txt")
+    if options.is_empty() { return }
+    let a = (std.sys.Fs.read_text(options) ?? "").trim().split(" ")
+    if a.len()==3 { b.spell_options = SpellOptions { upper: a[0]!="0",numbers: a[1]!="0",internet: a[2]!="0" } }
+}
+
+priv fn save_proofing_file(b: Book,name: str,text: str) -> bool needs { std.sys.Fs } {
+    let path = proofing_path(b.recent.store,name)
+    if path.is_empty() { return false }
+    let .Ok(dir) = try std.path.parent(path) else { return false }
+    (try std.sys.Fs.make_dir_all(dir)).is_ok() && (try std.sys.Fs.write_atomic(path,text)).is_ok()
+}
+
+priv fn save_custom_words(b: Book) -> bool needs { std.sys.Fs } {
+    let words = b.custom_words.items()
+    words.sort()
+    let text = ""
+    for w in words { text.push("$w\n") }
+    save_proofing_file(b,"custom-dictionary-v1.txt",text)
+}
+
+priv fn save_spell_options(b: Book) -> bool needs { std.sys.Fs } {
+    let o = b.spell_options
+    save_proofing_file(b,"spelling-options-v1.txt","${if o.upper { "1" } else { "0" }} ${if o.numbers { "1" } else { "0" }} ${if o.internet { "1" } else { "0" }}\n")
+}
+
+priv fn spell_dialog_view(b: Book,d: SpellCheck,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    if d.done {
+        v.key(.Enter,ui.Mods {},.Run { op: "spell:cancel" })
+        v.key(.Escape,ui.Mods {},.Run { op: "spell:cancel" })
+        macro_frame(mut v,s,"spelling",440.0,150.0) { mut v =>
+            v.text_box("title","Sheets",.Fill,.Fixed(28.0),s.title)
+            v.text_box("done",spell_done_text(d),.Fill,.Fixed(40.0),s.text)
+            v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+                v.spacer("gap",.Fill,.Fill)
+                v.button_box("ok","OK",.Fixed(96.0),.Fill,s.primary,.Run { op: "spell:cancel" })
+            }
+        }
+        return
+    }
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    v.key(.Enter,ui.Mods {},.Run { op: "spell:change" })
+    v.key(.Escape,ui.Mods {},.Run { op: "spell:cancel" })
+    let id = if d.at<d.cells.len() { d.cells[d.at] } else { 0 }
+    let text = spell_text(b.pages[d.tab],id) ?? ""
+    let o = b.spell_options
+    macro_frame(mut v,s,"spelling",600.0,560.0) { mut v =>
+        v.text_box("title","Spelling: English (United States)",.Fill,.Fixed(28.0),s.title)
+        v.text_box("cell","${label(id)}:  ${if text.len()>90 { "${text[0..std.text.floor_char_boundary(text,90)]}…" } else { text.clone() }}",.Fill,.Fixed(22.0),s.muted)
+        v.text_box("notLabel","Not in Dictionary:",.Fill,.Fixed(20.0),s.muted)
+        v.row("word",ui.Box { h: .Fixed(32.0),gap: 8.0 }) { mut v =>
+            v.field("spellWord","Not in Dictionary",d.typed,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "spellWord",text: t } }
+            v.button_box("ignore","Ignore Once",.Fixed(150.0),.Fill,s.plain,.Run { op: "spell:ignore" })
+        }
+        v.row("body",ui.Box { h: .Fixed(240.0),gap: 8.0 }) { mut v =>
+            v.col("suggestions",ui.Box { h: .Fill,gap: 2.0,style: s.list }) { mut v =>
+                v.text_box("label","Suggestions:",.Fill,.Fixed(22.0),s.muted)
+                if d.suggestions.is_empty() { v.text_box("none","(No Suggestions)",.Fill,.Fixed(24.0),s.muted) }
+                for i in 0..d.suggestions.len() {
+                    v.button_box("sug$i",d.suggestions[i],.Fill,.Fixed(24.0),if i==d.picked && d.typed==d.word { s.chosen } else { s.row },.Run { op: "spell:pick:$i" })
+                }
+            }
+            v.col("actions",ui.Box { w: .Fixed(150.0),h: .Fill,gap: 6.0 }) { mut v =>
+                v.button_box("ignoreAll","Ignore All",.Fill,.Fixed(30.0),s.plain,.Run { op: "spell:ignoreAll" })
+                v.button_box("add","Add to Dictionary",.Fill,.Fixed(30.0),s.plain,.Run { op: "spell:add" })
+                v.spacer("gap",.Fill,.Fixed(12.0))
+                v.button_box("change","Change",.Fill,.Fixed(30.0),s.primary,.Run { op: "spell:change" })
+                v.button_box("changeAll","Change All",.Fill,.Fixed(30.0),s.plain,.Run { op: "spell:changeAll" })
+            }
+        }
+        v.button_box("upper","${if o.upper { "☑" } else { "☐" }} Ignore words in UPPERCASE",.Fill,.Fixed(26.0),s.row,.Run { op: "spell:upper" })
+        v.button_box("numbers","${if o.numbers { "☑" } else { "☐" }} Ignore words that contain numbers",.Fill,.Fixed(26.0),s.row,.Run { op: "spell:numbers" })
+        v.button_box("internet","${if o.internet { "☑" } else { "☐" }} Ignore Internet and file addresses",.Fill,.Fixed(26.0),s.row,.Run { op: "spell:internet" })
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.text_box("language","Dictionary language: English (United States)",.Fill,.Fill,s.muted)
+            v.button_box("cancel",if d.changed { "Close" } else { "Cancel" },.Fixed(96.0),.Fill,s.plain,.Run { op: "spell:cancel" })
+        }
+    }
+}

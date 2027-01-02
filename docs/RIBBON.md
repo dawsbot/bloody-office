@@ -21,9 +21,14 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 93 | 55 | 14 |
-| Windows shortcuts | 135 | 4 | 10 |
-| Mac shortcuts | 94 | 8 | 4 |
+| Ribbon commands (below) | 94 | 55 | 13 |
+| Windows shortcuts | 137 | 4 | 9 |
+| Mac shortcuts | 96 | 8 | 3 |
+
+Review gained Spelling (F7) and Thesaurus (Shift+F7). F7 was a missing
+shortcut row on each platform and Shift+F7 is a new row. Before it the
+counts were 93 / 55 / 14 ribbon commands, 135 / 4 / 10 Windows shortcuts
+and 94 / 8 / 4 Mac shortcuts.
 
 Home → Cells → Insert Cells and Delete Cells now move a whole table,
 add and remove table rows and columns, and refuse only shifts that
@@ -278,7 +283,7 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Group | Command | Status | Notes |
 |---|---|---|---|
 | Proofing | Workbook Statistics | yes | End of sheet, cells with data, tables, PivotTables, formulas, charts, sparklines and notes for the sheet; sheets, the same totals, defined names and macros for the workbook |
-| Proofing | Spelling, Thesaurus | missing | |
+| Proofing | Spelling, Thesaurus | yes | New. **Review → Spelling** (F7) checks text constants (not formulas, numbers, logicals or errors) row by row from the active cell to the end of the sheet, then wraps to A1, or only the selected cells when more than one is selected. The dialog shows the word Not in Dictionary (editable), up to eight suggestions by edit distance, Ignore Once, Ignore All, Add to Dictionary, Change and Change All, and ends with "The spelling check is complete for the entire sheet." (or "for the selected cells."). Change and Change All rewrite the word inside the cell text, each in one undo step, and keep the case of each occurrence. Ignore words in UPPERCASE, Ignore words that contain numbers and Ignore Internet and file addresses are on by default, as in Excel. The dictionary is a bundled American English list (SCOWL size 60, 120,839 words); Add to Dictionary and the options are saved with the app settings, not the workbook. **Review → Thesaurus** (Shift+F7) opens a pane with the meanings, synonyms and antonyms of the active cell's word, a search box, Look Up and Back; Insert puts the picked word in the active cell in place of the word looked up, in one undo step. The thesaurus (from WordNet) covers about 6,000 common words and their inflections; other words get spelling suggestions. VBA has `Range.CheckSpelling`, `Worksheet.CheckSpelling` (the dialog opens when the macro ends) and `Application.CheckSpelling(Word, , IgnoreUppercase)`. AutoCorrect, Undo Last, other languages, and checking notes, comments, charts, text boxes and headers are missing. Sources and licences: [PROOFING.md](PROOFING.md) |
 | Accessibility | Check Accessibility | partial | New. **Review → Check Accessibility** opens a pane that checks every sheet and groups the issues as Excel does. Errors: Missing alternative text on pictures, shapes, groups and charts that are not marked decorative, and No header row specified for tables. Warnings: Merged cells, Default sheet name (Sheet1, Sheet2 and so on, for sheets with content) and Hard-to-read text contrast, the font colour against the fill below the WCAG 2 ratio (4.5:1, or 3:1 for 18 pt or 14 pt bold text). Clicking an issue selects the object or cells on its sheet. Quick fixes: Add alt text (the Alt Text dialog, also on Shape Format and Chart Design), Mark as decorative, Unmerge and Rename sheet. Alt text is saved as the object's cNvPr descr and decorative objects as Office's adec:decorative extension; both load and round trip. Hard-to-read fonts are not checked, as there is no agreed measure for them, nor are hyperlink text, conditional formats, table styles or hidden objects, and there are no Tips yet |
 | Language | Translate | missing | |
 | Comments | New Comment, Delete, Previous, Next, Show Comments | partial | Built on notes. New Comment opens the note editor, Delete removes every note in the selection in one undo step, Previous and Next walk notes row by row, and Show Comments toggles a pane listing the sheet's notes in that order. Threads have their own commands (next row) |

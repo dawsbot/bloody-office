@@ -1,0 +1,175 @@
+namespace sheets
+
+// Review → Thesaurus (Shift+F7): a pane with the meanings and synonyms of
+// the word in the active cell, from the bundled thesaurus (lexicon.blood).
+// Clicking a synonym picks it, Look Up searches for it, and Insert puts it
+// in the active cell in place of the word that was looked up (in one undo
+// step). The search box looks up any word. The thesaurus covers about six
+// thousand common words; a word it does not have gets spelling suggestions.
+
+priv struct ThesaurusPane {
+    open: bool = false,
+    query: str = "",
+    // The headword found and its meanings, or suggestions when none is.
+    head: str = "",
+    meanings: Vec<Meaning> = [],
+    suggestions: Vec<str> = [],
+    picked: str = "",
+    // The word taken from the cell, which Insert replaces.
+    origin: str = "",
+    history: Vec<str> = [],
+    // The first meaning shown; the pane shows THESAURUS_ROWS at a time.
+    first: u64 = 0,
+}
+
+priv const THESAURUS_ROWS: u64 = 4
+
+priv fn plain_options() -> SpellOptions { SpellOptions { upper: false,numbers: false,internet: false } }
+
+priv fn thesaurus_search(mut b: Book,word: str) {
+    load_thesaurus(mut b.lexicon)
+    let t = b.thesaurus
+    t.query = word.trim().clone()
+    let (head,meanings) = thesaurus_lookup(b.lexicon,t.query)
+    t.head = head
+    t.meanings = meanings
+    t.suggestions = []
+    t.picked = ""
+    t.first = 0
+    if t.head.is_empty() && !t.query.is_empty() {
+        load_spelling(mut b.lexicon)
+        let none: std.Set<str> = std.Set.new()
+        for s in spelling_suggestions(b.lexicon,none,t.query,SPELL_SUGGESTIONS) {
+            if thesaurus_lookup(b.lexicon,s).0!="" { t.suggestions.push(s.clone()) }
+        }
+    }
+    b.thesaurus = move t
+}
+
+// The word of the active cell to look up: the first of three letters or
+// more that the thesaurus has, else the first word.
+priv fn cell_word(lex: Lexicon,p: Page) -> str {
+    let .Some(text) = spell_text(p,p.selected) else { return "" }
+    let spans = spell_spans(text,plain_options())
+    if spans.is_empty() { return "" }
+    for s in spans {
+        let w = text[s.start..s.end].clone()
+        if std.text.char_count(w)>=3 && thesaurus_lookup(lex,w).0!="" { return w }
+    }
+    text[spans[0].start..spans[0].end].clone()
+}
+
+priv fn thesaurus_insert(mut b: Book) {
+    let word = b.thesaurus.picked.clone()
+    if word.is_empty() { b.info = "Pick a synonym to insert"
+        return }
+    let tab = b.tab
+    let id = b.pages[tab].selected
+    if !can_edit(b.pages[tab],id) || b.pages[tab].data.spills.contains(id) { b.info = "Protected sheet"
+        return }
+    let before = b.pages[tab].data.raw.get(id) ?? ""
+    if b.pages[tab].formulas.contains(id) || before.starts_with("=") { b.info = "Select a cell with text to replace"
+        return }
+    let text = spell_text(b.pages[tab],id) ?? ""
+    let next = word.clone()
+    let origin = std.text.lower(b.thesaurus.origin)
+    for s in spell_spans(text,plain_options()) {
+        let w = text[s.start..s.end].clone()
+        if origin.is_empty() || std.text.lower(w)!=origin { continue }
+        next = "${text[0..s.start]}${match_case(w,word)}${text[s.end..text.len()]}"
+        break
+    }
+    let edits: Vec<Edit> = [Edit { id,before: before.clone(),after: spell_input(before,next) }]
+    let status = validate_changes(b,tab,edits)
+    if !status.error.is_empty() { b.info = status.error
+        return }
+    apply_clip_edits(mut b,tab,edits,0,0,false)
+    recalc_links(mut b.pages,false)
+    b.thesaurus.origin = word.clone()
+    b.info = "Inserted $word in ${label(id)}"
+}
+
+priv fn thesaurus_command(mut b: Book,op: str,mut cmds: ui.Cmds<Msg>) -> bool {
+    if !op.starts_with("thes:") { return false }
+    let rest = op[5..op.len()].clone()
+    if rest=="open" {
+        load_thesaurus(mut b.lexicon)
+        let word = cell_word(b.lexicon,b.pages[b.tab])
+        b.thesaurus = ThesaurusPane { open: true,origin: word.clone() }
+        b.access.open = false
+        b.comments_pane = false
+        thesaurus_search(mut b,word)
+        cmds.focus(ui.key("root").child("thesaurus").child("heading").child("thesQuery").child("field"))
+        return true
+    }
+    if !b.thesaurus.open { return true }
+    if rest=="close" { b.thesaurus = ThesaurusPane {}
+        cmds.focus(ui.key("root").child("grid"))
+    } else if rest.starts_with("pick:") { b.thesaurus.picked = rest[5..rest.len()].clone()
+    } else if rest.starts_with("look:") || rest=="look" {
+        let word = if rest=="look" { b.thesaurus.picked.clone() } else { rest[5..rest.len()].clone() }
+        if word.is_empty() { return true }
+        b.thesaurus.history.push(b.thesaurus.query.clone())
+        thesaurus_search(mut b,word)
+    } else if rest=="back" {
+        let .Ok(word) = try b.thesaurus.history.pop() else { return true }
+        thesaurus_search(mut b,word)
+    } else if rest=="insert" { thesaurus_insert(mut b)
+    } else if rest=="more" {
+        if b.thesaurus.first+THESAURUS_ROWS<b.thesaurus.meanings.len() { b.thesaurus.first += THESAURUS_ROWS }
+    } else if rest=="fewer" { b.thesaurus.first = if b.thesaurus.first>=THESAURUS_ROWS { b.thesaurus.first-THESAURUS_ROWS } else { 0 } }
+    true
+}
+
+priv fn thesaurus_setting(mut b: Book,key: str,text: str) -> bool {
+    if key!="thesQuery" { return false }
+    if b.thesaurus.open { thesaurus_search(mut b,text) }
+    true
+}
+
+priv fn thesaurus_height(b: Book) -> f32 {
+    let t = b.thesaurus
+    let n = if t.meanings.is_empty() { 1 } else { std.num.min(t.meanings.len()-std.num.min(t.first,t.meanings.len()),THESAURUS_ROWS) }
+    40.0+n.to_f32()*28.0
+}
+
+priv fn thesaurus_pane_view(b: Book,mut v: ui.View<Msg>,height: f32) {
+    let t = b.thesaurus
+    let base = ui.Style { bg: color(0xf7f9f8),color: color(0x1f2a24),pad: ui.Insets.xy(8.0,2.0),clip_children: true,font: ui.Font { size_pt: 13.0,align: .Left },hover_bg: color(0xe5f1ea) }
+    let normal = v.style(base)
+    let muted = v.style(ui.Style { color: color(0x50665a),..base })
+    let header = v.style(ui.Style { bg: color(0xf3f5f4),color: color(0x075832),font: ui.Font { size_pt: 13.0,face: ui.FACE_MEDIUM },..base })
+    let word = v.style(ui.Style { bg: color(0xffffff),border: color(0xd0d7d3),border_w: 1.0,radius: 3.0,font: ui.Font { size_pt: 13.0,align: .Center },..base })
+    let picked = v.style(ui.Style { bg: color(0xd4ecdf),border: color(0x107c41),border_w: 1.0,radius: 3.0,font: ui.Font { size_pt: 13.0,align: .Center },..base })
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,2.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 13.0 } })
+    v.col("thesaurus",ui.Box { h: .Fixed(height),gap: 2.0 }) { mut v =>
+        v.row("heading",ui.Box { h: .Fixed(34.0),gap: 6.0,pad: ui.Insets.xy(0.0,2.0) }) { mut v =>
+            v.text_box("title","Thesaurus",.Fixed(96.0),.Fill,header)
+            v.field("thesQuery","Search for a word",t.query,ui.FieldSpec { style: field,w: .Fixed(220.0),h: .Fill }) { move text => .Setting { key: "thesQuery",text } }
+            if !t.history.is_empty() { v.button_box("back","‹ Back",.Fixed(70.0),.Fill,header,.Run { op: "thes:back" }) }
+            v.text_box("picked",if t.picked.is_empty() { "" } else { "Picked: ${t.picked}" },.Fill,.Fill,muted)
+            if t.first>0 { v.button_box("fewer","‹",.Fixed(30.0),.Fill,header,.Run { op: "thes:fewer" }) }
+            if t.first+THESAURUS_ROWS<t.meanings.len() { v.button_box("more","More ›",.Fixed(70.0),.Fill,header,.Run { op: "thes:more" }) }
+            v.button_box("look","Look Up",.Fixed(80.0),.Fill,header,.Run { op: "thes:look" })
+            v.button_box("insert","Insert",.Fixed(70.0),.Fill,header,.Run { op: "thes:insert" })
+            v.button_box("close","Close",.Fixed(60.0),.Fill,header,.Run { op: "thes:close" })
+        }
+        if t.meanings.is_empty() {
+            v.row("none",ui.Box { h: .Fixed(26.0),gap: 4.0 }) { mut v =>
+                v.text_box("label",if t.query.is_empty() { "Type a word to look up." } else if t.suggestions.is_empty() { "No results found." } else { "No results found. Did you mean:" },.Hug,.Fill,muted)
+                for s in t.suggestions { v.button_box("sug_$s",s,.Hug,.Fill,word,.Run { op: "thes:look:$s" }) }
+            }
+        }
+        for i in std.num.min(t.first,t.meanings.len())..std.num.min(t.meanings.len(),t.first+THESAURUS_ROWS) {
+            let m = t.meanings[i]
+            v.row("meaning$i",ui.Box { h: .Fixed(26.0),gap: 4.0 }) { mut v =>
+                v.text_box("label","${m.synonyms[0]} (${m.pos})",.Fixed(170.0),.Fill,normal)
+                for s in m.synonyms { v.button_box("w_$s",s,.Hug,.Fill,if s==t.picked { picked } else { word },.Run { op: "thes:pick:$s" }) }
+                if !m.antonyms.is_empty() {
+                    v.text_box("antonyms","Antonyms:",.Hug,.Fill,muted)
+                    for s in m.antonyms { v.button_box("a_$s",s,.Hug,.Fill,if s==t.picked { picked } else { word },.Run { op: "thes:pick:$s" }) }
+                }
+            }
+        }
+    }
+}
