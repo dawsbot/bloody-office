@@ -1,0 +1,567 @@
+namespace sheets
+
+// Data → Get & Transform → Existing Connections and Recent Sources, and
+// Data → Queries & Connections → Properties. Inserting a connection creates
+// a session query and loads it with the Power Query refresh, so every read
+// of a file, web or database source goes through the same Allow or Deny
+// request (b.queries.access).
+
+priv struct ConnDialog {
+    // existing, properties or recent
+    mode: str = "existing",
+    selected: u64 = 0,
+    // Existing Connections: table or connection, and where the table goes.
+    how: str = "table",
+    fresh: bool = false,
+    cell: str = "",
+    // Properties: the connection and its unsaved draft.
+    index: u64 = 0,
+    draft: WorkbookConnection = WorkbookConnection {},
+    minutes: str = "60",
+    // Recent Sources: a workbook waiting for permission.
+    pending: str = "",
+    message: str = "",
+}
+
+priv struct ConnChoice { name: str, description: str, table: str = "", index: u64 = 0 }
+
+priv fn connection_kind_label(kind: u64) -> str {
+    match kind {
+        1 => "ODBC",
+        2 => "DAO",
+        3 => "File-based database",
+        4 => "Web query",
+        5 => "OLE DB",
+        6 => "Text file",
+        7 => "ADO",
+        8 => "DSP",
+        _ => "Data model",
+    }
+}
+
+// The workbook's connections, then its tables.
+priv fn connection_choices(b: Book) -> Vec<ConnChoice> {
+    let out: Vec<ConnChoice> = []
+    for i in 0..b.queries.connections.len() {
+        let c = b.queries.connections[i]
+        let about = if c.description.is_empty() { "${connection_kind_label(c.kind)} connection" } else { c.description.clone() }
+        out.push(ConnChoice { name: c.name.clone(),description: about,index: i })
+    }
+    if b.pages.is_empty() { return out }
+    for def in b.pages[0].data.tables {
+        let tab = def.area.t/1048576
+        if tab>=b.pages.len() { continue }
+        out.push(ConnChoice { name: def.title.clone(),description: "Table on ${b.pages[tab].name}!${area_text(local_area(def.area))}",table: def.title.clone() })
+    }
+    out
+}
+
+// "=$A$1", "B4" or "'Sheet 2'!C3": the tab and cell.
+priv fn placement(b: Book, text: str) -> Option<(u64,u64)> {
+    let clean = text.trim()
+    if clean.starts_with("=") { clean = clean[1..clean.len()].clone() }
+    let tab = b.tab
+    let local = clean.clone()
+    let bang = std.text.rfind(clean,"!") ?? clean.len()
+    if bang<clean.len() {
+        let name = clean[0..bang].clone()
+        if name.starts_with("'") && name.ends_with("'") && name.len()>=2 {
+            let inner = name[1..name.len()-1].clone()
+            name = inner.replace("''","'")
+        }
+        let found = for i in 0..b.pages.len() { if std.text.upper(b.pages[i].name)==std.text.upper(name) { break i } } else { b.pages.len() }
+        if found>=b.pages.len() { return .None }
+        tab = found
+        local = clean[bang+1..clean.len()].clone()
+    }
+    let .Ok(r) = try simple_area(std.text.upper(local.replace("$",""))) else { return .None }
+    .Some((tab,r.t*16384+r.l))
+}
+
+priv fn text_source_formula(path: str) -> str {
+    let delimiter = if std.text.ascii_lower_str(path).ends_with(".tsv") { "#(tab)" } else { "," }
+    "let\r\n    Source = Csv.Document(File.Contents(${m_quote(path)}),[Delimiter=\"$delimiter\", Encoding=65001, QuoteStyle=QuoteStyle.None]),\r\n    #\"Promoted Headers\" = Table.PromoteHeaders(Source, [PromoteAllScalars=true])\r\nin\r\n    #\"Promoted Headers\""
+}
+
+priv fn file_stem(path: str) -> str {
+    let file = std.path.file_name(path) ?? "Query"
+    let dot = file.rfind(".") ?? 0
+    if dot>0 { file[0..dot].clone() } else { file }
+}
+
+// Insert the chosen connection or table. Returns whether the dialog is done
+// and the message to show.
+priv fn insert_connection(mut b: Book, d: ConnDialog) -> (bool,str) needs { std.sys.Fs } {
+    let choices = connection_choices(b)
+    if d.selected>=choices.len() { return (false,"Choose a connection or a table") }
+    let c = choices[d.selected]
+    let q = WorkbookQuery { name: "", formula: "", created: true }
+    if !c.table.is_empty() {
+        q.name = unique_query_name(b,c.table)
+        q.formula = table_query_formula(b,c.table)
+    } else {
+        let w = b.queries.connections[c.index].clone()
+        if d.how=="connection" { return (false,"${w.name} is already a connection in this workbook") }
+        let source = ""
+        for item in b.queries.items { if !item.created && !w.location.is_empty() && item.name==w.location { source = item.name.clone() } }
+        q.connection_id = w.id
+        q.connection = w.name.clone()
+        if !source.is_empty() {
+            q.name = unique_query_name(b,source)
+            q.formula = m_name_literal(source)
+        } else if w.command_of=="textPr" && !w.command.is_empty() {
+            q.name = unique_query_name(b,w.name)
+            q.formula = text_source_formula(w.command)
+        } else if w.kind==1 && w.location.is_empty() {
+            q.name = unique_query_name(b,w.name)
+            q.formula = "Odbc.Query(${m_quote(w.name)}, ${m_quote(w.command)})"
+        } else if w.kind==5 && w.location.is_empty() {
+            q.name = unique_query_name(b,w.name)
+            q.formula = "OleDb.DataSource(${m_quote(w.name)}, [Query=${m_quote(w.command)}])"
+        } else { return (false,"Sheets cannot insert ${connection_kind_label(w.kind)} connections yet") }
+    }
+    if d.how=="connection" {
+        b.queries.items.push(q.clone())
+        b.queries.selected = b.queries.items.len()-1
+        b.queries.first_line = 0
+        query_open(mut b)
+        return (true,"Added the connection-only query ${q.name}")
+    }
+    q.load = "Table"
+    if !d.fresh {
+        let .Some((tab,cell)) = placement(b,d.cell) else { return (false,"Enter a cell such as =$$A$$1") }
+        let x = cell%16384
+        let y = cell/16384
+        if y+1>=1048576 { return (false,"Choose a cell above the last row") }
+        if b.pages[tab].locked { return (false,"Unprotect the sheet to insert data there") }
+        if occupied(b.pages[tab],cell) || occupied(b.pages[tab],cell+16384) { return (false,"Choose an empty cell. The new table needs ${label(cell)} and the cell below it") }
+        let area = table_bounds(tab,Rect { l: x,t: y,r: x,b: y+1 })
+        for def in b.pages[0].data.tables { if intersects(def.area,area) { return (false,"The new table would overlap table ${def.title}") } }
+        q.placed = true
+        q.place_tab = tab
+        q.place_cell = cell
+    }
+    query_open(mut b)
+    (true,add_query(mut b,q))
+}
+
+priv fn open_properties(mut b: Book) {
+    if b.queries.connections.is_empty() {
+        b.info = "This workbook has no connections"
+        return
+    }
+    let index: u64 = 0
+    if b.queries.selected<b.queries.items.len() {
+        let id = b.queries.items[b.queries.selected].connection_id
+        for i in 0..b.queries.connections.len() { if id>0 && b.queries.connections[i].id==id { index = i } }
+    }
+    b.conn_dialog = .Some(properties_dialog(b,index))
+}
+
+priv fn properties_dialog(b: Book, index: u64) -> ConnDialog {
+    let c = b.queries.connections[index].clone()
+    let minutes = if c.interval>0 { "${c.interval}" } else { "60" }
+    ConnDialog { mode: "properties",index,draft: move c,minutes }
+}
+
+priv fn apply_properties(mut b: Book, mut d: ConnDialog) -> bool {
+    let c = d.draft.clone()
+    c.name = c.name.trim()
+    if c.name.is_empty() { d.message = "Enter a connection name"
+        return false }
+    for i in 0..b.queries.connections.len() {
+        if i!=d.index && std.text.upper(b.queries.connections[i].name)==std.text.upper(c.name) { d.message = "Another connection is already named ${c.name}"
+            return false }
+    }
+    if c.interval>0 {
+        let minutes = std.num.parse_u64(d.minutes.trim()) ?? 0
+        if minutes==0 || minutes>32767 { d.message = "Enter a refresh interval from 1 to 32767 minutes"
+            return false }
+        c.interval = minutes
+    }
+    let old = b.queries.connections[d.index].clone()
+    let changed = old.name!=c.name || old.description!=c.description || old.interval!=c.interval || old.refresh_on_load!=c.refresh_on_load ||
+        old.background!=c.background || old.save_password!=c.save_password || old.command!=c.command || !same_tables(old.tables,c.tables)
+    c.edited = old.edited || changed
+    c.waited = 0
+    for i in 0..b.queries.items.len() { if b.queries.items[i].connection_id==c.id && c.id>0 { b.queries.items[i].connection = c.name.clone() } }
+    b.queries.connections[d.index] = c
+    if changed { b.dirty = true }
+    b.info = "Connection properties saved"
+    true
+}
+
+priv fn same_tables(a: Vec<ConnectionTable>, b: Vec<ConnectionTable>) -> bool {
+    if a.len()!=b.len() { return false }
+    for i in 0..a.len() { if a[i].adjust_width!=b[i].adjust_width || a[i].preserve_formatting!=b[i].preserve_formatting { return false } }
+    true
+}
+
+priv fn toggle_property(mut d: ConnDialog, key: str) {
+    if key=="background" { d.draft.background = !d.draft.background }
+    if key=="open" { d.draft.refresh_on_load = !d.draft.refresh_on_load }
+    if key=="password" { d.draft.save_password = !d.draft.save_password }
+    if key=="every" { d.draft.interval = if d.draft.interval>0 { 0 } else { std.num.max(std.num.parse_u64(d.minutes.trim()) ?? 60,1) } }
+    if key=="adjust" || key=="preserve" {
+        for i in 0..d.draft.tables.len() {
+            if key=="adjust" { d.draft.tables[i].adjust_width = !d.draft.tables[i].adjust_width }
+            else { d.draft.tables[i].preserve_formatting = !d.draft.tables[i].preserve_formatting }
+        }
+    }
+}
+
+// Open a recent source: text files through the Power Query import, which
+// asks before reading a file not yet allowed; workbooks once allowed.
+priv fn open_recent_source(mut b: Book, mut d: ConnDialog, s: RecentSource) -> bool needs { std.sys.Fs } {
+    if s.kind=="text" {
+        b.conn_dialog = .None
+        query_open(mut b)
+        if b.queries.access.files.contains(s.path) { b.info = add_text_query(mut b,s.path) }
+        else {
+            remember_source(mut b,"text",s.path)
+            b.info = add_query(mut b,WorkbookQuery { name: unique_query_name(b,file_stem(s.path)),formula: text_source_formula(s.path),load: "Table",created: true })
+        }
+        b.clip_notice = true
+        return true
+    }
+    if !b.queries.access.files.contains(s.path) {
+        d.pending = "file:${s.path}"
+        d.message = "Recent Sources wants to open ${s.path}. Sheets blocks it until you allow it."
+        return false
+    }
+    b.conn_dialog = .None
+    remember_source(mut b,"workbook",s.path)
+    request_book(mut b,.Open { path: s.path.clone() })
+    true
+}
+
+priv fn conn_command(mut b: Book, op: str, mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs } {
+    if !op.starts_with("conn:") { return false }
+    let rest = op[5..op.len()].clone()
+    if rest=="existing" {
+        let p = b.pages[b.tab]
+        b.conn_dialog = .Some(ConnDialog { cell: "=${absolute_cell(p.selected%16384,p.selected/16384)}" })
+        return true
+    }
+    if rest=="recent" {
+        load_sources(mut b)
+        b.conn_dialog = .Some(ConnDialog { mode: "recent" })
+        return true
+    }
+    if rest=="properties" {
+        open_properties(mut b)
+        return true
+    }
+    let .Some(d) = b.conn_dialog.clone() else { return true }
+    if rest=="close" {
+        b.conn_dialog = .None
+        cmds.focus(ui.key("root").child("grid"))
+        return true
+    }
+    d.message = ""
+    if rest.starts_with("pick:") { d.selected = std.num.parse_u64(rest[5..rest.len()]) ?? 0 }
+    else if rest=="how:table" { d.how = "table" }
+    else if rest=="how:connection" { d.how = "connection" }
+    else if rest=="place:cell" { d.fresh = false }
+    else if rest=="place:sheet" { d.fresh = true }
+    else if rest=="insert" {
+        let (done,message) = insert_connection(mut b,d)
+        if done {
+            b.conn_dialog = .None
+            b.info = message
+            b.clip_notice = true
+            cmds.focus(ui.key("root").child("grid"))
+            return true
+        }
+        d.message = message
+    } else if rest.starts_with("prop:") { toggle_property(mut d,rest[5..rest.len()]) }
+    else if rest=="previous" || rest=="next" {
+        let n = b.queries.connections.len()
+        if n>0 { d = properties_dialog(b,if rest=="next" { (d.index+1)%n } else { (d.index+n-1)%n }) }
+    } else if rest=="apply" {
+        if apply_properties(mut b,mut d) {
+            b.conn_dialog = .None
+            cmds.focus(ui.key("root").child("grid"))
+            return true
+        }
+    } else if rest.starts_with("source:") {
+        let i = std.num.parse_u64(rest[7..rest.len()]) ?? std.u64.MAX
+        if i<b.sources.len() {
+            d.selected = i
+            d.pending = ""
+            if open_recent_source(mut b,mut d,b.sources[i].clone()) { return true }
+        }
+    } else if rest=="allow" && d.pending.starts_with("file:") && d.selected<b.sources.len() {
+        let _ = b.queries.access.files.insert(d.pending[5..d.pending.len()].clone())
+        d.pending = ""
+        if open_recent_source(mut b,mut d,b.sources[d.selected].clone()) { return true }
+    } else if rest=="deny" {
+        d.pending = ""
+        d.message = "Access to the file was denied"
+    } else if rest=="clearSources" { forget_sources(mut b) }
+    b.conn_dialog = .Some(d)
+    true
+}
+
+priv fn conn_setting(mut b: Book, key: str, text: str) -> bool {
+    if !(key=="connCell" || key=="connName" || key=="connDescription" || key=="connCommand" || key=="connMinutes") { return false }
+    let .Some(d) = b.conn_dialog.clone() else { return false }
+    if key=="connCell" { d.cell = text.clone() }
+    if key=="connName" { d.draft.name = text.clone() }
+    if key=="connDescription" { d.draft.description = text.clone() }
+    if key=="connCommand" { d.draft.command = text.clone() }
+    if key=="connMinutes" { d.minutes = text.clone() }
+    b.conn_dialog = .Some(d)
+    true
+}
+
+priv fn check_mark(on: bool) -> str { if on { "☑" } else { "☐" } }
+
+priv fn radio_mark(on: bool) -> str { if on { "◉" } else { "○" } }
+
+priv fn conn_dialog_view(b: Book, d: ConnDialog, mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    let warning = v.style(ui.Style { bg: color(0xfff4ce),color: color(0x3b2f00),pad: ui.Insets.xy(8.0,2.0),font: ui.Font { size_pt: 13.0,align: .Left } })
+    v.key(.Escape,ui.Mods {},.Run { op: "conn:close" })
+    if d.mode=="properties" { properties_view(b,d,s,field,mut v)
+        return }
+    if d.mode=="recent" { recent_sources_view(b,d,s,warning,mut v)
+        return }
+    let choices = connection_choices(b)
+    macro_frame(mut v,s,"existingConnections",700.0,470.0) { mut v =>
+        v.text_box("title","Existing Connections",.Fill,.Fixed(28.0),s.title)
+        v.col("list",ui.Box { h: .Fixed(200.0),style: s.list }) { mut v =>
+            v.row("head",ui.Box { h: .Fixed(24.0) }) { mut v =>
+                v.text_box("name","Name",.Fixed(220.0),.Fill,s.strong)
+                v.text_box("description","Description",.Fill,.Fill,s.strong)
+            }
+            if choices.is_empty() { v.text_box("empty","This workbook has no connections or tables.",.Fill,.Fixed(24.0),s.muted) }
+            let first = if d.selected>=7 { d.selected-6 } else { 0 }
+            for i in first..std.num.min(first+7,choices.len()) {
+                let style = if i==d.selected { s.chosen } else { s.row }
+                v.row("item$i",ui.Box { h: .Fixed(24.0) }) { mut v =>
+                    v.button_box("name",choices[i].name,.Fixed(220.0),.Fill,style,.Run { op: "conn:pick:$i" })
+                    v.button_box("description",choices[i].description,.Fill,.Fill,style,.Run { op: "conn:pick:$i" })
+                }
+            }
+        }
+        v.text_box("howTitle","Select how you want to view this data in your workbook.",.Fill,.Fixed(22.0),s.text)
+        v.row("how",ui.Box { h: .Fixed(30.0),gap: 8.0 }) { mut v =>
+            v.button_box("table","${radio_mark(d.how=="table")} Table",.Fixed(120.0),.Fill,s.plain,.Run { op: "conn:how:table" })
+            v.button_box("connection","${radio_mark(d.how=="connection")} Only Create Connection",.Fixed(230.0),.Fill,s.plain,.Run { op: "conn:how:connection" })
+        }
+        if d.how=="table" {
+            v.row("place",ui.Box { h: .Fixed(32.0),gap: 8.0 }) { mut v =>
+                v.button_box("cell","${radio_mark(!d.fresh)} Existing worksheet:",.Fixed(190.0),.Fill,s.plain,.Run { op: "conn:place:cell" })
+                v.field("connCell","=$$A$$1",d.cell,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "connCell",text: t } }
+                v.button_box("sheet","${radio_mark(d.fresh)} New worksheet",.Fixed(160.0),.Fill,s.plain,.Run { op: "conn:place:sheet" })
+            }
+        }
+        v.text_box("message",d.message,.Fill,.Fixed(22.0),s.muted)
+        v.row("actions",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("insert","OK",.Fixed(90.0),.Fill,if choices.is_empty() { s.disabled } else { s.primary },.Run { op: "conn:insert" })
+            v.button_box("close","Cancel",.Fixed(90.0),.Fill,s.plain,.Run { op: "conn:close" })
+        }
+    }
+}
+
+priv fn properties_view(b: Book, d: ConnDialog, s: MacroStyles, field: ui.StyleId, mut v: ui.View<Msg>) {
+    let c = d.draft
+    let count = b.queries.connections.len()
+    macro_frame(mut v,s,"connectionProperties",660.0,600.0) { mut v =>
+        v.row("heading",ui.Box { h: .Fixed(30.0),gap: 8.0 }) { mut v =>
+            v.text_box("title","Connection Properties",.Fill,.Fill,s.title)
+            if count>1 {
+                v.button_box("previous","Previous",.Fixed(90.0),.Fill,s.plain,.Run { op: "conn:previous" })
+                v.text_box("which","${d.index+1} of $count",.Fixed(70.0),.Fill,s.muted)
+                v.button_box("next","Next",.Fixed(70.0),.Fill,s.plain,.Run { op: "conn:next" })
+            }
+        }
+        v.row("name",ui.Box { h: .Fixed(32.0),gap: 8.0 }) { mut v =>
+            v.text_box("label","Connection name:",.Fixed(150.0),.Fill,s.text)
+            v.field("connName","Name",c.name,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "connName",text: t } }
+        }
+        v.row("description",ui.Box { h: .Fixed(32.0),gap: 8.0 }) { mut v =>
+            v.text_box("label","Description:",.Fixed(150.0),.Fill,s.text)
+            v.field("connDescription","Description",c.description,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "connDescription",text: t } }
+        }
+        v.text_box("kind","Type: ${connection_kind_label(c.kind)}",.Fill,.Fixed(22.0),s.muted)
+        v.text_box("usage","Refresh control",.Fill,.Fixed(24.0),s.strong)
+        v.button_box("background","${check_mark(c.background)} Enable background refresh",.Fill,.Fixed(28.0),s.plain,.Run { op: "conn:prop:background" })
+        v.row("every",ui.Box { h: .Fixed(32.0),gap: 8.0 }) { mut v =>
+            v.button_box("toggle","${check_mark(c.interval>0)} Refresh every",.Fixed(170.0),.Fill,s.plain,.Run { op: "conn:prop:every" })
+            v.field("connMinutes","60",d.minutes,ui.FieldSpec { style: field,w: .Fixed(80.0),h: .Fixed(30.0) }) { move t => .Setting { key: "connMinutes",text: t } }
+            v.text_box("unit","minutes",.Fill,.Fill,s.text)
+        }
+        v.button_box("open","${check_mark(c.refresh_on_load)} Refresh data when opening the file",.Fill,.Fixed(28.0),s.plain,.Run { op: "conn:prop:open" })
+        v.row("password",ui.Box { h: .Fixed(30.0),gap: 8.0 }) { mut v =>
+            v.button_box("toggle","${check_mark(c.save_password)} Save password",.Fixed(170.0),.Fill,s.plain,.Run { op: "conn:prop:password" })
+            v.text_box("state",if c.save_password { "A password may be saved with this connection. Sheets never shows it." } else { "No password is saved. Turning this off removes a saved one." },.Fill,.Fill,s.muted)
+        }
+        if !c.command_of.is_empty() {
+            v.row("command",ui.Box { h: .Fixed(32.0),gap: 8.0 }) { mut v =>
+                v.text_box("label",if c.command_of=="dbPr" { "Command text:" } else { "Text file:" },.Fixed(150.0),.Fill,s.text)
+                v.field("connCommand","",c.command,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "connCommand",text: t } }
+            }
+        }
+        if !c.tables.is_empty() {
+            v.text_box("layout","Data formatting and layout",.Fill,.Fixed(24.0),s.strong)
+            v.button_box("adjust","${check_mark(c.tables[0].adjust_width)} Adjust column width",.Fill,.Fixed(28.0),s.plain,.Run { op: "conn:prop:adjust" })
+            v.button_box("preserve","${check_mark(c.tables[0].preserve_formatting)} Preserve cell formatting",.Fill,.Fixed(28.0),s.plain,.Run { op: "conn:prop:preserve" })
+        }
+        v.text_box("message",d.message,.Fill,.Fixed(22.0),s.muted)
+        v.spacer("room",.Fill,.Fill)
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("ok","OK",.Fixed(90.0),.Fill,s.primary,.Run { op: "conn:apply" })
+            v.button_box("cancel","Cancel",.Fixed(90.0),.Fill,s.plain,.Run { op: "conn:close" })
+        }
+    }
+}
+
+priv fn recent_sources_view(b: Book, d: ConnDialog, s: MacroStyles, warning: ui.StyleId, mut v: ui.View<Msg>) {
+    macro_frame(mut v,s,"recentSources",640.0,430.0) { mut v =>
+        v.text_box("title","Recent Sources",.Fill,.Fixed(28.0),s.title)
+        v.col("list",ui.Box { h: .Fixed(230.0),style: s.list }) { mut v =>
+            if b.sources.is_empty() { v.text_box("empty","No recent sources yet. Files you import with From Text/CSV appear here.",.Fill,.Fixed(24.0),s.muted) }
+            for i in 0..std.num.min(b.sources.len(),9) {
+                let item = b.sources[i]
+                let style = if i==d.selected && !d.pending.is_empty() { s.chosen } else { s.row }
+                v.row("source$i",ui.Box { h: .Fixed(24.0) }) { mut v =>
+                    v.button_box("path",item.path,.Fill,.Fill,style,.Run { op: "conn:source:$i" })
+                    v.button_box("kind",if item.kind=="text" { "Text/CSV" } else { "Workbook" },.Fixed(100.0),.Fill,style,.Run { op: "conn:source:$i" })
+                }
+            }
+        }
+        if !d.pending.is_empty() {
+            v.row("access",ui.Box { h: .Fixed(30.0),gap: 8.0 }) { mut v =>
+                v.text_box("why",d.message,.Fill,.Fill,warning)
+                v.button_box("allow","Allow",.Fixed(80.0),.Fill,s.primary,.Run { op: "conn:allow" })
+                v.button_box("deny","Deny",.Fixed(80.0),.Fill,s.plain,.Run { op: "conn:deny" })
+            }
+        } else { v.text_box("message",d.message,.Fill,.Fixed(22.0),s.muted) }
+        v.spacer("room",.Fill,.Fill)
+        v.row("actions",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.button_box("clear","Clear List",.Fixed(110.0),.Fill,if b.sources.is_empty() { s.disabled } else { s.plain },.Run { op: "conn:clearSources" })
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("close","Close",.Fixed(90.0),.Fill,s.primary,.Run { op: "conn:close" })
+        }
+    }
+}
+
+test "Existing Connections lists connections and tables and loads a table at a chosen cell" {
+    provide { std.sys.Host } {
+        let data = query_fixture_bytes()
+        let b = Book { pages: unpack(data)?, original_xlsx: data.clone() }
+        b.queries = read_queries(data,b.pages)
+        let choices = connection_choices(b)
+        assert choices.len()==6 && choices[0].name=="Query - RegionTotals" && choices[3].name=="Orders" && choices[3].description=="Table on Orders!A1:D7"
+        let cmds = ui.Cmds.new<Msg>()
+        b.pages[0].selected = 9
+        assert conn_command(mut b,"conn:existing",mut cmds)
+        assert b.conn_dialog is .Some(d) && d.cell=="=$$J$$1"
+        assert conn_command(mut b,"conn:pick:1",mut cmds) && conn_command(mut b,"conn:insert",mut cmds)
+        assert b.conn_dialog.is_none() && b.info=="Refreshed 1 query"
+        let q = b.queries.items[b.queries.items.len()-1]
+        assert q.name=="Managers (2)" && q.formula=="Managers" && q.destination=="Orders!J1:K4" && q.connection_id==2
+        assert shown(b.pages[0],9)=="Region" && shown(b.pages[0],16384+10)!=""
+        assert query_summary(q)=="Loads to Orders!J1:K4 (saved as values only)"
+        let _ = conn_command(mut b,"conn:existing",mut cmds)
+        let _ = conn_command(mut b,"conn:pick:1",mut cmds)
+        let _ = conn_command(mut b,"conn:insert",mut cmds)
+        assert b.conn_dialog is .Some(busy) && busy.message.starts_with("Choose an empty cell")
+        let _ = conn_command(mut b,"conn:pick:3",mut cmds)
+        let _ = conn_command(mut b,"conn:how:connection",mut cmds)
+        let _ = conn_command(mut b,"conn:insert",mut cmds)
+        assert b.info=="Added the connection-only query Orders" && b.queries.items[b.queries.items.len()-1].load=="Connection only"
+        let _ = conn_command(mut b,"conn:existing",mut cmds)
+        let _ = conn_command(mut b,"conn:pick:0",mut cmds)
+        let _ = conn_command(mut b,"conn:how:connection",mut cmds)
+        let _ = conn_command(mut b,"conn:insert",mut cmds)
+        assert b.conn_dialog is .Some(again) && again.message=="Query - RegionTotals is already a connection in this workbook"
+        let _ = conn_command(mut b,"conn:how:table",mut cmds)
+        let _ = conn_command(mut b,"conn:place:sheet",mut cmds)
+        let _ = conn_command(mut b,"conn:insert",mut cmds)
+        assert b.pages.len()==4 && b.pages[3].name=="RegionTotals (2)" && shown(b.pages[3],16384)=="East"
+    }
+}
+
+test "inserting a text or database connection asks before it reads the source" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text("/data/prices.csv","Item,Price\nPens,2\nInk,5\n")?
+        let b = connection_sample()?
+        let cmds = ui.Cmds.new<Msg>()
+        b.pages[0].selected = 4
+        let _ = conn_command(mut b,"conn:existing",mut cmds)
+        let _ = conn_command(mut b,"conn:pick:1",mut cmds)
+        let _ = conn_command(mut b,"conn:insert",mut cmds)
+        assert b.queries.access.pending=="file:/data/prices.csv" && shown(b.pages[0],4)==""
+        assert b.ribbon=="Queries & Connections"
+        query_run(mut b,"allow",0)
+        assert b.info=="Refreshed 1 query" && shown(b.pages[0],4)=="Item" && shown(b.pages[0],2*16384+5)=="5"
+        b.pages[0].selected = 10
+        let _ = conn_command(mut b,"conn:existing",mut cmds)
+        let _ = conn_command(mut b,"conn:pick:0",mut cmds)
+        let _ = conn_command(mut b,"conn:insert",mut cmds)
+        assert b.queries.access.pending=="OleDb.DataSource:Sales DB"
+        assert !b.queries.items[b.queries.items.len()-1].formula.contains("s3cret")
+        query_run(mut b,"allow",0)
+        assert b.queries.items[b.queries.items.len()-1].status=="Sheets cannot connect to OleDb.DataSource sources yet."
+        assert shown(b.pages[0],10)==""
+    }
+}
+
+test "Properties edits a connection and never shows its password" {
+    provide { std.sys.MemFs } {
+        let b = connection_sample()?
+        let cmds = ui.Cmds.new<Msg>()
+        assert conn_command(mut b,"conn:properties",mut cmds)
+        assert b.conn_dialog is .Some(d) && d.mode=="properties" && d.draft.name=="Sales DB" && d.minutes=="5"
+        assert conn_setting(mut b,"connName","Orders DB") && conn_setting(mut b,"connMinutes","15")
+        let _ = conn_command(mut b,"conn:prop:password",mut cmds)
+        let _ = conn_command(mut b,"conn:prop:open",mut cmds)
+        let _ = conn_command(mut b,"conn:apply",mut cmds)
+        assert b.conn_dialog.is_none() && b.dirty && b.info=="Connection properties saved"
+        let c = b.queries.connections[0]
+        assert c.name=="Orders DB" && c.interval==15 && c.refresh_on_load && !c.save_password && c.edited
+        let _ = conn_command(mut b,"conn:properties",mut cmds)
+        let _ = conn_command(mut b,"conn:next",mut cmds)
+        assert b.conn_dialog is .Some(next) && next.draft.name=="Prices" && next.draft.tables.len()==1
+        let _ = conn_setting(mut b,"connName","orders db")
+        let _ = conn_command(mut b,"conn:apply",mut cmds)
+        assert b.conn_dialog is .Some(clash) && clash.message=="Another connection is already named orders db"
+        let _ = conn_setting(mut b,"connName","Prices")
+        let _ = conn_command(mut b,"conn:prop:every",mut cmds)
+        let _ = conn_setting(mut b,"connMinutes","0")
+        let _ = conn_command(mut b,"conn:apply",mut cmds)
+        assert b.conn_dialog is .Some(bad) && bad.message.starts_with("Enter a refresh interval")
+        let _ = conn_command(mut b,"conn:close",mut cmds)
+        let text = xml_part(zip.Archive.from_bytes(workbook_bytes(b)?)?,"xl/connections.xml")?
+        assert text.contains("name=\"Orders DB\"") && text.contains("interval=\"15\"") && !text.contains("s3cret") && !text.contains("savePassword")
+    }
+}
+
+test "a recent text source starts the import and a workbook source asks first" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text("/data/sales.csv","Region,Units\nEast,4\n")?
+        let b = Book { pages: [page("Sheet 1")] }
+        let cmds = ui.Cmds.new<Msg>()
+        assert add_text_query(mut b,"/data/sales.csv")=="Refreshed 1 query"
+        assert b.sources.len()==1 && b.sources[0].path=="/data/sales.csv"
+        b.sources.push(RecentSource { kind: "text",path: "/data/other.csv" })
+        b.sources.push(RecentSource { kind: "workbook",path: "/data/Rates.xlsx" })
+        let _ = conn_command(mut b,"conn:recent",mut cmds)
+        let _ = conn_command(mut b,"conn:source:1",mut cmds)
+        assert b.conn_dialog.is_none() && b.queries.access.pending=="file:/data/other.csv" && b.queries.items.len()==2
+        let _ = conn_command(mut b,"conn:recent",mut cmds)
+        let _ = conn_command(mut b,"conn:source:2",mut cmds)
+        assert b.conn_dialog is .Some(d) && d.pending=="file:/data/Rates.xlsx"
+        let _ = conn_command(mut b,"conn:deny",mut cmds)
+        assert b.conn_dialog is .Some(e) && e.pending=="" && e.message=="Access to the file was denied"
+        assert !b.queries.access.files.contains("/data/Rates.xlsx")
+    }
+}
