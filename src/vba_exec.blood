@@ -22,6 +22,7 @@ priv struct VbaCall {
 // Bind arguments and run a procedure. Errors without a local handler
 // propagate to the caller's statement.
 priv fn vba_invoke(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    if me==0 && vba_scalar_call(prog,mut rt,p,args) is .Some(value) { return value }
     let c = vba_enter(prog,mut rt,p,me,args)?
     let outcome = try vba_run(prog,mut rt,mut c.frame,c.start,c.end)
     vba_leave(prog,mut rt,move c,outcome)?
@@ -71,7 +72,7 @@ priv fn vba_enter(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: V
             for (idx,pl) in places { writeback.push((h,idx,pl)) }
             let place = vba_alloc_stack(mut rt,"",0)
             vba_slot_put(mut rt,place,VbaValue { tag: .Array, i: h.to_i64() })
-            f.locals.insert(key,place)
+            vba_bind_slot(mut f,key,place)
             continue
         }
         let found: Option<VbaArg> = .None
@@ -91,12 +92,12 @@ priv fn vba_enter(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: V
             } else if decl.is_empty() || decl=="VARIANT" {
                 vba_slot_put(mut rt,place,vba_missing())
             }
-            f.locals.insert(key,place)
+            vba_bind_slot(mut f,key,place)
             continue
         }
         let byref = param.mode!="ByVal"
         if byref && arg.place is .Some(pl) {
-            f.locals.insert(key,pl)
+            vba_bind_slot(mut f,key,pl)
             continue
         }
         let place = vba_alloc_stack(mut rt,decl,0)
@@ -107,14 +108,14 @@ priv fn vba_enter(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: V
         if param.array && v.tag!=.Array { fail vba_fail(13) }
         let stored = vba_coerce(decl,0,vba_adopt(mut rt,v)?)?
         vba_slot_put(mut rt,place,stored)
-        f.locals.insert(key,place)
+        vba_bind_slot(mut f,key,place)
     }
     if s.kind=="Function" || s.kind=="Property Get" {
         let decl = vba_type_decl(prog,s.type_name)
         if decl.ends_with("()") { decl = "" }
         let place = vba_alloc_stack(mut rt,decl,0)
         f.result = .Some(place)
-        f.locals.insert(vba_key_of(s.name),place)
+        vba_bind_slot(mut f,vba_key_of(s.name),place)
     }
     // Locals exist from procedure entry, wherever their Dim appears.
     if prog.plans[p.module].locals.lookup(p.stmt) is .Some(list) {
@@ -131,11 +132,11 @@ priv fn vba_enter(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,me: u64,args: V
                         rt.statics.insert(skey,h)
                         h
                     }
-                    f.locals.insert(key,.Heap(slot))
+                    vba_bind_slot(mut f,key,.Heap(slot))
                     continue
                 }
                 let place = vba_declare(prog,mut rt,mut f,d,v,false)?
-                f.locals.insert(key,place)
+                vba_bind_slot(mut f,key,place)
             }
         }
     }
@@ -240,6 +241,10 @@ priv fn vba_run(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,start: u64,e
             fail VbaError { number: 18, description: "Macro stopped after the statement limit", fatal: true }
         }
         f.line = pc
+        if rt.terminable==0 && vba_execute(plan.code[pc],mut rt,f,pc) is .Some(next) {
+            pc = next
+            continue
+        }
         let stmt = m.statements[pc]
         let mark = rt.temps.len()
         let step = try vba_step(prog,mut rt,mut f,stmt,pc)
@@ -273,7 +278,7 @@ priv fn vba_assign(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExp
     if is_set && value.tag!=.Object { fail vba_fail(424) }
     if n.kind==.Name {
         let key = vba_node_key(n)
-        let place = vba_scope_find(rt,f,key)
+        let place = vba_bound_place(rt,f,n)
         if place.is_none() {
             let prop = if is_set { "SET:$key" } else { "LET:$key" }
             if vba_find_callable(prog,f,prop,true) is .Some(p) {
@@ -308,7 +313,7 @@ priv fn vba_assign(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,e: VbaExp
         let args = vba_eval_args(prog,mut rt,mut f,e,id)?
         if callee.kind==.Name {
             let key = vba_node_key(callee)
-            if vba_scope_find(rt,f,key) is .Some(p) {
+            if vba_bound_place(rt,f,callee) is .Some(p) {
                 let v = vba_slot_get(rt,p)
                 if v.tag==.Array {
                     let place = vba_element(prog,mut rt,mut f,v,vba_arg_values(args))?

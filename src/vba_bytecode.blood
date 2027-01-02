@@ -1,0 +1,242 @@
+namespace sheets
+
+// One instruction per source statement. Interpret retains the full VBA
+// semantics for dynamic calls, object operations and uncommon coercions.
+@derive(Copy, Eq)
+priv enum VbaOpcode { Interpret, NextLong, Copy, Add, Subtract, Multiply }
+
+@derive(Copy)
+priv struct VbaOperand {
+    tag: VbaTag = .Empty,
+    slot: u64 = std.u64.MAX,
+    subscript: u64 = std.u64.MAX,
+    literal: f64 = 0.0,
+}
+
+priv struct VbaInstruction {
+    op: VbaOpcode = .Interpret,
+    dest: VbaOperand = VbaOperand {},
+    a: VbaOperand = VbaOperand {},
+    b: VbaOperand = VbaOperand {},
+}
+
+// Slot order follows vba_enter: parameters, optional return slot, then
+// declarations. Places preserve ByRef aliases, statics and array elements.
+// Retain the name map for the Immediate Window and implicit variables.
+priv fn vba_bind_slot(mut f: VbaFrame,move key: str,p: VbaPlace) {
+    f.slots.push(p)
+    f.locals.insert(key,p)
+}
+
+priv fn vba_bound_place(rt: VbaRuntime,f: VbaFrame,n: VbaExprNode) -> Option<VbaPlace> {
+    if n.local is .Some(i) && i<f.slots.len() { return .Some(f.slots[i]) }
+    vba_scope_find(rt,f,n.key)
+}
+
+priv struct VbaLayout { names: Map<str,u64> = Map.new(), tags: Vec<VbaTag> = [], arrays: Vec<bool> = [] }
+
+priv fn vba_local(mut layout: VbaLayout,name: str,decl: str,array: bool) {
+    layout.names.insert(vba_key_of(name),layout.tags.len())
+    layout.arrays.push(array)
+    let tag = vba_decl_tag(vba_decl_name(decl)) ?? VbaTag.Empty
+    layout.tags.push(tag)
+}
+
+priv fn vba_layout(m: VbaModule,plan: VbaPlan,pc: u64) -> VbaLayout {
+    let layout = VbaLayout {}
+    let s = m.statements[pc]
+    for p in s.parameters { vba_local(mut layout,p.name,p.type_name,p.array || p.variadic) }
+    if s.kind=="Function" || s.kind=="Property Get" { vba_local(mut layout,s.name,s.type_name,false) }
+    if plan.locals.get_view(pc) is .Some(list) {
+        for id in list {
+            for v in m.statements[id].variables {
+                let decl = if v.type_name.is_empty() { vba_suffix_type(v.name) } else { v.type_name.clone() }
+                vba_local(mut layout,v.name,decl,v.array)
+            }
+        }
+    }
+    layout
+}
+
+priv fn vba_compile_module(mut m: VbaModule,mut plan: VbaPlan) {
+    let layout = VbaLayout {}
+    let end: u64 = 0
+    for pc in 0..m.statements.len() {
+        plan.code.push(VbaInstruction {})
+        if !plan.active[pc] { continue }
+        if vba_is_proc(m.statements[pc].kind) {
+            layout = vba_layout(m,plan,pc)
+            end = m.statements[pc].mate ?? m.statements.len()
+            continue
+        }
+        if pc>=end { continue }
+        for j in 0..m.statements[pc].expressions.len() {
+            for k in 0..m.statements[pc].expressions[j].nodes.len() {
+                let n = m.statements[pc].expressions[j].nodes[k]
+                if n.kind!=.Name { continue }
+                let slot = layout.names.lookup(n.key)
+                m.statements[pc].expressions[j].nodes[k].local = slot
+            }
+        }
+        plan.code[pc] = vba_compile_instruction(m,pc,layout)
+    }
+}
+
+priv fn vba_operand(e: VbaExpression,id: u64,layout: VbaLayout) -> Option<VbaOperand> {
+    let n = e.nodes[id]
+    if n.local is .Some(slot) && !layout.arrays[slot] && layout.tags[slot] is .Long | .Double {
+        return .Some(VbaOperand { slot, tag: layout.tags[slot] })
+    }
+    if n.kind==.Call && n.children.len()==2 {
+        let .Some(slot) = e.nodes[n.children[0]].local else { return .None }
+        let .Some(subscript) = e.nodes[n.children[1]].local else { return .None }
+        if layout.arrays[slot] && layout.tags[subscript]==.Long && layout.tags[slot] is .Long | .Double {
+            return .Some(VbaOperand { slot, subscript, tag: layout.tags[slot] })
+        }
+    }
+    if n.kind==.Number && (try vba_number_literal(n.text)) is .Ok(v) && v.tag is .Integer | .Long | .Double {
+        return .Some(VbaOperand { tag: v.tag, literal: if v.tag==.Double { v.f } else { v.i.to_f64() } })
+    }
+    .None
+}
+
+priv fn vba_compile_instruction(m: VbaModule,pc: u64,layout: VbaLayout) -> VbaInstruction {
+    let s = m.statements[pc]
+    if s.kind=="Next" && s.mate is .Some(head) && m.statements[head].kind=="For" {
+        return VbaInstruction { op: .NextLong, dest: VbaOperand { slot: head } }
+    }
+    if (s.kind!="Assignment" && s.kind!="LET") || s.expressions.len()!=2 { return VbaInstruction {} }
+    let lhs = s.expressions[0]
+    let .Some(dest) = vba_operand(lhs,lhs.root,layout) else { return VbaInstruction {} }
+    let tag = dest.tag
+    if dest.slot==std.u64.MAX { return VbaInstruction {} }
+    let e = s.expressions[1]
+    let n = e.nodes[e.root]
+    if vba_operand(e,e.root,layout) is .Some(a) {
+        if tag==.Long && a.tag==.Double { return VbaInstruction {} }
+        return VbaInstruction { op: .Copy, dest, a }
+    }
+    if n.kind!=.Binary { return VbaInstruction {} }
+    let op = match n.text {
+        "+" => VbaOpcode.Add, "-" => VbaOpcode.Subtract, "*" => VbaOpcode.Multiply,
+        _ => return VbaInstruction {},
+    }
+    let .Some(a) = vba_operand(e,n.children[0],layout) else { return VbaInstruction {} }
+    let .Some(b) = vba_operand(e,n.children[1],layout) else { return VbaInstruction {} }
+    // Integer + Integer must overflow at 16 bits. Double to Long rounds.
+    if a.tag==.Integer && b.tag==.Integer { return VbaInstruction {} }
+    if tag==.Long && (a.tag==.Double || b.tag==.Double) { return VbaInstruction {} }
+    VbaInstruction { op, dest, a, b }
+}
+
+// Check the actual storage too: a ByRef parameter can alias a Variant.
+// A failed guard always leaves the statement untouched for the evaluator.
+priv fn vba_numeric_slot(rt: VbaRuntime,f: VbaFrame,slot: u64,tag: VbaTag) -> Option<u64> {
+    if slot>=f.slots.len() { return .None }
+    let .Stack(i) = f.slots[slot] else { return .None }
+    let s = rt.stack[i]
+    if s.value.tag!=tag || s.auto || s.fixed!=0 { return .None }
+    if tag==.Long && s.decl=="LONG" || tag==.Double && s.decl=="DOUBLE" { return .Some(i) }
+    .None
+}
+
+// A dynamic array can be erased or resized between instructions. Resolve
+// its current handle and lower bound on each access, never cache a pointer.
+priv fn vba_indexed_slot(rt: VbaRuntime,f: VbaFrame,a: VbaOperand) -> Option<(u64,u64)> {
+    let .Some(i) = vba_numeric_slot(rt,f,a.subscript,.Long) else { return .None }
+    if a.slot>=f.slots.len() { return .None }
+    let .Stack(s) = f.slots[a.slot] else { return .None }
+    if rt.stack[s].value.tag!=.Array || rt.stack[s].constant { return .None }
+    let h = rt.stack[s].value.i.to_u64()
+    let arr = rt.arrays[h]
+    if !arr.live || arr.lower.len()!=1 || vba_decl_tag(arr.decl)!=.Some(a.tag) { return .None }
+    let sub = rt.stack[i].value.i
+    if sub<arr.lower[0] || sub>arr.upper[0] { return .None }
+    let at = (sub-arr.lower[0]).to_u64()
+    if arr.items[at].tag!=a.tag { return .None }
+    .Some((h,at))
+}
+
+priv fn vba_load_number(rt: VbaRuntime,f: VbaFrame,a: VbaOperand) -> Option<f64> {
+    if a.slot==std.u64.MAX { return .Some(a.literal) }
+    if a.subscript!=std.u64.MAX {
+        let .Some((h,at)) = vba_indexed_slot(rt,f,a) else { return .None }
+        let v = rt.arrays[h].items[at]
+        return .Some(if a.tag==.Long { v.i.to_f64() } else { v.f })
+    }
+    let .Some(i) = vba_numeric_slot(rt,f,a.slot,a.tag) else { return .None }
+    .Some(if a.tag==.Long { rt.stack[i].value.i.to_f64() } else { rt.stack[i].value.f })
+}
+
+priv fn vba_next_long(mut rt: VbaRuntime,f: VbaFrame,head: u64,pc: u64) -> Option<u64> {
+    let .Some(st) = f.loops.get_view(head) else { return .None }
+    let .Some(.Stack(i)) = st.place else { return .None }
+    if !(st.step.tag is .Integer | .Long) || !(st.limit.tag is .Integer | .Long) { return .None }
+    if rt.stack[i].value.tag!=.Long || rt.stack[i].decl!="LONG" || rt.stack[i].constant { return .None }
+    let next = rt.stack[i].value.i + st.step.i
+    if next< -2147483648 || next>2147483647 { return .None }
+    rt.stack[i].value.i = next
+    let again = if st.step.i>=0 { next<=st.limit.i } else { next>=st.limit.i }
+    .Some(if again { head+1 } else { pc+1 })
+}
+
+priv fn vba_calculate(code: VbaInstruction,x: f64,y: f64) -> Option<f64> {
+    let result = x
+    if code.op!=.Copy {
+        result = match code.op { .Add => x+y, .Subtract => x-y, _ => x*y }
+        // The expression can overflow Long even when assigned to Double.
+        if code.a.tag!=.Double && code.b.tag!=.Double && !vba_fits(.Long,result) { return .None }
+    }
+    if !result.is_finite() { return .None }
+    .Some(result)
+}
+
+// A single numeric return statement with exact ByVal arguments needs
+// neither a locals map nor a stack frame. Enter normally on any mismatch,
+// including errors, so the handler sees the original procedure and line.
+priv fn vba_scalar_call(prog: VbaProgram,mut rt: VbaRuntime,p: VbaProc,args: Vec<VbaArg>) -> Option<VbaValue> {
+    let s = prog.modules[p.module].statements[p.stmt]
+    if s.mate!=.Some(p.stmt+2) || s.kind!="Function" || args.len()!=s.parameters.len() { return .None }
+    if rt.depth>=rt.depth_limit || rt.steps>=rt.step_limit || rt.cancel || rt.terminable!=0 { return .None }
+    let code = prog.plans[p.module].code[p.stmt+1]
+    if code.op is .Interpret | .NextLong || code.dest.slot!=args.len() { return .None }
+    for k in 0..args.len() {
+        let param = s.parameters[k]
+        let arg = args[k]
+        if param.mode!="ByVal" || param.array || param.variadic || arg.omitted || !arg.name.is_empty() { return .None }
+        if !(arg.value.tag is .Long | .Double) || vba_decl_tag(vba_decl_name(param.type_name))!=.Some(arg.value.tag) { return .None }
+    }
+    let .Some(x) = vba_argument_number(code.a,args) else { return .None }
+    let .Some(y) = vba_argument_number(code.b,args) else { return .None }
+    let .Some(result) = vba_calculate(code,x,y) else { return .None }
+    rt.calls += 1
+    rt.steps += 1
+    .Some(if code.dest.tag==.Long { vba_long(result.to_i64()) } else { vba_double(result) })
+}
+
+priv fn vba_argument_number(a: VbaOperand,args: Vec<VbaArg>) -> Option<f64> {
+    if a.slot==std.u64.MAX { return .Some(a.literal) }
+    if a.slot>=args.len() || a.subscript!=std.u64.MAX { return .None }
+    let v = args[a.slot].value
+    .Some(if a.tag==.Long { v.i.to_f64() } else { v.f })
+}
+
+priv fn vba_execute(code: VbaInstruction,mut rt: VbaRuntime,f: VbaFrame,pc: u64) -> Option<u64> {
+    if code.op==.Interpret { return .None }
+    if code.op==.NextLong { return vba_next_long(mut rt,f,code.dest.slot,pc) }
+    let .Some(x) = vba_load_number(rt,f,code.a) else { return .None }
+    let .Some(y) = vba_load_number(rt,f,code.b) else { return .None }
+    let .Some(result) = vba_calculate(code,x,y) else { return .None }
+    let d = code.dest
+    if d.subscript!=std.u64.MAX {
+        let .Some((h,at)) = vba_indexed_slot(rt,f,d) else { return .None }
+        if d.tag==.Long { rt.arrays[h].items[at].i = result.to_i64() }
+        else { rt.arrays[h].items[at].f = result }
+    } else {
+        let .Some(i) = vba_numeric_slot(rt,f,d.slot,d.tag) else { return .None }
+        if rt.stack[i].constant { return .None }
+        if d.tag==.Long { rt.stack[i].value.i = result.to_i64() }
+        else { rt.stack[i].value.f = result }
+    }
+    .Some(pc+1)
+}

@@ -1,0 +1,61 @@
+namespace sheets
+
+test "VBA bytecode binds declared slots and keeps a statement per budget unit" {
+    let prog = vba_session_program("Function T() As Double\nDim i As Long, x As Double\nFor i = 5 To 1 Step -2\nx = x + i\nNext i\nT = x\nEnd Function")
+    let code = prog.plans[0].code
+    assert code.len()==prog.modules[0].statements.len()
+    assert code[3].op==.Add && code[3].dest.slot==2 && code[3].a.slot==2 && code[3].b.slot==1
+    assert code[4].op==.NextLong && code[5].op==.Copy
+    let rt = vba_start(prog)?
+    let s = vba_session_start(prog,mut rt,"T",[])
+    s.interactive = true
+    assert vba_session_resume(prog,mut rt,mut s,3)==.Running
+    assert rt.steps==3 && rt.stack[2].value.f==5.0
+    let _ = vba_session_toggle_breakpoint(mut s,"Module1",4)
+    assert vba_session_resume(prog,mut rt,mut s,10)==.Paused(.Breakpoint)
+    assert rt.stack[1].value.i==3 && rt.steps==4
+    let _ = vba_session_toggle_breakpoint(mut s,"Module1",4)
+    while vba_session_resume(prog,mut rt,mut s,1) is .Running {}
+    assert s.outcome.ok && s.outcome.value.f==9.0 && rt.steps==9
+}
+
+test "VBA bytecode preserves overflow, cancellation and step limits" {
+    let overflow = vba_test_run("Function T() As Double\nDim x As Long\nx = 2147483647\nT = x + 1\nEnd Function","T")
+    assert !overflow.ok && overflow.error_number==6 && overflow.error_line==4
+    let next = vba_test_run("Sub T()\nDim i As Long\nFor i = 2147483647 To 2147483647\nNext\nEnd Sub","T")
+    assert !next.ok && next.error_number==6 && next.error_line==4
+    let prog = vba_session_program("Sub T()\nDim i As Long\nFor i = 1 To 2 Step 0\ni = i + 0\nNext\nEnd Sub")
+    let rt = vba_start(prog)?
+    rt.step_limit = 7
+    let result = vba_call_macro(prog,mut rt,"T",[])
+    assert !result.ok && result.error_number==18 && rt.steps==8
+    let rt2 = vba_start(prog)?
+    let s = vba_session_start(prog,mut rt2,"T",[])
+    assert vba_session_resume(prog,mut rt2,mut s,2)==.Running
+    rt2.cancel = true
+    let _ = vba_session_resume(prog,mut rt2,mut s,1)
+    assert !s.outcome.ok && s.outcome.error_number==18 && s.outcome.error_line==4
+}
+
+test "VBA bytecode follows current array bounds and ByRef aliases" {
+    let code = "Sub Inc(ByRef n As Long)\nn = n + 1\nEnd Sub\nFunction T() As Long\nDim a() As Long, i As Long, x As Long\nReDim a(-3 To -1)\ni = -2\na(i) = 10\nInc a(i)\nx = a(i) - 1\nReDim a(2 To 4)\ni = 3\na(i) = x * 2\nT = x + a(i)\nEnd Function"
+    assert vba_test_value(code)=="Long:30"
+    let bad = vba_test_run("Sub T()\nDim a(1 To 2) As Long, i As Long\na(i) = 1\nEnd Sub","T")
+    assert !bad.ok && bad.error_number==9 && bad.error_line==3
+}
+
+test "VBA bytecode scalar calls agree with debugger frames and preserve errors" {
+    let prog = vba_session_program("Function Twice(ByVal n As Long) As Long\nTwice = n * 2\nEnd Function\nFunction T() As Long\nDim i As Long\ni = 19\nT = i + Twice(i)\nEnd Function")
+    let rt = vba_start(prog)?
+    let fast = vba_call_macro(prog,mut rt,"T",[])
+    assert fast.ok && fast.value.i==57 && rt.calls==2
+    let debug = vba_start(prog)?
+    let s = vba_session_start(prog,mut debug,"T",[])
+    let _ = vba_session_toggle_breakpoint(mut s,"Module1",2)
+    assert vba_session_resume(prog,mut debug,mut s,20)==.Paused(.Breakpoint)
+    assert s.frames.len()==2
+    assert vba_session_resume(prog,mut debug,mut s,20)==.Done
+    assert s.outcome.value==fast.value && debug.steps==rt.steps && debug.calls==rt.calls
+    let bad = vba_test_run("Function Twice(ByVal n As Long) As Long\nTwice = n * 2\nEnd Function\nFunction T()\nT = 1 + Twice(2147483647)\nEnd Function","T")
+    assert !bad.ok && bad.error_number==6 && bad.error_line==2 && bad.error_procedure=="Twice"
+}

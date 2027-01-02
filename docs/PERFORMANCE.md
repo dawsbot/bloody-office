@@ -89,3 +89,17 @@ Peak RSS is for the entire benchmark process. Before the changes, it included th
 - **Plans cost 200 to 500 bytes per formula.** Each node is a separate allocation, and each plan keeps a copy of its formula text.
 - **Deflate is about half of saving a large sheet.** The `zip` package has no faster compression level. Cells are written as inline strings rather than shared strings, so the XML is about 50 bytes per cell.
 - **Parsing the worksheet XML takes about 560 ms for 4,000,000 cells.** The main costs are tokenizing and building strings for each cell.
+
+## VBA execution
+
+Run `blood bench -k vba --samples 9 --warmup-ms 100 --min-ms 10`. Each benchmark compiles the VBA once, starts a fresh runtime for each invocation and checks the returned Double. Reusing a runtime across samples would accumulate steps against the macro's statement limit.
+
+Median elapsed time on an Apple M5 Max with Blood 0.0.26 at `-O3`, using the same [benchmark source](../src/vba_bench.blood) on both builds. Other work ran on the machine during measurement.
+
+| VBA workload | Before (60ef0d6) | With typed bytecode | Speedup |
+|---|---:|---:|---:|
+| Sum 1,000,000 Long counters into a Double | 112.83 ms | 17.47 ms | 6.5× |
+| Call a one-statement ByVal function 50,000 times | 21.20 ms | 5.81 ms | 3.6× |
+| Write and read 50,000 Long array elements | 19.81 ms | 1.74 ms | 11.4× |
+
+The compiler assigns local slot numbers and emits one [instruction](../src/vba_bytecode.blood) per statement. It specializes numeric copies, addition, subtraction, multiplication, one-dimensional array access and Long loop counters. Other statements and failed type or bounds checks use the full evaluator. Stepping and breakpoints use the original session path. These measurements exclude file loading, compilation, worksheet operations and debugging.
