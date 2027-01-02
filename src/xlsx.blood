@@ -224,6 +224,11 @@ priv fn scan_readings(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str,
     let array_formula = false
     let in_cell = false
     let string_data = false
+    // Excel places a row with no r after the previous row, and a cell with
+    // no r after the previous cell in its row.
+    let row: u64 = 0
+    let next_col: u64 = 0
+    let rows: u64 = 0
     loop {
         let .Ok(step) = try sc.next() else { fail .File }
         let .Token { token: t } = step else { break }
@@ -242,13 +247,21 @@ priv fn scan_readings(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str,
                     strings.push(attr(t,buf,"id"))
                 }
                 if tag == "Relationship" && mode == "rels" &&
-                    (attr(t,buf,"Type").ends_with("/worksheet") || attr(t,buf,"Type").ends_with("/dialogsheet")) && attr(t,buf,"TargetMode") != "External" {
+                    (attr(t,buf,"Type").ends_with("/worksheet") || attr(t,buf,"Type").ends_with("/dialogsheet") || attr(t,buf,"Type").ends_with("/chartsheet")) && attr(t,buf,"TargetMode") != "External" {
                     strings.push(attr(t,buf,"Id"))
                     strings.push(attr(t,buf,"Target"))
                 }
                 continue
             }
             if tag=="col" || tag=="row" { read_size(mut p,tag,t,buf) }
+            if tag=="row" && mode=="worksheet" {
+                let r = attr(t,buf,"r")
+                let y = if r.is_empty() { rows+1 } else { std.num.parse_u64(r) ?? 0 }
+                if y==0 || y>1048576 { fail .CellReference }
+                row = y-1
+                rows = y
+                next_col = 0
+            }
             if tag=="si" || tag=="c" {
                 runs.clear()
                 ruby = false
@@ -281,7 +294,14 @@ priv fn scan_readings(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str,
                 // One pass over the attributes; the first of each name wins.
                 let cell = cell_attrs(t,buf)
                 metadata = cell.metadata
-                let .Ok(k) = try address(cell.r) else { fail .File }
+                let k = if cell.r.is_empty() {
+                    if next_col>=16384 { fail .CellReference }
+                    row*16384+next_col
+                } else {
+                    let .Ok(at) = try address(cell.r) else { fail .CellReference }
+                    at
+                }
+                next_col = k%16384+1
                 id = k
                 kind = cell.kind
                 text = ""
@@ -308,11 +328,15 @@ priv fn scan_readings(data: [u8], mut p: Page, mut strings: Vec<str>, mode: str,
                     let body = workbook_formula(formula,false)
                     text = if !array_formula && !metadata && legacy_intersection(body) { "=@$body" } else { "=$body" }
                 }
-                else if kind == "s" {
-                    let index = std.num.parse_u64(text) ?? std.u64.MAX
+                else if kind == "s" && !text.trim().is_empty() {
+                    // Excel ignores spaces around the index, and an empty <v/> is an empty cell.
+                    let index = std.num.parse_u64(text.trim()) ?? std.u64.MAX
                     if index >= strings.len() { fail .File }
                     text = strings[index].clone()
                     if shared.lookup(index) is .Some(reading) { p.data.readings.insert(id,reading) }
+                } else if kind == "s" {
+                    text = ""
+                    string_data = false
                 }
                 if formula.is_empty() {
                     if kind=="b" && (text=="1" || text=="0") {
@@ -352,13 +376,37 @@ priv fn worksheet_frame(move text: str) -> str {
     frame
 }
 
+// Excel saves a password-encrypted workbook as an OLE compound file that
+// holds EncryptionInfo and EncryptedPackage streams instead of a ZIP package.
+priv fn compound_file(data: [u8]) -> bool {
+    let magic: [u8; 8] = [208u8,207u8,17u8,224u8,161u8,177u8,26u8,225u8]
+    if data.len()<8 { return false }
+    for i in 0..8u64 { if data[i]!=magic[i] { return false } }
+    true
+}
+
+priv fn open_package(data: [u8]) -> zip.Archive fails { Invalid } {
+    if compound_file(data) { fail .Encrypted }
+    let opened = try zip.Archive.from_bytes_with(data,xlsx_limits())
+    if opened is .Err(e) {
+        if e is .DuplicateEntry { fail .DuplicatePart }
+        fail .NotPackage
+    }
+    let .Ok(z) = opened else { fail .File }
+    if z.find("xl/workbook.xml").is_none() {
+        for e in z.entries() { if e.path.contains("\\") { fail .BackslashNames } }
+    }
+    z
+}
+
 priv fn unpack(data: [u8]) -> Vec<Page> fails { Invalid } {
-    let .Ok(z) = try zip.Archive.from_bytes_with(data,xlsx_limits()) else { fail .File }
+    let z = open_package(data)?
     let names: Vec<str> = []
     let strings: Vec<str> = []
     let pages: Vec<Page> = []
     let temp = page("")
     let workbook = xml_part(z,"xl/workbook.xml")?
+    if workbook.contains("http://schemas.microsoft.com/office/excel/2006/2") { fail .BetaFormat }
     let date1904 = workbook_1904(workbook)?
     scan(workbook,mut temp,mut names,"names")?
     if names.is_empty() || names.len() > 512 { fail .File }
@@ -389,12 +437,14 @@ priv fn unpack(data: [u8]) -> Vec<Page> fails { Invalid } {
         let p = page(names[2*i])
         p.theme = theme.clone()
         p.data.date1904 = date1904
-        let .Some(path) = paths.lookup(names[2*i+1]) else { fail .File }
+        let .Some(path) = paths.lookup(names[2*i+1]) else { fail .MissingSheet }
         p.permissions.styles = permissions.clone()
         p.worksheet_path = path.clone()
         let bytes = part(z,path)?
         // Excel 5 dialog sheets open as locked, empty sheets.
         p.dialog_sheet = path.starts_with("xl/dialogsheets/")
+        // Chart sheets open as locked, empty sheets; their parts are kept.
+        p.chart_sheet = path.starts_with("xl/chartsheets/")
         scan_readings(bytes,mut p,mut strings,"worksheet",temp.data.readings)?
         detach_what_if(mut p)
         if dynamic { detach_spills(mut p) } else { p.imported_arrays.clear() }

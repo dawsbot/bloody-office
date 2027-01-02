@@ -1,0 +1,103 @@
+namespace sheets
+
+// Small packages shaped like workbooks from other producers: Apache POI's
+// test files showed each of these shapes.
+
+priv const SHAPE_MAIN: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+priv const SHAPE_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+priv const SHAPE_PACKAGE_REL: str = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+priv fn shape_types() -> str {
+    "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/></Types>"
+}
+
+// A one-sheet package whose worksheet holds `cells` inside <sheetData>.
+priv fn shape_book(cells: str) -> Vec<u8> fails { Invalid } {
+    let z = zip.Archive.new()
+    store_part(mut z,"[Content_Types].xml",shape_types())?
+    store_part(mut z,"xl/workbook.xml","<workbook xmlns=\"$SHAPE_MAIN\" xmlns:r=\"$SHAPE_REL\"><sheets><sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>")?
+    store_part(mut z,"xl/_rels/workbook.xml.rels","<Relationships xmlns=\"$SHAPE_PACKAGE_REL\"><Relationship Id=\"rId1\" Type=\"$SHAPE_REL/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>")?
+    store_part(mut z,"xl/sharedStrings.xml","<sst xmlns=\"$SHAPE_MAIN\"><si><t>Shared</t></si></sst>")?
+    store_part(mut z,"xl/worksheets/sheet1.xml","<worksheet xmlns=\"$SHAPE_MAIN\"><sheetData>$cells</sheetData></worksheet>")?
+    z.to_bytes()
+}
+
+priv fn shape_added(data: [u8]) -> Vec<Page> fails { Invalid } {
+    let b = Book { pages: unpack(data)?, original_xlsx: data.to_vec() }
+    assert workbook_bytes(b)?==data.to_vec()
+    let extra = page("Added")
+    put(mut extra,0,"=SUM(17,25)")
+    recalc(mut extra)
+    b.pages.push(move extra)
+    let pages = unpack(workbook_bytes(b)?)?
+    assert shown(pages[pages.len()-1],0)=="42"
+    pages
+}
+
+test "Rows and cells without r follow the previous row and cell" {
+    let data = shape_book("<row><c t=\"inlineStr\"><is><t>Name</t></is></c><c><v>2</v></c></row><row><c s=\"0\"/><c><v>3</v></c></row><row r=\"5\"><c><v>5</v></c><c r=\"D5\"><v>6</v></c><c><v>7</v></c></row>")?
+    let pages = shape_added(data)?
+    let p = pages[0]
+    assert shown(p,0)=="Name" && shown(p,1)=="2"
+    assert shown(p,16384)=="" && shown(p,16385)=="3"
+    assert shown(p,4*16384)=="5" && shown(p,4*16384+3)=="6" && shown(p,4*16384+4)=="7"
+}
+
+test "Shared string indexes ignore spaces and an empty value is an empty cell" {
+    let p = unpack(shape_book("<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0 </v></c><c r=\"B1\" t=\"s\"><v/></c><c r=\"C1\" t=\"s\"><v> </v></c></row>")?)?[0]
+    assert shown(p,0)=="Shared"
+    assert !p.data.raw.contains(1) && !p.data.raw.contains(2)
+}
+
+test "A cell reference without a row is refused by name" {
+    let data = shape_book("<row r=\"1\"><c r=\"B\" t=\"inlineStr\"><is><t>x</t></is></c></row>")?
+    assert (try unpack(data)) is .Err(.CellReference)
+}
+
+test "Chart sheets open as locked sheets and keep their parts" {
+    let z = zip.Archive.from_bytes(shape_book("<row r=\"1\"><c r=\"A1\"><v>4</v></c></row>")?)?
+    store_part(mut z,"xl/workbook.xml","<workbook xmlns=\"$SHAPE_MAIN\" xmlns:r=\"$SHAPE_REL\"><sheets><sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Chart1\" sheetId=\"2\" r:id=\"rId2\"/></sheets></workbook>")?
+    store_part(mut z,"xl/_rels/workbook.xml.rels","<Relationships xmlns=\"$SHAPE_PACKAGE_REL\"><Relationship Id=\"rId1\" Type=\"$SHAPE_REL/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"$SHAPE_REL/chartsheet\" Target=\"chartsheets/sheet1.xml\"/></Relationships>")?
+    let chart = "<chartsheet xmlns=\"$SHAPE_MAIN\" xmlns:r=\"$SHAPE_REL\"><sheetPr/><sheetViews><sheetView workbookViewId=\"0\"/></sheetViews><drawing r:id=\"rId1\"/></chartsheet>"
+    store_part(mut z,"xl/chartsheets/sheet1.xml",chart)?
+    store_part(mut z,"xl/chartsheets/_rels/sheet1.xml.rels","<Relationships xmlns=\"$SHAPE_PACKAGE_REL\"><Relationship Id=\"rId1\" Type=\"$SHAPE_REL/drawing\" Target=\"../drawings/drawing1.xml\"/></Relationships>")?
+    store_part(mut z,"xl/drawings/drawing1.xml","<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\"/>")?
+    let data = z.to_bytes()
+    let opened = unpack(data)?
+    assert opened.len()==2 && opened[1].name=="Chart1" && opened[1].chart_sheet && !can_edit(opened[1],0)
+    assert !opened[0].chart_sheet && can_edit(opened[0],0)
+    let pages = shape_added(data)?
+    assert pages.len()==3 && pages[1].chart_sheet && shown(pages[0],0)=="4"
+}
+
+test "Workbook parts written with a prefix take new sheets with the same prefix" {
+    let z = zip.Archive.from_bytes(shape_book("<row r=\"1\"><c r=\"A1\"><v>8</v></c></row>")?)?
+    store_part(mut z,"xl/workbook.xml","<x:workbook xmlns:x=\"$SHAPE_MAIN\" xmlns:r=\"$SHAPE_REL\"><x:sheets><x:sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/></x:sheets></x:workbook>")?
+    store_part(mut z,"xl/_rels/workbook.xml.rels","<ns0:Relationships xmlns:ns0=\"$SHAPE_PACKAGE_REL\"><ns0:Relationship Id=\"rId1\" Type=\"$SHAPE_REL/worksheet\" Target=\"/xl/worksheets/sheet1.xml\"/></ns0:Relationships>")?
+    let data = z.to_bytes()
+    let pages = shape_added(data)?
+    assert pages.len()==2 && shown(pages[0],0)=="8" && pages[1].name=="Added"
+    assert prefix_tags("<sheet name=\"a\"/><Relationship Id=\"b\"></Relationship><mc:Choice/>","x:")=="<x:sheet name=\"a\"/><x:Relationship Id=\"b\"></x:Relationship><mc:Choice/>"
+}
+
+test "Files Sheets cannot open say why" {
+    provide { std.sys.Host } {
+        // Excel saves a password-encrypted workbook as an OLE compound file.
+        let cfb: Vec<u8> = [208u8,207u8,17u8,224u8,161u8,177u8,26u8,225u8,0u8,0u8,0u8,0u8]
+        let encrypted = try unpack(cfb)
+        assert encrypted is .Err(.Encrypted)
+        if encrypted is .Err(e) { assert xlsx_error_message(e)=="This workbook is encrypted with a password. Sheets can't open encrypted workbooks yet." }
+        assert (try unpack(std.sys.Fs.read("tests/xlsx/duplicate-part.xlsx")?)) is .Err(.DuplicatePart)
+        // A local file header with no central directory.
+        let truncated: Vec<u8> = [80u8,75u8,3u8,4u8,20u8,0u8,8u8,8u8,8u8,0u8]
+        assert (try unpack(truncated)) is .Err(.NotPackage)
+        let z = zip.Archive.from_bytes(shape_book("")?)?
+        store_part(mut z,"xl/workbook.xml","<workbook xmlns=\"$SHAPE_MAIN\" xmlns:r=\"$SHAPE_REL\"><sheets><sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Module\" sheetId=\"2\" r:id=\"\"/></sheets></workbook>")?
+        assert (try unpack(z.to_bytes())) is .Err(.MissingSheet)
+        store_part(mut z,"xl/workbook.xml","<workbook xmlns=\"http://schemas.microsoft.com/office/excel/2006/2\"><sheets><sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>")?
+        assert (try unpack(z.to_bytes())) is .Err(.BetaFormat)
+        let slashed = zip.Archive.new()
+        store_part(mut slashed,"xl\\workbook.xml","<workbook/>")?
+        assert (try unpack(slashed.to_bytes())) is .Err(.BackslashNames)
+    }
+}
