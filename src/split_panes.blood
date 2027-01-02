@@ -1,45 +1,457 @@
 namespace sheets
 
 // View → Window → Split. The window splits above and left of the active
-// cell; the top and left panes keep the rows and columns they showed when
-// the split was made while the rest of the grid scrolls. Split and Freeze
-// Panes replace each other, as in Excel. A split is a view setting: it is
-// not on the undo stack and is not saved.
+// cell into up to four panes that scroll on their own, as in Excel: the
+// two top panes share vertical scrolling, as do the two bottom panes, and
+// the two left panes share horizontal scrolling, as do the two right
+// panes. The top panes show `rows` rows from `top` and the left panes
+// `cols` columns from `left`; the bottom panes start at Page.scroll_row and
+// the right panes at `right`. The bars sit on row and column edges.
+// Dragging a bar moves it, dragging it to the grid's edge or
+// double-clicking it removes it. Split and Freeze Panes replace each
+// other. A split is a view setting: it is not on the undo stack. It is
+// saved as <pane xSplit ySplit topLeftCell activePane state="split"> with
+// one <selection pane=...> per pane (ECMA-376 Part 1, 18.3.1.66 pane).
 
-// The cell at the split, or the frozen cell when there is no split.
-priv fn pane_corner(p: Page) -> u64 { if p.split!=0 { p.split } else { p.frozen } }
+@derive(Copy,Eq)
+priv struct SplitPanes {
+    rows: u64 = 0,
+    cols: u64 = 0,
+    top: u64 = 0,
+    left: u64 = 0,
+    // First column of the right panes; .None follows the active cell.
+    right: Option<u64> = .None,
+}
 
-// The first row and column of the pinned panes.
-priv fn pane_start(p: Page) -> (u64,u64) {
-    if p.split==0 { return (0,0) }
-    (p.split_origin/16384,p.split_origin%16384)
+// The split bars are this many pixels wide.
+const SPLIT_BAR: f32 = 5.0
+
+// Excel's default heading sizes in twips, which xSplit and ySplit include,
+// and its default row height and column width.
+const HEAD_X_TWIPS: f64 = 375.0
+const HEAD_Y_TWIPS: f64 = 300.0
+const ROW_TWIPS: f64 = 300.0
+const COL_TWIPS: f64 = 960.0
+
+priv fn split_on(p: Page) -> bool { p.panes.rows>0 || p.panes.cols>0 }
+
+// The rows of the top panes, top to bottom.
+priv fn top_pane_rows(p: Page) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let row = p.panes.top
+    while out.len()<p.panes.rows && row<1048576 {
+        if !row_hidden(p,row) { out.push(row) }
+        row += 1
+    }
+    out
+}
+
+// The columns of the left panes, left to right.
+priv fn left_pane_cols(p: Page) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let col = p.panes.left
+    while out.len()<p.panes.cols && col<16384 {
+        if !p.hidden_cols.contains(col) { out.push(col) }
+        col += 1
+    }
+    out
+}
+
+// Counts `n` shown rows (or columns) from `start` and returns the first
+// index after them.
+priv fn after_shown(p: Page,col: bool,start: u64,n: u64) -> u64 {
+    let limit: u64 = if col { 16384 } else { 1048576 }
+    let at = start
+    let seen: u64 = 0
+    while seen<n && at<limit {
+        let hidden = if col { p.hidden_cols.contains(at) } else { row_hidden(p,at) }
+        if !hidden { seen += 1 }
+        at += 1
+    }
+    at
+}
+
+priv fn count_shown(p: Page,col: bool,start: u64,end: u64) -> u64 {
+    let n: u64 = 0
+    for at in start..end {
+        let hidden = if col { p.hidden_cols.contains(at) } else { row_hidden(p,at) }
+        if !hidden { n += 1 }
+    }
+    n
 }
 
 priv fn split_command(mut b: Book,op: str) -> bool {
-    if op!="split:toggle" { return false }
+    if !op.starts_with("split:") { return false }
     let i = b.tab
-    if b.pages[i].split!=0 {
-        b.pages[i].split = 0
-        b.pages[i].split_origin = 0
-        b.info = "Removed split"
+    if op=="split:toggle" {
+        if split_on(b.pages[i]) {
+            b.pages[i].panes = SplitPanes {}
+            b.info = "Removed split"
+            return true
+        }
+        let k = b.pages[i].selected
+        let top = b.pages[i].scroll_row ?? 0
+        let row = k/16384
+        let col = k%16384
+        if row<=top && col==0 {
+            b.info = "Select a cell below or right of the first visible one to split"
+            return true
+        }
+        if b.pages[i].frozen!=0 {
+            b.pages[i].frozen = 0
+            b.pages[i].freeze_changed = true
+        }
+        let first = if top<row { top } else { row }
+        let rows = count_shown(b.pages[i],false,first,row)
+        let cols = count_shown(b.pages[i],true,0,col)
+        b.pages[i].panes = SplitPanes { rows,cols,top: first,left: 0,right: if cols>0 { .Some(col) } else { .None } }
+        b.pages[i].scroll_row = .Some(row)
+        b.pages[i].wheel = 0.0
+        b.info = "Split at ${label(k)}"
         return true
     }
-    let k = b.pages[i].selected
-    let top = b.pages[i].scroll_row ?? 0
-    let row = k/16384
-    let col = k%16384
-    if row<=top && col==0 {
-        b.info = "Select a cell below or right of the first visible one to split"
+    // A double-click on a bar removes it: split:remove:rows, :cols or :both.
+    if op.starts_with("split:remove:") {
+        let what = op[13..op.len()].clone()
+        let kept = b.pages[i].panes
+        if what=="rows" || what=="both" {
+            if kept.rows>0 && b.pages[i].scroll_row.is_none() { b.pages[i].scroll_row = .Some(kept.top) }
+            kept.rows = 0
+        }
+        if what=="cols" || what=="both" { kept.cols = 0 }
+        b.pages[i].panes = if kept.rows==0 && kept.cols==0 { SplitPanes {} } else { kept }
+        b.info = if split_on(b.pages[i]) { "Removed split bar" } else { "Removed split" }
         return true
     }
-    if b.pages[i].frozen!=0 {
-        b.pages[i].frozen = 0
-        b.pages[i].freeze_changed = true
+    // Dragging a bar: split:set:ROWS:COLS, the panes' sizes in rows and
+    // columns shown; a bar that is not dragged keeps its size (-).
+    if op.starts_with("split:set:") {
+        let parts = op[10..op.len()].clone().split(":")
+        if parts.len()!=2 { return true }
+        let kept = b.pages[i].panes
+        let was_on = split_on(b.pages[i])
+        if parts[0]!="-" {
+            let rows = std.num.min(std.num.parse_u64(parts[0]) ?? kept.rows,1000)
+            if kept.rows==0 && rows>0 {
+                // A new top bar: the top panes show what the grid showed.
+                let from = b.pages[i].scroll_row ?? 0
+                kept.top = from
+                b.pages[i].scroll_row = .Some(after_shown(b.pages[i],false,from,rows))
+                b.pages[i].wheel = 0.0
+            }
+            kept.rows = rows
+        }
+        if parts[1]!="-" {
+            let cols = std.num.min(std.num.parse_u64(parts[1]) ?? kept.cols,1000)
+            if kept.cols==0 && cols>0 {
+                let from = kept.right ?? 0
+                kept.left = from
+                kept.right = .Some(after_shown(b.pages[i],true,from,cols))
+            }
+            kept.cols = cols
+        }
+        if kept.rows>0 || kept.cols>0 {
+            if !was_on && b.pages[i].frozen!=0 {
+                b.pages[i].frozen = 0
+                b.pages[i].freeze_changed = true
+            }
+            b.pages[i].panes = kept
+        } else { b.pages[i].panes = SplitPanes {} }
+        return true
     }
-    b.pages[i].split = k
-    b.pages[i].split_origin = (if top<row { top } else { 0 })*16384
-    b.info = "Split at ${label(k)}"
-    true
+    // Dragging a bar: split:grab:rows, :cols or :both, then split:set and
+    // split:drop as the pointer moves and lets go.
+    if op.starts_with("split:grab:") {
+        b.split_drag = op[11..op.len()].clone()
+        return true
+    }
+    if op.starts_with("split:drop:") {
+        b.split_drag = ""
+        return split_command(mut b,"split:set:${op[11..op.len()]}")
+    }
+    false
+}
+
+// The wheel over a pane (topLeft, topRight, bottomLeft or bottomRight)
+// scrolls it and the pane beside it that shares that direction.
+priv fn split_scroll(mut p: Page,pane: str,dy: f32,dx: f32) {
+    if !split_on(p) { return }
+    let upper = pane.starts_with("top") && p.panes.rows>0
+    let west = pane.ends_with("Left") && p.panes.cols>0
+    if dy!=0.0 {
+        if upper { p.panes.top = scroll_lines(p,false,p.panes.top,dy) }
+        else { scroll_grid(mut p,p.scroll_row ?? after_shown(p,false,p.panes.top,p.panes.rows),dy) }
+    }
+    if dx!=0.0 {
+        if west { p.panes.left = scroll_lines(p,true,p.panes.left,dx) }
+        else { p.panes.right = .Some(scroll_lines(p,true,p.panes.right ?? after_shown(p,true,p.panes.left,p.panes.cols),dx)) }
+    }
+}
+
+// The pane under a point, given the bars' positions (0 when off).
+priv fn pane_at(p: Page,x: f32,y: f32,bar_x: f32,bar_y: f32) -> str {
+    pane_name(p.panes.rows>0 && y<bar_y,p.panes.cols>0 && x<bar_x,p.panes.rows>0,p.panes.cols>0)
+}
+
+// Which bar a point is on: "rows", "cols", "both" or "".
+priv fn bar_hit(x: f32,y: f32,bar_x: f32,bar_y: f32) -> str {
+    let on_rows = bar_y>0.0 && y>=bar_y-1.0 && y<=bar_y+SPLIT_BAR+1.0
+    let on_cols = bar_x>0.0 && x>=bar_x-1.0 && x<=bar_x+SPLIT_BAR+1.0
+    if on_rows && on_cols { "both" } else if on_rows { "rows" } else if on_cols { "cols" } else { "" }
+}
+
+// The grid's reply to the pointer on or dragging a split bar.
+priv fn split_pointer(b: Book,e: ui.InputEvent,bar_x: f32,bar_y: f32) -> Option<Msg> {
+    let p = b.pages[b.tab]
+    if !b.split_drag.is_empty() && e.kind is .Move | .Up { .. } {
+        let rows = if b.split_drag!="cols" { "${split_count_at(p,false,e.y)}" } else { "-" }
+        let cols = if b.split_drag!="rows" { "${split_count_at(p,true,e.x)}" } else { "-" }
+        let verb = if e.kind is .Up { .. } { "drop" } else { "set" }
+        return .Some(.Run { op: "split:$verb:$rows:$cols" })
+    }
+    if !split_on(p) || p.editing { return .None }
+    let .Down { button,clicks } = e.kind else { return .None }
+    if button!=.Left { return .None }
+    let hit = bar_hit(e.x,e.y,bar_x,bar_y)
+    if hit.is_empty() { return .None }
+    .Some(.Run { op: if clicks>=2 { "split:remove:$hit" } else { "split:grab:$hit" } })
+}
+
+priv fn split_bar(mut v: ui.View<Msg>,key: str,column: bool) {
+    let style = v.style(ui.Style { bg: color(0xa9adb8) })
+    if column { v.col(key,ui.Box { w: .Fixed(SPLIT_BAR-1.0),h: .Fill,style }) { mut v => } }
+    else { v.row(key,ui.Box { w: .Fill,h: .Fixed(SPLIT_BAR-1.0),style }) { mut v => } }
+}
+
+// Moves a pane's first row or column by `delta` pixels, whole lines only.
+priv fn scroll_lines(p: Page,col: bool,start: u64,delta: f32) -> u64 {
+    let limit: u64 = if col { 16383 } else { 1048575 }
+    let at = std.num.min(start,limit)
+    let left = delta.abs()
+    while left>0.0 {
+        let back = delta<0.0
+        if back && at==0 || !back && at==limit { break }
+        at = if back { at-1 } else { at+1 }
+        let hidden = if col { p.hidden_cols.contains(at) } else { row_hidden(p,at) }
+        if !hidden { left -= display_size(p,col,at)+1.0 }
+    }
+    at
+}
+
+// Keyboard moves show the active cell in the pane that has it; the other
+// pane keeps its place.
+priv fn follow_selection(mut p: Page) {
+    let y = p.selected/16384
+    let x = p.selected%16384
+    if !split_on(p) || !top_pane_rows(p).contains(y) {
+        p.scroll_row = .None
+        p.wheel = 0.0
+    }
+    if split_on(p) && !left_pane_cols(p).contains(x) { p.panes.right = .None }
+}
+
+// The pane a point on the grid is over, as Excel names them.
+priv fn pane_name(top: bool,left: bool,rows: bool,cols: bool) -> str {
+    if rows && cols { if top && left { "topLeft" } else if top { "topRight" } else if left { "bottomLeft" } else { "bottomRight" } }
+    else if rows { if top { "topLeft" } else { "bottomLeft" } }
+    else if left { "topLeft" } else { "topRight" }
+}
+
+// Where the split bars are drawn, in grid coordinates (0 when off).
+priv fn split_bar_at(edges: Vec<Edge>,count: u64,start: f32) -> f32 {
+    if count==0 { return 0.0 }
+    if count<=edges.len() { return edges[count-1].end }
+    if edges.is_empty() { start } else { edges[edges.len()-1].end }
+}
+
+// How many rows (or columns) of the top (or left) panes fit above a bar
+// dragged to `at`, rounded to the nearest edge.
+priv fn split_count_at(p: Page,col: bool,at: f32) -> u64 {
+    let start: f32 = if col { 47.0 } else { 27.0 }
+    let first = if col { p.panes.left } else { p.panes.top }
+    let limit: u64 = if col { 16384 } else { 1048576 }
+    let pos = start
+    let n: u64 = 0
+    let line = if (col && p.panes.cols>0) || (!col && p.panes.rows>0) { first } else if col { p.panes.right ?? 0 } else { p.scroll_row ?? 0 }
+    while line<limit && n<1000 {
+        let hidden = if col { p.hidden_cols.contains(line) } else { row_hidden(p,line) }
+        if !hidden {
+            let size = display_size(p,col,line)+1.0
+            if at<pos+size/2.0 { break }
+            pos += size
+            n += 1
+        }
+        line += 1
+    }
+    n
+}
+
+// Sizes in twips as Excel lays them out: custom sizes, else its defaults.
+priv fn row_twips(p: Page,row: u64) -> f64 {
+    if row_hidden(p,row) { return 0.0 }
+    let px = p.heights.get(row) ?? 0.0
+    if px>0.0 { px.to_f64()*15.0 } else { ROW_TWIPS }
+}
+
+priv fn col_twips(p: Page,col: u64) -> f64 {
+    if p.hidden_cols.contains(col) { return 0.0 }
+    let px = p.widths.get(col) ?? 0.0
+    if px>0.0 { (px.to_f64()+5.0)*15.0 } else { COL_TWIPS }
+}
+
+priv fn split_twips(p: Page,col: bool) -> u64 {
+    let total = if col { HEAD_X_TWIPS } else { HEAD_Y_TWIPS }
+    let list = if col { left_pane_cols(p) } else { top_pane_rows(p) }
+    for at in list { total += if col { col_twips(p,at) } else { row_twips(p,at) } }
+    total.round().to_u64()
+}
+
+// The number of lines from `start` that fill `twips`, rounded to the
+// nearest edge, at least one.
+priv fn lines_in_twips(p: Page,col: bool,start: u64,twips: f64) -> u64 {
+    let room = twips-(if col { HEAD_X_TWIPS } else { HEAD_Y_TWIPS })
+    let limit: u64 = if col { 16384 } else { 1048576 }
+    let used: f64 = 0.0
+    let n: u64 = 0
+    let at = start
+    while at<limit && n<1000 {
+        let size = if col { col_twips(p,at) } else { row_twips(p,at) }
+        if size>0.0 {
+            if room<used+size/2.0 { break }
+            used += size
+            n += 1
+        }
+        at += 1
+    }
+    std.num.max(n,1)
+}
+
+// The bottom panes' first row and the right panes' first column as saved.
+priv fn split_corner(p: Page) -> (u64,u64) {
+    let c = p.panes
+    let row = p.scroll_row ?? (if c.rows>0 { after_shown(p,false,c.top,c.rows) } else { c.top })
+    let col = c.right ?? (if c.cols>0 { after_shown(p,true,c.left,c.cols) } else { c.left })
+    (row,col)
+}
+
+priv fn active_pane(p: Page) -> str {
+    let c = p.panes
+    let top = c.rows>0 && top_pane_rows(p).contains(p.selected/16384)
+    let left = c.cols>0 && left_pane_cols(p).contains(p.selected%16384)
+    pane_name(top,left,c.rows>0,c.cols>0)
+}
+
+// The pane and selection children of a split sheetView, and the view's
+// own topLeftCell (the top-left pane's first cell).
+priv fn split_children(p: Page) -> (str,str) {
+    let c = p.panes
+    let (row,col) = split_corner(p)
+    let head_row = if c.rows>0 { c.top } else { row }
+    let head_col = if c.cols>0 { c.left } else { col }
+    let active = active_pane(p)
+    let out = "<pane"
+    if c.cols>0 { out.push(" xSplit=\"${split_twips(p,true)}\"") }
+    if c.rows>0 { out.push(" ySplit=\"${split_twips(p,false)}\"") }
+    out.push(" topLeftCell=\"${label(row*16384+col)}\" activePane=\"$active\" state=\"split\"/>")
+    let area = selection(p)
+    let cell = label(p.selected)
+    let sqref = if area.l==area.r && area.t==area.b { cell.clone() } else { area_text(area) }
+    let names: Vec<str> = if c.rows>0 && c.cols>0 { ["topLeft","topRight","bottomLeft","bottomRight"] } else if c.rows>0 { ["topLeft","bottomLeft"] } else { ["topLeft","topRight"] }
+    for name in names {
+        let first_row = if name.starts_with("top") { head_row } else { row }
+        let first_col = if name.ends_with("Left") { head_col } else { col }
+        let here = if name==active { cell.clone() } else { label(first_row*16384+first_col) }
+        let range = if name==active { sqref.clone() } else { here.clone() }
+        let attr = if name=="topLeft" { "" } else { " pane=\"$name\"" }
+        out.push("<selection$attr activeCell=\"$here\" sqref=\"$range\"/>")
+    }
+    (out,label(head_row*16384+head_col))
+}
+
+// The split in one sheetView, with the bottom panes' first row.
+priv fn read_split_view(p: Page,node: str) -> Option<(SplitPanes,u64)> {
+    let .Ok(views) = try elements(node,"sheetView") else { return .None }
+    let .Ok(panes) = try elements(node,"pane") else { return .None }
+    if views.is_empty() || panes.is_empty() { return .None }
+    let t = panes[0].tag
+    let state = attr(t,node,"state")
+    if state.starts_with("frozen") { return .None }
+    let x = std.num.parse_f64(attr(t,node,"xSplit")) ?? 0.0
+    let y = std.num.parse_f64(attr(t,node,"ySplit")) ?? 0.0
+    if !(x>0.0) && !(y>0.0) { return .None }
+    let head: u64 = if (try address(attr(views[0].tag,node,"topLeftCell"))) is .Ok(id) { id } else { 0 }
+    let corner: u64 = if (try address(attr(t,node,"topLeftCell"))) is .Ok(id) { id } else { head }
+    let top = head/16384
+    let left = head%16384
+    let rows = if y>0.0 { lines_in_twips(p,false,top,y) } else { 0 }
+    let cols = if x>0.0 { lines_in_twips(p,true,left,x) } else { 0 }
+    let right: Option<u64> = if cols>0 || corner%16384>0 { .Some(corner%16384) } else { .None }
+    .Some((SplitPanes { rows,cols,top,left,right },corner/16384))
+}
+
+// The first sheetView's zoom and split as the file has them.
+priv fn read_pane_view(mut p: Page,frame: str) {
+    let .Ok(views) = try elements(frame,"sheetView") else { return }
+    if views.is_empty() { return }
+    let node = frame[views[0].tag.start..views[0].end].clone()
+    let zoom = attr(views[0].tag,frame,"zoomScale")
+    if !zoom.is_empty() { p.zoom = std.num.clamp(std.num.parse_u64(zoom) ?? 100,10,400) }
+    p.zoom_read = p.zoom
+    if p.frozen==0 && read_split_view(p,node) is .Some((panes,row)) {
+        p.panes = panes
+        p.scroll_row = .Some(row)
+    }
+    p.panes_read = p.panes
+}
+
+priv fn pane_view_changed(p: Page) -> bool { p.zoom!=p.zoom_read || p.panes!=p.panes_read }
+
+// The first sheetView brought to the sheet's zoom and split.
+priv fn patch_pane_view(original: str,p: Page) -> str fails { Invalid } {
+    let source = original.clone()
+    let split = p.panes!=p.panes_read
+    let on = split_on(p)
+    let views = elements(source,"sheetView")?
+    if views.is_empty() {
+        if !on && p.zoom==100 { return source.clone() }
+        let node = "<sheetView workbookViewId=\"0\"/>"
+        source = if elements(source,"sheetViews")?.is_empty() {
+            insert_xml(source,"worksheet",["sheetFormatPr","cols","sheetData"],"<sheetViews>$node</sheetViews>")?
+        } else { append_xml(source,"sheetViews",node)? }
+        views = elements(source,"sheetView")?
+    }
+    let e = views[0]
+    let view = source[e.tag.start..e.end].clone()
+    if split && (on || p.frozen==0) {
+        let panes = elements(view,"pane")?
+        let frozen = !panes.is_empty() && attr(panes[0].tag,view,"state").starts_with("frozen")
+        if on || !frozen {
+            for tag in ["selection","pane"] {
+                let items = elements(view,tag)?
+                for i in 0..items.len() { view = replace_element(view,items[items.len()-1-i],"") }
+            }
+            let (children,corner) = if on { split_children(p) } else {
+                let area = selection(p)
+                let cell = label(p.selected)
+                ("<selection activeCell=\"$cell\" sqref=\"${if area.l==area.r && area.t==area.b { cell.clone() } else { area_text(area) }}\"/>","")
+            }
+            let head = element(view,"sheetView")?.tag
+            view = if head.kind is .EmptyTag { append_xml(view,"sheetView",children)? } else { splice(view,head.end,head.end,children) }
+            if on { view = print_attribute(view,"topLeftCell",corner)? }
+        }
+    }
+    if p.zoom!=p.zoom_read { view = print_attribute(view,"zoomScale",if p.zoom==100 { "" } else { "${p.zoom}" })? }
+    replace_element(source,e,view)
+}
+
+// Runs after save_features, which writes frozen panes.
+priv fn save_pane_views(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
+    for i in 0..pages.len() {
+        if i>=paths.len() || paths[i].is_empty() || !pane_view_changed(pages[i]) { continue }
+        let text = xml_part(z,paths[i])?
+        let out = patch_pane_view(text,pages[i])?
+        if out!=text { store_part(mut z,paths[i],out)? }
+    }
 }
 
 test "Split toggles at the active cell and replaces Freeze Panes" {
@@ -47,15 +459,16 @@ test "Split toggles at the active cell and replaces Freeze Panes" {
     b.pages[0].frozen = 16384
     b.pages[0].selected = 5*16384+2
     b.pages[0].scroll_row = .Some(2)
-    assert split_command(mut b,"split:toggle") && b.pages[0].split==5*16384+2 && b.pages[0].frozen==0
-    assert pane_corner(b.pages[0])==5*16384+2 && pane_start(b.pages[0])==(2,0)
+    assert split_command(mut b,"split:toggle") && b.pages[0].frozen==0
+    assert b.pages[0].panes==SplitPanes { rows: 3,cols: 2,top: 2,left: 0,right: .Some(2) } && b.pages[0].scroll_row==.Some(5)
     assert b.info=="Split at C6" && b.pages[0].undo.is_empty()
-    assert split_command(mut b,"split:toggle") && b.pages[0].split==0 && pane_start(b.pages[0])==(0,0)
+    assert split_command(mut b,"split:toggle") && !split_on(b.pages[0])
     b.pages[0].selected = 2*16384
-    assert split_command(mut b,"split:toggle") && b.pages[0].split==0
-    assert !split_command(mut b,"split:other")
-    assert decorate(mut b,"unfreeze") && b.pages[0].split==0
+    assert split_command(mut b,"split:toggle") && !split_on(b.pages[0])
+    assert !split_command(mut b,"other")
+    assert decorate(mut b,"unfreeze") && !split_on(b.pages[0])
     b.pages[0].selected = 3
-    assert split_command(mut b,"split:toggle") && b.pages[0].split==3 && pane_start(b.pages[0])==(0,0)
-    assert decorate(mut b,"freeze") && b.pages[0].split==0 && b.pages[0].frozen==3
+    b.pages[0].scroll_row = .None
+    assert split_command(mut b,"split:toggle") && b.pages[0].panes==SplitPanes { rows: 0,cols: 3,right: .Some(3) }
+    assert decorate(mut b,"freeze") && !split_on(b.pages[0]) && b.pages[0].frozen==3
 }
