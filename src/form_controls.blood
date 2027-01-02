@@ -1,0 +1,825 @@
+namespace sheets
+
+// Form Controls: buttons, check boxes, option buttons, combo and list
+// boxes, spinners, scroll bars, group boxes and labels. Excel keeps each in
+// the sheet's legacy VML drawing (x:ClientData) and, since Excel 2010, in
+// xl/ctrlProps/ctrlPropN.xml with a <control> entry in the worksheet. Both
+// are read; ctrlProps wins where the two disagree. `kind` is the ctrlProps
+// objectType. Offsets in `frame` are EMU, as for floating shapes.
+priv struct FormControl {
+    kind: str = "Button",
+    name: str = "",
+    text: str = "",
+    // The assigned macro as the file stores it ([0]!Macro1 or Macro1).
+    macro: str = "",
+    link: str = "",
+    range: str = "",
+    // Check boxes and option buttons: 0 unchecked, 1 checked, 2 mixed.
+    checked: u64 = 0,
+    val: i64 = 0,
+    min: i64 = 0,
+    max: i64 = 100,
+    inc: i64 = 1,
+    page: i64 = 10,
+    // Combo and list boxes: the 1-based selected item, 0 for none.
+    sel: u64 = 0,
+    lines: u64 = 8,
+    horiz: bool = false,
+    frame: ChartFrame = ChartFrame {},
+    // The VML shape id (_x0000_s1025 is 1025) and the ctrlProps part.
+    shape_id: u64 = 0,
+    prop: str = "",
+    added: bool = false,
+    edited: bool = false,
+    // A stable id for VBA objects (vba_excel_controls.blood); not saved.
+    uid: u64 = 0,
+}
+
+// Format Control's text fields while the ribbon shows it.
+priv struct ControlDraft {
+    text: str = "",
+    link: str = "",
+    range: str = "",
+    min: str = "",
+    max: str = "",
+    inc: str = "",
+    macro: str = "",
+}
+
+priv const CTRL_PROP_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/ctrlProp"
+priv const CTRL_PROP_TYPE: str = "application/vnd.ms-excel.controlproperties+xml"
+priv const FC_X14_NS: str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
+
+// VML ObjectType names and ctrlProps objectType names differ in two places.
+priv fn control_kind(vml: str) -> str {
+    match vml {
+        "Checkbox" => "CheckBox",
+        "Edit" => "EditBox",
+        _ => vml.clone(),
+    }
+}
+
+priv fn vml_kind(kind: str) -> str {
+    match kind {
+        "CheckBox" => "Checkbox",
+        "EditBox" => "Edit",
+        _ => kind.clone(),
+    }
+}
+
+priv fn control_known(kind: str) -> bool {
+    kind=="Button" || kind=="CheckBox" || kind=="Radio" || kind=="Drop" || kind=="List" || kind=="Spin" || kind=="Scroll" || kind=="GBox" || kind=="Label" || kind=="EditBox"
+}
+
+// Excel's default names: Button 1, Check Box 2, Option Button 3 ...
+priv fn control_label(kind: str) -> str {
+    match kind {
+        "CheckBox" => "Check Box",
+        "Radio" => "Option Button",
+        "Drop" => "Drop Down",
+        "List" => "List Box",
+        "Spin" => "Spinner",
+        "Scroll" => "Scroll Bar",
+        "GBox" => "Group Box",
+        "EditBox" => "Edit Box",
+        _ => kind.clone(),
+    }
+}
+
+// The macro name a run resolves: [0]!Macro1, 'Book 1.xlsm'!Module1.Go and
+// Book1!Go all name a procedure of this workbook.
+priv fn control_target(macro: str) -> str {
+    let m = macro.trim()
+    if (try m.find("!")).ok() is .Some(i) { return m[i+1..m.len()].clone() }
+    m.clone()
+}
+
+priv fn inner_text(node: str,e: Element) -> str {
+    if e.tag.kind is .EmptyTag { return "" }
+    xml.decode(node[e.tag.end..e.close]).trim()
+}
+
+// The caption of a VML shape: the text of its v:textbox, <br> as a line break.
+priv fn vml_caption(node: str) -> str fails { Invalid } {
+    let boxes = elements(node,"textbox")?
+    if boxes.is_empty() || boxes[0].tag.kind is .EmptyTag { return "" }
+    let inner = node[boxes[0].tag.end..boxes[0].close]
+    let out = ""
+    let i: u64 = 0
+    let text_start: u64 = 0
+    while i<inner.len() {
+        if inner.byte(i)==60 {
+            out.push(xml.decode(inner[text_start..i]))
+            let close = (try inner.find_from(">",i)).ok() ?? (inner.len()-1)
+            close -= i
+            let tag = std.text.ascii_lower_str(inner[i..i+close+1].clone())
+            if tag.starts_with("<br") || tag.starts_with("</div") && i+close+1<inner.len() && inner[i+close+1..inner.len()].contains("<div") { out.push("\n") }
+            i += close+1
+            text_start = i
+            continue
+        }
+        i += 1
+    }
+    out.push(xml.decode(inner[text_start..inner.len()]))
+    out.trim().clone()
+}
+
+priv fn client_value(node: str,name: str) -> Option<str> fails { Invalid } {
+    let found = elements(node,name)?
+    if found.is_empty() { return .None }
+    .Some(inner_text(node,found[0]))
+}
+
+priv fn int_value(text: str,fallback: i64) -> i64 {
+    let t = text.trim()
+    if t.starts_with("-") { return 0-((std.num.parse_u64(t[1..t.len()]) ?? 0).to_i64()) }
+    (std.num.parse_u64(t) ?? fallback.to_u64()).to_i64()
+}
+
+// A VML shape with a form control ObjectType, or .None.
+priv fn vml_control(node: str) -> Option<FormControl> fails { Invalid } {
+    let clients = elements(node,"ClientData")?
+    if clients.len()!=1 { return .None }
+    let client = clients[0]
+    let kind = control_kind(attr(client.tag,node,"ObjectType"))
+    if !control_known(kind) { return .None }
+    let shapes = elements(node,"shape")?
+    if shapes.is_empty() { return .None }
+    let id = attr(shapes[0].tag,node,"id")
+    let sid = if id.starts_with("_x0000_s") { std.num.parse_u64(id[8..id.len()]) ?? 0 } else { 0 }
+    let spid = attr(shapes[0].tag,node,"o:spid")
+    let shape_id = if sid==0 && spid.starts_with("_x0000_s") { std.num.parse_u64(spid[8..spid.len()]) ?? 0 } else { sid }
+    let .Some(anchor) = client_value(node,"Anchor")? else { return .None }
+    let nums: Vec<u64> = []
+    for part in anchor.split(",") { nums.push(std.num.parse_u64(part.trim()) ?? 0) }
+    if nums.len()!=8 || nums[0]>16383 || nums[4]>16383 || nums[2]>1048575 || nums[6]>1048575 { return .None }
+    let frame = ChartFrame { area: Rect { l: nums[0],t: nums[2],r: nums[4],b: nums[6] },left: nums[1]*9525,top: nums[3]*9525,right: nums[5]*9525,bottom: nums[7]*9525 }
+    let c = FormControl { kind: kind.clone(),frame,shape_id }
+    c.text = vml_caption(node)?
+    c.macro = client_value(node,"FmlaMacro")? ?? ""
+    c.link = client_value(node,"FmlaLink")? ?? ""
+    c.range = client_value(node,"FmlaRange")? ?? ""
+    c.checked = std.num.parse_u64(client_value(node,"Checked")? ?? "0") ?? 0
+    c.val = int_value(client_value(node,"Val")? ?? "0",0)
+    c.min = int_value(client_value(node,"Min")? ?? "0",0)
+    c.max = int_value(client_value(node,"Max")? ?? "100",100)
+    c.inc = int_value(client_value(node,"Inc")? ?? "1",1)
+    c.page = int_value(client_value(node,"Page")? ?? "10",10)
+    c.sel = std.num.parse_u64(client_value(node,"Sel")? ?? "0") ?? 0
+    c.lines = std.num.parse_u64(client_value(node,"DropLines")? ?? "8") ?? 8
+    c.horiz = (client_value(node,"Horiz")?).is_some()
+    if kind=="Spin" || kind=="Scroll" { c.horiz = c.horiz || nums[4]>nums[0]+1 && nums[6]==nums[2] }
+    .Some(c)
+}
+
+// The attributes of a ctrlProps part override what VML said.
+priv fn apply_ctrl_prop(mut c: FormControl,text: str) fails { Invalid } {
+    let e = element(text,"formControlPr")?
+    let t = e.tag
+    let kind = attr(t,text,"objectType")
+    if control_known(kind) { c.kind = kind.clone() }
+    let checked = attr(t,text,"checked")
+    if !checked.is_empty() { c.checked = if checked=="Checked" { 1 } else if checked=="Mixed" { 2 } else { 0 } }
+    for (key,slot) in [("fmlaLink",0u64),("fmlaRange",1),("fmlaMacro",2)] {
+        let v = attr(t,text,key)
+        if v.is_empty() { continue }
+        if slot==0 { c.link = xml.decode(v) } else if slot==1 { c.range = xml.decode(v) } else { c.macro = xml.decode(v) }
+    }
+    let v = attr(t,text,"val")
+    if !v.is_empty() { c.val = int_value(v,c.val) }
+    let v = attr(t,text,"min")
+    if !v.is_empty() { c.min = int_value(v,c.min) }
+    let v = attr(t,text,"max")
+    if !v.is_empty() { c.max = int_value(v,c.max) }
+    let v = attr(t,text,"inc")
+    if !v.is_empty() { c.inc = int_value(v,c.inc) }
+    let v = attr(t,text,"page")
+    if !v.is_empty() { c.page = int_value(v,c.page) }
+    let v = attr(t,text,"sel")
+    if !v.is_empty() { c.sel = std.num.parse_u64(v) ?? c.sel }
+    let v = attr(t,text,"dropLines")
+    if !v.is_empty() { c.lines = std.num.parse_u64(v) ?? c.lines }
+    if attr(t,text,"horiz")=="1" { c.horiz = true }
+}
+
+// Worksheet <control shapeId r:id name> entries: their names, macros and
+// ctrlProps parts.
+priv struct ControlEntry { shape_id: u64,name: str,macro: str,prop: str }
+
+priv fn control_entries(z: zip.Archive,path: str,sheet: str,rels: str) -> Vec<ControlEntry> fails { Invalid } {
+    let out: Vec<ControlEntry> = []
+    if !sheet.contains("<control") && !sheet.contains(":control") { return out }
+    let targets: Map<str,str> = Map.new()
+    let dir = std.path.parent_in(.Posix,path) ?? ""
+    for rel in elements(rels,"Relationship")? {
+        if attr(rel.tag,rels,"Type")!=CTRL_PROP_REL { continue }
+        let target = attr(rel.tag,rels,"Target")
+        let part = if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"$dir/$target") }
+        if part.starts_with("xl/") && !part.contains("..") && z.find(part).is_some() { targets.insert(attr(rel.tag,rels,"Id"),part) }
+    }
+    for e in elements(sheet,"control")? {
+        let id = std.num.parse_u64(attr(e.tag,sheet,"shapeId")) ?? 0
+        if id==0 { continue }
+        let rid = attr(e.tag,sheet,"id")
+        let prop = targets.get(rid) ?? ""
+        let macro = ""
+        if e.tag.kind is .StartTag {
+            let inner = sheet[e.tag.start..e.end]
+            for pr in elements(inner,"controlPr")? { macro = xml.decode(attr(pr.tag,inner,"macro")) }
+        }
+        out.push(ControlEntry { shape_id: id,name: xml.decode(attr(e.tag,sheet,"name")),macro,prop })
+    }
+    out
+}
+
+priv fn read_page_controls(z: zip.Archive,mut p: Page,sheet: str) fails { Invalid } {
+    if !sheet.contains("legacyDrawing") { return }
+    let parts = note_parts(z,p.worksheet_path,sheet)?
+    if parts.vml.is_empty() { return }
+    let vml = xml_part(z,parts.vml)?
+    if !vml.contains("ClientData") { return }
+    let entries = control_entries(z,p.worksheet_path,sheet,parts.rels)?
+    let out: Vec<FormControl> = []
+    let names = std.Set.new()
+    for shape in elements(vml,"shape")? {
+        let node = vml[shape.tag.start..shape.end]
+        let .Some(c) = vml_control(node)? else { continue }
+        for e in entries {
+            if e.shape_id!=c.shape_id { continue }
+            if !e.name.is_empty() { c.name = e.name.clone() }
+            if !e.macro.is_empty() { c.macro = e.macro.clone() }
+            if !e.prop.is_empty() {
+                c.prop = e.prop.clone()
+                apply_ctrl_prop(mut c,xml_part(z,e.prop)?)?
+            }
+        }
+        if c.name.is_empty() { c.name = "${control_label(c.kind)} ${if c.shape_id>1024 { (c.shape_id-1024)%1024 } else { out.len()+1 }}" }
+        let _ = names.insert(c.name.clone())
+        out.push(move c)
+        if out.len()>=1024 { break }
+    }
+    p.controls = move out
+}
+
+// Unreadable control markup keeps the parts as they are and the controls
+// read-only: they are not drawn, and saving never rewrites them.
+priv fn read_form_controls(z: zip.Archive,mut p: Page,sheet: str) {
+    if (try read_page_controls(z,mut p,sheet)).is_err() {
+        p.controls.clear()
+        p.controls_blocked = true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// References: $C$2, Sheet2!$A$1:$A$5 and 'My Sheet'!A1.
+
+priv fn control_tab(pages: Vec<Page>,tab: u64,text: str) -> (u64,str) {
+    let t = text.trim().replace("$","")
+    let bang = t.len()
+    for i in 0..t.len() { if t.byte(i)==33 { bang = i } }
+    if bang==t.len() { return (tab,t.clone()) }
+    let sheet = t[0..bang].trim().clone()
+    let name = if sheet.starts_with("'") && sheet.ends_with("'") && sheet.len()>=2 { let inner = sheet[1..sheet.len()-1].clone()
+        inner.replace("''","'") } else { sheet.clone() }
+    let rest = t[bang+1..t.len()].clone()
+    for i in 0..pages.len() {
+        if std.text.upper(pages[i].name)==std.text.upper(name) { return (i,rest) }
+    }
+    (std.u64.MAX,rest)
+}
+
+priv fn control_area(pages: Vec<Page>,tab: u64,text: str) -> Option<(u64,Rect)> {
+    if text.trim().is_empty() { return .None }
+    let (t,rest) = control_tab(pages,tab,text)
+    if t>=pages.len() { return .None }
+    let up = std.text.upper(rest)
+    let ends = up.split(":")
+    if ends.len()>2 { return .None }
+    let .Ok(a) = try address(ends[0]) else {
+        // A defined name such as Items.
+        if ends.len()==1 && !pages.is_empty() && pages[0].data.names.lookup(":$up") is .Some(target) && !target.contains(":$up") && target!=text {
+            return control_area(pages,tab,if target.starts_with("=") { target[1..target.len()].clone() } else { target.clone() })
+        }
+        return .None
+    }
+    let b = if ends.len()==2 { address(ends[1]) ?? a } else { a }
+    .Some((t,Rect { l: std.num.min(a%16384,b%16384),t: std.num.min(a/16384,b/16384),r: std.num.max(a%16384,b%16384),b: std.num.max(a/16384,b/16384) }))
+}
+
+priv fn control_cell(pages: Vec<Page>,tab: u64,text: str) -> Option<(u64,u64)> {
+    let .Some((t,r)) = control_area(pages,tab,text) else { return .None }
+    .Some((t,r.t*16384+r.l))
+}
+
+priv fn absolute_ref(k: u64) -> str { "$$${column(k%16384)}$$${k/16384+1}" }
+
+// The items of a combo or list box, read from its input range.
+priv fn control_items(pages: Vec<Page>,tab: u64,c: FormControl) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some((t,r)) = control_area(pages,tab,c.range) else { return out }
+    for y in r.t..=r.b {
+        for x in r.l..=r.r {
+            out.push(formatted(pages[t],y*16384+x))
+            if out.len()>=4096 { return out }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// State. A linked cell drives its control, as in Excel: typing TRUE into a
+// check box's cell checks it, and a spinner follows its cell's number.
+
+priv fn linked_number(pages: Vec<Page>,tab: u64,link: str) -> Option<Atom> {
+    let .Some((t,k)) = control_cell(pages,tab,link) else { return .None }
+    .Some(value_at(pages[t],k))
+}
+
+priv fn atom_whole(a: Atom) -> Option<i64> {
+    match a {
+        .Num(n) => .Some(if n>=0.0 { (n+0.5).to_i64() } else { 0-((0.0-n+0.5).to_i64()) }),
+        .Bool(on) => .Some(if on { 1 } else { 0 }),
+        .Blank => .Some(0),
+        .Text(s) => {
+            let .Ok(n) = try std.num.parse_f64(s.trim()) else { return .None }
+            .Some(n.to_i64())
+        },
+        _ => .None,
+    }
+}
+
+priv fn clamp_value(c: FormControl,v: i64) -> i64 {
+    let lo = std.num.min(c.min,c.max)
+    let hi = std.num.max(c.min,c.max)
+    std.num.clamp(v,lo,hi)
+}
+
+// The option buttons that share a group with option n, in sheet order:
+// those whose top-left corner lies in the same group box, or in none.
+priv fn radio_group(p: Page,n: u64) -> Vec<u64> {
+    let boxes: Vec<u64> = []
+    for i in 0..p.controls.len() { if p.controls[i].kind=="GBox" { boxes.push(i) } }
+    let owner = control_owner(p,boxes,n)
+    let out: Vec<u64> = []
+    for i in 0..p.controls.len() {
+        if p.controls[i].kind=="Radio" && control_owner(p,boxes,i)==owner { out.push(i) }
+    }
+    out
+}
+
+priv fn control_owner(p: Page,boxes: Vec<u64>,n: u64) -> u64 {
+    let (x,y,_,_) = control_box_emu(p,p.controls[n])
+    let best = std.u64.MAX
+    let area = std.u64.MAX
+    for g in boxes {
+        let (gx,gy,gw,gh) = control_box_emu(p,p.controls[g])
+        if x>=gx && y>=gy && x<gx+gw && y<gy+gh && gw*gh/1000000<area {
+            best = g
+            area = gw*gh/1000000
+        }
+    }
+    best
+}
+
+priv fn control_box_emu(p: Page,c: FormControl) -> (u64,u64,u64,u64) {
+    let f = c.frame
+    (emu_span(p,true,0,0,f.area.l,f.left),emu_span(p,false,0,0,f.area.t,f.top),shape_width_emu(p,f),shape_height_emu(p,f))
+}
+
+priv fn group_link(p: Page,group: Vec<u64>) -> str {
+    for i in group { if !p.controls[i].link.is_empty() { return p.controls[i].link.clone() } }
+    ""
+}
+
+// What a control shows now: the check state, the selected item or the value.
+priv fn control_state(pages: Vec<Page>,tab: u64,n: u64) -> i64 {
+    let p = pages[tab]
+    let c = p.controls[n]
+    if c.kind=="Radio" {
+        let group = radio_group(p,n)
+        let link = group_link(p,group)
+        if !link.is_empty() && linked_number(pages,tab,link) is .Some(a) {
+            let want = atom_whole(a) ?? 0
+            for i in 0..group.len() { if group[i]==n { return if want==(i+1).to_i64() { 1 } else { 0 } } }
+        }
+        return c.checked.to_i64()
+    }
+    let linked: Option<Atom> = if c.link.is_empty() { .None } else { linked_number(pages,tab,c.link) }
+    match c.kind {
+        "CheckBox" => {
+            let .Some(a) = linked else { return c.checked.to_i64() }
+            match a { .Bool(on) => if on { 1 } else { 0 }, .Blank => 0, .Num(x) => if x!=0.0 { 1 } else { 0 }, _ => 2 }
+        },
+        "Drop" | "List" => {
+            let .Some(a) = linked else { return c.sel.to_i64() }
+            std.num.max(atom_whole(a) ?? 0,0)
+        },
+        "Spin" | "Scroll" => {
+            let .Some(a) = linked else { return clamp_value(c,c.val) }
+            clamp_value(c,atom_whole(a) ?? c.val)
+        },
+        _ => 0,
+    }
+}
+
+// The controls with the state their linked cells give them, for saving.
+priv fn settled_controls(pages: Vec<Page>,tab: u64) -> Vec<FormControl> {
+    let out = pages[tab].controls.clone()
+    for n in 0..out.len() {
+        let v = control_state(pages,tab,n)
+        match out[n].kind {
+            "CheckBox" | "Radio" => out[n].checked = v.to_u64(),
+            "Drop" | "List" => out[n].sel = v.to_u64(),
+            "Spin" | "Scroll" => out[n].val = v,
+            _ => {},
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Changes. Each click is one undo step that holds the control and its
+// linked cell together.
+
+priv fn replay_controls(mut p: Page,before: Vec<FormControl>,after: Vec<FormControl>,undo: bool) {
+    p.controls = if undo { before.clone() } else { after.clone() }
+    p.controls_changed = true
+}
+
+// Replace the sheet's controls and write `text` to the cell `link` names.
+priv fn commit_controls(mut b: Book,move next: Vec<FormControl>,link: str,text: str,info: str) {
+    let tab = b.tab
+    let target: Option<(u64,u64)> = if link.is_empty() { .None } else { control_cell(b.pages,tab,link) }
+    if target is .Some((t,k)) && !can_edit(b.pages[t],k) {
+        b.info = "The cell or chart you're trying to change is on a protected sheet"
+        return
+    }
+    let before = b.pages[tab].controls.clone()
+    let batch = b.pages[tab].batch+1
+    b.pages[tab].batch = batch
+    let selected = b.pages[tab].selected
+    if target is .Some((t,k)) {
+        let was = b.pages[t].data.raw.get(k) ?? ""
+        if was!=text {
+            if t==tab { b.pages[t].undo.push(Edit { id: k,before: was,after: text.clone(),batch }) }
+            else {
+                let other = b.pages[t].batch+1
+                b.pages[t].batch = other
+                b.pages[t].undo.push(Edit { id: k,before: was,after: text.clone(),batch: other })
+                b.pages[t].redo.clear()
+            }
+            put(mut b.pages[t],k,text)
+        }
+    }
+    b.pages[tab].controls = next.clone()
+    b.pages[tab].controls_changed = true
+    b.pages[tab].undo.push(Edit { id: selected,before: "",after: "",batch,layout: boxed_layout(.ControlChange { before,after: move next }) })
+    b.pages[tab].redo.clear()
+    if target is .Some((t,k)) {
+        recalc_edit(mut b.pages[t],k)
+        recalc_links(mut b.pages,false)
+    }
+    b.dirty = true
+    b.info = info.clone()
+}
+
+priv fn bool_text(on: bool) -> str { if on { "TRUE" } else { "FALSE" } }
+
+// The controls after control n takes `value`, the cell link to write and
+// its text: TRUE or FALSE for a check box, the option's position in its
+// group, the selected item or the value.
+priv struct ControlMove { next: Vec<FormControl>,link: str = "",text: str = "",info: str = "" }
+
+priv fn control_next(pages: Vec<Page>,tab: u64,n: u64,value: i64) -> ControlMove {
+    let p = pages[tab]
+    let next = p.controls.clone()
+    let c = next[n].clone()
+    let out = ControlMove { next: [],link: c.link.clone(),info: c.name.clone() }
+    match c.kind {
+        "CheckBox" => {
+            next[n].checked = std.num.clamp(value,0,2).to_u64()
+            out.text = if value==2 { "#N/A" } else { bool_text(value==1) }
+            out.info = "${c.name}: ${if value==1 { "checked" } else { "cleared" }}"
+        },
+        "Radio" => {
+            let group = radio_group(p,n)
+            let pos: u64 = 0
+            for i in 0..group.len() {
+                next[group[i]].checked = if group[i]==n && value!=0 { 1 } else { 0 }
+                next[group[i]].edited = true
+                if group[i]==n { pos = i+1 }
+            }
+            out.link = group_link(p,group)
+            out.text = if value!=0 { "$pos" } else { "0" }
+            out.info = "${c.name} selected"
+        },
+        "Drop" | "List" => {
+            let v = std.num.max(value,0)
+            next[n].sel = v.to_u64()
+            out.text = "$v"
+            let items = control_items(pages,tab,c)
+            if v>0 && v.to_u64()<=items.len() { out.info = "${c.name}: ${items[v.to_u64()-1]}" }
+        },
+        "Spin" | "Scroll" => {
+            next[n].val = clamp_value(c,value)
+            out.text = "${next[n].val}"
+            out.info = "${c.name}: ${next[n].val}"
+        },
+        _ => out.link = "",
+    }
+    next[n].edited = true
+    out.next = move next
+    out
+}
+
+// Set a control's value as a click would, with its linked cell.
+priv fn control_set(mut b: Book,n: u64,value: i64) {
+    if n>=b.pages[b.tab].controls.len() { return }
+    let m = control_next(b.pages,b.tab,n,value)
+    commit_controls(mut b,move m.next,m.link,m.text,m.info)
+}
+
+// Run the control's macro through the ordinary macro path: the Trust
+// Center setting and the workbook's enable state decide, and a disabled
+// workbook asks first, so a click never runs untrusted code by itself.
+priv fn control_macro(mut b: Book,c: FormControl) {
+    let target = control_target(c.macro)
+    if target.is_empty() { return }
+    if !macro_has_project(b.macros) {
+        b.info = "Cannot run the macro '$target'. The macro may not be available in this workbook."
+        return
+    }
+    macro_request_job(mut b,MacroJob { name: target.clone(),target: target.clone(),caller: c.name.clone() })
+}
+
+// A click at (px, py) in a control drawn w by h points at `zoom` percent.
+// Combo boxes open their list below; the list then takes the click.
+priv fn control_press(mut b: Book,n: u64,px: f32,py: f32,w: f32,h: f32,zoom: f32) {
+    let tab = b.tab
+    if n>=b.pages[tab].controls.len() || b.pages[tab].editing { return }
+    let c = b.pages[tab].controls[n].clone()
+    let value = control_state(b.pages,tab,n)
+    let row = 16.0*zoom
+    let open = b.control_drop==n.to_i64()
+    if b.control_drop>=0 && !open { b.control_drop = -1 }
+    let changed = true
+    match c.kind {
+        "CheckBox" => control_set(mut b,n,if value==1 { 0 } else { 1 }),
+        "Radio" => control_set(mut b,n,1),
+        "Drop" => {
+            let closed = drop_height(b,n,h,zoom)
+            if open && py>=closed {
+                let items = control_items(b.pages,tab,c)
+                let first = drop_first(value,items.len(),c.lines)
+                let pick = first+((py-closed)/row).to_u64()+1
+                b.control_drop = -1
+                if pick<=items.len() { control_set(mut b,n,pick.to_i64()) } else { changed = false }
+            } else {
+                b.control_drop = if open { -1 } else { n.to_i64() }
+                b.info = c.name.clone()
+                changed = false
+            }
+        },
+        "List" => {
+            let items = control_items(b.pages,tab,c)
+            let rows = std.num.max((h/row).to_u64(),1)
+            let first = drop_first(value,items.len(),rows)
+            let pick = first+(py/row).to_u64()+1
+            if pick<=items.len() { control_set(mut b,n,pick.to_i64()) } else { changed = false }
+        },
+        "Spin" => {
+            let up = if c.horiz || w>h*1.5 { px>=w/2.0 } else { py<h/2.0 }
+            control_set(mut b,n,value+(if up { c.inc } else { 0-c.inc }))
+        },
+        "Scroll" => {
+            let horiz = c.horiz || w>h
+            let along = if horiz { px } else { py }
+            let length = if horiz { w } else { h }
+            let arrow = std.num.min(if horiz { h } else { w },length/3.0)
+            let (thumb,size) = scroll_thumb(c,value,length,arrow)
+            let step = if along<arrow { 0-c.inc } else if along>=length-arrow { c.inc } else if along<thumb { 0-c.page } else if along>=thumb+size { c.page } else { 0 }
+            if step==0 { changed = false } else { control_set(mut b,n,value+step) }
+        },
+        _ => changed = false,
+    }
+    if c.kind=="Drop" && !changed && b.control_drop>=0 { return }
+    control_macro(mut b,c)
+}
+
+// The first item a combo or list box shows: the top, or enough to show
+// the selected item.
+priv fn drop_first(value: i64,count: u64,rows: u64) -> u64 {
+    if value<=0 || rows==0 { return 0 }
+    let sel = value.to_u64()-1
+    if sel<rows || count<=rows { return 0 }
+    std.num.min(sel+1-rows,count-rows)
+}
+
+// A combo box is drawn taller while its list is open.
+priv fn drop_height(b: Book,n: u64,h: f32,zoom: f32) -> f32 {
+    if b.control_drop!=n.to_i64() { return h }
+    let c = b.pages[b.tab].controls[n]
+    let rows = std.num.min(std.num.max(control_items(b.pages,b.tab,c).len(),1),std.num.max(c.lines,1))
+    std.num.max(h-rows.to_f32()*16.0*zoom,0.0)
+}
+
+// The thumb's start and length along a scroll bar's track.
+priv fn scroll_thumb(c: FormControl,value: i64,length: f32,arrow: f32) -> (f32,f32) {
+    let track = std.num.max(length-2.0*arrow,1.0)
+    let size = std.num.min(std.num.max(arrow,8.0),track)
+    let span = std.num.max(c.max,c.min)-std.num.min(c.max,c.min)
+    let at = if span<=0 { 0.0 } else { (clamp_value(c,value)-std.num.min(c.max,c.min)).to_f32()/span.to_f32() }
+    (arrow+(track-size)*at,size)
+}
+
+// ---------------------------------------------------------------------------
+// Developer > Insert > Form Controls and Format Control.
+
+priv fn next_control_id(p: Page) -> u64 {
+    let n: u64 = 1025
+    for c in p.controls { if c.shape_id>=n { n = c.shape_id+1 } }
+    for id in p.deleted_controls { if id>=n { n = id+1 } }
+    n
+}
+
+priv fn new_control(p: Page,kind: str,area: Rect) -> FormControl {
+    let id = next_control_id(p)
+    let c = FormControl { kind: kind.clone(),frame: ChartFrame { area,changed: true },shape_id: id,added: true,edited: true }
+    c.name = "${control_label(kind)} ${id-1024}"
+    if kind=="Button" || kind=="CheckBox" || kind=="Radio" || kind=="GBox" || kind=="Label" { c.text = c.name.clone() }
+    if kind=="Spin" {
+        c.max = 30000
+        c.page = 10
+    }
+    if kind=="Scroll" {
+        c.max = 100
+        c.page = 10
+    }
+    c
+}
+
+priv fn insert_control(mut b: Book,kind: str) {
+    let tab = b.tab
+    let p = b.pages[tab]
+    if p.locked { b.info = "Protected sheet"
+        return }
+    if p.controls_blocked { b.info = "This sheet's controls could not be read, so new ones cannot be added"
+        return }
+    if p.controls.len()>=1024 { b.info = "This sheet has too many controls"
+        return }
+    let l = std.num.min(p.selected%16384,16380)
+    let t = std.num.min(p.selected/16384,1048568)
+    let (w,h): (u64,u64) = match kind {
+        "Button" => (2,2),
+        "Spin" => (1,2),
+        "Scroll" => (1,5),
+        "List" => (2,5),
+        "GBox" => (3,6),
+        _ => (2,1),
+    }
+    let c = new_control(p,kind,Rect { l,t,r: l+w,b: t+h })
+    let next = p.controls.clone()
+    next.push(c.clone())
+    commit_controls(mut b,move next,"","","${c.name} inserted")
+    b.control_index = b.pages[tab].controls.len()-1
+    open_format_control(mut b)
+}
+
+priv fn open_format_control(mut b: Book) {
+    let p = b.pages[b.tab]
+    if b.control_index>=p.controls.len() { b.info = "Select a control first: Ctrl+click it"
+        return }
+    let c = p.controls[b.control_index]
+    b.control_draft = ControlDraft { text: c.text.clone(),link: c.link.clone(),range: c.range.clone(),min: "${c.min}",max: "${c.max}",inc: "${c.inc}",macro: control_target(c.macro) }
+    b.ribbon = "Format Control"
+    b.ribbon_page = 0
+    b.info = c.name.clone()
+}
+
+priv fn draft_number(text: str,fallback: i64) -> Option<i64> {
+    let t = text.trim()
+    if t.is_empty() { return .Some(fallback) }
+    let neg = t.starts_with("-")
+    let digits = if neg { t[1..t.len()].clone() } else { t.clone() }
+    let n = std.num.parse_u64(digits) ?? 99999
+    if n>30000 { return .None }
+    .Some(if neg { 0-n.to_i64() } else { n.to_i64() })
+}
+
+// Format Control > OK: caption, cell link, input range, limits and macro.
+priv fn apply_format_control(mut b: Book) {
+    let tab = b.tab
+    let n = b.control_index
+    if n>=b.pages[tab].controls.len() { return }
+    let d = b.control_draft.clone()
+    let c = b.pages[tab].controls[n].clone()
+    if !d.link.trim().is_empty() && control_cell(b.pages,tab,d.link).is_none() { b.info = "Reference isn't valid: ${d.link}"
+        return }
+    if !d.range.trim().is_empty() && control_area(b.pages,tab,d.range).is_none() { b.info = "Reference isn't valid: ${d.range}"
+        return }
+    let .Some(lo) = draft_number(d.min,c.min) else { b.info = "Enter a whole number from -30000 to 30000"
+        return }
+    let .Some(hi) = draft_number(d.max,c.max) else { b.info = "Enter a whole number from -30000 to 30000"
+        return }
+    let .Some(inc) = draft_number(d.inc,c.inc) else { b.info = "Enter a whole number from 1 to 30000"
+        return }
+    if inc<1 || hi<lo { b.info = if inc<1 { "Enter a whole number from 1 to 30000" } else { "Maximum value must be at least the minimum value" }
+        return }
+    let macro = d.macro.trim()
+    if !macro.is_empty() && vba_macro_proc(vba_program(b.macros.sources),macro).is_none() {
+        b.info = "Cannot find the macro '$macro'."
+        return
+    }
+    let next = b.pages[tab].controls.clone()
+    next[n].text = d.text.clone()
+    next[n].link = normal_ref(d.link)
+    next[n].range = normal_ref(d.range)
+    next[n].min = lo
+    next[n].max = hi
+    next[n].inc = inc
+    next[n].macro = macro.clone()
+    next[n].val = clamp_value(next[n],next[n].val)
+    next[n].edited = true
+    commit_controls(mut b,move next,"","","${c.name} formatted")
+    b.ribbon = "Developer"
+    b.ribbon_page = 0
+}
+
+// Cell references are stored absolute, as Excel's dialog writes them.
+priv fn normal_ref(text: str) -> str {
+    let t = text.trim()
+    if t.is_empty() || t.contains("$") || t.contains("!") { return t.clone() }
+    let ends = std.text.upper(t).split(":")
+    let out: Vec<str> = []
+    for e in ends {
+        let .Ok(k) = try address(e) else { return t.clone() }
+        out.push(absolute_ref(k))
+    }
+    std.text.join(out,":")
+}
+
+priv fn delete_control(mut b: Book) {
+    let tab = b.tab
+    let n = b.control_index
+    if n>=b.pages[tab].controls.len() || b.pages[tab].locked { return }
+    let next = b.pages[tab].controls.clone()
+    let gone = next[n].clone()
+    if (try next.remove(n)).is_err() { return }
+    if !gone.added { b.pages[tab].deleted_controls.push(gone.shape_id) }
+    commit_controls(mut b,move next,"","","${gone.name} deleted")
+    b.control_index = 0
+    b.ribbon = "Developer"
+}
+
+// The next macro of the project for Assign Macro.
+priv fn cycle_control_macro(mut b: Book) {
+    let names: Vec<str> = []
+    for m in b.macros.macros { names.push(m.qualified.clone()) }
+    if names.is_empty() { b.info = "This workbook has no macros"
+        return }
+    let now = b.control_draft.macro.clone()
+    let at = names.len()
+    for i in 0..names.len() { if names[i]==now || control_target(names[i])==now { at = i } }
+    b.control_draft.macro = if at+1<names.len() { names[at+1].clone() } else if at==names.len() { names[0].clone() } else { "" }
+}
+
+// Ctrl+click on a control selects it, as in Excel, and opens Format Control.
+priv fn pick_control(mut b: Book,n: u64) {
+    if n>=b.pages[b.tab].controls.len() { return }
+    b.control_index = n
+    b.control_drop = -1
+    open_format_control(mut b)
+}
+
+priv fn control_command(mut b: Book,op: str) -> bool {
+    if !op.starts_with("ctl:") { return false }
+    let parts = op.split(":")
+    let verb = if parts.len()>1 { parts[1].clone() } else { "" }
+    if verb=="insert" && parts.len()==3 { insert_control(mut b,parts[2]) }
+    else if verb=="format" { open_format_control(mut b) }
+    else if verb=="apply" { apply_format_control(mut b) }
+    else if verb=="delete" { delete_control(mut b) }
+    else if verb=="macro" { cycle_control_macro(mut b) }
+    else if verb=="noMacro" { b.control_draft.macro = "" }
+    else if verb=="pick" && parts.len()==3 { pick_control(mut b,std.num.parse_u64(parts[2]) ?? std.u64.MAX) }
+    else if verb=="press" && parts.len()==8 {
+        let nums: Vec<f32> = []
+        for i in 3..8 { nums.push((std.num.parse_u64(parts[i]) ?? 0).to_f32()) }
+        control_press(mut b,std.num.parse_u64(parts[2]) ?? std.u64.MAX,nums[0],nums[1],nums[2],nums[3],nums[4]/100.0)
+    }
+    true
+}
+
+priv fn control_setting(mut b: Book,key: str,text: str) -> bool {
+    match key {
+        "ctlText" => b.control_draft.text = text.clone(),
+        "ctlLink" => b.control_draft.link = text.clone(),
+        "ctlRange" => b.control_draft.range = text.clone(),
+        "ctlMin" => b.control_draft.min = text.clone(),
+        "ctlMax" => b.control_draft.max = text.clone(),
+        "ctlInc" => b.control_draft.inc = text.clone(),
+        "ctlMacro" => b.control_draft.macro = text.clone(),
+        _ => return false,
+    }
+    true
+}

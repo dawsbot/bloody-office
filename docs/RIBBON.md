@@ -21,9 +21,13 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 87 | 49 | 21 |
+| Ribbon commands (below) | 87 | 51 | 21 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
+
+Developer → Controls gained Insert (Form Controls) and Format Control
+with Assign Macro. The Controls row was split, so the totals differ.
+Before the change the ribbon counts were 87 / 49 / 21.
 
 The Arrange commands (Bring Forward, Send Backward, Selection Pane, Align,
 Group, Rotate) and Home → Find → Select Objects and Selection Pane moved
@@ -279,7 +283,9 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Code | Record Macro, Use Relative References | partial | Records selecting cells, typing values and formulas (as R1C1), Bold, Fill Color, Number Format, Clear Contents and switching sheets into a Sub in a standard module; other commands, such as fonts, borders, fill series, sorting and inserting rows, are not recorded yet. The status bar shows Recording and stops it. Use Relative References records `ActiveCell.Offset(1, 0).Range("A1").Select` and can be turned on or off while recording |
 | Code | Macro Security | yes | Trust Center settings |
 | Add-ins | Add-ins, Excel Add-ins, COM Add-ins | missing | |
-| Controls | Insert, Design Mode, Properties, View Code, Run Dialog | missing | UserForms are in progress separately |
+| Controls | Insert (Form Controls) | partial | New. Button, Check Box, Option Button, Combo Box, List Box, Spin Button, Scroll Bar, Group Box and Label, placed at the active cell. ActiveX controls are not offered |
+| Controls | Properties (Format Control), Assign Macro | partial | New. Format Control sets the caption, cell link, input range, minimum, maximum and step; Assign Macro steps through the project's macros. Ctrl+click (Command+click) selects a control; Delete removes it. Controls cannot be moved or resized yet |
+| Controls | Design Mode, View Code, Run Dialog | missing | These are for ActiveX controls; UserForms are in progress separately |
 | XML | Source, Map Properties, Import, Export | missing | |
 
 ## Context menu and Quick Access

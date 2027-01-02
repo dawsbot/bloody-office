@@ -1,0 +1,252 @@
+namespace sheets
+
+// Drawing form controls at their anchors, in the flat Windows style Excel
+// uses for them, and the Developer > Form Controls and Format Control
+// ribbon pages. Control boxes ride along with the shape boxes; their index
+// is CONTROL_BASE plus the control's position.
+
+priv const CONTROL_BASE: u64 = 1099511627776
+
+priv fn control_boxes(b: Book,xs: Vec<Edge>,ys: Vec<Edge>,width: f32,height: f32) -> Vec<ChartBox> {
+    let p = b.pages[b.tab]
+    let boxes: Vec<ChartBox> = []
+    let zoom = magnification(p)
+    for n in 0..p.controls.len() {
+        let c = p.controls[n]
+        let r = shape_rect(xs,ys,c.frame.area,c.frame,zoom)
+        if r.x>=width || r.y>=height || r.w<2.0 || r.h<2.0 { continue }
+        if b.control_drop==n.to_i64() && c.kind=="Drop" {
+            let rows = std.num.min(std.num.max(control_items(b.pages,b.tab,c).len(),1),std.num.max(c.lines,1))
+            r.h += rows.to_f32()*16.0*zoom
+        }
+        r.w = std.num.min(r.w,width-r.x)
+        r.h = std.num.min(r.h,height-r.y)
+        boxes.push(ChartBox { index: CONTROL_BASE+n,rect: r })
+        if boxes.len()>=256 { break }
+    }
+    // Group boxes sit under the controls they hold.
+    let out: Vec<ChartBox> = []
+    for item in boxes { if p.controls[item.index-CONTROL_BASE].kind=="GBox" { out.push(item) } }
+    for item in boxes { if p.controls[item.index-CONTROL_BASE].kind!="GBox" { out.push(item) } }
+    out
+}
+
+// The message a click on a control sends: select it with Ctrl or Cmd, or
+// operate it at the point clicked.
+priv fn control_click(item: ChartBox,x: f32,y: f32,zoom: f32,select: bool) -> Msg {
+    let n = item.index-CONTROL_BASE
+    if select { return .Run { op: "ctl:pick:$n" } }
+    let r = item.rect
+    let px = std.num.max(x-r.x,0.0).to_u64()
+    let py = std.num.max(y-r.y,0.0).to_u64()
+    .Run { op: "ctl:press:$n:$px:$py:${r.w.to_u64()}:${r.h.to_u64()}:${(zoom*100.0).to_u64()}" }
+}
+
+priv fn control_frame(mut v: ui.View<Msg>,x: f32,y: f32,w: f32,h: f32,fill: u32,edge: u32,radius: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x,y,w: std.num.max(w,1.0),h: std.num.max(h,1.0) },fill: ui.Color.from_rgb(fill,1.0),radius,border_w: 1.0,border_color: ui.Color.from_rgb(edge,1.0) })
+}
+
+priv fn control_fill(mut v: ui.View<Msg>,x: f32,y: f32,w: f32,h: f32,fill: u32,radius: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x,y,w: std.num.max(w,1.0),h: std.num.max(h,1.0) },fill: ui.Color.from_rgb(fill,1.0),radius })
+}
+
+// Text placed at (x, y) in a w by h strip of the control.
+priv fn control_words(mut v: ui.View<Msg>,key: str,text: str,x: f32,y: f32,w: f32,h: f32,center: bool,ink: u32,zoom: f32) {
+    if text.is_empty() || w<2.0 || h<2.0 { return }
+    let words = v.style(ui.Style { color: color(ink),clip_children: true,font: ui.Font { size_pt: 11.0*zoom } })
+    v.row(key,ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { left: x,top: y,specified: true } }) { mut v =>
+        v.row("cell",ui.Box { w: .Fixed(w),h: .Fixed(h),align: .Center,justify: if center { .Center } else { .Start },style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.text("label",text,words)
+        }
+    }
+}
+
+// Up and down (or left and right) arrow heads as small triangles.
+priv fn control_arrow(mut v: ui.View<Msg>,key: str,x: f32,y: f32,w: f32,h: f32,dir: u64) {
+    v.canvas_static(key,ui.Size { w: w,h: h }) { mut ctx =>
+        let cx = w/2.0
+        let cy = h/2.0
+        let s = std.num.max(std.num.min(w,h)/4.0,2.0)
+        let ink = ui.Color.from_rgb(0x404040,1.0)
+        let (a,b2,c) = match dir {
+            0 => (ui.canvas.Pt { x: cx,y: cy-s/2.0 },ui.canvas.Pt { x: cx-s,y: cy+s/2.0 },ui.canvas.Pt { x: cx+s,y: cy+s/2.0 }),
+            1 => (ui.canvas.Pt { x: cx,y: cy+s/2.0 },ui.canvas.Pt { x: cx-s,y: cy-s/2.0 },ui.canvas.Pt { x: cx+s,y: cy-s/2.0 }),
+            2 => (ui.canvas.Pt { x: cx-s/2.0,y: cy },ui.canvas.Pt { x: cx+s/2.0,y: cy-s },ui.canvas.Pt { x: cx+s/2.0,y: cy+s }),
+            _ => (ui.canvas.Pt { x: cx+s/2.0,y: cy },ui.canvas.Pt { x: cx-s/2.0,y: cy-s },ui.canvas.Pt { x: cx-s/2.0,y: cy+s }),
+        }
+        ctx.tri_solid(a.translate(x,y),b2.translate(x,y),c.translate(x,y),ink,0)
+    }
+}
+
+priv fn control_tick(mut v: ui.View<Msg>,x: f32,y: f32,s: f32,mixed: bool) {
+    if mixed {
+        control_fill(mut v,x+3.0,y+3.0,s-6.0,s-6.0,0x808080,0.0)
+        return
+    }
+    v.canvas_static("tick",ui.Size { w: x+s,h: y+s }) { mut ctx =>
+        let st = ui.canvas.StrokeStyle { width: std.num.max(s/7.0,1.5),ink: ui.Color.from_rgb(0x202020,1.0) }
+        let a = ui.canvas.Pt { x: x+s*0.22,y: y+s*0.52 }
+        let m = ui.canvas.Pt { x: x+s*0.42,y: y+s*0.72 }
+        let z = ui.canvas.Pt { x: x+s*0.8,y: y+s*0.28 }
+        ctx.line(a,m,st)
+        ctx.line(m,z,st)
+    }
+}
+
+priv fn floating_control(mut v: ui.View<Msg>,b: Book,item: ChartBox) {
+    let n = item.index-CONTROL_BASE
+    let p = b.pages[b.tab]
+    if n>=p.controls.len() { return }
+    let c = p.controls[n]
+    let r = item.rect
+    let zoom = magnification(p)
+    let value = control_state(b.pages,b.tab,n)
+    let picked = b.ribbon=="Format Control" && b.control_index==n
+    let container = ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { left: std.num.max(0.0,r.x),top: std.num.max(0.0,r.y),specified: true } }
+    v.row("control$n",container) { mut v =>
+        v.stack("object",ui.Box { w: .Fixed(r.w),h: .Fixed(r.h),style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            control_face(mut v,b,c,n,value,r.w,r.h,zoom)
+            if picked { selection_marks(mut v,true) }
+        }
+    }
+}
+
+priv fn control_face(mut v: ui.View<Msg>,b: Book,c: FormControl,n: u64,value: i64,w: f32,h: f32,zoom: f32) {
+    let s = std.num.min(13.0*zoom,h-2.0)
+    match c.kind {
+        "Button" => {
+            control_frame(mut v,0.0,0.0,w,h,0xe1e1e1,0xadadad,2.0)
+            control_words(mut v,"caption",c.text,2.0,0.0,w-4.0,h,true,0x000000,zoom)
+        },
+        "CheckBox" => {
+            let y = (h-s)/2.0
+            control_frame(mut v,1.0,y,s,s,0xffffff,0x333333,0.0)
+            if value!=0 { control_tick(mut v,1.0,y,s,value==2) }
+            control_words(mut v,"caption",c.text,s+5.0,0.0,w-s-5.0,h,false,0x000000,zoom)
+        },
+        "Radio" => {
+            let y = (h-s)/2.0
+            control_frame(mut v,1.0,y,s,s,0xffffff,0x333333,s/2.0)
+            if value==1 { control_fill(mut v,1.0+s*0.28,y+s*0.28,s*0.44,s*0.44,0x202020,s*0.22) }
+            control_words(mut v,"caption",c.text,s+5.0,0.0,w-s-5.0,h,false,0x000000,zoom)
+        },
+        "GBox" => {
+            let top = 7.0*zoom
+            control_frame(mut v,0.0,top,w,std.num.max(h-top,2.0),0xffffff,0xa0a0a0,0.0)
+            control_fill(mut v,1.0,top+1.0,std.num.max(w-2.0,1.0),std.num.max(h-top-2.0,1.0),0xffffff,0.0)
+            let label = std.num.min(w-12.0,(c.text.len().to_f32()*6.5+8.0)*zoom)
+            if !c.text.is_empty() { control_fill(mut v,6.0,0.0,label,14.0*zoom,0xffffff,0.0) }
+            control_words(mut v,"caption",c.text,8.0,0.0,label,14.0*zoom,false,0x000000,zoom)
+        },
+        "Label" => control_words(mut v,"caption",c.text,1.0,0.0,w-2.0,h,false,0x000000,zoom),
+        "Drop" => drop_face(mut v,b,c,n,value,w,h,zoom),
+        "List" => list_face(mut v,b,c,value,w,h,zoom),
+        "Spin" => {
+            control_frame(mut v,0.0,0.0,w,h,0xf0f0f0,0xadadad,0.0)
+            if c.horiz || w>h*1.5 {
+                control_frame(mut v,w/2.0,0.0,w/2.0,h,0xf0f0f0,0xadadad,0.0)
+                control_arrow(mut v,"left",0.0,0.0,w/2.0,h,2)
+                control_arrow(mut v,"right",w/2.0,0.0,w/2.0,h,3)
+            } else {
+                control_frame(mut v,0.0,h/2.0,w,h/2.0,0xf0f0f0,0xadadad,0.0)
+                control_arrow(mut v,"up",0.0,0.0,w,h/2.0,0)
+                control_arrow(mut v,"down",0.0,h/2.0,w,h/2.0,1)
+            }
+        },
+        "Scroll" => {
+            let horiz = c.horiz || w>h
+            let length = if horiz { w } else { h }
+            let arrow = std.num.min(if horiz { h } else { w },length/3.0)
+            let (thumb,size) = scroll_thumb(c,value,length,arrow)
+            control_frame(mut v,0.0,0.0,w,h,0xf0f0f0,0xd0d0d0,0.0)
+            if horiz {
+                control_fill(mut v,thumb,2.0,size,std.num.max(h-4.0,1.0),0xc2c2c2,0.0)
+                control_arrow(mut v,"back",0.0,0.0,arrow,h,2)
+                control_arrow(mut v,"forward",w-arrow,0.0,arrow,h,3)
+            } else {
+                control_fill(mut v,2.0,thumb,std.num.max(w-4.0,1.0),size,0xc2c2c2,0.0)
+                control_arrow(mut v,"back",0.0,0.0,w,arrow,0)
+                control_arrow(mut v,"forward",0.0,h-arrow,w,arrow,1)
+            }
+        },
+        _ => {
+            control_frame(mut v,0.0,0.0,w,h,0xffffff,0x7a7a7a,0.0)
+            control_words(mut v,"caption",c.text,3.0,0.0,w-6.0,h,false,0x000000,zoom)
+        },
+    }
+}
+
+priv fn drop_face(mut v: ui.View<Msg>,b: Book,c: FormControl,n: u64,value: i64,w: f32,h: f32,zoom: f32) {
+    let closed = drop_height(b,n,h,zoom)
+    let items = control_items(b.pages,b.tab,c)
+    let shown = if value>0 && value.to_u64()<=items.len() { items[value.to_u64()-1].clone() } else { "" }
+    let arrow = std.num.min(17.0*zoom,w/2.0)
+    control_frame(mut v,0.0,0.0,w,closed,0xffffff,0x7a7a7a,0.0)
+    control_frame(mut v,w-arrow,0.0,arrow,closed,0xf0f0f0,0x7a7a7a,0.0)
+    control_arrow(mut v,"arrow",w-arrow,0.0,arrow,closed,1)
+    control_words(mut v,"value",shown,3.0,0.0,w-arrow-4.0,closed,false,0x000000,zoom)
+    if b.control_drop!=n.to_i64() { return }
+    let row = 16.0*zoom
+    let rows = std.num.min(std.num.max(items.len(),1),std.num.max(c.lines,1))
+    control_frame(mut v,0.0,closed,w,rows.to_f32()*row,0xffffff,0x7a7a7a,0.0)
+    let first = drop_first(value,items.len(),rows)
+    for i in 0..rows {
+        let k = first+i
+        if k>=items.len() { break }
+        let on = value==(k+1).to_i64()
+        if on { control_fill(mut v,1.0,closed+i.to_f32()*row,w-2.0,row,0x0078d7,0.0) }
+        control_words(mut v,"item$k",items[k],3.0,closed+i.to_f32()*row,w-6.0,row,false,if on { 0xffffff } else { 0x000000 },zoom)
+    }
+}
+
+priv fn list_face(mut v: ui.View<Msg>,b: Book,c: FormControl,value: i64,w: f32,h: f32,zoom: f32) {
+    let items = control_items(b.pages,b.tab,c)
+    let row = 16.0*zoom
+    let rows = std.num.max((h/row).to_u64(),1)
+    control_frame(mut v,0.0,0.0,w,h,0xffffff,0x7a7a7a,0.0)
+    let first = drop_first(value,items.len(),rows)
+    for i in 0..rows {
+        let k = first+i
+        if k>=items.len() { break }
+        let on = value==(k+1).to_i64()
+        if on { control_fill(mut v,1.0,i.to_f32()*row,w-2.0,row,0x0078d7,0.0) }
+        control_words(mut v,"item$k",items[k],3.0,i.to_f32()*row,w-6.0,row,false,if on { 0xffffff } else { 0x000000 },zoom)
+    }
+}
+
+// Developer > Insert: the Form Controls, each placed at the active cell.
+priv fn form_control_buttons(mut strip: RibbonStrip,normal: ui.StyleId) {
+    let kinds = ["Button","CheckBox","Radio","Drop","List","Spin","Scroll","GBox","Label"]
+    let labels = ["Button","Check Box","Option Button","Combo Box","List Box","Spin Button","Scroll Bar","Group Box","Label"]
+    for i in 0..kinds.len() {
+        ribbon_button(mut strip,"ctl${kinds[i]}",labels[i],normal,.Run { op: "ctl:insert:${kinds[i]}" })
+    }
+}
+
+// Format Control: the control's caption, cell link, input range, limits
+// and assigned macro, then OK.
+priv fn format_control_buttons(b: Book,mut v: ui.View<Msg>,mut strip: RibbonStrip,input: ui.StyleId,normal: ui.StyleId,accent: ui.StyleId) {
+    let p = b.pages[b.tab]
+    if b.control_index>=p.controls.len() { return }
+    let c = p.controls[b.control_index]
+    let d = b.control_draft
+    let narrow = ui.FieldSpec { style: input,w: .Fixed(92.0),h: .Fixed(30.0) }
+    let small = ui.FieldSpec { style: input,w: .Fixed(58.0),h: .Fixed(30.0) }
+    if c.kind=="Button" || c.kind=="CheckBox" || c.kind=="Radio" || c.kind=="GBox" || c.kind=="Label" {
+        v.field("ctlText","Text",d.text,narrow) { move text => .Setting { key: "ctlText",text } }
+    }
+    if c.kind!="Button" && c.kind!="GBox" && c.kind!="Label" {
+        v.field("ctlLink","Cell link",d.link,narrow) { move text => .Setting { key: "ctlLink",text } }
+    }
+    if listed(c) { v.field("ctlRange","Input range",d.range,narrow) { move text => .Setting { key: "ctlRange",text } } }
+    if valued(c) {
+        v.field("ctlMin","Minimum",d.min,small) { move text => .Setting { key: "ctlMin",text } }
+        v.field("ctlMax","Maximum",d.max,small) { move text => .Setting { key: "ctlMax",text } }
+        v.field("ctlInc","Step",d.inc,small) { move text => .Setting { key: "ctlInc",text } }
+    }
+    ribbon_button(mut strip,"ctlApply","OK",accent,.Run { op: "ctl:apply" })
+    ribbon_button(mut strip,"ctlAssign",if d.macro.is_empty() { "Assign Macro…" } else { "Macro: ${d.macro}" },normal,.Run { op: "ctl:macro" })
+    if !d.macro.is_empty() { ribbon_button(mut strip,"ctlNoMacro","No Macro",normal,.Run { op: "ctl:noMacro" }) }
+    ribbon_button(mut strip,"ctlDelete","Delete",normal,.Run { op: "ctl:delete" })
+    ribbon_button(mut strip,"ctlCancel","Cancel",normal,.Ribbon { name: "Developer" })
+}
