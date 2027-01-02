@@ -1,0 +1,165 @@
+namespace sheets
+
+// The saved fonts part of a workbook.
+priv fn saved_fonts(data: Vec<u8>) -> Vec<str> fails { Invalid, zip.Error } {
+    let z = zip.Archive.from_bytes_with(data,xlsx_limits())?
+    records(xml_part(z,style_path(z)?)?,"fonts","font")?
+}
+
+// The font record a saved cell uses.
+priv fn saved_cell_font(data: Vec<u8>,k: u64) -> str fails { Invalid, zip.Error } {
+    let z = zip.Archive.from_bytes_with(data,xlsx_limits())?
+    let pages = unpack(data)?
+    let id = pages[0].style_ids.get(k) ?? 0
+    let styles = xml_part(z,style_path(z)?)?
+    let xfs = records(styles,"cellXfs","xf")?
+    let font = if id<xfs.len() { style_index(xfs[id],"fontId")? } else { 0 }
+    let fonts = records(styles,"fonts","font")?
+    if font<fonts.len() { fonts[font].clone() } else { "" }
+}
+
+// A1 in the heading font, A2 in Times New Roman, A3 plain, A4 Times then
+// back to the body font, A5 in the Title style. Also the probe workbook for
+// scripts/verify-workbook.sh --theme-fonts.
+priv fn theme_fonts_book() -> Book {
+    let b = Book { pages: [page("Fonts")] }
+    for i in 0..5 { put(mut b.pages[0],i*16384,["Heading","Times","Plain","Body","Title"][i]) }
+    b.pages[0].selected = 0
+    let _ = decorate(mut b,"fontHeadings")
+    b.pages[0].selected = 16384
+    let _ = decorate(mut b,"fontTimes")
+    b.pages[0].selected = 3*16384
+    let _ = decorate(mut b,"fontTimes")
+    let _ = decorate(mut b,"fontBody")
+    b.pages[0].selected = 4*16384
+    let _ = decorate(mut b,"cellStyle:Title")
+    b
+}
+
+test "Theme fonts carry their scheme, save with it and reopen" {
+    let b = theme_fonts_book()
+    let p = b.pages[0]
+    assert p.fonts.get(0)?.scheme==1 && p.fonts.get(0)?.family==0
+    assert p.fonts.get(16384)?.scheme==0 && p.fonts.get(16384)?.family==2
+    assert p.fonts.lookup(2*16384).is_none() && (CellFont {}).scheme==2
+    assert p.fonts.get(3*16384)?.scheme==2 && p.fonts.get(3*16384)?.family==0
+    let data = workbook_bytes(b)?
+    let heading = saved_cell_font(data,0)?
+    assert heading.contains("<name val='Aptos Display'/>") && heading.contains("<scheme val='major'/>")
+    let times = saved_cell_font(data,16384)?
+    assert times.contains("<name val='Times New Roman'/>") && !times.contains("scheme")
+    let body = saved_cell_font(data,3*16384)?
+    assert body.contains("<name val='Aptos Narrow'/>") && body.contains("<scheme val='minor'/>")
+    assert saved_fonts(data)?[0].contains("<name val=\"Aptos Narrow\"/>") && saved_fonts(data)?[0].contains("<scheme val=\"minor\"/>")
+    let pages = unpack(data)?
+    assert pages[0].fonts.get(0)?.scheme==1 && pages[0].fonts.get(16384)?.family==2 && pages[0].fonts.get(16384)?.scheme==0
+    assert pages[0].fonts.lookup(2*16384).is_none() && (pages[0].fonts.lookup(3*16384) ?? CellFont {}).scheme==2
+    assert face_name(pages[0].fonts.get(0)?,pages[0].theme)=="Aptos Display" && face_name(CellFont {},pages[0].theme)=="Aptos Narrow"
+}
+
+test "The Title style uses the heading font and Headings the body font" {
+    assert (style_preset("Title") is .Some(s) && s.scheme==1)
+    for name in ["Heading 1","Heading 2","Heading 3","Heading 4"] { assert (style_preset(name) is .Some(s) && s.scheme==2) }
+    let b = theme_fonts_book()
+    assert b.pages[0].fonts.get(4*16384)?.scheme==1 && b.pages[0].fonts.get(4*16384)?.half_points==36
+    b.pages[0].selected = 5*16384
+    assert decorate(mut b,"cellStyle:Heading 1")
+    let data = workbook_bytes(b)?
+    let z = zip.Archive.from_bytes_with(data,xlsx_limits())?
+    let styles = xml_part(z,style_path(z)?)?
+    let style_xfs = records(styles,"cellStyleXfs","xf")?
+    let fonts = records(styles,"fonts","font")?
+    let title = fonts[style_index(style_xfs[1],"fontId")?]
+    assert title.contains("<sz val='18'/>") && title.contains("<name val='Aptos Display'/>") && title.contains("<scheme val='major'/>")
+    let heading = fonts[style_index(style_xfs[2],"fontId")?]
+    assert heading.contains("<b/>") && heading.contains("<name val=\"Aptos Narrow\"/>") && heading.contains("<scheme val=\"minor\"/>")
+    let again = unpack(data)?
+    let i = find_style(again[0].named_styles,"Title") ?? 999
+    assert again[0].named_styles.list[i].look.face.scheme==1 && again[0].fonts.get(4*16384)?.scheme==1
+}
+
+test "Changing theme fonts redraws scheme fonts only, in one undo step" {
+    let b = theme_fonts_book()
+    b.pages.push(page("Second"))
+    let t = b.pages[0].theme.clone()
+    share_theme(mut b.pages,t)
+    apply_theme_choice(mut b,"themeFonts:Arial")
+    let p = b.pages[0]
+    let families = theme_families(p.theme)
+    assert families==(1,1) && b.pages[1].theme.minor=="Arial"
+    assert drawn_face(p.fonts.get(0)?,families).family==1 && drawn_face(CellFont {},families).family==1
+    assert drawn_face(p.fonts.get(16384)?,families).family==2 && drawn_face(p.fonts.get(3*16384)?,families).family==1
+    assert drawn_face(p.fonts.get(4*16384)?,families).family==1
+    // A file font without a scheme keeps its own face.
+    assert drawn_face(CellFont { scheme: 0 },families).family==0
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } {
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut b,.Undo,mut cmds)
+            assert b.pages[0].theme.minor=="Aptos Narrow" && b.pages[1].theme.minor=="Aptos Narrow"
+            assert drawn_face(b.pages[0].fonts.get(0)?,theme_families(b.pages[0].theme)).family==0
+            assert b.pages[0].fonts.get(16384)?.family==2
+            on(mut b,.Redo,mut cmds)
+            assert b.pages[0].theme.major=="Arial"
+        }
+    }
+    let data = workbook_bytes(b)?
+    // Theme fonts are saved in the theme's faces, as Excel writes them.
+    for k in [0u64,3*16384,4*16384] {
+        let font = saved_cell_font(data,k)?
+        assert font.contains("val='Arial'/>") || font.contains("val=\"Arial\"/>")
+    }
+    assert saved_fonts(data)?[0].contains("<name val=\"Arial\"/>")
+    assert saved_cell_font(data,16384)?.contains("<name val='Times New Roman'/>")
+    let pages = unpack(data)?
+    assert pages[0].theme.minor=="Arial" && pages[0].fonts.get(0)?.scheme==1 && pages[0].fonts.get(16384)?.scheme==0
+    assert drawn_face(pages[0].fonts.lookup(3*16384) ?? CellFont {},theme_families(pages[0].theme)).family==1
+}
+
+test "Untouched fonts round trip byte for byte and a chosen face drops the scheme" {
+    let b = theme_fonts_book()
+    let data = workbook_bytes(b)?
+    let before = saved_fonts(data)?
+    let copy = Book { pages: unpack(data)?,original_xlsx: data.clone() }
+    assert workbook_bytes(copy)?==data
+    copy.pages[0].selected = 0
+    assert decorate(mut copy,"fontItalic")
+    let edited = workbook_bytes(copy)?
+    let after = saved_fonts(edited)?
+    for i in 0..before.len() { assert after[i]==before[i] }
+    let italic = saved_cell_font(edited,0)?
+    assert italic.contains("<i/>") && italic.contains("<scheme val='major'/>")
+    assert decorate(mut copy,"fontArial")
+    let arial = saved_cell_font(workbook_bytes(copy)?,0)?
+    assert arial.contains("<name val='Arial'/>") && !arial.contains("scheme")
+    assert copy.pages[0].fonts.get(0)?.scheme==0
+}
+
+test "Font scheme reads every form styles.xml writes" {
+    assert font_scheme("<font><name val='Aptos Display'/><scheme val='major'/></font>")==1
+    assert font_scheme("<font><name val='Calibri'/><scheme val='minor'/></font>")==2
+    assert font_scheme("<font><name val='Calibri'/></font>")==0
+    assert font_scheme("<font><sz val='11'/></font>")==2
+    let t = WorkbookTheme {}
+    assert import_font("<font><name val='Arial'/><scheme val='minor'/></font>",t).family==0
+    assert import_font("<font><name val='Arial'/></font>",t).family==1
+    let t2 = WorkbookTheme { major: "Georgia",minor: "Courier New" }
+    assert theme_families(t2)==(0,3) && face_name(CellFont { scheme: 1 },t2)=="Georgia"
+}
+
+// The probe workbook for desktop Excel (scripts/verify-workbook.sh --theme-fonts).
+test "Excel theme fonts round trip" {
+    let saved = workbook_bytes(theme_fonts_book())?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,saved)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { saved = std.sys.Fs.read(path)? }
+    }
+    let pages = unpack(saved)?
+    let p = pages[0]
+    // Excel's copy has the Office 2007 - 2010 fonts the probe applied.
+    let applied = p.theme.major=="Cambria"
+    assert applied || p.theme.major=="Aptos Display"
+    assert p.fonts.get(0)?.scheme==1 && p.fonts.get(16384)?.scheme==0 && p.fonts.get(16384)?.family==2
+    assert (p.fonts.lookup(3*16384) ?? CellFont {}).scheme==2 && p.fonts.get(4*16384)?.scheme==1
+    assert (p.fonts.lookup(2*16384) ?? CellFont {}).scheme==2
+}
