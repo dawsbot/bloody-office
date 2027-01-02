@@ -161,6 +161,38 @@ priv fn border_look(before: CellLook,op: str,areas: Vec<Rect>,k: u64,enable: boo
     border_look_pen(before,op,areas,k,enable,default_pen())
 }
 
+priv fn border_command(op: str) -> bool {
+    match op {
+        "border" | "borderAll" | "borderNone" | "borderOutside" | "borderThick" | "borderInside" |
+        "borderBottom" | "borderTop" | "borderLeft" | "borderRight" | "borderMedium" | "borderDouble" => true,
+        _ => false,
+    }
+}
+
+// The sides of `k` that border `op` draws, or clears for No Border (and
+// Borders clicked off): left, right, top, bottom.
+priv fn border_sides(op: str,areas: Vec<Rect>,k: u64,enable: bool) -> Vec<bool> {
+    if op=="borderNone" || op=="border" && !enable { return [true,true,true,true] }
+    let out = [false,false,false,false]
+    for r in areas {
+        if !contains_cell(r,k) { continue }
+        let sides = [k%16384==r.l,k%16384==r.r,k/16384==r.t,k/16384==r.b]
+        for i in 0..4 {
+            let change = match op {
+                "border" | "borderAll" => true,
+                "borderLeft" => i==0 && sides[i],
+                "borderRight" => i==1 && sides[i],
+                "borderTop" => i==2 && sides[i],
+                "borderBottom" | "borderDouble" | "borderMedium" => i==3 && sides[i],
+                "borderInside" => !sides[i],
+                _ => sides[i],
+            }
+            if change { out[i] = true }
+        }
+    }
+    out
+}
+
 // Draws the chosen edges with `pen`, Home → Borders → Line Color.
 priv fn border_look_pen(before: CellLook,op: str,areas: Vec<Rect>,k: u64,enable: bool,pen: EdgeInk) -> CellLook {
     let edges = before.edges
@@ -173,31 +205,65 @@ priv fn border_look_pen(before: CellLook,op: str,areas: Vec<Rect>,k: u64,enable:
             "borderMedium" => 2,
             _ => 1,
         }
-        for r in areas {
-            if !contains_cell(r,k) { continue }
-            let sides = [k%16384==r.l,k%16384==r.r,k/16384==r.t,k/16384==r.b]
-            let unit: u64 = 1
-            for i in 0..4 {
-                let change = match op {
-                    "border" | "borderAll" => true,
-                    "borderLeft" => i==0 && sides[i],
-                    "borderRight" => i==1 && sides[i],
-                    "borderTop" => i==2 && sides[i],
-                    "borderBottom" | "borderDouble" | "borderMedium" => i==3 && sides[i],
-                    "borderInside" => !sides[i],
-                    _ => sides[i],
-                }
-                if change {
-                    edges.visible = edges.visible-edges.visible/unit%5*unit+weight*unit
-                    edges.edits = edges.edits-edges.edits/unit%5*unit+weight*unit
-                    edges = with_edge_ink(edges,i,pen)
-                }
-                unit *= 5
+        let sides = border_sides(op,areas,k,enable)
+        let unit: u64 = 1
+        for i in 0..4 {
+            if sides[i] {
+                edges.visible = edges.visible-edges.visible/unit%5*unit+weight*unit
+                edges.edits = edges.edits-edges.edits/unit%5*unit+weight*unit
+                edges = with_edge_ink(edges,i,pen)
             }
+            unit *= 5
         }
         if edges==before.edges { return before.clone() }
     }
     CellLook { border: edges.visible!=0,edges,change_border: true,..before.clone() }
+}
+
+// The cell across `side` of `k` and the side of it that faces `k`.
+priv fn facing_cell(k: u64,side: u64) -> Option<(u64,u64)> {
+    let (y,c) = (k/16384,k%16384)
+    match side {
+        0 => if c>0 { .Some((k-1,1)) } else { .None },
+        1 => if c<16383 { .Some((k+1,0)) } else { .None },
+        2 => if y>0 { .Some((k-16384,3)) } else { .None },
+        _ => if y<1048575 { .Some((k+16384,2)) } else { .None },
+    }
+}
+
+// `look` without its line on `side`, omitted when the cell is saved.
+priv fn without_side(look: CellLook,side: u64) -> CellLook {
+    let unit = [1u64,5,25,125][side]
+    let weight = look.edges.visible/unit%5
+    if weight==0 { return look.clone() }
+    let edges = with_edge_ink(look.edges,side,EdgeInk {})
+    edges.visible -= weight*unit
+    edges.edits -= edges.edits/unit%5*unit
+    if edges.omit/unit%5==0 { edges.omit += unit }
+    if edges.visible==0 { return CellLook { border: false,edges: CellEdges {},change_border: true,..look.clone() } }
+    CellLook { edges,change_border: true,..look.clone() }
+}
+
+// Excel keeps one line on an edge two cells share, so the last border drawn
+// or cleared there wins. A side drawn or cleared on a cell of `areas`
+// clears the facing side of a neighbour outside them, as one more change in
+// the current undo batch. `sides` lists each cell with the sides it set.
+priv fn clear_facing_edges(mut p: Page,areas: Vec<Rect>,sides: Vec<(u64,Vec<bool>)>) {
+    for (k,set) in sides {
+        for side in 0..4 {
+            if !set[side] { continue }
+            let .Some((n,facing)) = facing_cell(k,side) else { continue }
+            let inside = false
+            for r in areas { if contains_cell(r,n) { inside = true } }
+            if inside || p.locked && !can_edit(p,n) { continue }
+            let before = look_at(p,n)
+            let after = without_side(before,facing)
+            if after==before { continue }
+            let text = p.data.raw.get(n) ?? ""
+            assign_look(mut p,n,after.clone())
+            p.undo.push(Edit { id: n,before: text.clone(),after: text,batch: p.batch,looks: .Some(std.Box.new(LookChange { before,after })) })
+        }
+    }
 }
 
 priv fn border_buttons(mut commands: RibbonStrip,normal: ui.StyleId) {
