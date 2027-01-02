@@ -1,0 +1,382 @@
+namespace sheets
+
+// Format Shape (Shape Format → Format Pane): Fill, Line and Size &
+// Properties for the selected picture or shape, applied with OK as one
+// undo step and saved as DrawingML (drawing_shapes.blood). Also the Shape
+// Styles gallery and Picture Format → Crop.
+
+priv const EMU_PER_INCH: f64 = 914400.0
+priv const EMU_PER_CM: f64 = 360000.0
+priv const EMU_PER_POINT: u64 = 12700
+
+// The draft the pane edits. Numbers stay text until OK.
+priv struct ShapePane {
+    tab: u64 = 0,
+    index: u64 = 0,
+    fill_on: bool = true,
+    fill: str = "",
+    transparency: str = "0",
+    line_on: bool = true,
+    line: str = "",
+    weight: str = "",
+    dash: str = "",
+    height: str = "",
+    width: str = "",
+    cm: bool = false,
+    lock: bool = false,
+    rot: str = "0",
+    placement: str = "twoCell",
+}
+
+// Excel's prstDash values, in the order of its Dash type list.
+priv fn dash_kinds() -> Vec<(str,str)> {
+    [("","Solid"),("sysDot","Round Dot"),("sysDash","Square Dot"),("dash","Dash"),("dashDot","Dash Dot"),("lgDash","Long Dash"),("lgDashDot","Long Dash Dot"),("lgDashDotDot","Long Dash Dot Dot")]
+}
+
+priv fn trimmed_number(v: f64,digits: u64) -> str {
+    let text = std.text.fmt_f64_fixed(v,digits)
+    if !text.contains(".") { return text }
+    while text.ends_with("0") { text = text[0..text.len()-1].clone() }
+    if text.ends_with(".") { text = text[0..text.len()-1].clone() }
+    text
+}
+
+priv fn pane_length(emu: u64,cm: bool) -> str { trimmed_number(emu.to_f64()/(if cm { EMU_PER_CM } else { EMU_PER_INCH }),2) }
+
+priv fn pane_draft(b: Book,tab: u64,index: u64) -> ShapePane {
+    let p = b.pages[tab]
+    let s = p.shapes[index]
+    let (_,_,cx,cy) = shape_box_emu(p,s)
+    let line_default = if s.kind=="line" || s.kind=="arrow" { 19050u64 } else { 12700u64 }
+    ShapePane { tab,index,fill_on: s.fill.is_some(),fill: rule_hex(s.fill ?? 0xffffff),transparency: trimmed_number(100.0-s.alpha.to_f64()/1000.0,0),
+        line_on: s.line.is_some(),line: rule_hex(s.line ?? 0x000000),weight: trimmed_number((if s.line_w>0 { s.line_w } else { line_default }).to_f64()/12700.0,2),
+        dash: s.dash.clone(),height: pane_length(cy,false),width: pane_length(cx,false),lock: s.lock_aspect,
+        rot: trimmed_number(normal_turn(s.rot).to_f64()/60000.0,1),placement: shape_placement(s) }
+}
+
+priv fn open_shape_pane(mut b: Book) {
+    if !shape_active(b) { b.info = "Select a picture or shape"
+        return }
+    let s = b.pages[b.tab].shapes[b.shape_index]
+    if s.kind=="diagram" || s.equation { b.info = "Format Shape is not available for this object"
+        return }
+    b.shape_pane = .Some(pane_draft(b,b.tab,b.shape_index))
+}
+
+priv fn pane_number(text: str,low: f64,high: f64) -> Option<f64> {
+    let .Ok(v) = try std.num.parse_f64(text.trim().replace(",",".")) else { return .None }
+    if !(v>=low) || !(v<=high) { return .None }
+    .Some(v)
+}
+
+// The object as the draft describes it, or the reason it cannot be.
+priv fn pane_result(p: Page,d: ShapePane) -> Result<FloatShape,str> {
+    let s = p.shapes[d.index].clone()
+    if d.fill_on {
+        let .Some(c) = rule_rgb(d.fill.trim()) else { return .Err("Enter the fill colour as six hex digits, like 4472C4") }
+        let .Some(t) = pane_number(d.transparency,0.0,100.0) else { return .Err("Enter a transparency from 0 to 100%") }
+        s.fill = .Some(c)
+        s.alpha = ((100.0-t)*1000.0+0.5).to_u64()
+    } else { s.fill = .None }
+    if d.line_on {
+        let .Some(c) = rule_rgb(d.line.trim()) else { return .Err("Enter the line colour as six hex digits, like 2F528F") }
+        let .Some(w) = pane_number(d.weight,0.0,1584.0) else { return .Err("Enter a line width from 0 to 1584 pt") }
+        s.line = .Some(c)
+        s.line_w = (w*12700.0+0.5).to_u64()
+        let known = for k in dash_kinds() { if k.0==d.dash { break true } } else { false }
+        if !known { return .Err("Pick a dash type") }
+        s.dash = d.dash.clone()
+    } else { s.line = .None }
+    let unit = if d.cm { EMU_PER_CM } else { EMU_PER_INCH }
+    let limit = 20116800.0/unit
+    let .Some(h) = pane_number(d.height,0.0,limit) else { return .Err("Enter a height from 0 to ${trimmed_number(limit,0)} ${if d.cm { "cm" } else { "in" }}") }
+    let .Some(w) = pane_number(d.width,0.0,limit) else { return .Err("Enter a width from 0 to ${trimmed_number(limit,0)} ${if d.cm { "cm" } else { "in" }}") }
+    let .Some(deg) = pane_number(d.rot,-3600.0,3600.0) else { return .Err("Enter a rotation in degrees") }
+    let (x,y,ocx,ocy) = shape_box_emu(p,s)
+    let cx = (w*unit+0.5).to_u64()
+    let cy = (h*unit+0.5).to_u64()
+    // With the aspect ratio locked, the size not typed follows the other.
+    let same_w = pane_length(ocx,d.cm)==d.width.trim()
+    let same_h = pane_length(ocy,d.cm)==d.height.trim()
+    if d.lock && ocx>0 && ocy>0 {
+        if !same_w && same_h { cy = (cx.to_f64()*ocy.to_f64()/ocx.to_f64()+0.5).to_u64() }
+        else if same_w && !same_h { cx = (cy.to_f64()*ocx.to_f64()/ocy.to_f64()+0.5).to_u64() }
+    }
+    if same_w && !(d.lock && !same_h) { cx = ocx }
+    if same_h && !(d.lock && !same_w) { cy = ocy }
+    s.lock_aspect = d.lock
+    let rot = normal_turn((deg*60000.0).round().to_i64())
+    if rot!=s.rot { s.rot = rot
+        s.arranged = true }
+    if !(d.placement=="twoCell" || d.placement=="oneCell" || d.placement=="absolute") { return .Err("Pick a placement") }
+    let moved_kind = d.placement!=shape_placement(s)
+    if moved_kind {
+        // A one-cell or absolute anchor from a file is written anew as a
+        // two-cell anchor with editAs, as Excel does when it saves.
+        if s.anchor!="two" && !s.added {
+            if s.kind=="diagram" || s.kind=="group" { return .Err("Save the file once before changing this object's placement") }
+        }
+        s.frame.edit_as = d.placement.clone()
+    }
+    if cx!=ocx || cy!=ocy || moved_kind { place_shape_emu(p,mut s,x,y,cx,cy) }
+    s.painted = true
+    .Ok(s)
+}
+
+priv fn apply_shape_pane(mut b: Book,d: ShapePane) -> bool {
+    if d.tab>=b.pages.len() || d.index>=b.pages[d.tab].shapes.len() { return true }
+    let p = b.pages[d.tab]
+    if p.locked || p.shapes[d.index].locked { b.info = "Protected object"
+        return true }
+    let s = match pane_result(p,d) {
+        .Ok(s) => s,
+        .Err(why) => { b.info = why
+            return false },
+    }
+    let before = b.tab
+    b.tab = d.tab
+    let next = b.pages[d.tab].shapes.clone()
+    let gone = b.pages[d.tab].deleted_shapes.clone()
+    let old = next[d.index].clone()
+    if s.anchor!="two" && !s.added && s.frame.edit_as!=old.frame.edit_as {
+        gone.push(old.frame.clone())
+        s.anchor = "two"
+        s.added = true
+    }
+    next[d.index] = s
+    commit_shapes(mut b,move next,move gone,"Shape formatted")
+    b.tab = before
+    true
+}
+
+priv fn shape_pane_command(mut b: Book,op: str) -> bool {
+    if op=="fmt:open" { open_shape_pane(mut b)
+        return true }
+    if !op.starts_with("fmt:") { return false }
+    let .Some(d) = b.shape_pane.clone() else { return true }
+    let rest = op[4..op.len()].clone()
+    if rest=="cancel" { b.shape_pane = .None
+        return true }
+    if rest=="ok" {
+        if apply_shape_pane(mut b,d) { b.shape_pane = .None }
+        return true
+    }
+    let next = d.clone()
+    match rest {
+        "fill:none" => next.fill_on = false,
+        "fill:solid" => next.fill_on = true,
+        "line:none" => next.line_on = false,
+        "line:solid" => next.line_on = true,
+        "lock" => next.lock = !d.lock,
+        "unit" => {
+            // Keep the typed sizes, converted to the other unit.
+            let from = if d.cm { EMU_PER_CM } else { EMU_PER_INCH }
+            next.cm = !d.cm
+            if pane_number(d.height,0.0,1.0e9) is .Some(h) { next.height = pane_length((h*from+0.5).to_u64(),next.cm) }
+            if pane_number(d.width,0.0,1.0e9) is .Some(w) { next.width = pane_length((w*from+0.5).to_u64(),next.cm) }
+        },
+        _ => {
+            if rest.starts_with("dash:") { next.dash = rest[5..rest.len()].clone() }
+            else if rest.starts_with("place:") { next.placement = rest[6..rest.len()].clone() }
+        },
+    }
+    b.shape_pane = .Some(next)
+    true
+}
+
+priv fn shape_pane_setting(mut b: Book,key: str,text: str) -> bool {
+    if !key.starts_with("fmt") { return false }
+    let .Some(d) = b.shape_pane.clone() else { return false }
+    let next = d.clone()
+    match key {
+        "fmtFill" => next.fill = text.clone(),
+        "fmtAlpha" => next.transparency = text.clone(),
+        "fmtLine" => next.line = text.clone(),
+        "fmtWeight" => next.weight = text.clone(),
+        "fmtHeight" => next.height = text.clone(),
+        "fmtWidth" => next.width = text.clone(),
+        "fmtRot" => next.rot = text.clone(),
+        _ => return false,
+    }
+    b.shape_pane = .Some(next)
+    true
+}
+
+priv fn shape_pane_view(b: Book,d: ShapePane,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    let on = v.style(ui.Style { bg: color(0xd4ecdf),color: color(0x075832),border: color(0x107c41),border_w: 1.0,radius: 4.0,pad: ui.Insets.xy(6.0,3.0),font: ui.Font { size_pt: 13.0,align: .Center },clip_children: true })
+    v.key(.Enter,ui.Mods {},.Run { op: "fmt:ok" })
+    v.key(.Escape,ui.Mods {},.Run { op: "fmt:cancel" })
+    let name = if d.tab<b.pages.len() && d.index<b.pages[d.tab].shapes.len() { object_title(b.pages[d.tab].shapes[d.index]) } else { "" }
+    let unit = if d.cm { "cm" } else { "in" }
+    macro_frame(mut v,s,"formatShape",640.0,560.0) { mut v =>
+        v.text_box("title","Format Shape  ·  $name",.Fill,.Fixed(28.0),s.title)
+        v.text_box("fillHead","Fill",.Fill,.Fixed(22.0),s.strong)
+        v.row("fill",ui.Box { h: .Fixed(32.0),gap: 6.0 }) { mut v =>
+            v.button_box("none","No fill",.Fixed(80.0),.Fill,if d.fill_on { s.plain } else { on },.Run { op: "fmt:fill:none" })
+            v.button_box("solid","Solid fill",.Fixed(86.0),.Fill,if d.fill_on { on } else { s.plain },.Run { op: "fmt:fill:solid" })
+            v.text_box("colorLabel","Colour",.Fixed(56.0),.Fill,s.muted)
+            v.field("color","4472C4",d.fill,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "fmtFill",text: t } }
+            v.text_box("alphaLabel","Transparency %",.Fixed(116.0),.Fill,s.muted)
+            v.field("alpha","0",d.transparency,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "fmtAlpha",text: t } }
+        }
+        v.text_box("lineHead","Line",.Fill,.Fixed(22.0),s.strong)
+        v.row("line",ui.Box { h: .Fixed(32.0),gap: 6.0 }) { mut v =>
+            v.button_box("none","No line",.Fixed(80.0),.Fill,if d.line_on { s.plain } else { on },.Run { op: "fmt:line:none" })
+            v.button_box("solid","Solid line",.Fixed(86.0),.Fill,if d.line_on { on } else { s.plain },.Run { op: "fmt:line:solid" })
+            v.text_box("colorLabel","Colour",.Fixed(56.0),.Fill,s.muted)
+            v.field("color","2F528F",d.line,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "fmtLine",text: t } }
+            v.text_box("weightLabel","Width pt",.Fixed(70.0),.Fill,s.muted)
+            v.field("weight","1",d.weight,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "fmtWeight",text: t } }
+        }
+        v.row("dashes",ui.Box { h: .Fixed(28.0),gap: 4.0 }) { mut v =>
+            let kinds = dash_kinds()
+            for i in 0..kinds.len() {
+                let (val,label) = kinds[i]
+                v.button_box("dash$i",label,.Fill,.Fill,if d.dash==val { on } else { s.plain },.Run { op: "fmt:dash:$val" })
+            }
+        }
+        v.text_box("sizeHead","Size & Properties",.Fill,.Fixed(22.0),s.strong)
+        v.row("size",ui.Box { h: .Fixed(32.0),gap: 6.0 }) { mut v =>
+            v.text_box("heightLabel","Height",.Fixed(56.0),.Fill,s.muted)
+            v.field("height","1",d.height,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "fmtHeight",text: t } }
+            v.text_box("widthLabel","Width",.Fixed(50.0),.Fill,s.muted)
+            v.field("width","1",d.width,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "fmtWidth",text: t } }
+            v.button_box("unit",unit,.Fixed(44.0),.Fill,s.plain,.Run { op: "fmt:unit" })
+        }
+        v.row("props",ui.Box { h: .Fixed(32.0),gap: 6.0 }) { mut v =>
+            v.button_box("lock","${if d.lock { "☑" } else { "☐" }} Lock aspect ratio",.Fixed(190.0),.Fill,s.plain,.Run { op: "fmt:lock" })
+            v.text_box("rotLabel","Rotation °",.Fixed(80.0),.Fill,s.muted)
+            v.field("rotation","0",d.rot,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "fmtRot",text: t } }
+        }
+        v.row("placement",ui.Box { h: .Fixed(30.0),gap: 4.0 }) { mut v =>
+            let modes = [("twoCell","Move and size with cells"),("oneCell","Move but don't size with cells"),("absolute","Don't move or size with cells")]
+            for i in 0..modes.len() {
+                let (mode,label) = modes[i]
+                v.button_box("place$i",label,.Fill,.Fill,if d.placement==mode { on } else { s.plain },.Run { op: "fmt:place:$mode" })
+            }
+        }
+        v.text_box("info",b.info,.Fill,.Fixed(24.0),s.muted)
+        v.spacer("gap",.Fill,.Fill)
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("ok","OK",.Fixed(96.0),.Fill,s.primary,.Run { op: "fmt:ok" })
+            v.button_box("cancel","Cancel",.Fixed(96.0),.Fill,s.plain,.Run { op: "fmt:cancel" })
+        }
+    }
+}
+
+// DrawingML's shade works on linear RGB: 50% of accent 1 (4472C4) is 2F528F.
+priv fn shade_rgb(rgb: u32,amount: f64) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32,8,0] {
+        let c = ((rgb>>shift)&255).to_f64()/255.0
+        let linear = if c<=0.04045 { c/12.92 } else { std.f64.pow((c+0.055)/1.055,2.4) }
+        let l = linear*amount
+        let back = if l<=0.0031308 { l*12.92 } else { 1.055*std.f64.pow(l,1.0/2.4)-0.055 }
+        out = out*256+std.num.clamp((back*255.0).round(),0.0,255.0).to_u32()
+    }
+    out
+}
+
+priv fn theme_accent(t: WorkbookTheme,k: u64) -> u32 {
+    let office = [0x4472c4u32,0xed7d31,0xa5a5a5,0xffc000,0x5b9bd5,0x70ad47]
+    if t.colors.len()>=10 && k>=1 && k<=6 { return t.colors[3+k] }
+    office[(std.num.clamp(k,1,6)-1)]
+}
+
+// Excel's theme Shape Styles: "Colored Fill - Accent k" is the accent with
+// a 50% shade outline and light text; "Colored Outline - Accent k" is a
+// light fill with an accent outline and text. Sheets writes the colours
+// the theme gives as explicit fills (srgbClr), which every Excel opens.
+priv fn styled_shape(s: FloatShape,t: WorkbookTheme,outline: bool,k: u64) -> FloatShape {
+    let next = s.clone()
+    let accent = theme_accent(t,k)
+    let light = if t.colors.len()>=1 { t.colors[0] } else { 0xffffff }
+    if outline {
+        next.fill = .Some(light)
+        next.line = .Some(accent)
+        next.ink = .Some(accent)
+    } else {
+        next.fill = .Some(accent)
+        next.line = .Some(shade_rgb(accent,0.5))
+        next.ink = .Some(light)
+    }
+    next.alpha = 100000
+    next.line_w = 12700
+    next.dash = ""
+    next.painted = true
+    next
+}
+
+priv fn shape_style(mut b: Book,outline: bool,k: u64) {
+    let picks = arrange_ready(mut b,1)
+    if picks.is_empty() { return }
+    let next = b.pages[b.tab].shapes.clone()
+    let t = b.pages[b.tab].theme.clone()
+    for i in picks {
+        if next[i].kind=="group" || next[i].kind=="diagram" || next[i].kind=="pic" { continue }
+        next[i] = styled_shape(next[i],t,outline,k)
+    }
+    let gone = b.pages[b.tab].deleted_shapes.clone()
+    commit_shapes(mut b,move next,move gone,"${if outline { "Colored Outline" } else { "Colored Fill" }} - Accent $k")
+    b.shape_picks = picks
+}
+
+priv fn shape_style_buttons(b: Book,mut strip: RibbonStrip,normal: ui.StyleId) {
+    for k in 1..7 { ribbon_button(mut strip,"styleFill$k","Colored Fill - Accent $k",normal,.ViewOption { name: "shapeStyle:fill:$k" }) }
+    for k in 1..7 { ribbon_button(mut strip,"styleLine$k","Colored Outline - Accent $k",normal,.ViewOption { name: "shapeStyle:line:$k" }) }
+}
+
+priv fn shape_style_command(mut b: Book,name: str) -> bool {
+    if name=="shapeCrop" {
+        if !shape_active(b) || b.pages[b.tab].shapes[b.shape_index].kind!="pic" { b.info = "Select a picture to crop"
+            return true }
+        b.shape_crop = !b.shape_crop
+        b.info = if b.shape_crop { "Drag a corner handle to crop the picture" } else { "Crop finished" }
+        return true
+    }
+    if name=="shapeCropReset" {
+        let picks = arrange_ready(mut b,1)
+        if picks.is_empty() { return true }
+        let n = b.shape_index
+        let p = b.pages[b.tab]
+        let s = p.shapes[n]
+        if s.kind!="pic" || crop_none(s.crop) { return true }
+        // Back to the whole picture: the frame grows to the uncropped size.
+        let (x,y,cx,cy) = shape_box_emu(p,s)
+        let (fx,fy,fw,fh) = uncropped_box(x,y,cx,cy,s.crop)
+        let next = p.shapes.clone()
+        next[n].crop = Crop {}
+        next[n].painted = true
+        place_shape_emu(p,mut next[n],std.num.max(fx,0.0).to_u64(),std.num.max(fy,0.0).to_u64(),fw.to_u64(),fh.to_u64())
+        let gone = p.deleted_shapes.clone()
+        commit_shapes(mut b,move next,move gone,"Crop removed")
+        return true
+    }
+    if !name.starts_with("shapeStyle:") { return false }
+    let rest = name[11..name.len()].clone()
+    let k = std.num.parse_u64(rest[std.num.min(5,rest.len())..rest.len()]) ?? 0
+    if k<1 || k>6 { return true }
+    shape_style(mut b,rest.starts_with("line:"),k)
+    true
+}
+
+// The EMU box of the whole picture behind a cropped frame.
+priv fn uncropped_box(x: u64,y: u64,cx: u64,cy: u64,c: Crop) -> (f64,f64,f64,f64) {
+    let keep_w = std.num.max(1.0-(c.l+c.r).to_f64()/100000.0,0.001)
+    let keep_h = std.num.max(1.0-(c.t+c.b).to_f64()/100000.0,0.001)
+    let fw = cx.to_f64()/keep_w
+    let fh = cy.to_f64()/keep_h
+    (x.to_f64()-c.l.to_f64()/100000.0*fw,y.to_f64()-c.t.to_f64()/100000.0*fh,fw,fh)
+}
+
+// A crop drag moves the frame's edges over a picture that stays put, as
+// in Excel: the crop is where the new frame cuts the whole picture.
+priv fn crop_for(x: u64,y: u64,cx: u64,cy: u64,c: Crop,nx: u64,ny: u64,ncx: u64,ncy: u64) -> Crop {
+    let (fx,fy,fw,fh) = uncropped_box(x,y,cx,cy,c)
+    Crop { l: crop_share((nx.to_f64()-fx)/fw),t: crop_share((ny.to_f64()-fy)/fh),r: crop_share((fx+fw-(nx+ncx).to_f64())/fw),b: crop_share((fy+fh-(ny+ncy).to_f64())/fh) }
+}
+
+priv fn crop_share(v: f64) -> i64 { std.num.clamp((v*100000.0).round(),-10000000.0,99000.0).to_i64() }
