@@ -55,7 +55,10 @@ try {
         # Excel refuses to change part of an array, as Sheets does.
         $refused = $false
         try { $sheet.Range('D2').Value2 = 5 } catch { $refused = $true }
-        if (-not $refused) { throw 'Excel changed part of an array' }
+        $d2 = $sheet.Range('D2')
+        Write-Output "After setting D2: error $refused, HasArray $($d2.HasArray), value $($d2.Value2)"
+        # With DisplayAlerts off, Excel ignores the write without raising an error.
+        if (-not $refused -and ($d2.Value2 -ne 20 -or -not $d2.HasArray)) { throw 'Excel changed part of an array' }
         [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($sheet)
         Write-Output "Verified $([IO.Path]::GetFileName($file))"
         if ($file -eq $inputFile) { $book.SaveAs($savedFile,51) }
