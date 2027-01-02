@@ -212,6 +212,8 @@ Add `--excel` after `--samples` to send edited public samples to the lab. Excel 
 
 To check a local directory offline, run `python3 scripts/check-corpus.py /path/to/workbooks`. Local user workbooks stay on the machine.
 
+The `.xlsx` files in Apache POI's `test-data/spreadsheet` (commit `7ad0ba02c52eeb9581c1e869c3820780df3e3357`, 2 January 2027; Apache License 2.0, not copied here) pass 329 of 354 (307 before the 2027-01-02 fixes). Sheets now opens chart sheets, rows and cells with no `r`, shared string indexes with spaces or no value, and workbook parts written with a prefix (`<x:workbook>`). A workbook with a protected structure opens, and adding a sheet is refused as in Excel. The 25 files left fail with a named error: 17 fuzzer and crash files, 2 encrypted packages, a duplicate ZIP entry, a truncated ZIP, a cell reference with no row, a sheet with no part, an Excel 2007 beta file and a package whose part names use backslashes. `src/package_shapes_tests.blood` covers each shape with small synthetic workbooks.
+
 
 ### Power Query workbooks
 
