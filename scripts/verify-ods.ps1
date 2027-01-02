@@ -14,13 +14,19 @@ function Send-File($path,$name) {
 
 function Convert-Office($soffice,$installation,$format,$outDir,$source) {
     $arguments = @("-env:UserInstallation=$installation",'--headless','--norestore','--nologo','--convert-to',$format,'--outdir',"`"$outDir`"","`"$source`"")
+    $target = Join-Path $outDir ([IO.Path]::GetFileNameWithoutExtension($source) + ".$format")
     $process = Start-Process -FilePath $soffice -ArgumentList $arguments -NoNewWindow -PassThru
+    # Reading Handle keeps the exit code available after the process ends.
+    [void]$process.Handle
     if (!$process.WaitForExit(180000)) {
         throw "LibreOffice did not finish converting $([IO.Path]::GetFileName($source)) to $format"
     }
-    if ($process.ExitCode -ne 0) { throw "LibreOffice exited with $($process.ExitCode) converting to $format" }
-    $target = Join-Path $outDir ([IO.Path]::GetFileNameWithoutExtension($source) + ".$format")
-    if (!(Test-Path $target)) { throw "LibreOffice wrote no $format file" }
+    $process.WaitForExit()
+    # The output file is the success condition. soffice.exe can hand the
+    # work to soffice.bin, so a nonzero or missing code alone proves nothing.
+    if (!(Test-Path $target) -or (Get-Item $target).Length -eq 0) {
+        throw "LibreOffice wrote no $format file (exit code $($process.ExitCode))"
+    }
     $target
 }
 
@@ -33,7 +39,9 @@ function Test-Value($cell,$expected) {
 try {
     [IO.File]::WriteAllBytes($inputFile,[Convert]::FromBase64String($payload))
     if ($mode -eq 'libreoffice') {
-        $soffice = @("$env:ProgramFiles\LibreOffice\program\soffice.exe","${env:ProgramFiles(x86)}\LibreOffice\program\soffice.exe") |
+        # soffice.com is the console launcher, which waits for the conversion.
+        $soffice = @("$env:ProgramFiles\LibreOffice\program\soffice.com","$env:ProgramFiles\LibreOffice\program\soffice.exe",
+            "${env:ProgramFiles(x86)}\LibreOffice\program\soffice.com","${env:ProgramFiles(x86)}\LibreOffice\program\soffice.exe") |
             Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
         if (!$soffice) {
             $command = Get-Command soffice.exe -ErrorAction SilentlyContinue
@@ -80,7 +88,16 @@ try {
         if (!$data.Range('A7').MergeCells -or $data.Range('A7').MergeArea.Address($false,$false) -ne 'A7:C7') { throw 'Merged cells changed' }
         if (!$data.Range('A1').Font.Bold -or !$data.Range('A5').Font.Italic) { throw 'Bold or italic changed' }
         if ($data.Range('A1').Interior.Color -ne 0x00ffff) { throw "A1 fill was $($data.Range('A1').Interior.Color)" }
-        if ($data.Range('F2').Text -ne '2024-01-15' -or $data.Range('E2').Text -ne '36.6%') { throw "Formats gave $($data.Range('F2').Text) and $($data.Range('E2').Text)" }
+        # Hidden Excel shows ### in narrow columns, so widen them before reading Text.
+        $data.Columns.Item(5).ColumnWidth = 40
+        $data.Columns.Item(6).ColumnWidth = 40
+        if ($data.Range('F2').NumberFormat -ne 'yyyy-mm-dd' -or $data.Range('F2').Value2 -ne 45306 -or $data.Range('F2').Text -ne '2024-01-15') {
+            throw "Date format $($data.Range('F2').NumberFormat) gave $($data.Range('F2').Text)"
+        }
+        # E2 is 3.75/10.25.
+        if ($data.Range('E2').NumberFormat -ne '0.0%' -or !(Test-Value $data.Range('E2') (3.75/10.25)) -or $data.Range('E2').Text -ne '36.6%') {
+            throw "Percent format $($data.Range('E2').NumberFormat) gave $($data.Range('E2').Text)"
+        }
         if ($data.Range('A8').Text -ne '0042') { throw 'Leading-zero text changed' }
         Write-Output 'Verified merges, bold, italic, fill and number formats'
         $saved = Join-Path $dir 'saved-excel.ods'
