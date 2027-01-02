@@ -189,7 +189,7 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Text | WordArt, Signature Line, Object | missing | |
 | Symbols | Symbol | partial | New. **Insert → Symbol** (at the end of the tab) opens a grid of Latin-1, Greek, Currency, Arrows, Math Operators, Box Drawing and Dingbats, searchable by name (for the named characters), the character, its code (U+00E9 or 00e9) or block, with paging and the last 16 symbols used. Insert puts the symbol at the cursor in the cell editor, or replaces the active cell (one undo step). Fonts and subsets, the Special Characters tab, character code entry in other bases, AutoCorrect and Shortcut Key are missing |
 | Symbols | Equation | missing | |
-| Cells | Row Above, Column Left, Worksheet | partial | Excel puts these on Home → Cells |
+| Cells | Row Above, Column Left, Worksheet | yes | Also on **Home → Cells**, where Excel puts them: Insert Sheet Rows, Insert Sheet Columns and Insert Sheet, beside Delete Sheet Rows and Delete Sheet Columns. Insert Sheet (and the Worksheet key tip and the Mac Insert menu) adds a blank sheet named like Excel's (Sheet2) before the active sheet |
 
 ## Page Layout
 
