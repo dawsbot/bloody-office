@@ -21,9 +21,13 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 94 | 55 | 13 |
+| Ribbon commands (below) | 94 | 56 | 12 |
 | Windows shortcuts | 137 | 4 | 9 |
 | Mac shortcuts | 96 | 8 | 3 |
+
+View gained the Window group (New Window, Arrange All, Hide, Unhide, View
+Side by Side, Synchronous Scrolling, Reset Window Position, Switch
+Windows). Before it the ribbon counts were 94 / 55 / 13.
 
 Review gained Spelling (F7) and Thesaurus (Shift+F7). F7 was a missing
 shortcut row on each platform and Shift+F7 is a new row. Before it the
@@ -309,7 +313,7 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Zoom | Zoom to Selection | partial | Fits the selection to the grid and scrolls it to the top; zoom stays within Sheets' 60-200% range (Excel allows 10-400%) |
 | Window | Freeze Panes, Freeze Top Row, Freeze First Column | yes | |
 | Window | Split | partial | Splits above and left of the active cell and toggles off; replaces Freeze Panes and the reverse. The top and left panes keep their rows and columns but do not scroll on their own, and the split is not saved |
-| Window | New Window, Arrange All, Hide, View Side by Side | missing | |
+| Window | New Window, Arrange All, Hide, Unhide, View Side by Side, Switch Windows | partial | New. **All windows stay inside Sheets' one native window.** The UI runner can open more native windows, but it cannot place them and cannot tell which window a click came from, so a second workbook window is a second view drawn in the same window. **New Window** makes a view titled Book.xlsx:2 (the first becomes Book.xlsx:1); each window keeps its own active sheet, selection, scroll, zoom, frozen panes, view mode and gridlines, and edits show in every window. Only the active window has the full grid. **Arrange All** (Tiled, Horizontal, Vertical, Cascade; Windows of active workbook is always on, since Sheets opens one workbook per process) shows up to three other visible windows as read-only panes beside the grid (Tiled, Vertical) or below it (Horizontal); Cascade shows only the active window. A click in a pane makes that window active. **Hide** and **Unhide** (which lists hidden windows) work as in Excel, but Sheets keeps one window visible, so the last window cannot be hidden. **View Side by Side** shows the other window below the grid (with three or more it asks which); **Synchronous Scrolling** (on by default) moves both with the mouse wheel; **Reset Window Position** brings them back after Arrange All. **Switch Windows** lists the visible windows. Ctrl+W (File → Close) closes the active window while there are several. Saved as one `<workbookView>` per window in `<bookViews>` (activeTab, visibility, and xWindow, yWindow, windowWidth and windowHeight after Arrange All) and one `<sheetView workbookViewId="n">` per window on every sheet (tabSelected, showGridLines, zoomScale, view, topLeftCell, frozen pane and selection), and read back; windows nothing changed keep their XML. Per-window headings and Show Formulas are not separate yet. `scripts/verify-workbook.sh --windows` checks the result in desktop Excel; it has not been run yet |
 | Macros | View Macros | yes | |
 | Macros | Record Macro | partial | Records selecting cells, typing values and formulas (as R1C1), Bold, Fill Color, Number Format, Clear Contents and switching sheets into a Sub in a standard module; other commands, such as fonts, borders, fill series, sorting and inserting rows, are not recorded yet. The status bar shows Recording and stops it. The Macros button opens the Macros dialog |
 
