@@ -1,0 +1,837 @@
+namespace sheets
+
+// View → Sheet View. A sheet view has a name and its own sort and filter
+// of the worksheet filter ([MS-XLSX] 2.3.8). Cells stay in the Default
+// order in the file; the active view's rows are moved into its order while
+// it is shown and moved back when it is left, so cell edits reach every
+// view. Saved as xl/namedSheetViews/namedSheetViewN.xml, related from the
+// worksheet ([MS-XLSX] 2.1.19).
+
+priv const NSV_REL: str = "http://schemas.microsoft.com/office/2019/04/relationships/namedSheetView"
+priv const NSV_NS: str = "http://schemas.microsoft.com/office/spreadsheetml/2019/namedsheetviews"
+priv const NSV_TYPE: str = "application/vnd.ms-excel.namedsheetviews+xml"
+priv const TEMP_VIEW: str = "Temporary View"
+
+// The filter state of one arrangement: column rules, the rows they hide
+// and the criteria stored on the worksheet and table filters.
+priv struct ViewFilters {
+    rules: Vec<ColumnFilter> = [],
+    filtered: std.Set<u64> = std.Set.new(),
+    saved: std.Set<u64> = std.Set.new(),
+    range: Vec<ColumnFilter> = [],
+    tables: Vec<Vec<ColumnFilter>> = [],
+}
+
+priv struct SheetView {
+    name: str = "",
+    id: str = "",
+    temporary: bool = false,
+    // Worksheet filter rules and sort levels of the view. The sort moves
+    // the data rows of `area` (the worksheet filter without its header).
+    rules: Vec<ColumnFilter> = [],
+    levels: Vec<SortLevel> = [],
+    sensitive: bool = false,
+    area: Option<Rect> = .None,
+    // The imported <namedSheetView>, written back while `edited` is false.
+    raw: str = "",
+    // Filters Sheets cannot apply or change (table filters, colour
+    // filters); the imported XML is always written back.
+    opaque: bool = false,
+    edited: bool = false,
+    // Kept while the view is put aside to save the Default order.
+    parked: Map<u64,u64> = Map.new(),
+    parked_filters: ViewFilters = ViewFilters {},
+}
+
+priv struct SheetViews {
+    items: Vec<SheetView> = [],
+    // 0 for Default, otherwise items[active-1].
+    active: u64 = 0,
+    // Shown row → Default row for the moved rows of the active view.
+    order: Map<u64,u64> = Map.new(),
+    area: Option<Rect> = .None,
+    default_filters: ViewFilters = ViewFilters {},
+    changed: bool = false,
+    // The part could not be read; it is left as it is.
+    blocked: bool = false,
+}
+
+priv struct SheetViewDialog {
+    index: u64 = 0,
+    renaming: bool = false,
+    name: str = "",
+    error: str = "",
+}
+
+priv fn view_label(p: Page) -> str {
+    let s = p.sheet_views
+    if s.active==0 || s.active>s.items.len() { return "Default" }
+    s.items[s.active-1].name.clone()
+}
+
+priv fn in_sheet_view(p: Page) -> bool { p.sheet_views.active!=0 }
+
+priv fn sheet_view_guid(views: Vec<SheetView>,name: str,salt: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let seed = salt+views.len()
+    loop {
+        let h: u64 = seed
+        for i in 0..name.len() { h = std.rand.splitmix_word(h,name.byte(i).to_u64()) }
+        let g = std.rand.splitmix_word(h,seed+17)
+        let hex = ""
+        for n in 0..32 {
+            let v = if n<16 { (h >> (n*4)) & 15 } else { (g >> ((n-16)*4)) & 15 }
+            let d = if n==12 { 4 } else if n==16 { 8+(v&3) } else { v }
+            hex.push(digits[d..d+1])
+        }
+        let guid = "{${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}}"
+        let used = for v in views { if v.id==guid { break true } } else { false }
+        if !used { return guid }
+        seed += 7919
+    }
+}
+
+priv fn view_name_taken(views: Vec<SheetView>,name: str,skip: u64) -> bool {
+    let lower = std.text.ascii_lower_str(name.trim())
+    if lower=="default" { return true }
+    for i in 0..views.len() {
+        if i!=skip && std.text.ascii_lower_str(views[i].name)==lower { return true }
+    }
+    false
+}
+
+priv fn same_rules(a: Vec<ColumnFilter>,b: Vec<ColumnFilter>) -> bool {
+    if a.len()!=b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].col!=b[i].col || a[i].top!=b[i].top || a[i].values!=b[i].values || !same_tests(a[i],b[i]) { return false }
+    }
+    true
+}
+
+// The rules of the worksheet filter among all column filters.
+priv fn range_rules(p: Page) -> Vec<ColumnFilter> {
+    let out: Vec<ColumnFilter> = []
+    let .Some(def) = p.range_filter else { return out }
+    for f in p.filters {
+        if f.top==def.area.t && f.col>=def.area.l && f.col<=def.area.r { out.push(f.clone()) }
+    }
+    out
+}
+
+priv fn take_filters(b: Book,tab: u64) -> ViewFilters {
+    let p = b.pages[tab]
+    let out = ViewFilters { rules: p.filters.clone(),filtered: p.data.filtered.clone(),saved: p.saved_filtered.clone() }
+    if p.range_filter is .Some(def) { out.range = def.criteria.clone() }
+    for def in b.pages[0].data.tables { out.tables.push(def.criteria.clone()) }
+    out
+}
+
+priv fn put_filters(mut b: Book,tab: u64,s: ViewFilters) {
+    let before = b.pages[tab].data.filtered.clone()
+    b.pages[tab].filters = s.rules.clone()
+    b.pages[tab].data.filtered = s.filtered.clone()
+    b.pages[tab].saved_filtered = s.saved.clone()
+    if b.pages[tab].range_filter is .Some(def) && !same_rules(def.criteria,s.range) {
+        let next = def.clone()
+        next.criteria = s.range.clone()
+        b.pages[tab].range_filter = .Some(move next)
+        b.pages[tab].range_changed = true
+    }
+    for j in 0..std.num.min(s.tables.len(),b.pages[0].data.tables.len()) {
+        let def = b.pages[0].data.tables[j]
+        if def.area.t/1048576!=tab || same_rules(def.criteria,s.tables[j]) { continue }
+        b.pages[0].data.tables[j].criteria = s.tables[j].clone()
+        b.pages[0].data.tables[j].filter_edited = true
+    }
+    for y in before.items_view() {
+        if !s.filtered.contains(y) { let _ = b.pages[tab].visibility_edits.insert(y) }
+    }
+    for y in s.filtered.items_view() {
+        if !before.contains(y) { let _ = b.pages[tab].visibility_edits.insert(y) }
+    }
+    b.pages[tab].refresh_cache = true
+}
+
+// Row area.t+i takes the cells, looks and annotations of row order[i].
+// Nothing is recorded for Undo; the caller clears it.
+priv fn permute_rows(mut p: Page,area: Rect,order: Vec<u64>) {
+    let moved = false
+    for i in 0..order.len() { if order[i]!=area.t+i { moved = true } }
+    if !moved { return }
+    let values: Vec<str> = []
+    let looks: Vec<CellLook> = []
+    for y in area.t..=area.b {
+        for x in area.l..=area.r {
+            let src = order[y-area.t]*16384+x
+            let dst = y*16384+x
+            values.push(translate_formula(p.data.raw.get(src) ?? "",src,dst))
+            looks.push(look_at(p,src))
+        }
+    }
+    let i: u64 = 0
+    for y in area.t..=area.b {
+        for x in area.l..=area.r {
+            let k = y*16384+x
+            if look_at(p,k)!=looks[i] { assign_look(mut p,k,looks[i]) }
+            if (p.data.raw.get(k) ?? "")!=values[i] { put(mut p,k,values[i]) }
+            i += 1
+        }
+    }
+    sort_annotations(mut p,area,order)
+}
+
+priv fn order_rows(order: Map<u64,u64>,area: Rect) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for y in area.t..=area.b { out.push(order.get(y) ?? y) }
+    out
+}
+
+// The data rows a view sorts: the worksheet filter without its header.
+priv fn view_area(p: Page) -> Option<Rect> {
+    let .Some(def) = p.range_filter else { return .None }
+    if def.area.b<=def.area.t { return .None }
+    .Some(Rect { l: def.area.l,r: def.area.r,t: def.area.t+1,b: def.area.b })
+}
+
+// Sort the Default rows of the view's area by its levels.
+priv fn view_order(p: Page,v: SheetView) -> Map<u64,u64> {
+    let out: Map<u64,u64> = Map.new()
+    let .Some(area) = v.area else { return out }
+    if v.levels.is_empty() || area.b<=area.t || area.b-area.t>200000 { return out }
+    let rows: Vec<u64> = []
+    for y in area.t..=area.b { rows.push(y) }
+    sort_grid_records(p,area,v.levels,v.sensitive,mut rows)
+    for i in 0..rows.len() {
+        if rows[i]!=area.t+i { out.insert(area.t+i,rows[i]) }
+    }
+    out
+}
+
+// Move into view n (1-based). `resume` restores a parked arrangement
+// exactly; otherwise the view's sort and filters are applied again.
+priv fn enter_view(mut b: Book,tab: u64,n: u64,resume: bool) {
+    if n==0 || n>b.pages[tab].sheet_views.items.len() { return }
+    let v = b.pages[tab].sheet_views.items[n-1].clone()
+    b.pages[tab].sheet_views.default_filters = take_filters(b,tab)
+    let order = if resume { v.parked.clone() } else { view_order(b.pages[tab],v) }
+    if v.area is .Some(area) { permute_rows(mut b.pages[tab],area,order_rows(order,area)) }
+    b.pages[tab].sheet_views.order = move order
+    b.pages[tab].sheet_views.area = v.area
+    b.pages[tab].sheet_views.active = n
+    if resume { put_filters(mut b,tab,v.parked_filters) }
+    else {
+        let own = ViewFilters { rules: v.rules.clone(),range: v.rules.clone(),tables: take_filters(b,tab).tables }
+        put_filters(mut b,tab,own)
+        reapply_filters(mut b.pages[tab])
+        b.pages[tab].saved_filtered = b.pages[tab].data.filtered.clone()
+        for y in b.pages[tab].sheet_views.default_filters.filtered.items_view() { let _ = b.pages[tab].visibility_edits.insert(y) }
+        for y in b.pages[tab].data.filtered.items_view() { let _ = b.pages[tab].visibility_edits.insert(y) }
+        b.pages[tab].undo.clear()
+        b.pages[tab].redo.clear()
+    }
+    recalc(mut b.pages[tab])
+}
+
+// Move the active view's rows back to the Default order and restore the
+// Default filters. The view keeps its current filter rules.
+priv fn leave_view(mut b: Book,tab: u64,park: bool) {
+    let n = b.pages[tab].sheet_views.active
+    if n==0 || n>b.pages[tab].sheet_views.items.len() { b.pages[tab].sheet_views.active = 0
+        return }
+    let rules = range_rules(b.pages[tab])
+    let state = take_filters(b,tab)
+    let order = b.pages[tab].sheet_views.order.clone()
+    let v = b.pages[tab].sheet_views.items[n-1].clone()
+    if !v.opaque && !same_rules(v.rules,rules) {
+        v.rules = rules.clone()
+        v.edited = true
+        if !v.temporary { b.pages[tab].sheet_views.changed = true }
+    }
+    v.parked = order.clone()
+    v.parked_filters = move state
+    b.pages[tab].sheet_views.items[n-1] = move v
+    if b.pages[tab].sheet_views.area is .Some(area) {
+        let back: Vec<u64> = []
+        for _ in area.t..=area.b { back.push(0) }
+        for y in area.t..=area.b { back[(order.get(y) ?? y)-area.t] = y }
+        permute_rows(mut b.pages[tab],area,back)
+    }
+    put_filters(mut b,tab,b.pages[tab].sheet_views.default_filters.clone())
+    b.pages[tab].sheet_views.active = 0
+    b.pages[tab].sheet_views.order = Map.new()
+    b.pages[tab].sheet_views.area = .None
+    if !park {
+        b.pages[tab].undo.clear()
+        b.pages[tab].redo.clear()
+    }
+    recalc(mut b.pages[tab])
+}
+
+// A copy of the book with every sheet in its Default view, for saving.
+priv fn default_views_book(b: Book) -> Book {
+    let c = b.clone()
+    for i in 0..c.pages.len() {
+        if in_sheet_view(c.pages[i]) { leave_view(mut c,i,true) }
+    }
+    recalc_links(mut c.pages,false)
+    c
+}
+
+priv fn any_sheet_view(b: Book) -> bool {
+    for p in b.pages { if in_sheet_view(p) { return true } }
+    false
+}
+
+// Park every active view before a save and return what to resume.
+priv fn park_sheet_views(mut b: Book) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..b.pages.len() {
+        out.push(b.pages[i].sheet_views.active)
+        if in_sheet_view(b.pages[i]) { leave_view(mut b,i,true) }
+    }
+    out
+}
+
+priv fn resume_sheet_views(mut b: Book,active: Vec<u64>) {
+    for i in 0..std.num.min(active.len(),b.pages.len()) {
+        if active[i]!=0 { enter_view(mut b,i,active[i],true) }
+    }
+    recalc_links(mut b.pages,false)
+}
+
+priv fn drop_temporary(mut p: Page) {
+    let kept: Vec<SheetView> = []
+    for v in p.sheet_views.items { if !v.temporary { kept.push(v.clone()) } }
+    p.sheet_views.items = move kept
+}
+
+// Leave the active view, dropping it if it was temporary.
+priv fn exit_sheet_view(mut b: Book,tab: u64) {
+    if !in_sheet_view(b.pages[tab]) { return }
+    leave_view(mut b,tab,false)
+    drop_temporary(mut b.pages[tab])
+    recalc_links(mut b.pages,false)
+}
+
+priv fn switch_sheet_view(mut b: Book,tab: u64,n: u64) {
+    if n==b.pages[tab].sheet_views.active || n>b.pages[tab].sheet_views.items.len() { return }
+    let id = if n==0 { "" } else { b.pages[tab].sheet_views.items[n-1].id.clone() }
+    exit_sheet_view(mut b,tab)
+    if n==0 { b.info = "Default"
+        return }
+    let index = for i in 0..b.pages[tab].sheet_views.items.len() { if b.pages[tab].sheet_views.items[i].id==id { break i+1 } } else { 0 }
+    enter_view(mut b,tab,index,false)
+    recalc_links(mut b.pages,false)
+    let v = b.pages[tab].sheet_views.items[index-1]
+    b.info = if v.opaque { "${v.name}: this view has filters Sheets cannot change" } else { "Sheet view ${v.name}" }
+}
+
+// New starts a Temporary View from what is shown now.
+priv fn new_sheet_view(mut b: Book,tab: u64) {
+    let p = b.pages[tab]
+    let base = SheetView { rules: range_rules(p),area: view_area(p) }
+    if p.sheet_views.active!=0 {
+        let cur = p.sheet_views.items[p.sheet_views.active-1]
+        base.levels = cur.levels.clone()
+        base.sensitive = cur.sensitive
+        base.area = cur.area
+    }
+    exit_sheet_view(mut b,tab)
+    base.name = TEMP_VIEW
+    base.temporary = true
+    base.edited = true
+    base.id = sheet_view_guid(b.pages[tab].sheet_views.items,TEMP_VIEW,b.pages[tab].sheet_views.items.len()*31+tab)
+    b.pages[tab].sheet_views.items.push(move base)
+    enter_view(mut b,tab,b.pages[tab].sheet_views.items.len(),false)
+    recalc_links(mut b.pages,false)
+    b.info = "Temporary View. Sort or filter; Keep saves it"
+}
+
+priv fn keep_sheet_view(mut b: Book,tab: u64) {
+    let n = b.pages[tab].sheet_views.active
+    if n==0 || !b.pages[tab].sheet_views.items[n-1].temporary { b.info = "Keep saves a Temporary View. Choose New first"
+        return }
+    let i: u64 = 1
+    while view_name_taken(b.pages[tab].sheet_views.items,"View$i",n-1) { i += 1 }
+    b.pages[tab].sheet_views.items[n-1].name = "View$i"
+    b.pages[tab].sheet_views.items[n-1].temporary = false
+    b.pages[tab].sheet_views.items[n-1].edited = true
+    b.pages[tab].sheet_views.changed = true
+    b.dirty = true
+    b.info = "Sheet view View$i kept"
+}
+
+// Sorting in a sheet view changes only that view. The sort covers the
+// worksheet filter's data rows, turning the filter on when needed.
+priv fn view_sort(mut b: Book,levels: Vec<SortLevel>,sensitive: bool) {
+    let tab = b.tab
+    let n = b.pages[tab].sheet_views.active
+    if b.pages[tab].sheet_views.items[n-1].opaque { b.info = "This sheet view has filters Sheets cannot change"
+        return }
+    if b.pages[tab].range_filter.is_none() {
+        let r = selection(b.pages[tab])
+        if r.t==r.b { r = rect(0,last(b.pages[tab])) }
+        if !start_range_filter(mut b,r) { b.info = "Select a range with headers outside a table"
+            return }
+    }
+    let .Some(area) = view_area(b.pages[tab]) else { b.info = "Include at least two data rows"
+        return }
+    for key in levels {
+        if key.col<area.l || key.col>area.r { b.info = "In a sheet view, sort inside the filter range"
+            return }
+    }
+    if area.b-area.t>200000 || (area.r-area.l+1)*(area.b-area.t+1)>200000 { b.info = "Select up to 200,000 cells"
+        return }
+    for id in b.pages[tab].data.spills.keys() {
+        if contains_cell(area,id) { b.info = "Cannot sort a spilled array"
+            return }
+    }
+    for m in b.pages[tab].merges {
+        if intersects(m,area) { b.info = "Unmerge affected cells first"
+            return }
+    }
+    // Back to the Default rows, then into the new order.
+    if b.pages[tab].sheet_views.area is .Some(old) {
+        let order = b.pages[tab].sheet_views.order.clone()
+        let back: Vec<u64> = []
+        for _ in old.t..=old.b { back.push(0) }
+        for y in old.t..=old.b { back[(order.get(y) ?? y)-old.t] = y }
+        permute_rows(mut b.pages[tab],old,back)
+    }
+    let v = b.pages[tab].sheet_views.items[n-1].clone()
+    v.levels = levels.clone()
+    v.sensitive = sensitive
+    v.area = .Some(area)
+    v.edited = true
+    let order = view_order(b.pages[tab],v)
+    permute_rows(mut b.pages[tab],area,order_rows(order,area))
+    b.pages[tab].sheet_views.order = move order
+    b.pages[tab].sheet_views.area = .Some(area)
+    let temporary = v.temporary
+    b.pages[tab].sheet_views.items[n-1] = move v
+    if !temporary { b.pages[tab].sheet_views.changed = true }
+    b.pages[tab].undo.clear()
+    b.pages[tab].redo.clear()
+    recalc(mut b.pages[tab])
+    reapply_filters(mut b.pages[tab])
+    sync_filters(mut b)
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    b.info = "Sorted ${area.b-area.t+1} rows in ${view_label(b.pages[tab])}"
+}
+
+priv fn rename_sheet_view(mut b: Book,tab: u64,index: u64,name: str) -> str {
+    let title = name.trim()
+    if index>=b.pages[tab].sheet_views.items.len() { return "Choose a view" }
+    if title.is_empty() || title.len()>255 { return "Type a name for the view" }
+    if view_name_taken(b.pages[tab].sheet_views.items,title,index) { return "A view with this name already exists" }
+    let v = b.pages[tab].sheet_views.items[index].clone()
+    v.name = title.clone()
+    if !v.raw.is_empty() { v.raw = raw_view_attr(v.raw,"name",escaped_attr(title)) }
+    // A renamed Temporary View is kept, as Keep would.
+    v.temporary = false
+    v.edited = v.edited || v.raw.is_empty()
+    b.pages[tab].sheet_views.items[index] = move v
+    b.pages[tab].sheet_views.changed = true
+    b.dirty = true
+    ""
+}
+
+priv fn duplicate_sheet_view(mut b: Book,tab: u64,index: u64) {
+    if index>=b.pages[tab].sheet_views.items.len() { return }
+    if b.pages[tab].sheet_views.active==index+1 {
+        // Save what is shown into the view first.
+        let active = park_sheet_views(mut b)
+        resume_sheet_views(mut b,active)
+    }
+    let v = b.pages[tab].sheet_views.items[index].clone()
+    let i: u64 = 2
+    while view_name_taken(b.pages[tab].sheet_views.items,"${v.name} ($i)",std.u64.MAX) { i += 1 }
+    v.name = "${v.name} ($i)"
+    v.temporary = false
+    v.id = sheet_view_guid(b.pages[tab].sheet_views.items,v.name,index)
+    if !v.raw.is_empty() {
+        v.raw = raw_view_attr(raw_view_attr(v.raw,"name",escaped_attr(v.name)),"id",v.id)
+    }
+    b.pages[tab].sheet_views.items.push(move v)
+    b.pages[tab].sheet_views.changed = true
+    b.dirty = true
+}
+
+priv fn delete_sheet_view(mut b: Book,tab: u64,index: u64) {
+    if index>=b.pages[tab].sheet_views.items.len() { return }
+    let id = b.pages[tab].sheet_views.items[index].id.clone()
+    let active = b.pages[tab].sheet_views.active
+    let current = if active==0 { "" } else { b.pages[tab].sheet_views.items[active-1].id.clone() }
+    if active==index+1 { exit_sheet_view(mut b,tab) }
+    let kept: Vec<SheetView> = []
+    for v in b.pages[tab].sheet_views.items { if v.id!=id { kept.push(v.clone()) } }
+    b.pages[tab].sheet_views.items = move kept
+    if !current.is_empty() && current!=id {
+        b.pages[tab].sheet_views.active = for i in 0..b.pages[tab].sheet_views.items.len() { if b.pages[tab].sheet_views.items[i].id==current { break i+1 } } else { 0 }
+    }
+    b.pages[tab].sheet_views.changed = true
+    b.dirty = true
+}
+
+priv fn raw_view_attr(raw: str,name: str,value: str) -> str {
+    let .Ok(list) = try elements(raw,"namedSheetView") else { return raw.clone() }
+    if list.is_empty() { return raw.clone() }
+    set_text_attr(raw,list[0].tag,name,value)
+}
+
+priv fn sheet_view_command(mut b: Book,op: str) -> bool {
+    if !op.starts_with("sv:") { return false }
+    let tab = b.tab
+    let action = op[3..op.len()].clone()
+    if b.pages[tab].locked && (action=="new" || action=="keep" || action.starts_with("opt:rename") || action=="opt:duplicate" || action=="opt:delete") {
+        b.info = "Protected sheet"
+        return true
+    }
+    if action=="new" { new_sheet_view(mut b,tab)
+        return true }
+    if action=="keep" { keep_sheet_view(mut b,tab)
+        return true }
+    if action=="exit" {
+        exit_sheet_view(mut b,tab)
+        b.info = "Default"
+        return true
+    }
+    if action.starts_with("pick:") {
+        switch_sheet_view(mut b,tab,std.num.parse_u64(action[5..action.len()]) ?? 0)
+        return true
+    }
+    if action=="options" {
+        b.sheet_view_dialog = .Some(SheetViewDialog { index: if b.pages[tab].sheet_views.active>0 { b.pages[tab].sheet_views.active-1 } else { 0 } })
+        return true
+    }
+    let .Some(d) = std.mem.take(mut b.sheet_view_dialog) else { return true }
+    let count = b.pages[tab].sheet_views.items.len()
+    let index = std.num.min(d.index,std.num.max(count,1)-1)
+    d.error = ""
+    if action.starts_with("opt:pick:") { d.index = std.num.parse_u64(action[9..action.len()]) ?? 0 }
+    else if action=="opt:close" { return true }
+    else if action=="opt:switch" {
+        if index<count {
+            switch_sheet_view(mut b,tab,index+1)
+            return true
+        }
+    }
+    else if action=="opt:rename" {
+        if index<count { d = SheetViewDialog { index,renaming: true,name: b.pages[tab].sheet_views.items[index].name.clone() } }
+    }
+    else if action=="opt:cancel" { d.renaming = false }
+    else if action=="opt:ok" {
+        let error = rename_sheet_view(mut b,tab,index,d.name)
+        if error.is_empty() { d.renaming = false } else { d.error = error }
+    }
+    else if action=="opt:duplicate" {
+        if index<count {
+            duplicate_sheet_view(mut b,tab,index)
+            d.index = b.pages[tab].sheet_views.items.len()-1
+        }
+    }
+    else if action=="opt:delete" {
+        if index<count {
+            let name = b.pages[tab].sheet_views.items[index].name.clone()
+            delete_sheet_view(mut b,tab,index)
+            b.info = "Sheet view $name deleted"
+            d.index = std.num.min(index,std.num.max(b.pages[tab].sheet_views.items.len(),1)-1)
+        }
+    }
+    b.sheet_view_dialog = .Some(move d)
+    true
+}
+
+priv fn sheet_view_setting(mut b: Book,key: str,text: str) -> bool {
+    if key!="svName" { return false }
+    if std.mem.take(mut b.sheet_view_dialog) is .Some(d) { b.sheet_view_dialog = .Some(SheetViewDialog { name: text.clone(),..d }) }
+    true
+}
+
+// The Sheet View dropdown: Default, each view, then Keep, Exit, New and
+// Options, as in Excel's View → Sheet View group.
+priv fn sheet_view_buttons(b: Book,mut strip: RibbonStrip,normal: ui.StyleId,marked: ui.StyleId) {
+    let s = b.pages[b.tab].sheet_views
+    ribbon_button(mut strip,"svDefault","Default",if s.active==0 { marked } else { normal },.Run { op: "sv:pick:0" })
+    for i in 0..std.num.min(s.items.len(),40) {
+        ribbon_button(mut strip,"svView$i",s.items[i].name,if s.active==i+1 { marked } else { normal },.Run { op: "sv:pick:${i+1}" })
+    }
+    let temporary = s.active>0 && s.active<=s.items.len() && s.items[s.active-1].temporary
+    ribbon_button(mut strip,"svKeep","Keep",if temporary { marked } else { normal },.Run { op: "sv:keep" })
+    ribbon_button(mut strip,"svExit","Exit",normal,.Run { op: "sv:exit" })
+    ribbon_button(mut strip,"svNew","New",normal,.Run { op: "sv:new" })
+    ribbon_button(mut strip,"svOptions","Options",normal,.Run { op: "sv:options" })
+}
+
+priv fn sheet_view_dialog_view(b: Book,d: SheetViewDialog,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    let views = b.pages[b.tab].sheet_views
+    if d.renaming {
+        v.key(.Enter,ui.Mods {},.Run { op: "sv:opt:ok" })
+        v.key(.Escape,ui.Mods {},.Run { op: "sv:opt:cancel" })
+        macro_frame(mut v,s,"sheetViewName",440.0,220.0) { mut v =>
+            v.text_box("title","Rename Sheet View",.Fill,.Fixed(30.0),s.title)
+            v.text_box("nameLabel","Name:",.Fill,.Fixed(22.0),s.muted)
+            v.row("name",ui.Box { h: .Fixed(34.0) }) { mut v =>
+                v.field("input","",d.name,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "svName",text: t } }
+            }
+            v.text_box("error",d.error,.Fill,.Fixed(22.0),s.strong)
+            v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+                v.spacer("gap",.Fill,.Fill)
+                v.button_box("ok","OK",.Fixed(96.0),.Fill,s.primary,.Run { op: "sv:opt:ok" })
+                v.button_box("cancel","Cancel",.Fixed(96.0),.Fill,s.plain,.Run { op: "sv:opt:cancel" })
+            }
+        }
+        return
+    }
+    v.key(.Escape,ui.Mods {},.Run { op: "sv:opt:close" })
+    let empty = views.items.is_empty()
+    macro_frame(mut v,s,"sheetViews",520.0,360.0) { mut v =>
+        v.text_box("title","Sheet View Options",.Fill,.Fixed(30.0),s.title)
+        v.text_box("label","Views on ${b.pages[b.tab].name}:",.Fill,.Fixed(22.0),s.muted)
+        v.col("list",ui.Box { h: .Fill,style: s.list,gap: 1.0 }) { mut v =>
+            if empty { v.text_box("none","No sheet views. Choose New to make one.",.Fill,.Fixed(26.0),s.muted) }
+            for i in 0..std.num.min(views.items.len(),8) {
+                let mark = if views.active==i+1 { " (active)" } else { "" }
+                v.button_box("view$i","${views.items[i].name}$mark",.Fill,.Fixed(26.0),if i==d.index { s.chosen } else { s.row },.Run { op: "sv:opt:pick:$i" })
+            }
+        }
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.button_box("switch","Switch To",.Fixed(92.0),.Fill,if empty { s.disabled } else { s.primary },.Run { op: "sv:opt:switch" })
+            v.button_box("rename","Rename",.Fixed(80.0),.Fill,if empty { s.disabled } else { s.plain },.Run { op: "sv:opt:rename" })
+            v.button_box("duplicate","Duplicate",.Fixed(88.0),.Fill,if empty { s.disabled } else { s.plain },.Run { op: "sv:opt:duplicate" })
+            v.button_box("delete","Delete",.Fixed(76.0),.Fill,if empty { s.disabled } else { s.plain },.Run { op: "sv:opt:delete" })
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("close","Close",.Fixed(76.0),.Fill,s.plain,.Run { op: "sv:opt:close" })
+        }
+    }
+}
+
+// ---- The namedSheetViews part ----
+
+priv fn nsv_part(z: zip.Archive,path: str) -> NoteParts fails { Invalid } {
+    let dir = std.path.parent_in(.Posix,path) ?? ""
+    let file = std.path.file_name_in(.Posix,path) ?? ""
+    let rel_path = "$dir/_rels/$file.rels"
+    let rels = if z.find(rel_path).is_some() { xml_part(z,rel_path)? } else { "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'/>" }
+    let parts = NoteParts { rel_path,rels }
+    for e in elements(parts.rels,"Relationship")? {
+        if attr(e.tag,parts.rels,"Type")!=NSV_REL { continue }
+        if attr(e.tag,parts.rels,"TargetMode")=="External" || !parts.thread_path.is_empty() { fail .File }
+        let target = attr(e.tag,parts.rels,"Target")
+        let part = if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"$dir/$target") }
+        if !part.starts_with("xl/") || part.contains("..") || !z.find(part).is_some() { fail .File }
+        parts.thread_path = part.clone()
+    }
+    parts
+}
+
+// The x: prefix for the SpreadsheetML elements inside <filter>, whose
+// parent is in the named sheet view namespace.
+priv fn main_prefixed(fragment: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i<fragment.len() {
+        let c = fragment.byte(i)
+        out.push(fragment[i..i+1])
+        if c==60 {
+            let j = i+1
+            if j<fragment.len() && fragment.byte(j)==47 {
+                out.push("/")
+                j += 1
+            }
+            let k = j
+            while k<fragment.len() && fragment.byte(k)!=32 && fragment.byte(k)!=62 && fragment.byte(k)!=47 && fragment.byte(k)!=58 { k += 1 }
+            if k<fragment.len() && fragment.byte(k)!=58 && k>j { out.push("x:") }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+// The reverse: drop the prefixes so the autoFilter reader sees plain names.
+priv fn local_names(fragment: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i<fragment.len() {
+        let c = fragment.byte(i)
+        out.push(fragment[i..i+1])
+        i += 1
+        if c!=60 { continue }
+        if i<fragment.len() && fragment.byte(i)==47 {
+            out.push("/")
+            i += 1
+        }
+        let k = i
+        while k<fragment.len() && fragment.byte(k)!=32 && fragment.byte(k)!=62 && fragment.byte(k)!=47 && fragment.byte(k)!=58 { k += 1 }
+        if k<fragment.len() && fragment.byte(k)==58 { i = k+1 }
+    }
+    out
+}
+
+priv fn autofilter_uid(frame: str) -> str {
+    let .Ok(list) = try elements(frame,"autoFilter") else { return "" }
+    if list.len()!=1 { return "" }
+    let t = list[0].tag
+    if t.attr_qualified(frame,"xr:uid") is .Some(a) { return a.value(frame) }
+    ""
+}
+
+priv fn read_sheet_views(z: zip.Archive,path: str,frame: str,p: Page) -> SheetViews fails { Invalid } {
+    let out = SheetViews {}
+    let parts = nsv_part(z,path)?
+    if parts.thread_path.is_empty() { return out }
+    let text = xml_part(z,parts.thread_path)?
+    let uid = autofilter_uid(frame)
+    for e in elements(text,"namedSheetView")? {
+        if out.items.len()>=256 { fail .File }
+        let raw = text[e.tag.start..e.end].clone()
+        let v = SheetView { name: xml.decode(attr(e.tag,text,"name")),id: attr(e.tag,text,"id"),raw: raw.clone() }
+        if v.name.is_empty() || v.id.is_empty() { fail .File }
+        let filters = elements(raw,"nsvFilter")?
+        for f in filters {
+            let node = raw[f.tag.start..f.end].clone()
+            let table = attr(f.tag,raw,"tableId")
+            let matched = p.range_filter.is_some() && (attr(f.tag,raw,"filterId")==uid && !uid.is_empty() || table.is_empty() || table=="0")
+            if !matched || v.area.is_some() || (try read_nsv_filter(mut v,node,p)).is_err() { v.opaque = true }
+        }
+        out.items.push(move v)
+    }
+    out
+}
+
+// One worksheet nsvFilter: its column filters through the autoFilter
+// reader, then its sort rules.
+priv fn read_nsv_filter(mut v: SheetView,node: str,p: Page) fails { Invalid } {
+    let .Some(def) = p.range_filter else { fail .File }
+    if node.contains("extLst") || node.contains("dxf") || node.contains("richSortCondition") { fail .File }
+    let fake = "<autoFilter ref='${area_text(def.area)}'>"
+    for c in elements(node,"columnFilter")? {
+        let col = attr(c.tag,node,"colId")
+        // The view's own <filter> is the outermost; x:filter entries nest in it.
+        let body = node[c.tag.start..c.end].clone()
+        let inner = elements(body,"filter")?
+        if inner.is_empty() { fail .File }
+        let f = inner[0]
+        for e in inner { if e.tag.start<f.tag.start { f = e.clone() } }
+        for e in inner { if e.tag.start!=f.tag.start && (e.tag.start<f.tag.start || e.end>f.end) { fail .File } }
+        fake.push("<filterColumn colId='$col'>")
+        if !(f.tag.kind is .EmptyTag) { fake.push(local_names(body[f.tag.end..f.close])) }
+        fake.push("</filterColumn>")
+    }
+    fake.push("</autoFilter>")
+    let probe = TableRef { area: def.area,name: "",headers: 1,totals: 0,columns: Map.new() }
+    v.rules = table_criteria(fake,probe)?
+    let area = Rect { l: def.area.l,r: def.area.r,t: def.area.t+1,b: def.area.b }
+    let sorts = elements(node,"sortRules")?
+    if sorts.len()>1 { fail .File }
+    if sorts.len()==1 {
+        let s = sorts[0]
+        let method = attr(s.tag,node,"sortMethod")
+        if !method.is_empty() && method!="none" { fail .File }
+        let case = attr(s.tag,node,"caseSensitive")
+        v.sensitive = case=="1" || case=="true"
+        for r in elements(node,"sortRule")? {
+            let offset = std.num.parse_u64(attr(r.tag,node,"colId")) ?? 16384
+            if offset>def.area.r-def.area.l { fail .File }
+            let conds = elements(node[r.tag.start..r.end],"sortCondition")?
+            if conds.len()!=1 { fail .File }
+            let body = node[r.tag.start..r.end]
+            let t = conds[0].tag
+            let by = attr(t,body,"sortBy")
+            if (!by.is_empty() && by!="value") || !attr(t,body,"customList").is_empty() { fail .File }
+            let desc = attr(t,body,"descending")
+            v.levels.push(SortLevel { col: def.area.l+offset,descending: desc=="1" || desc=="true" })
+        }
+    }
+    v.area = .Some(area)
+}
+
+priv fn sheet_view_xml(v: SheetView,p: Page,uid: str) -> str {
+    if !v.raw.is_empty() && (!v.edited || v.opaque) { return v.raw.clone() }
+    let out = "<namedSheetView name=\"${escaped_attr(v.name)}\" id=\"${v.id}\""
+    let .Some(def) = p.range_filter else { return "$out/>" }
+    if v.rules.is_empty() && v.levels.is_empty() { return "$out/>" }
+    out.push("><nsvFilter filterId=\"${if uid.is_empty() { sheet_view_guid([],v.id,1) } else { uid }}\" ref=\"${area_text(def.area)}\" tableId=\"0\">")
+    let probe = TableRef { area: def.area,name: "",headers: 1,totals: 0,columns: Map.new(),criteria: v.rules.clone() }
+    if (try filter_xml("<autoFilter ref='${area_text(def.area)}'/>",probe)) is .Ok(auto) && (try elements(auto,"filterColumn")) is .Ok(cols) {
+        for c in cols {
+            let col = attr(c.tag,auto,"colId")
+            let inner = if c.tag.kind is .EmptyTag { "" } else { main_prefixed(auto[c.tag.end..c.close]) }
+            out.push("<columnFilter colId=\"$col\"><filter colId=\"$col\">$inner</filter></columnFilter>")
+        }
+    }
+    if !v.levels.is_empty() {
+        out.push(if v.sensitive { "<sortRules caseSensitive=\"1\">" } else { "<sortRules>" })
+        let rows = Rect { l: 0,r: 0,t: def.area.t+1,b: def.area.b }
+        for key in v.levels {
+            if key.col<def.area.l || key.col>def.area.r { continue }
+            let cells = area_text(Rect { l: key.col,r: key.col,t: rows.t,b: std.num.max(rows.b,rows.t) })
+            out.push("<sortRule colId=\"${key.col-def.area.l}\"><sortCondition${if key.descending { " descending=\"1\"" } else { "" }} ref=\"$cells\"/></sortRule>")
+        }
+        out.push("</sortRules>")
+    }
+    out.push("</nsvFilter></namedSheetView>")
+    out
+}
+
+priv fn save_sheet_views(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
+    for i in 0..pages.len() {
+        let p = pages[i]
+        if !p.sheet_views.changed || p.sheet_views.blocked { continue }
+        let sheet = xml_part(z,paths[i])?
+        let parts = nsv_part(z,paths[i])?
+        let body = ""
+        let count: u64 = 0
+        let uid = autofilter_uid(sheet)
+        for v in p.sheet_views.items {
+            if v.temporary { continue }
+            body.push(sheet_view_xml(v,p,uid))
+            count += 1
+        }
+        if count==0 {
+            if parts.thread_path.is_empty() { continue }
+            // The part means at least one view, so remove it with its links.
+            let rels = parts.rels.clone()
+            for e in elements(rels,"Relationship")? {
+                if attr(e.tag,rels,"Type")==NSV_REL { rels = replace_element(rels,e,"")
+                    break }
+            }
+            store_part(mut z,parts.rel_path,rels)?
+            let types = xml_part(z,"[Content_Types].xml")?
+            for e in elements(types,"Override")? {
+                if attr(e.tag,types,"PartName")=="/${parts.thread_path}" { types = replace_element(types,e,"")
+                    break }
+            }
+            store_part(mut z,"[Content_Types].xml",types)?
+            let _ = z.remove(parts.thread_path)
+            continue
+        }
+        let source = "<namedSheetViews xmlns=\"$NSV_NS\" xmlns:x=\"$MAIN_XML\"/>"
+        if parts.thread_path.is_empty() {
+            let types = xml_part(z,"[Content_Types].xml")?
+            parts.thread_path = free_part(z,types,"xl/namedSheetViews/namedSheetView")?
+            add_override(mut z,parts.thread_path,NSV_TYPE)?
+            let id = free_rel(parts.rels)?
+            parts.rels = append_xml(parts.rels,"Relationships","<Relationship Id='$id' Type='$NSV_REL' Target='/${parts.thread_path}'/>")?
+            store_part(mut z,parts.rel_path,parts.rels)?
+        } else { source = xml_part(z,parts.thread_path)? }
+        // Keep the root and its extLst; replace the list of views.
+        let found = elements(source,"namedSheetView")?
+        for n in 0..found.len() { source = replace_element(source,found[found.len()-1-n],"") }
+        if !source.contains("xmlns:x=") {
+            let root = element(source,"namedSheetViews")?
+            source = splice(source,root.tag.name_end,root.tag.name_end," xmlns:x=\"$MAIN_XML\"")
+        }
+        let root = element(source,"namedSheetViews")?
+        if root.tag.kind is .EmptyTag {
+            let stop = root.tag.end-2
+            source = "${source[0..stop]}>$body</namedSheetViews>${source[root.tag.end..source.len()]}"
+        } else { source = insert_xml(source,"namedSheetViews",["extLst"],body)? }
+        store_part(mut z,parts.thread_path,source)?
+    }
+}

@@ -1,0 +1,164 @@
+namespace sheets
+
+priv fn sheet_view_book() -> Book { sheet_view_sample() }
+
+priv fn column_text(p: Page,col: u64) -> str {
+    let out: Vec<str> = []
+    for y in 1..5 { out.push(shown(p,y*16384+col)) }
+    std.text.join(out,",")
+}
+
+test "a temporary view sorts and filters without changing Default" {
+    let b = sheet_view_book()
+    assert sheet_view_command(mut b,"sv:new")
+    assert in_sheet_view(b.pages[0]) && view_label(b.pages[0])==TEMP_VIEW
+    b.pages[0].selected = 16384+2
+    grid_tool(mut b,.Desc)
+    assert column_text(b.pages[0],0)=="East,North,South,West"
+    // D2 is outside the filter range: it stays and reads the shown C2.
+    assert (b.pages[0].data.raw.get(16384+3) ?? "")=="=C2*2" && shown(b.pages[0],16384+3)=="80"
+    // Filter Stage to Open inside the view.
+    b.pages[0].selected = 16384+1
+    filter_command(mut b,"filter")
+    assert row_hidden(b.pages[0],2) && !row_hidden(b.pages[0],1) && shown(b.pages[0],4)=="70"
+    // A cell edit in the view reaches Default.
+    b.pages[0].selected = 16384+2
+    edit(mut b.pages[0],"45")
+    assert sheet_view_command(mut b,"sv:keep")
+    assert view_label(b.pages[0])=="View1" && !b.pages[0].sheet_views.items[0].temporary
+    assert sheet_view_command(mut b,"sv:exit")
+    let p = b.pages[0]
+    assert !in_sheet_view(p) && column_text(p,0)=="West,East,North,South" && column_text(p,2)=="10,45,30,20"
+    assert p.filters.is_empty() && p.data.filtered.is_empty() && shown(p,4)=="105"
+    assert (p.data.raw.get(16384+3) ?? "")=="=C2*2"
+    if p.range_filter is .Some(def) { assert def.criteria.is_empty() } else { assert false }
+    // Back into the view: its sort and filter are applied again.
+    assert sheet_view_command(mut b,"sv:pick:1")
+    assert column_text(b.pages[0],0)=="East,North,South,West" && row_hidden(b.pages[0],2) && shown(b.pages[0],4)=="75"
+    assert sheet_view_command(mut b,"sv:pick:0")
+    assert column_text(b.pages[0],0)=="West,East,North,South"
+}
+
+test "exiting a temporary view discards it and Keep needs one" {
+    let b = sheet_view_book()
+    assert sheet_view_command(mut b,"sv:keep") && b.info.starts_with("Keep saves")
+    assert sheet_view_command(mut b,"sv:new")
+    assert sheet_view_command(mut b,"sv:exit")
+    assert b.pages[0].sheet_views.items.is_empty() && !b.pages[0].sheet_views.changed
+    // Rows cannot be inserted while a view is shown.
+    assert sheet_view_command(mut b,"sv:new")
+    b.pages[0].selected = 2*16384
+    grid_tool(mut b,.InsertRow)
+    assert b.info.starts_with("Exit the sheet view") && shown(b.pages[0],2*16384)=="East"
+}
+
+test "sheet views save as namedSheetView parts and reopen" {
+    let b = sheet_view_book()
+    assert sheet_view_command(mut b,"sv:new")
+    b.pages[0].selected = 16384+2
+    grid_tool(mut b,.Desc)
+    b.pages[0].selected = 16384+1
+    filter_command(mut b,"filter")
+    assert sheet_view_command(mut b,"sv:keep")
+    // Saved while the view is shown: the cells are in the Default order.
+    let bytes = workbook_bytes(b)?
+    assert in_sheet_view(b.pages[0]) && column_text(b.pages[0],0)=="East,North,South,West"
+    let z = zip.Archive.from_bytes_with(bytes,xlsx_limits())?
+    let part = xml_part(z,"xl/namedSheetViews/namedSheetView1.xml")?
+    assert part.starts_with("<namedSheetViews xmlns=\"http://schemas.microsoft.com/office/spreadsheetml/2019/namedsheetviews\" xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">")
+    assert part.contains("<namedSheetView name=\"View1\" id=\"{")
+    assert part.contains("ref=\"A1:C5\" tableId=\"0\"><columnFilter colId=\"1\"><filter colId=\"1\"><x:filters><x:filter val=\"Open\"/></x:filters></filter></columnFilter><sortRules><sortRule colId=\"2\"><sortCondition descending=\"1\" ref=\"C2:C5\"/></sortRule></sortRules></nsvFilter></namedSheetView></namedSheetViews>")
+    let rels = xml_part(z,"xl/worksheets/_rels/sheet1.xml.rels")?
+    assert rels.contains("Type='http://schemas.microsoft.com/office/2019/04/relationships/namedSheetView' Target='/xl/namedSheetViews/namedSheetView1.xml'")
+    assert xml_part(z,"[Content_Types].xml")?.contains("<Override PartName='/xl/namedSheetViews/namedSheetView1.xml' ContentType='application/vnd.ms-excel.namedsheetviews+xml'/>")
+    let sheet = xml_part(z,"xl/worksheets/sheet1.xml")?
+    assert sheet.contains("<autoFilter ref='A1:C5'/>") && !sheet.contains("hidden=\"1\"")
+    let pages = unpack(bytes)?
+    assert column_text(pages[0],0)=="West,East,North,South" && pages[0].filters.is_empty()
+    let v = pages[0].sheet_views.items[0]
+    assert pages[0].sheet_views.items.len()==1 && v.name=="View1" && !v.opaque && v.levels.len()==1 && v.levels[0].col==2 && v.levels[0].descending
+    assert v.rules.len()==1 && v.rules[0].col==1 && v.rules[0].values==["Open"]
+    let again = Book { pages,original_xlsx: bytes.clone() }
+    assert workbook_bytes(again)?==bytes
+    assert sheet_view_command(mut again,"sv:pick:1")
+    assert column_text(again.pages[0],0)=="East,North,South,West" && row_hidden(again.pages[0],2)
+    // Saving in the view leaves the reopened file unchanged.
+    let resaved = workbook_bytes(again)?
+    let rz = zip.Archive.from_bytes_with(resaved,xlsx_limits())?
+    assert xml_part(rz,"xl/namedSheetViews/namedSheetView1.xml")?==part
+    assert column_text(unpack(resaved)?[0],0)=="West,East,North,South"
+}
+
+test "sheet view options rename, duplicate and delete, keeping unknown XML" {
+    let b = sheet_view_book()
+    let bytes = workbook_bytes(b)?
+    let z = zip.Archive.from_bytes_with(bytes,xlsx_limits())?
+    // A view with a table-owned filter Sheets cannot apply, and an extLst.
+    let foreign = "<namedSheetView name=\"Tables &amp; more\" id=\"{11111111-2222-4333-8444-555555555555}\"><nsvFilter filterId=\"{AAAAAAAA-2222-4333-8444-555555555555}\" tableId=\"7\"><columnFilter colId=\"0\"><filter colId=\"0\"><x:filters><x:filter val=\"A\"/></x:filters></filter></columnFilter></nsvFilter></namedSheetView>"
+    store_part(mut z,"xl/namedSheetViews/namedSheetView1.xml","<namedSheetViews xmlns=\"$NSV_NS\" xmlns:x=\"$MAIN_XML\">$foreign<extLst><ext uri=\"{X}\"/></extLst></namedSheetViews>")?
+    store_part(mut z,"xl/worksheets/_rels/sheet1.xml.rels","<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'><Relationship Id='rId1' Type='$NSV_REL' Target='../namedSheetViews/namedSheetView1.xml'/></Relationships>")?
+    add_override(mut z,"xl/namedSheetViews/namedSheetView1.xml",NSV_TYPE)?
+    let source = z.to_bytes()
+    let c = Book { pages: unpack(source)?,original_xlsx: source.clone() }
+    let v = c.pages[0].sheet_views.items[0]
+    assert c.pages[0].sheet_views.items.len()==1 && v.name=="Tables & more" && v.opaque
+    assert sheet_view_command(mut c,"sv:options") && c.sheet_view_dialog.is_some()
+    assert sheet_view_command(mut c,"sv:opt:duplicate")
+    assert c.pages[0].sheet_views.items.len()==2 && c.pages[0].sheet_views.items[1].name=="Tables & more (2)"
+    assert sheet_view_command(mut c,"sv:opt:pick:0")
+    assert sheet_view_command(mut c,"sv:opt:rename")
+    assert sheet_view_setting(mut c,"svName","default")
+    assert sheet_view_command(mut c,"sv:opt:ok")
+    if c.sheet_view_dialog is .Some(d) { assert d.error=="A view with this name already exists" } else { assert false }
+    assert sheet_view_setting(mut c,"svName","Regions")
+    assert sheet_view_command(mut c,"sv:opt:ok")
+    let saved = workbook_bytes(c)?
+    let part = xml_part(zip.Archive.from_bytes_with(saved,xlsx_limits())?,"xl/namedSheetViews/namedSheetView1.xml")?
+    assert part.contains("<namedSheetView name=\"Regions\" id=\"{11111111-2222-4333-8444-555555555555}\"><nsvFilter filterId=\"{AAAAAAAA")
+    assert part.contains("<namedSheetView name=\"Tables &amp; more (2)\" id=\"{") && part.ends_with("<extLst><ext uri=\"{X}\"/></extLst></namedSheetViews>")
+    let reopened = unpack(saved)?
+    assert reopened[0].sheet_views.items.len()==2 && reopened[0].sheet_views.items[0].name=="Regions"
+    // Deleting every view removes the part, its relationship and type.
+    assert sheet_view_command(mut c,"sv:opt:delete")
+    assert sheet_view_command(mut c,"sv:opt:delete")
+    assert c.pages[0].sheet_views.items.is_empty()
+    let empty = zip.Archive.from_bytes_with(workbook_bytes(c)?,xlsx_limits())?
+    assert empty.find("xl/namedSheetViews/namedSheetView1.xml").is_none()
+    assert !xml_part(empty,"[Content_Types].xml")?.contains("namedsheetviews")
+    assert !xml_part(empty,"xl/worksheets/_rels/sheet1.xml.rels")?.contains("namedSheetView")
+}
+
+test "the SpreadsheetML children of a view filter take the x prefix" {
+    assert main_prefixed("<filters blank='1'><filter val=\"a\"/></filters>")=="<x:filters blank='1'><x:filter val=\"a\"/></x:filters>"
+    assert main_prefixed("<customFilters and='1'><customFilter operator='greaterThan' val='5'/></customFilters>")=="<x:customFilters and='1'><x:customFilter operator='greaterThan' val='5'/></x:customFilters>"
+    assert main_prefixed("<x:top10 val='3'/>")=="<x:top10 val='3'/>"
+    assert local_names("<x:filters blank='1'><x:filter val=\"a:b\"/></x:filters>")=="<filters blank='1'><filter val=\"a:b\"/></filters>"
+}
+
+// For desktop Excel (scripts/verify-workbook.sh --sheet-views): View1
+// sorts Amount descending and filters Stage to Open; Default is unchanged.
+test "Excel sheet views round trip" {
+    let b = sheet_view_book()
+    assert sheet_view_command(mut b,"sv:new")
+    b.pages[0].selected = 16384+2
+    grid_tool(mut b,.Desc)
+    b.pages[0].selected = 16384+1
+    filter_command(mut b,"filter")
+    assert sheet_view_command(mut b,"sv:keep")
+    assert sheet_view_command(mut b,"sv:exit")
+    let saved = workbook_bytes(b)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,saved)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { saved = std.sys.Fs.read(path)? }
+    }
+    let pages = unpack(saved)?
+    assert column_text(pages[0],0)=="West,East,North,South" && pages[0].filters.is_empty()
+    let views = pages[0].sheet_views.items
+    assert views.len()==1 && views[0].name=="View1" && !views[0].opaque
+    assert views[0].levels.len()==1 && views[0].levels[0].col==2 && views[0].levels[0].descending
+    assert views[0].rules.len()==1 && views[0].rules[0].values==["Open"]
+    let c = Book { pages,original_xlsx: saved.clone() }
+    assert sheet_view_command(mut c,"sv:pick:1")
+    assert column_text(c.pages[0],0)=="East,North,South,West" && row_hidden(c.pages[0],2) && shown(c.pages[0],4)=="70"
+}
+

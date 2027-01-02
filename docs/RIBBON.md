@@ -21,9 +21,12 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 87 | 59 | 16 |
+| Ribbon commands (below) | 87 | 60 | 15 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
+
+View gained the Sheet View group (Keep, Exit, New, Options). Before it
+the ribbon counts were 87 / 59 / 16.
 
 Data → Get & Transform gained Existing Connections and Recent Sources,
 and Queries & Connections gained Properties. The Get & Transform row was
@@ -275,7 +278,7 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 
 | Group | Command | Status | Notes |
 |---|---|---|---|
-| Sheet View | Keep, Exit, New, Options | missing | |
+| Sheet View | Keep, Exit, New, Options | partial | New. **View → Sheet View** opens the group: Default and each view of the sheet (the dropdown), then Keep, Exit, New and Options. New starts a Temporary View from what is shown; sorting (Sort ↑, Sort ↓, Custom Sort) and filtering then change only that view, and Keep names it View1, View2 and so on. Exit returns to Default and drops a Temporary View. Options lists the sheet's views to switch to, rename, duplicate or delete. Cell edits reach every view. A view sorts and filters the worksheet filter's range; sorting in a view turns that filter on if needed. Switching views applies the view's sort and filter again and clears Undo for the sheet, and inserting or deleting rows or columns is refused while a view is shown. Saved as `xl/namedSheetViews/namedSheetViewN.xml` related from the worksheet, with cells, hidden rows and the autoFilter always written in the Default order; Temporary Views are not saved. Views on table filters, colour or icon filters and other settings Sheets cannot apply open and keep their XML, but are not applied or changed. Formulas outside the filter range read the rows as shown |
 | Workbook Views | Normal | yes | |
 | Workbook Views | Page Break Preview | partial | Shows manual and estimated automatic breaks and grays cells outside the print area; not saved with the sheet view |
 | Workbook Views | Page Layout | partial | New. Saved as `view="pageLayout"` on the sheet view. Shows a ruler in inches from the left margin, the first page's header and footer in three boxes above and below the grid (click one to edit it) and gray gaps where pages break. The grid still scrolls as one sheet: pages are not drawn side by side with their own margins |
