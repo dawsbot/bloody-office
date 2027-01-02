@@ -30,6 +30,34 @@ priv struct FloatShape {
     y: u64 = 0,
     // A stable id for VBA Shape objects (vba_excel_shapes.blood); not saved.
     uid: u64 = 0,
+    // xfrm rot in 60000ths of a degree, clockwise, and cNvPr hidden.
+    rot: i64 = 0,
+    hidden: bool = false,
+    // Name, rotation, flips, visibility or z-order changed: the save
+    // rewrites those attributes and the anchor order (shape_arrange.blood).
+    arranged: bool = false,
+    // The objects of a group (kind "group", an xdr:grpSp), bottom first.
+    members: Vec<GroupMember> = [],
+}
+
+// One object inside a group. Its place is a fraction of the group's box,
+// so moving or sizing the group moves and sizes it.
+priv struct GroupMember {
+    kind: str = "rect",
+    name: str = "",
+    text: str = "",
+    media: str = "",
+    fill: Option<u32> = .None,
+    line: Option<u32> = .None,
+    ink: Option<u32> = .None,
+    text_box: bool = false,
+    flip_h: bool = false,
+    flip_v: bool = false,
+    rot: i64 = 0,
+    fx: f64 = 0.0,
+    fy: f64 = 0.0,
+    fw: f64 = 1.0,
+    fh: f64 = 1.0,
 }
 
 priv const SHAPE_MEDIA_LIMIT: u64 = 8388608
@@ -128,6 +156,22 @@ priv fn settle_shape(p: Page,mut s: FloatShape) {
     s.y = emu_span(p,false,0,0,s.frame.area.t,s.frame.top)
 }
 
+// Put a shape at an EMU position and size from A1.
+priv fn place_shape_emu(p: Page,mut s: FloatShape,x: u64,y: u64,cx: u64,cy: u64) {
+    let (l,left) = emu_walk(p,true,0,0,x)
+    let (t,top) = emu_walk(p,false,0,0,y)
+    let (r,right) = emu_walk(p,true,l,0,left+cx)
+    let (b,bottom) = emu_walk(p,false,t,0,top+cy)
+    s.frame = ChartFrame { area: Rect { l,t,r,b },left,top,right,bottom,changed: true,..s.frame.clone() }
+    settle_shape(p,mut s)
+}
+
+// The EMU box (x, y, cx, cy) of an object from the top-left of A1.
+priv fn shape_box_emu(p: Page,s: FloatShape) -> (u64,u64,u64,u64) {
+    let f = placed_frame(p,s)
+    (emu_span(p,true,0,0,f.area.l,f.left),emu_span(p,false,0,0,f.area.t,f.top),shape_width_emu(p,f),shape_height_emu(p,f))
+}
+
 priv fn same_place(a: ChartFrame,b: ChartFrame) -> bool {
     a.area==b.area && a.left==b.left && a.top==b.top && a.right==b.right && a.bottom==b.bottom
 }
@@ -170,7 +214,7 @@ priv fn shape_drifted(p: Page,s: FloatShape) -> bool {
 }
 
 priv fn shape_dirty(p: Page,s: FloatShape) -> bool {
-    !s.added && (s.frame.changed || s.text_changed || shape_drifted(p,s))
+    !s.added && (s.frame.changed || s.text_changed || s.arranged || shape_drifted(p,s))
 }
 
 priv fn anchor_kind(t: xml.Token,text: str) -> str {
@@ -190,12 +234,16 @@ priv fn drawing_anchor_nodes(text: str) -> Vec<Element> fails { Invalid } {
     nodes
 }
 
-// The single pic, sp or cxnSp an anchor holds. Charts, groups, ink and
-// alternate content stay in the file untouched and are not loaded.
+// The single pic, sp, cxnSp or grpSp an anchor holds. Charts, nested
+// groups, ink and alternate content stay in the file untouched and are not
+// loaded.
 priv fn shape_object(body: str) -> Element fails { Invalid } {
-    for skip in ["graphicFrame","grpSp","AlternateContent","contentPart"] {
+    for skip in ["graphicFrame","AlternateContent","contentPart"] {
         if body.contains(":$skip") || body.contains("<$skip") { fail .File }
     }
+    let groups = elements(body,"grpSp")?
+    if groups.len()==1 { return groups[0].clone() }
+    if groups.len()>1 { fail .File }
     let found: Vec<Element> = []
     for name in ["pic","sp","cxnSp"] {
         for n in elements(body,name)? { found.push(n.clone()) }
@@ -204,9 +252,16 @@ priv fn shape_object(body: str) -> Element fails { Invalid } {
     found[0].clone()
 }
 
+// The first match: a group's own cNvPr comes before its children's.
+priv fn first_element(source: str,name: str) -> Element fails { Invalid } {
+    let all = elements(source,name)?
+    if all.is_empty() { fail .File }
+    all[0].clone()
+}
+
 priv fn object_id(body: str,obj: Element) -> str fails { Invalid } {
     let part = body[obj.tag.start..obj.end]
-    let node = element(part,"cNvPr")?
+    let node = first_element(part,"cNvPr")?
     let id = attr(node.tag,part,"id")
     if id.is_empty() || (std.num.parse_u64(id) ?? std.u64.MAX)==std.u64.MAX { fail .File }
     id
@@ -289,9 +344,22 @@ priv fn read_shape_paint(mut s: FloatShape,obj: str) fails { Invalid } {
     }
     let transform = elements(sp,"xfrm")?
     if transform.len()==1 {
-        s.flip_h = attr(transform[0].tag,sp,"flipH")=="1"
-        s.flip_v = attr(transform[0].tag,sp,"flipV")=="1"
+        read_turn(mut s,sp,transform[0])
     }
+}
+
+priv fn read_turn(mut s: FloatShape,text: str,xfrm: Element) {
+    s.flip_h = xml_true(attr(xfrm.tag,text,"flipH"))
+    s.flip_v = xml_true(attr(xfrm.tag,text,"flipV"))
+    s.rot = normal_turn(std.num.parse_i64(attr(xfrm.tag,text,"rot")) ?? 0)
+}
+
+priv fn xml_true(value: str) -> bool { value=="1" || value=="true" }
+
+// An angle brought into 0 to 359.99999 degrees.
+priv fn normal_turn(rot: i64) -> i64 {
+    let full: i64 = 21600000
+    ((rot%full)+full)%full
 }
 
 priv fn read_shape_text(mut s: FloatShape,obj: str) fails { Invalid } {
@@ -347,9 +415,20 @@ priv fn read_shape(p: Page,body: str,kind: str,placement: str,drawing: str,image
     let part = body[obj.tag.start..obj.end].clone()
     let s = FloatShape { frame,anchor: kind.clone(),locked: locked_object(part) }
     settle_shape(p,mut s)
-    let names = element(part,"cNvPr")?
+    let names = first_element(part,"cNvPr")?
     s.name = attr(names.tag,part,"name")
-    if obj.tag.named(body,"pic") {
+    s.hidden = xml_true(attr(names.tag,part,"hidden"))
+    if obj.tag.named(body,"grpSp") {
+        read_group(mut s,part,images)?
+        return s
+    }
+    read_object(mut s,part,obj.tag.named(body,"pic"),obj.tag.named(body,"cxnSp"),images)?
+    s
+}
+
+// Kind, media, paint, rotation and text of one pic, sp or cxnSp.
+priv fn read_object(mut s: FloatShape,part: str,pic: bool,connector: bool,images: Map<str,str>) fails { Invalid } {
+    if pic {
         let blip = element(part,"blip")?
         let rid = attr(blip.tag,part,"embed")
         let path = images.get(rid) ?? ""
@@ -359,11 +438,11 @@ priv fn read_shape(p: Page,body: str,kind: str,placement: str,drawing: str,image
         s.fill = .None
         s.line = .None
         read_shape_paint(mut s,part)?
-        return s
+        return
     }
     let geometry = elements(part,"prstGeom")?
     let preset = if geometry.len()==1 { attr(geometry[0].tag,part,"prst") } else { "rect" }
-    s.kind = if preset=="line" || preset=="straightConnector1" || obj.tag.named(body,"cxnSp") && preset.is_empty() { "line" }
+    s.kind = if preset=="line" || preset=="straightConnector1" || connector && preset.is_empty() { "line" }
         else if preset.is_empty() { "rect" } else { preset }
     for flag in elements(part,"cNvSpPr")? { s.text_box = attr(flag.tag,part,"txBox")=="1" }
     if s.text_box {
@@ -373,7 +452,59 @@ priv fn read_shape(p: Page,body: str,kind: str,placement: str,drawing: str,image
     if s.kind=="line" || s.kind=="arrow" { s.fill = .None }
     read_shape_paint(mut s,part)?
     read_shape_text(mut s,part)?
-    s
+}
+
+priv fn xfrm_point(xfrm: str,name: str,a: str,b: str) -> (f64,f64) fails { Invalid } {
+    let node = element(xfrm,name)?
+    (emu_attr(xfrm,node,a)?.to_f64(),emu_attr(xfrm,node,b)?.to_f64())
+}
+
+// A group's children in the child space of its grpSpPr xfrm (chOff and
+// chExt), as fractions of the group's box. Nested groups are not loaded.
+priv fn read_group(mut s: FloatShape,part: str,images: Map<str,str>) fails { Invalid } {
+    let props = element(part,"grpSpPr")?
+    if props.tag.kind is .EmptyTag { fail .File }
+    let gp = part[props.tag.start..props.end].clone()
+    let frames = elements(gp,"xfrm")?
+    if frames.len()!=1 || frames[0].tag.kind is .EmptyTag { fail .File }
+    read_turn(mut s,gp,frames[0])
+    let xf = gp[frames[0].tag.start..frames[0].end].clone()
+    let (ox,oy) = xfrm_point(xf,"chOff","x","y")?
+    let (ow,oh) = xfrm_point(xf,"chExt","cx","cy")?
+    if !(ow>0.0) || !(oh>0.0) { fail .File }
+    let found: Vec<(Element,str)> = []
+    for name in ["pic","sp","cxnSp"] {
+        for n in elements(part,name)? { found.push((n.clone(),name.clone())) }
+    }
+    if found.is_empty() || found.len()>64 { fail .File }
+    found.sort_by { a,b => a.0.tag.start.cmp(b.0.tag.start) }
+    s.kind = "group"
+    s.fill = .None
+    s.line = .None
+    for (node,name) in found {
+        let child = part[node.tag.start..node.end].clone()
+        let c = FloatShape {}
+        read_object(mut c,child,name=="pic",name=="cxnSp",images)?
+        let names = element(child,"cNvPr")?
+        c.name = attr(names.tag,child,"name")
+        let frames = elements(child,"xfrm")?
+        if frames.is_empty() || frames[0].tag.kind is .EmptyTag { fail .File }
+        let cx = child[frames[0].tag.start..frames[0].end].clone()
+        let (x,y) = xfrm_point(cx,"off","x","y")?
+        let (w,h) = xfrm_point(cx,"ext","cx","cy")?
+        s.members.push(group_member(c,(x-ox)/ow,(y-oy)/oh,w/ow,h/oh))
+    }
+}
+
+priv fn group_member(c: FloatShape,fx: f64,fy: f64,fw: f64,fh: f64) -> GroupMember {
+    GroupMember { kind: c.kind.clone(),name: c.name.clone(),text: c.text.clone(),media: c.media.clone(),fill: c.fill,line: c.line,ink: c.ink,
+        text_box: c.text_box,flip_h: c.flip_h,flip_v: c.flip_v,rot: c.rot,fx,fy,fw,fh }
+}
+
+// A group member as a standalone object (its frame is set by the caller).
+priv fn member_shape(m: GroupMember) -> FloatShape {
+    FloatShape { kind: m.kind.clone(),name: m.name.clone(),text: m.text.clone(),media: m.media.clone(),fill: m.fill,line: m.line,ink: m.ink,
+        text_box: m.text_box,flip_h: m.flip_h,flip_v: m.flip_v,rot: m.rot,added: true,anchor: "two" }
 }
 
 // Image relationships of one drawing, by relationship id.
@@ -411,15 +542,23 @@ priv fn read_shapes(z: zip.Archive,mut p: Page) {
         for s in found {
             // An id shared by two objects cannot be saved safely: keep both as they are.
             if (seen.get(s.frame.id) ?? 0)!=1 { continue }
-            if s.kind=="pic" && !p.shape_media.contains(s.media) {
-                let entry = z.find(s.media)
-                let .Some(index) = entry else { continue }
+            let wanted: Vec<str> = if s.kind=="pic" { [s.media.clone()] } else { [] }
+            for m in s.members { if m.kind=="pic" { wanted.push(m.media.clone()) } }
+            let missing = false
+            for media in wanted {
+                if p.shape_media.contains(media) { continue }
+                let entry = z.find(media)
+                let .Some(index) = entry else { missing = true
+                    break }
                 let size = z.entries()[index].uncompressed_size
-                if size==0 || size>SHAPE_MEDIA_LIMIT || loaded+size>4*SHAPE_MEDIA_LIMIT { continue }
-                let .Ok(bytes) = try part(z,s.media) else { continue }
+                if size==0 || size>SHAPE_MEDIA_LIMIT || loaded+size>4*SHAPE_MEDIA_LIMIT { missing = true
+                    break }
+                let .Ok(bytes) = try part(z,media) else { missing = true
+                    break }
                 loaded += size
-                p.shape_media.insert(s.media.clone(),bytes)
+                p.shape_media.insert(media.clone(),bytes)
             }
+            if missing { continue }
             p.shapes.push(s.clone())
         }
     }
@@ -454,7 +593,7 @@ priv fn set_ext(body: str,key: str,cx: u64,cy: u64) -> str fails { Invalid } {
 priv fn set_object_extent(body: str,cx: u64,cy: u64) -> str fails { Invalid } {
     let obj = shape_object(body)?
     let part = body[obj.tag.start..obj.end].clone()
-    let props = elements(part,"spPr")?
+    let props = object_props(body,obj,part)?
     if props.len()!=1 { return body.clone() }
     let sp = part[props[0].tag.start..props[0].end].clone()
     let frames = elements(sp,"xfrm")?
@@ -467,6 +606,69 @@ priv fn set_object_extent(body: str,cx: u64,cy: u64) -> str fails { Invalid } {
     let sp_next = splice(sp,frames[0].tag.start,frames[0].end,node)
     let part_next = splice(part,props[0].tag.start,props[0].end,sp_next)
     splice(body,obj.tag.start,obj.end,part_next)
+}
+
+// The spPr of a pic, sp or cxnSp, or the first grpSpPr of a group.
+priv fn object_props(body: str,obj: Element,part: str) -> Vec<Element> fails { Invalid } {
+    if !obj.tag.named(body,"grpSp") { return elements(part,"spPr")? }
+    let all = elements(part,"grpSpPr")?
+    if all.is_empty() { return [] }
+    [all[0].clone()]
+}
+
+// Write the name, hidden, rot, flipH and flipV of an object. An object
+// without an xfrm keeps its (unrotated) geometry.
+priv fn set_object_props(body: str,s: FloatShape) -> str fails { Invalid } {
+    let obj = shape_object(body)?
+    let part = body[obj.tag.start..obj.end].clone()
+    let names = first_element(part,"cNvPr")?
+    part = set_text_attr(part,names.tag,"name",escaped_attr(s.name))
+    let names2 = first_element(part,"cNvPr")?
+    if s.hidden || names2.tag.attr_qualified(part,"hidden").is_some() { part = set_text_attr(part,names2.tag,"hidden",if s.hidden { "1" } else { "0" }) }
+    let next = splice(body,obj.tag.start,obj.end,part)
+    let obj2 = shape_object(next)?
+    let part2 = next[obj2.tag.start..obj2.end].clone()
+    let props = object_props(next,obj2,part2)?
+    if props.len()!=1 || props[0].tag.kind is .EmptyTag { return next }
+    let sp = part2[props[0].tag.start..props[0].end].clone()
+    let frames = elements(sp,"xfrm")?
+    if frames.is_empty() { return next }
+    let xf = frames[0]
+    let node = sp.clone()
+    if s.rot!=0 || xf.tag.attr_qualified(sp,"rot").is_some() { node = set_attr(node,xf.tag,"rot",s.rot.to_u64()) }
+    for (key,on) in [("flipH",s.flip_h),("flipV",s.flip_v)] {
+        let now = elements(node,"xfrm")?[0]
+        if on || now.tag.attr_qualified(node,key).is_some() { node = set_text_attr(node,now.tag,key,if on { "1" } else { "0" }) }
+    }
+    let part_next = splice(part2,props[0].tag.start,props[0].end,node)
+    splice(next,obj2.tag.start,obj2.end,part_next)
+}
+
+// Put the anchors of `ids` (cNvPr ids) in that order, in the slots they
+// hold now. Charts and objects Sheets does not load keep their places.
+priv fn reorder_anchors(text: str,ids: Vec<str>) -> str fails { Invalid } {
+    let slots: Vec<Element> = []
+    let held: Vec<str> = []
+    for node in drawing_anchor_nodes(text)? {
+        let body = text[node.tag.start..node.end]
+        let .Ok(obj) = try shape_object(body) else { continue }
+        let id = object_id(body,obj) ?? ""
+        if ids.contains(id) && !held.contains(id) {
+            slots.push(node.clone())
+            held.push(id)
+        }
+    }
+    if held.len()!=ids.len() || held==ids { return text.clone() }
+    let out = ""
+    let pos: u64 = 0
+    for k in 0..slots.len() {
+        out.push(text[pos..slots[k].tag.start])
+        let j = for i in 0..held.len() { if held[i]==ids[k] { break i } } else { k }
+        out.push(text[slots[j].tag.start..slots[j].end])
+        pos = slots[k].end
+    }
+    out.push(text[pos..text.len()])
+    out
 }
 
 priv fn text_paragraphs(text: str,run: str,center: bool) -> str {
@@ -541,6 +743,7 @@ priv fn update_shape_anchor(text: str,p: Page,s: FloatShape) -> str fails { Inva
         body = set_object_extent(body,cx,cy)?
     }
     if s.text_changed { body = set_shape_text(body,s)? }
+    if s.arranged { body = set_object_props(body,s)? }
     replace_element(text,node,body)
 }
 
@@ -552,25 +755,50 @@ priv fn paint_xml(s: FloatShape) -> str {
     "$fill$line"
 }
 
-priv fn new_anchor_xml(p: Page,s: FloatShape,id: u64,rid: str) -> str {
-    let ns = "http://schemas.openxmlformats.org/drawingml/2006"
-    let f = placed_frame(p,s)
-    let cx = shape_width_emu(p,f)
-    let cy = shape_height_emu(p,f)
+priv fn xfrm_xml(s: FloatShape,x: u64,y: u64,cx: u64,cy: u64,child: str) -> str {
+    let rot = if s.rot!=0 { " rot=\"${s.rot}\"" } else { "" }
     let flips = "${if s.flip_h { " flipH=\"1\"" } else { "" }}${if s.flip_v { " flipV=\"1\"" } else { "" }}"
-    let xfrm = "<a:xfrm$flips><a:off x=\"0\" y=\"0\"/><a:ext cx=\"$cx\" cy=\"$cy\"/></a:xfrm>"
-    let name = escaped_attr(s.name)
+    "<a:xfrm$rot$flips><a:off x=\"$x\" y=\"$y\"/><a:ext cx=\"$cx\" cy=\"$cy\"/>$child</a:xfrm>"
+}
+
+// One pic, sp or cxnSp at an EMU box (the box is in the group's child
+// space for group members, and 0,0 for a top-level object).
+priv fn object_xml(s: FloatShape,id: u64,rid: str,x: u64,y: u64,cx: u64,cy: u64) -> str {
+    let xfrm = xfrm_xml(s,x,y,cx,cy,"")
+    let hidden = if s.hidden { " hidden=\"1\"" } else { "" }
+    let names = "<xdr:cNvPr id=\"$id\" name=\"${escaped_attr(s.name)}\"$hidden/>"
     let geometry = if s.kind=="pic" || s.text_box { "rect" } else if s.kind=="arrow" { "line" } else { s.kind.clone() }
     let prst = "<a:prstGeom prst=\"$geometry\"><a:avLst/></a:prstGeom>"
-    let object = if s.kind=="pic" {
-        "<xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"$id\" name=\"$name\"/><xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip xmlns:r=\"$DOC_REL\" r:embed=\"$rid\"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr>$xfrm$prst</xdr:spPr></xdr:pic>"
-    } else if s.kind=="line" || s.kind=="arrow" {
-        "<xdr:cxnSp macro=\"\"><xdr:nvCxnSpPr><xdr:cNvPr id=\"$id\" name=\"$name\"/><xdr:cNvCxnSpPr/></xdr:nvCxnSpPr><xdr:spPr>$xfrm$prst${paint_xml(s)}</xdr:spPr></xdr:cxnSp>"
-    } else {
-        let flag = if s.text_box { " txBox=\"1\"" } else { "" }
-        let anchor = if s.text_box { "t" } else { "ctr" }
-        "<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"$id\" name=\"$name\"/><xdr:cNvSpPr$flag/></xdr:nvSpPr><xdr:spPr>$xfrm$prst${paint_xml(s)}</xdr:spPr><xdr:txBody><a:bodyPr vertOverflow=\"clip\" rtlCol=\"0\" anchor=\"$anchor\"/><a:lstStyle/>${text_paragraphs(s.text,default_run(s),!s.text_box)}</xdr:txBody></xdr:sp>"
+    if s.kind=="pic" {
+        return "<xdr:pic><xdr:nvPicPr>$names<xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip xmlns:r=\"$DOC_REL\" r:embed=\"$rid\"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr>$xfrm$prst</xdr:spPr></xdr:pic>"
     }
+    if s.kind=="line" || s.kind=="arrow" {
+        return "<xdr:cxnSp macro=\"\"><xdr:nvCxnSpPr>$names<xdr:cNvCxnSpPr/></xdr:nvCxnSpPr><xdr:spPr>$xfrm$prst${paint_xml(s)}</xdr:spPr></xdr:cxnSp>"
+    }
+    let flag = if s.text_box { " txBox=\"1\"" } else { "" }
+    let anchor = if s.text_box { "t" } else { "ctr" }
+    "<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr>$names<xdr:cNvSpPr$flag/></xdr:nvSpPr><xdr:spPr>$xfrm$prst${paint_xml(s)}</xdr:spPr><xdr:txBody><a:bodyPr vertOverflow=\"clip\" rtlCol=\"0\" anchor=\"$anchor\"/><a:lstStyle/>${text_paragraphs(s.text,default_run(s),!s.text_box)}</xdr:txBody></xdr:sp>"
+}
+
+// A group's child space is its own EMU box from A1, so children keep
+// their places when Excel opens it. `ids` and `rids` are per member.
+priv fn group_xml(s: FloatShape,id: u64,ids: Vec<u64>,rids: Vec<str>,x: u64,y: u64,cx: u64,cy: u64) -> str {
+    let hidden = if s.hidden { " hidden=\"1\"" } else { "" }
+    let out = "<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id=\"$id\" name=\"${escaped_attr(s.name)}\"$hidden/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr>${xfrm_xml(s,x,y,cx,cy,"<a:chOff x=\"$x\" y=\"$y\"/><a:chExt cx=\"$cx\" cy=\"$cy\"/>")}</xdr:grpSpPr>"
+    for i in 0..s.members.len() {
+        let m = s.members[i]
+        let c = member_shape(m)
+        let mx = x+(m.fx*cx.to_f64()).to_u64()
+        let my = y+(m.fy*cy.to_f64()).to_u64()
+        out.push(object_xml(c,ids[i],rids[i],mx,my,(m.fw*cx.to_f64()).to_u64(),(m.fh*cy.to_f64()).to_u64()))
+    }
+    out.push("</xdr:grpSp>")
+    out
+}
+
+priv fn new_anchor_xml(p: Page,s: FloatShape,object: str) -> str {
+    let ns = "http://schemas.openxmlformats.org/drawingml/2006"
+    let f = placed_frame(p,s)
     let placement = shape_placement(s)
     let edit = if placement!="twoCell" { " editAs=\"$placement\"" } else { "" }
     "<xdr:twoCellAnchor xmlns:xdr=\"$ns/spreadsheetDrawing\" xmlns:a=\"$ns/main\"$edit><xdr:from><xdr:col>${f.area.l}</xdr:col><xdr:colOff>${f.left}</xdr:colOff><xdr:row>${f.area.t}</xdr:row><xdr:rowOff>${f.top}</xdr:rowOff></xdr:from><xdr:to><xdr:col>${f.area.r}</xdr:col><xdr:colOff>${f.right}</xdr:colOff><xdr:row>${f.area.b}</xdr:row><xdr:rowOff>${f.bottom}</xdr:rowOff></xdr:to>$object<xdr:clientData/></xdr:twoCellAnchor>"
@@ -604,6 +832,19 @@ priv fn add_media(mut z: zip.Archive,bytes: [u8]) -> str fails { Invalid } {
 
 priv fn has_shape_edits(p: Page) -> bool { p.shapes_changed }
 
+priv fn next_free_id(mut ids: std.Set<u64>,from: u64) -> u64 {
+    let next = from
+    while ids.contains(next) { next += 1 }
+    let _ = ids.insert(next)
+    next
+}
+
+priv fn object_media(mut z: zip.Archive,p: Page,drawing: str,media: str) -> str fails { Invalid } {
+    let .Some(bytes) = p.shape_media.get_view(media) else { fail .File }
+    let path = add_media(mut z,bytes[0..bytes.len()])?
+    link_part(mut z,drawing,"$DOC_REL/image",path)?
+}
+
 priv fn save_page_shapes(mut z: zip.Archive,p: Page,sheet: str) fails { Invalid } {
     let drawings: Vec<str> = []
     for s in p.shapes {
@@ -621,27 +862,61 @@ priv fn save_page_shapes(mut z: zip.Archive,p: Page,sheet: str) fails { Invalid 
         store_part(mut z,drawing,text)?
     }
     let added = for s in p.shapes { if s.added { break true } } else { false }
-    if !added { return }
-    let drawing = worksheet_drawing(mut z,sheet)?
-    let text = xml_part(z,drawing)?
-    let ids = std.Set.new<u64>()
-    for node in elements(text,"cNvPr")? { let _ = ids.insert(std.num.parse_u64(attr(node.tag,text,"id")) ?? 0) }
-    let next: u64 = 2
-    for s in p.shapes {
-        if !s.added { continue }
-        while ids.contains(next) { next += 1 }
-        let _ = ids.insert(next)
-        let rid = ""
-        if s.kind=="pic" {
-            let .Some(bytes) = p.shape_media.get_view(s.media) else { fail .File }
-            let media = add_media(mut z,bytes[0..bytes.len()])?
-            rid = link_part(mut z,drawing,"$DOC_REL/image",media)?
+    // cNvPr ids of the objects in p.shapes order, by drawing part.
+    let given: Vec<str> = []
+    for s in p.shapes { given.push(s.frame.id.clone()) }
+    let target = ""
+    if added {
+        let drawing = worksheet_drawing(mut z,sheet)?
+        target = drawing.clone()
+        let text = xml_part(z,drawing)?
+        let ids = std.Set.new<u64>()
+        for node in elements(text,"cNvPr")? { let _ = ids.insert(std.num.parse_u64(attr(node.tag,text,"id")) ?? 0) }
+        let next: u64 = 2
+        for i in 0..p.shapes.len() {
+            let s = p.shapes[i]
+            if !s.added { continue }
+            next = next_free_id(mut ids,next)
+            let id = next
+            let named = s.clone()
+            if named.name.is_empty() { named.name = "${shape_label(s)} ${id-1}" }
+            let f = placed_frame(p,s)
+            let cx = shape_width_emu(p,f)
+            let cy = shape_height_emu(p,f)
+            let object = if s.kind=="group" {
+                let member_ids: Vec<u64> = []
+                let rids: Vec<str> = []
+                for m in s.members {
+                    next = next_free_id(mut ids,next)
+                    member_ids.push(next)
+                    rids.push(if m.kind=="pic" { object_media(mut z,p,drawing,m.media)? } else { "" })
+                }
+                group_xml(named,id,member_ids,rids,emu_span(p,true,0,0,f.area.l,f.left),emu_span(p,false,0,0,f.area.t,f.top),cx,cy)
+            } else {
+                let rid = if s.kind=="pic" { object_media(mut z,p,drawing,s.media)? } else { "" }
+                object_xml(named,id,rid,0,0,cx,cy)
+            }
+            given[i] = "$id"
+            text = add_chart_child(text,"wsDr",new_anchor_xml(p,named,object))?
         }
-        let named = s.clone()
-        if named.name.is_empty() { named.name = "${shape_label(s)} ${next-1}" }
-        text = add_chart_child(text,"wsDr",new_anchor_xml(p,named,next,rid))?
+        store_part(mut z,drawing,text)?
     }
-    store_part(mut z,drawing,text)?
+    // Draw order is anchor order: write the anchors in p.shapes order.
+    let parts: Vec<str> = []
+    for s in p.shapes {
+        let d = if s.added { target.clone() } else { s.frame.drawing.clone() }
+        if !d.is_empty() && !parts.contains(d) { parts.push(d) }
+    }
+    for drawing in parts {
+        let order: Vec<str> = []
+        for i in 0..p.shapes.len() {
+            let d = if p.shapes[i].added { target.clone() } else { p.shapes[i].frame.drawing.clone() }
+            if d==drawing && !given[i].is_empty() { order.push(given[i].clone()) }
+        }
+        let text = xml_part(z,drawing)?
+        let next = reorder_anchors(text,order)?
+        if next!=text { store_part(mut z,drawing,next)? }
+    }
 }
 
 priv fn save_shapes(mut z: zip.Archive,pages: Vec<Page>,paths: Vec<str>) fails { Invalid } {
@@ -663,6 +938,7 @@ priv fn shape_label(s: FloatShape) -> str {
         "line" => "Straight Connector",
         "arrow" => "Straight Arrow Connector",
         "rightArrow" => "Arrow: Right",
+        "group" => "Group",
         _ => if s.text_box { "TextBox" } else { "Rectangle" },
     }
 }

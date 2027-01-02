@@ -59,16 +59,6 @@ priv fn vba_xl_points(prog: VbaProgram,mut rt: VbaRuntime,args: Vec<VbaArg>,k: u
     (x*VBA_EMU_PER_POINT).to_u64()
 }
 
-// Put a shape at an EMU position and size from A1.
-priv fn vba_xl_place(p: Page,mut s: FloatShape,x: u64,y: u64,cx: u64,cy: u64) {
-    let (l,left) = emu_walk(p,true,0,0,x)
-    let (t,top) = emu_walk(p,false,0,0,y)
-    let (r,right) = emu_walk(p,true,l,0,left+cx)
-    let (b,bottom) = emu_walk(p,false,t,0,top+cy)
-    s.frame = ChartFrame { area: Rect { l,t,r,b },left,top,right,bottom,changed: true,..s.frame.clone() }
-    settle_shape(p,mut s)
-}
-
 priv fn vba_xl_touch_shapes(mut p: Page) {
     p.shapes_changed = true
     p.shape_rev += 1
@@ -90,7 +80,7 @@ priv fn vba_xl_add_shape(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,args: Vec<
     let cx = vba_xl_points(prog,mut rt,args,3,"WIDTH")?
     let cy = vba_xl_points(prog,mut rt,args,4,"HEIGHT")?
     let s = new_shape(rt.excel.pages[tab],kind,text_box,ChartFrame {})
-    vba_xl_place(rt.excel.pages[tab],mut s,x,y,cx,cy)
+    place_shape_emu(rt.excel.pages[tab],mut s,x,y,cx,cy)
     rt.excel.pages[tab].shapes.push(move s)
     vba_xl_touch_shapes(mut rt.excel.pages[tab])
     vba_xl_shape(mut rt,tab,rt.excel.pages[tab].shapes.len()-1)?
@@ -106,6 +96,10 @@ priv fn vba_xl_shapes_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str
         },
         "ADDSHAPE" => vba_xl_add_shape(prog,mut rt,tab,args,false)?,
         "ADDTEXTBOX" => vba_xl_add_shape(prog,mut rt,tab,args,true)?,
+        "RANGE" => {
+            let .Some(k) = vba_arg(args,0,"INDEX") else { fail vba_fail(449) }
+            vba_xl_shape_range(prog,mut rt,tab,k)?
+        },
         "PARENT" => vba_xl_sheet(mut rt,tab)?,
         _ => fail vba_fail(438),
     }
@@ -113,6 +107,7 @@ priv fn vba_xl_shapes_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str
 
 priv fn vba_xl_shape_type(s: FloatShape) -> i64 {
     if s.kind=="pic" { return 13 }
+    if s.kind=="group" { return 6 }
     if s.text_box { return 17 }
     if s.kind=="line" || s.kind=="arrow" { return 9 }
     1
@@ -132,7 +127,29 @@ priv fn vba_xl_shape_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,
         "HEIGHT" => vba_double(shape_height_emu(p,f).to_f64()/VBA_EMU_PER_POINT),
         "TYPE" => vba_long(vba_xl_shape_type(s)),
         "ID" => vba_long((std.num.parse_u64(s.frame.id) ?? 0).to_i64()),
-        "VISIBLE" => vba_long(-1),
+        "VISIBLE" => vba_long(if s.hidden { 0 } else { -1 }),
+        "ROTATION" => vba_double(s.rot.to_f64()/60000.0),
+        "ZORDERPOSITION" => vba_long((i+1).to_i64()),
+        "ZORDER" => {
+            let .Some(v) = vba_arg(args,0,"ZORDERCMD") else { fail vba_fail(449) }
+            let how = match vba_xl_long(prog,mut rt,v)? { 0 => "front", 1 => "back", 2 => "forward", 3 => "backward", _ => fail vba_fail(5) }
+            vba_xl_arrange(mut rt,tab,[i],how)?
+            vba_empty()
+        },
+        "FLIP" => {
+            let .Some(v) = vba_arg(args,0,"FLIPCMD") else { fail vba_fail(449) }
+            let how = match vba_xl_long(prog,mut rt,v)? { 0 => "horizontal", 1 => "vertical", _ => fail vba_fail(5) }
+            vba_xl_arrange(mut rt,tab,[i],how)?
+            vba_empty()
+        },
+        "INCREMENTROTATION" => {
+            let .Some(v) = vba_arg(args,0,"INCREMENT") else { fail vba_fail(449) }
+            let x = vba_to_tag(vba_xl_scalar(prog,mut rt,v)?,.Double)?.f
+            let base = rt.excel.pages[tab].shapes[i].rot
+            vba_xl_set_rotation(mut rt,tab,i,base.to_f64()/60000.0+x)?
+            vba_empty()
+        },
+        "UNGROUP" => vba_xl_ungroup(mut rt,tab,[i])?,
         "TEXTFRAME2" => vba_xl_object(mut rt,"TEXTFRAME2",0,host)?,
         "TEXTFRAME" => vba_xl_object(mut rt,"TEXTFRAME",0,host)?,
         "PARENT" => vba_xl_sheet(mut rt,tab)?,
@@ -160,6 +177,18 @@ priv fn vba_xl_shape_set(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,mov
         vba_xl_touch_shapes(mut rt.excel.pages[tab])
         return
     }
+    if key=="ROTATION" {
+        let x = vba_to_tag(vba_xl_scalar(prog,mut rt,move value)?,.Double)?.f
+        vba_xl_set_rotation(mut rt,tab,i,x)?
+        return
+    }
+    if key=="VISIBLE" {
+        let on = vba_to_tag(vba_xl_scalar(prog,mut rt,move value)?,.Long)?.i!=0
+        rt.excel.pages[tab].shapes[i].hidden = !on
+        rt.excel.pages[tab].shapes[i].arranged = true
+        vba_xl_touch_shapes(mut rt.excel.pages[tab])
+        return
+    }
     if !(key=="LEFT" || key=="TOP" || key=="WIDTH" || key=="HEIGHT") { fail vba_fail(438) }
     let x = vba_to_tag(vba_xl_scalar(prog,mut rt,move value)?,.Double)?.f
     if !(x>=0.0) || x>169000000.0 { fail vba_fail(5) }
@@ -177,7 +206,7 @@ priv fn vba_xl_shape_set(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,mov
         "WIDTH" => cx = emu,
         _ => cy = emu,
     }
-    vba_xl_place(p,mut s,left,top,cx,cy)
+    place_shape_emu(p,mut s,left,top,cx,cy)
     rt.excel.pages[tab].shapes[i] = move s
     vba_xl_touch_shapes(mut rt.excel.pages[tab])
 }
@@ -228,8 +257,123 @@ priv fn vba_office_constant(key: str) -> Option<VbaValue> {
     let n: i64 = match key {
         "MSOSHAPERECTANGLE" => 1, "MSOSHAPEROUNDEDRECTANGLE" => 5, "MSOSHAPEOVAL" => 9, "MSOSHAPERIGHTARROW" => 33,
         "MSOTEXTORIENTATIONHORIZONTAL" => 1, "MSOAUTOSHAPE" => 1, "MSOPICTURE" => 13, "MSOTEXTBOX" => 17, "MSOLINE" => 9,
-        "MSOTRUE" => -1, "MSOFALSE" => 0,
+        "MSOTRUE" => -1, "MSOFALSE" => 0, "MSOGROUP" => 6,
+        "MSOBRINGTOFRONT" => 0, "MSOSENDTOBACK" => 1, "MSOBRINGFORWARD" => 2, "MSOSENDBACKWARD" => 3,
+        "MSOFLIPHORIZONTAL" => 0, "MSOFLIPVERTICAL" => 1,
         _ => return .None,
     }
     .Some(vba_long(n))
+}
+
+// Shape.Rotation in degrees, clockwise; whole turns wrap as in Excel.
+priv fn vba_xl_set_rotation(mut rt: VbaRuntime,tab: u64,i: u64,degrees: f64) fails { VbaError } {
+    if !(degrees>-1000000.0 && degrees<1000000.0) { fail vba_fail(5) }
+    let s = rt.excel.pages[tab].shapes[i]
+    if rt.excel.pages[tab].locked || s.locked { fail vba_xl_error(1004,"The object is protected") }
+    rt.excel.pages[tab].shapes[i].rot = normal_turn((degrees*60000.0).round().to_i64())
+    rt.excel.pages[tab].shapes[i].arranged = true
+    vba_xl_touch_shapes(mut rt.excel.pages[tab])
+}
+
+// ZOrder and Flip through the Arrange code (shape_arrange.blood).
+priv fn vba_xl_arrange(mut rt: VbaRuntime,tab: u64,picks: Vec<u64>,how: str) fails { VbaError } {
+    let p = rt.excel.pages[tab]
+    if p.locked { fail vba_xl_error(1004,"The sheet is protected") }
+    if how=="horizontal" || how=="vertical" {
+        for i in picks { rt.excel.pages[tab].shapes[i] = turned(rt.excel.pages[tab].shapes[i],how) }
+    } else {
+        let order = z_order(p.shapes.len(),picks,how)
+        rt.excel.pages[tab].shapes = reordered_shapes(p.shapes,order)
+    }
+    vba_xl_touch_shapes(mut rt.excel.pages[tab])
+}
+
+// Shapes.Range(Array("A", "B")) or Shapes.Range(1): a ShapeRange keeps
+// the uids of its shapes in rt.excel.shape_ranges.
+priv fn vba_xl_shape_range(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,key: VbaValue) -> VbaValue fails { VbaError } {
+    let v = vba_xl_scalar(prog,mut rt,key.clone())?
+    let keys: Vec<VbaValue> = if v.tag==.Array {
+        if v.i<0 || v.i.to_u64()>=rt.arrays.len() { fail vba_fail(13) }
+        rt.arrays[v.i.to_u64()].items.clone()
+    } else { [v] }
+    let uids: Vec<u64> = []
+    for k in keys {
+        let shape = vba_xl_shape_item(prog,mut rt,tab,k)?
+        let (_,i) = vba_xl_shape_at(rt,shape.i.to_u64())?
+        let uid = rt.excel.pages[tab].shapes[i].uid
+        if !uids.contains(uid) { uids.push(uid) }
+    }
+    vba_xl_range_of(mut rt,tab,uids)?
+}
+
+priv fn vba_xl_range_of(mut rt: VbaRuntime,tab: u64,uids: Vec<u64>) -> VbaValue fails { VbaError } {
+    rt.excel.shape_ranges.push(uids.clone())
+    vba_xl_object(mut rt,"SHAPERANGE",0,VbaHostRef { book: 1, sheet: rt.excel.ids[tab], col: rt.excel.shape_ranges.len() })?
+}
+
+// The current indices of a ShapeRange's shapes, bottom first.
+priv fn vba_xl_range_picks(rt: VbaRuntime,h: u64) -> (u64,Vec<u64>) fails { VbaError } {
+    let o = rt.objects[h]
+    let tab = vba_xl_tab_of(rt,o.host.sheet)?
+    if o.host.col==0 || o.host.col>rt.excel.shape_ranges.len() { fail vba_fail(91) }
+    let shapes = rt.excel.pages[tab].shapes
+    let out: Vec<u64> = []
+    for uid in rt.excel.shape_ranges[o.host.col-1] {
+        let at: Option<u64> = for i in 0..shapes.len() { if shapes[i].uid==uid { break .Some(i) } } else { .None }
+        let .Some(i) = at else { fail vba_xl_error(-2147024809,"The item with the specified name wasn't found.") }
+        out.push(i)
+    }
+    out.sort()
+    (tab,out)
+}
+
+priv fn vba_xl_ungroup(mut rt: VbaRuntime,tab: u64,picks: Vec<u64>) -> VbaValue fails { VbaError } {
+    let p = rt.excel.pages[tab]
+    if p.locked { fail vba_xl_error(1004,"The sheet is protected") }
+    let groups: Vec<u64> = []
+    for i in picks { if p.shapes[i].kind=="group" { groups.push(i) } }
+    if groups.len()!=1 { fail vba_xl_error(-2147024809,"This member can only be accessed for a group.") }
+    let n = groups[0]
+    let size = p.shapes[n].members.len()
+    let (next,gone) = ungrouped_shapes(p,n)
+    rt.excel.pages[tab].shapes = next
+    rt.excel.pages[tab].deleted_shapes = gone
+    vba_xl_shape_uids(mut rt.excel.pages[tab])
+    let uids: Vec<u64> = []
+    for k in n..n+size { uids.push(rt.excel.pages[tab].shapes[k].uid) }
+    vba_xl_touch_shapes(mut rt.excel.pages[tab])
+    vba_xl_range_of(mut rt,tab,uids)?
+}
+
+priv fn vba_xl_shape_range_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let (tab,picks) = vba_xl_range_picks(rt,h)?
+    match key {
+        "COUNT" => vba_long(picks.len().to_i64()),
+        "ITEM" | "" => {
+            let .Some(k) = vba_arg(args,0,"INDEX") else { fail vba_fail(449) }
+            let n = vba_xl_long(prog,mut rt,k)?
+            if n<1 || n.to_u64()>picks.len() { fail vba_xl_error(-2147024809,"The index into the specified collection is out of bounds.") }
+            vba_xl_shape(mut rt,tab,picks[n.to_u64()-1])?
+        },
+        "GROUP" => {
+            let p = rt.excel.pages[tab]
+            if p.locked { fail vba_xl_error(1004,"The sheet is protected") }
+            if picks.len()<2 { fail vba_xl_error(-2147024809,"This member can only be accessed for a group of two or more shapes.") }
+            for i in picks { if p.shapes[i].locked || p.shapes[i].kind=="group" { fail vba_xl_error(1004,"The objects cannot be grouped") } }
+            let (next,gone,at) = grouped_shapes(p,picks)
+            rt.excel.pages[tab].shapes = next
+            rt.excel.pages[tab].deleted_shapes = gone
+            vba_xl_touch_shapes(mut rt.excel.pages[tab])
+            vba_xl_shape(mut rt,tab,at)?
+        },
+        "UNGROUP" => vba_xl_ungroup(mut rt,tab,picks)?,
+        "ZORDER" => {
+            let .Some(v) = vba_arg(args,0,"ZORDERCMD") else { fail vba_fail(449) }
+            let how = match vba_xl_long(prog,mut rt,v)? { 0 => "front", 1 => "back", 2 => "forward", 3 => "backward", _ => fail vba_fail(5) }
+            vba_xl_arrange(mut rt,tab,picks,how)?
+            vba_empty()
+        },
+        "SELECT" => vba_empty(),
+        _ => fail vba_fail(438),
+    }
 }

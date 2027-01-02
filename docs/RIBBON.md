@@ -21,11 +21,15 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 87 | 33 | 28 |
+| Ribbon commands (below) | 87 | 40 | 26 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
 
-This change added AutoFit, Insert Function and the Function Library,
+The Arrange commands (Bring Forward, Send Backward, Selection Pane, Align,
+Group, Rotate) and Home → Find → Select Objects and Selection Pane moved
+from missing to partial; Arrange and Select Objects were split into rows.
+
+An earlier change added AutoFit, Insert Function and the Function Library,
 Calculation Options with Calculate Sheet, Move or Copy Sheet and Tab Color,
 page breaks with Page Break Preview and Scale to Fit, Subtotal, Advanced
 Filter, indent and orientation, and the Cell Styles gallery. It also added
@@ -121,7 +125,8 @@ Before it the ribbon counts were 87 / 31 / 29.
 | Editing | Clear All, Clear Comments, Clear Hyperlinks | partial | Clear Formats and Remove Link are separate |
 | Editing | Sort & Filter | yes | On the Data tab and the Home key tips |
 | Editing | Find, Replace, Go To, Go To Special | yes | |
-| Editing | Select Objects, Selection Pane | missing | |
+| Editing | Select Objects | partial | New. **Home → Find → Select Objects** selects every visible picture, shape, text box and group on the sheet at once, ready for Align, Group or Delete. Excel's pointer mode that draws a selection rectangle is missing |
+| Editing | Selection Pane | partial | New. **Find → Selection Pane** (also on Page Layout and Shape Format) lists the objects top first; a name selects it, **Hide**/**Show** sets the cNvPr hidden attribute, **Show All**, **Hide All** and **Rename** work, each undoable and saved. It is a command row, not a side pane, lists no charts and cannot drag to reorder |
 | Analysis | Analyze Data | missing | |
 
 ## Insert
@@ -162,7 +167,11 @@ Before it the ribbon counts were 87 / 31 / 29.
 | Page Setup | Print Titles | yes | |
 | Scale to Fit | Width, Height, Scale | yes | Saved as pageSetup scale, fitToWidth and fitToHeight with fitToPage |
 | Sheet Options | Gridlines and Headings (view and print) | partial | Print gridlines and view gridlines; no headings toggle |
-| Arrange | Bring Forward, Send Backward, Align, Group, Rotate | missing | |
+| Arrange | Bring Forward, Send Backward, Bring to Front, Send to Back | partial | New. On **Page Layout** and **Shape Format**; move the selected pictures, shapes, text boxes and groups one step or all the way. The order is the anchor order in the drawing part and is saved that way (new objects too). Charts are not in this order: they draw above the other objects and keep their place in the file |
+| Arrange | Selection Pane | partial | See Home → Editing |
+| Arrange | Align | partial | New. **Align** → Align Left, Center, Right, Top, Middle, Bottom for two or more objects, Distribute Horizontally and Vertically for three or more (the outer objects stay, the gaps become equal). Ctrl+click or Shift+click picks several objects; each gets an outline. Objects align by their unturned frames; Snap to Grid and Align to Sheet are missing |
+| Arrange | Group | partial | New. **Group** makes an `xdr:grpSp` whose child space is its own box; **Ungroup** puts the members back at their places (turned with a turned group). Groups from files load, draw their members and move and size as one. Groups in groups, charts in groups and Regroup are missing; a group's turn is kept and saved but the group draws unturned |
+| Arrange | Rotate | partial | New. **Rotate** → Rotate Right 90°, Rotate Left 90°, Flip Vertical, Flip Horizontal, saved as xfrm rot, flipH and flipV. Turned rectangles, ellipses, arrows and lines draw at any angle; pictures draw at the nearest quarter turn with their flips. Glyphs cannot turn, so text turned near 90° or 270° stacks its characters and other angles keep it level. More Rotation Options is missing |
 
 ## Formulas
 
