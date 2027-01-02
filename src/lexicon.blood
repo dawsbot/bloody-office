@@ -1,0 +1,320 @@
+namespace sheets
+
+// The English word list and thesaurus behind Review → Spelling and
+// Review → Thesaurus (proofing_data.blood; docs/PROOFING.md has the sources
+// and licences). Each list is unpacked the first time it is used, once per
+// window, and kept in the Book.
+
+priv struct Lexicon {
+    words: std.Set<str> = std.Set.new(),
+    // common[i]: word i of `words` is a common word (SCOWL size 35 or less).
+    common: Vec<bool> = [],
+    // A headword's meanings, as proofing_data.blood stores them.
+    synonyms: Map<str,str> = Map.new(),
+}
+
+// Excel's Spelling options (File → Options → Proofing), all on by default.
+priv struct SpellOptions { upper: bool = true, numbers: bool = true, internet: bool = true }
+
+// A word to check: byte offsets into the cell's text.
+priv struct WordSpan { start: u64, end: u64 }
+
+// A thesaurus meaning: its part of speech, synonyms and antonyms.
+priv struct Meaning { pos: str, synonyms: Vec<str>, antonyms: Vec<str> }
+
+// The lines of a packed list: base64, then zlib, then front-coded lines
+// whose first byte is 48 plus the length shared with the word above. A
+// word ends at '*' or a tab; what follows belongs to the line.
+priv fn unpack_words(packed: str) -> Vec<str> {
+    let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(packed).view_of(),.Standard) else { return [] }
+    let .Ok(raw) = try std.compress.deflate.inflate_zlib(bytes.view_of(),std.compress.deflate.Options { max_out: 4194304 }) else { return [] }
+    let .Ok(text) = try raw.to_str() else { return [] }
+    let out: Vec<str> = []
+    let prev = ""
+    for line in text.split("\n") {
+        if line.is_empty() || line.byte(0)<48 { continue }
+        let shared = std.num.min((line.byte(0)-48).to_u64(),prev.len())
+        if !std.text.is_char_boundary(prev,shared) { continue }
+        let full = "${prev[0..shared]}${line[1..line.len()]}"
+        let cut = std.num.min(full.find("\t") ?? full.len(),full.find("*") ?? full.len())
+        prev = full[0..cut].clone()
+        out.push(move full)
+    }
+    out
+}
+
+priv fn load_spelling(mut lex: Lexicon) {
+    if !lex.words.is_empty() { return }
+    let lines = unpack_words(SPELLING_WORDS)
+    lex.words = std.Set.with_capacity(lines.len())
+    lex.common = []
+    for line in lines {
+        let common = line.ends_with("*")
+        let w = if common { line[0..line.len()-1].clone() } else { line.clone() }
+        if lex.words.insert(move w) { lex.common.push(common) }
+    }
+}
+
+priv fn load_thesaurus(mut lex: Lexicon) {
+    if !lex.synonyms.is_empty() { return }
+    for line in unpack_words(THESAURUS_WORDS) {
+        let tab = line.find("\t") ?? line.len()
+        if tab<line.len() { lex.synonyms.insert(line[0..tab].clone(),line[tab+1..line.len()].clone()) }
+    }
+}
+
+priv fn capitalized(w: str) -> str {
+    if w.is_empty() { return "" }
+    let d = std.text.decode_char(w,0)
+    "${std.text.upper(w[0..d.len])}${w[d.len..w.len()]}"
+}
+
+priv fn all_upper(w: str) -> bool { std.text.upper(w)==w && std.text.lower(w)!=w }
+
+priv fn lexicon_has(lex: Lexicon,custom: std.Set<str>,w: str) -> bool { lex.words.contains_str(w) || custom.contains_str(w) }
+
+// In the word list or the custom dictionary. A lowercase entry also covers
+// the word capitalized or in capitals, and "Paris" covers "PARIS", as in
+// Excel; possessives ('s) follow their word.
+priv fn known_word(lex: Lexicon,custom: std.Set<str>,word: str) -> bool {
+    let w = word.replace("’","'")
+    if w.is_empty() || lexicon_has(lex,custom,w) { return true }
+    let lower = std.text.lower(w)
+    if lower!=w {
+        let upper = all_upper(w)
+        if (upper || capitalized(lower)==w) && lexicon_has(lex,custom,lower) { return true }
+        if upper && lexicon_has(lex,custom,capitalized(lower)) { return true }
+    }
+    if w.len()>2 && (w.ends_with("'s") || w.ends_with("'S")) { return known_word(lex,custom,w[0..w.len()-2]) }
+    false
+}
+
+priv fn fold_byte(x: u8) -> u8 { if x>=65 && x<=90 { x+32 } else { x } }
+
+// Optimal string alignment distance (Levenshtein plus swapped neighbours),
+// ignoring ASCII case, or limit+1 once it must exceed `limit`.
+priv fn edit_distance(a: str,b: str,limit: u64,mut rows: Vec<u64>) -> u64 {
+    let m = a.len()
+    let n = b.len()
+    if (if m>n { m-n } else { n-m })>limit { return limit+1 }
+    let w = n+1
+    if rows.len()<3*w { rows = std.Vec.filled(3*w,0u64) }
+    for j in 0..w { rows[j] = j }
+    for i in 1..=m {
+        let cur = (i%3)*w
+        let prev = ((i+2)%3)*w
+        let before = ((i+1)%3)*w
+        rows[cur] = i
+        let best = i
+        let ca = fold_byte(a.byte(i-1))
+        for j in 1..=n {
+            let cb = fold_byte(b.byte(j-1))
+            let cost: u64 = if ca==cb { 0 } else { 1 }
+            let d = std.num.min(std.num.min(rows[prev+j]+1,rows[cur+j-1]+1),rows[prev+j-1]+cost)
+            if i>1 && j>1 && ca==fold_byte(b.byte(j-2)) && fold_byte(a.byte(i-2))==cb { d = std.num.min(d,rows[before+j-2]+1) }
+            rows[cur+j] = d
+            if d<best { best = d }
+        }
+        if best>limit { return limit+1 }
+    }
+    rows[(m%3)*w+n]
+}
+
+// The original word's case on a suggestion: capitals stay capitals and a
+// capitalized word gets a capitalized suggestion.
+priv fn match_case(original: str,s: str) -> str {
+    if std.text.char_count(original)>1 && all_upper(original) { return std.text.upper(s) }
+    let lower = std.text.lower(original)
+    if lower!=original && capitalized(lower)==original { return capitalized(s) }
+    s.clone()
+}
+
+// The same letters in another order, as in a swap ("teh" and "the").
+priv fn same_letters(a: str,b: str) -> bool {
+    if a.len()!=b.len() { return false }
+    let x: Vec<u8> = []
+    let y: Vec<u8> = []
+    for i in 0..a.len() {
+        x.push(fold_byte(a.byte(i)))
+        y.push(fold_byte(b.byte(i)))
+    }
+    x.sort()
+    y.sort()
+    x==y
+}
+
+// Words within two edits (one for words of three letters or fewer), closest
+// first (a swap of neighbours before other single edits), then common
+// words, then those with the same first letter; a word
+// that is two known words run together is split ("alot" → "a lot").
+priv fn spelling_suggestions(lex: Lexicon,custom: std.Set<str>,word: str,limit: u64) -> Vec<str> {
+    let target = std.text.lower(word.replace("’","'"))
+    if target.is_empty() { return [] }
+    let n = target.len()
+    let most: u64 = if std.text.char_count(target)<=3 { 1 } else { 2 }
+    let first = target.byte(0)
+    let found: Vec<(u64,str)> = []
+    let rows: Vec<u64> = []
+    let items = lex.words.items_view()
+    for i in 0..items.len() {
+        let c = items[i]
+        if c.len()+most<n || c.len()>n+most { continue }
+        let d = edit_distance(target,c,most,mut rows)
+        if d>most { continue }
+        let score = d*8+(if i<lex.common.len() && lex.common[i] { 0 } else { 3 })+(if fold_byte(c.byte(0))==first { 0 } else { 2 })
+        found.push((if d>0 && same_letters(target,c) { score-4 } else { score },c.clone()))
+    }
+    for c in custom.items_view() {
+        let d = edit_distance(target,c,most,mut rows)
+        if d<=most { found.push((d*8,c.clone())) }
+    }
+    for k in 1..n {
+        if !std.text.is_char_boundary(target,k) { continue }
+        let left = target[0..k].clone()
+        let right = target[k..n].clone()
+        if (left.len()>1 || left=="a" || left=="i") && right.len()>1 && lexicon_has(lex,custom,left) && lexicon_has(lex,custom,right) {
+            found.push((9,"$left $right"))
+        }
+    }
+    found.sort()
+    let out: Vec<str> = []
+    for (_,s) in found {
+        let shown = match_case(word,s)
+        if out.len()>=limit { break }
+        if !out.contains(shown) && shown!=word { out.push(shown) }
+    }
+    out
+}
+
+priv fn word_char(c: std.text.Char) -> bool { std.text.is_alphabetic(c) || c>=48 && c<=57 }
+
+// Words in one whitespace-separated chunk: letters and digits, with
+// apostrophes between letters (don't, O'Brien). Numbers alone are never
+// words; words with digits or in capitals are left out when the options
+// say so.
+priv fn chunk_words(text: str,from: u64,to: u64,o: SpellOptions,mut out: Vec<WordSpan>) {
+    let at = from
+    while at<to {
+        let d = std.text.decode_char(text,at)
+        if !word_char(d.c) { at += d.len
+            continue }
+        let start = at
+        let letters = false
+        let digits = false
+        while at<to {
+            let e = std.text.decode_char(text,at)
+            if word_char(e.c) {
+                if e.c>=48 && e.c<=57 { digits = true } else { letters = true }
+                at += e.len
+                continue
+            }
+            if (e.c==39 || e.c==0x2019) && at+e.len<to && std.text.is_alphabetic(std.text.decode_char(text,at+e.len).c) { at += e.len
+                continue }
+            break
+        }
+        if !letters || digits && o.numbers { continue }
+        if o.upper && all_upper(text[start..at]) { continue }
+        out.push(WordSpan { start,end: at })
+    }
+}
+
+// Internet and file addresses, as Excel's option skips them: URLs, www.
+// and mailto: names, e-mail addresses, paths and names with a dot inside
+// (example.com, budget.xlsx).
+priv fn address_like(chunk: str) -> bool {
+    let a: u64 = 0
+    let z = chunk.len()
+    while a<z && (chunk.byte(a)==40 || chunk.byte(a)==34 || chunk.byte(a)==39 || chunk.byte(a)==60 || chunk.byte(a)==91) { a += 1 }
+    while z>a && (chunk.byte(z-1)==46 || chunk.byte(z-1)==44 || chunk.byte(z-1)==59 || chunk.byte(z-1)==58 || chunk.byte(z-1)==33 ||
+        chunk.byte(z-1)==63 || chunk.byte(z-1)==41 || chunk.byte(z-1)==34 || chunk.byte(z-1)==39 || chunk.byte(z-1)==62 || chunk.byte(z-1)==93) { z -= 1 }
+    if z<=a { return false }
+    let s = chunk[a..z].clone()
+    let lower = std.text.ascii_lower_str(s)
+    if lower.contains("://") || lower.starts_with("www.") || lower.starts_with("mailto:") || lower.starts_with("file:") { return true }
+    if s.contains("\\") || s.starts_with("/") || s.starts_with("~/") { return true }
+    if s.len()>=3 && std.text.is_ascii_alpha(s.byte(0)) && s.byte(1)==58 && (s.byte(2)==92 || s.byte(2)==47) { return true }
+    let at = s.find("@") ?? 0
+    if at>0 && s[at..s.len()].contains(".") { return true }
+    for i in 1..s.len()-1 {
+        if s.byte(i)==46 && std.text.is_ascii_alnum(s.byte(i-1)) && std.text.is_ascii_alnum(s.byte(i+1)) { return true }
+    }
+    false
+}
+
+// The words of a cell's text that the spelling check looks at.
+priv fn spell_spans(text: str,o: SpellOptions) -> Vec<WordSpan> {
+    let out: Vec<WordSpan> = []
+    let at: u64 = 0
+    while at<text.len() {
+        let d = std.text.decode_char(text,at)
+        if std.text.is_whitespace(d.c) { at += d.len
+            continue }
+        let end = at
+        while end<text.len() {
+            let e = std.text.decode_char(text,end)
+            if std.text.is_whitespace(e.c) { break }
+            end += e.len
+        }
+        if !o.internet || !address_like(text[at..end]) { chunk_words(text,at,end,o,mut out) }
+        at = end
+    }
+    out
+}
+
+priv fn part_of_speech(letter: str) -> str {
+    match letter { "v" => "verb", "a" => "adj.", "r" => "adv.", _ => "noun" }
+}
+
+priv fn meanings_of(entry: str) -> Vec<Meaning> {
+    let out: Vec<Meaning> = []
+    for part in entry.split("\t") {
+        if part.len()<2 { continue }
+        let body = part[1..part.len()].clone()
+        let bang = body.find("!") ?? body.len()
+        let m = Meaning { pos: part_of_speech(part[0..1]),synonyms: [],antonyms: [] }
+        let synonyms = body[0..bang].clone()
+        let antonyms = if bang<body.len() { body[bang+1..body.len()].clone() } else { "" }
+        for w in synonyms.split(" ") { if !w.is_empty() { m.synonyms.push(w.clone()) } }
+        for w in antonyms.split(" ") { if !w.is_empty() { m.antonyms.push(w.clone()) } }
+        out.push(move m)
+    }
+    out
+}
+
+// Forms to look up for an inflected word: the word, then its stems
+// (running → run, happier → happy, stopped → stop, boxes → box).
+priv fn cut_end(w: str,k: u64) -> str { if w.len()>k+1 { w[0..w.len()-k].clone() } else { "" } }
+
+priv fn undoubled(s: str) -> str {
+    if s.len()>2 && s.byte(s.len()-1)==s.byte(s.len()-2) { return s[0..s.len()-1].clone() }
+    ""
+}
+
+priv fn thesaurus_stems(word: str) -> Vec<str> {
+    let w = std.text.lower(word.replace("’","'"))
+    let out: Vec<str> = [w.clone()]
+    if w.ends_with("ies") || w.ends_with("ied") || w.ends_with("ier") { out.push("${cut_end(w,3)}y") }
+    if w.ends_with("iest") { out.push("${cut_end(w,4)}y") }
+    if w.ends_with("'s") || w.ends_with("es") { out.push(cut_end(w,2)) }
+    if w.ends_with("s") && !w.ends_with("ss") { out.push(cut_end(w,1)) }
+    for suffix in ["ing","ed","er","est"] {
+        if !w.ends_with(suffix) { continue }
+        let stem = cut_end(w,suffix.len())
+        if stem.is_empty() { continue }
+        out.push(stem.clone())
+        out.push("${stem}e")
+        out.push(undoubled(stem))
+    }
+    if w.ends_with("ly") { out.push(cut_end(w,2)) }
+    let kept: Vec<str> = []
+    for s in out { if !s.is_empty() && s!="y" && !kept.contains(s) { kept.push(s.clone()) } }
+    kept
+}
+
+// The headword the thesaurus has for `word` and its meanings.
+priv fn thesaurus_lookup(lex: Lexicon,word: str) -> (str,Vec<Meaning>) {
+    for s in thesaurus_stems(word) {
+        if lex.synonyms.lookup_str(s) is .Some(entry) { return (s.clone(),meanings_of(entry)) }
+    }
+    ("",[])
+}
