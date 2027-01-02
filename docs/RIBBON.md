@@ -21,7 +21,7 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 87 | 27 | 29 |
+| Ribbon commands (below) | 87 | 29 | 28 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
 
@@ -53,6 +53,11 @@ row was split, so the totals differ. Before it the ribbon counts were
 
 A later change added Record Macro and Use Relative References. Before it
 the ribbon counts were 87 / 25 / 31.
+
+A later change added Recommended Charts and listed the Excel 2016 chart
+types (Waterfall, Histogram, Treemap, Sunburst, Funnel) apart from Maps,
+which is still missing. The Charts row was split, so the totals differ.
+Before it the ribbon counts were 87 / 27 / 29.
 
 ## File (Backstage)
 
@@ -121,8 +126,9 @@ the ribbon counts were 87 / 25 / 31.
 | Tables | Table | yes | Calculated columns, totals, styles |
 | Illustrations | Pictures, Shapes, Icons, SmartArt, Screenshot | missing | Cell pictures from IMAGE work |
 | Charts | Column, Bar, Line, Pie, Area, Scatter, Bubble, Radar, Doughnut, Combo | yes | |
-| Charts | Recommended Charts | missing | |
-| Charts | Maps, Waterfall, Histogram, Treemap, Sunburst, Funnel | missing | |
+| Charts | Recommended Charts | partial | **Insert → Recommended Charts** suggests three to five types from the selection: one series with labels gives column, line, pie, bar and doughnut; labels with several series give clustered column, line, bar and area; two number columns give scatter; label columns before one number column (a hierarchy) give treemap, sunburst and column; one number column gives histogram, box and whisker and Pareto. A single cell uses its current region. No previews and no All Charts tab |
+| Charts | Waterfall, Histogram (and Pareto), Box & Whisker, Treemap, Sunburst, Funnel | partial | **Insert → Charts → Place on This Sheet**. Excel's default layouts: waterfall without totals, automatic histogram bins (Scott's rule), treemap and sunburst from the label columns. Saved as chartex parts with style and color parts. Whether Excel opens the saved files has not been verified yet. Bins, quartile method, axis titles and colors cannot be edited |
+| Charts | Maps | missing | |
 | Charts | PivotChart | partial | Chart view of a PivotTable |
 | Sparklines | Line, Column, Win/Loss | partial | **Insert → Sparklines** uses the selection as the data range and puts one sparkline per row just right of it (below a single column). **Clear Sparklines** removes those in the selection. Both undo in one step. Saved and read as x14 sparklineGroups. Sparklines and their data ranges move with row and column inserts and deletes, Insert and Delete Cells, and cut and paste (also to another sheet); one whose cell or whole data range is deleted is removed. Data on another sheet is drawn. High, low, first, last, negative and marker points, the axis and plain rgb colors from the file are drawn and kept; the Sparkline tab to edit them, theme colors, axis scaling, line weight and empty-cell options are missing |
 | Filters | Slicer | partial | One linked PivotTable slicer |
