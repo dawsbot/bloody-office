@@ -1,0 +1,336 @@
+namespace sheets
+
+// One rectangle named A at B2 (two columns by six rows).
+priv fn format_book() -> Book {
+    let b = Book { pages: [page("Format")] }
+    b.pages[0].selected = 16384+1
+    insert_shape(mut b,"rect",false)
+    b.pages[0].shapes[0].name = "A"
+    b
+}
+
+priv fn set_pane(mut b: Book,key: str,text: str) { assert shape_pane_setting(mut b,key,text) }
+
+priv fn pane_op(mut b: Book,op: str) { assert shape_pane_command(mut b,op) }
+
+priv fn png_bytes(w: u32,h: u32) -> Vec<u8> fails { Invalid } {
+    let pixels: Vec<u8> = []
+    for i in 0..(w*h).to_u64() { for c in [(i*40%256).to_u8(),128u8,(255-i%256).to_u8(),255u8] { pixels.push(c) } }
+    let .Ok(png) = try image.png_encode(image.Image { w,h,pixels }) else { fail .File }
+    png
+}
+
+test "Format Shape sets fill, transparency, line, size, rotation and placement in one undo step" {
+    let b = format_book()
+    pane_op(mut b,"fmt:open")
+    let assert .Some(d) = b.shape_pane.clone()
+    assert d.fill=="4472C4" && d.transparency=="0" && d.weight=="1" && d.placement=="twoCell" && d.rot=="0"
+    set_pane(mut b,"fmtFill","FF0000")
+    set_pane(mut b,"fmtAlpha","25")
+    set_pane(mut b,"fmtLine","00FF00")
+    set_pane(mut b,"fmtWeight","2.5")
+    pane_op(mut b,"fmt:dash:dash")
+    pane_op(mut b,"fmt:unit")
+    set_pane(mut b,"fmtWidth","5")
+    set_pane(mut b,"fmtHeight","2.54")
+    set_pane(mut b,"fmtRot","30")
+    pane_op(mut b,"fmt:place:oneCell")
+    let undo_before = b.pages[0].undo.len()
+    pane_op(mut b,"fmt:ok")
+    assert b.shape_pane.is_none() && b.pages[0].undo.len()==undo_before+1
+    let s = b.pages[0].shapes[0].clone()
+    let (_,_,cx,cy) = shape_box_emu(b.pages[0],s)
+    assert s.fill==.Some(0xff0000) && s.alpha==75000 && s.line==.Some(0x00ff00) && s.line_w==31750 && s.dash=="dash"
+    assert s.rot==1800000 && shape_placement(s)=="oneCell" && (cx.to_i64()-1800000).abs()<2 && (cy.to_i64()-914400).abs()<2
+    let saved = workbook_bytes(b)?
+    let text = drawing_text(saved)?
+    assert text.contains("<a:alpha val=\"75000\"/>") && text.contains("w=\"31750\"") && text.contains("<a:prstDash val=\"dash\"/>")
+    assert text.contains("rot=\"1800000\"") && text.contains("editAs=\"oneCell\"") && text.contains("FF0000")
+    let back = unpack(saved)?[0].shapes[0]
+    assert back.alpha==75000 && back.line_w==31750 && back.dash=="dash" && back.rot==1800000 && shape_placement(back)=="oneCell" && back.fill==.Some(0xff0000)
+    assert replay(mut b.pages[0],true) && b.pages[0].shapes[0].fill==.Some(0x4472c4) && b.pages[0].shapes[0].alpha==100000
+    // Bad input keeps the pane open and says why.
+    pane_op(mut b,"fmt:open")
+    set_pane(mut b,"fmtAlpha","120")
+    pane_op(mut b,"fmt:ok")
+    assert b.shape_pane.is_some() && b.info=="Enter a transparency from 0 to 100%"
+    pane_op(mut b,"fmt:cancel")
+    assert b.shape_pane.is_none()
+}
+
+test "Format Shape rewrites a loaded object's spPr and anchor editAs, and no fill or line saves as noFill" {
+    let b = reopened(format_book())?
+    b.shape_index = 0
+    b.ribbon = "Shape Format"
+    pane_op(mut b,"fmt:open")
+    pane_op(mut b,"fmt:fill:none")
+    pane_op(mut b,"fmt:dash:sysDot")
+    set_pane(mut b,"fmtWeight","0.75")
+    pane_op(mut b,"fmt:place:absolute")
+    pane_op(mut b,"fmt:lock")
+    pane_op(mut b,"fmt:ok")
+    let saved = workbook_bytes(b)?
+    let text = drawing_text(saved)?
+    assert text.contains("editAs=\"absolute\"") && text.contains("<a:prstDash val=\"sysDot\"/>") && text.contains("w=\"9525\"")
+    assert (text.find("<a:noFill") ?? 999999)<(text.find("<a:ln") ?? 0)
+    assert text.contains("noChangeAspect=\"1\"")
+    let back = unpack(saved)?[0].shapes[0]
+    assert back.fill.is_none() && back.dash=="sysDot" && back.line_w==9525 && shape_placement(back)=="absolute" && back.lock_aspect
+    // Reopened again and changed back: the old paint goes, one fill stays.
+    let c = Book { pages: unpack(saved)?,original_xlsx: saved.clone() }
+    c.ribbon = "Shape Format"
+    c.shape_index = 0
+    pane_op(mut c,"fmt:open")
+    pane_op(mut c,"fmt:fill:solid")
+    pane_op(mut c,"fmt:line:none")
+    pane_op(mut c,"fmt:place:twoCell")
+    pane_op(mut c,"fmt:ok")
+    let again = drawing_text(workbook_bytes(c)?)?
+    assert again.contains("editAs=\"twoCell\"") && !again.contains("prstDash") && again.contains("<a:ln xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:noFill/></a:ln>")
+    let shapes = unpack(workbook_bytes(c)?)?[0].shapes
+    assert shapes.len()==1 && shapes[0].fill==.Some(0xffffff) && shapes[0].line.is_none()
+}
+
+test "Lock aspect ratio makes the other size follow" {
+    let b = format_book()
+    pane_op(mut b,"fmt:open")
+    let assert .Some(d) = b.shape_pane.clone()
+    let (_,_,cx,cy) = shape_box_emu(b.pages[0],b.pages[0].shapes[0])
+    pane_op(mut b,"fmt:lock")
+    let w = std.num.parse_f64(d.width)?*2.0
+    set_pane(mut b,"fmtWidth",trimmed_number(w,2))
+    pane_op(mut b,"fmt:ok")
+    let (_,_,nx,ny) = shape_box_emu(b.pages[0],b.pages[0].shapes[0])
+    assert b.pages[0].shapes[0].lock_aspect
+    assert (nx.to_f64()/cx.to_f64()-2.0).abs()<0.01 && (ny.to_f64()/cy.to_f64()-nx.to_f64()/cx.to_f64()).abs()<0.01
+    // A corner drag keeps the ratio too.
+    let f = placed_frame(b.pages[0],b.pages[0].shapes[0])
+    let wide = shape_drag_frame(b.pages[0],f,4,914400,0,false)
+    let kept = aspect_frame(b.pages[0],f,wide,4)
+    let ratio = shape_width_emu(b.pages[0],kept).to_f64()/shape_height_emu(b.pages[0],kept).to_f64()
+    assert (ratio-nx.to_f64()/ny.to_f64()).abs()<0.01 && kept.area.l==f.area.l && kept.area.t==f.area.t
+}
+
+test "Shape Styles give the theme's Colored Fill and Colored Outline" {
+    let shade = shade_rgb(0x4472c4,0.5)
+    assert (((shade>>16)&255).to_i64()-0x2f).abs()<2 && (((shade>>8)&255).to_i64()-0x52).abs()<2 && ((shade&255).to_i64()-0x8f).abs()<2
+    let b = format_book()
+    b.ribbon = "Shape Format"
+    b.shape_index = 0
+    view_command(mut b,"shapeStyle:fill:2")
+    let accent = theme_accent(b.pages[0].theme,2)
+    let s = b.pages[0].shapes[0]
+    assert s.fill==.Some(accent) && s.line==.Some(shade_rgb(accent,0.5)) && s.ink==.Some(0xffffff) && b.info=="Colored Fill - Accent 2"
+    view_command(mut b,"shapeStyle:line:5")
+    let t = b.pages[0].shapes[0]
+    assert t.fill==.Some(0xffffff) && t.line==.Some(theme_accent(b.pages[0].theme,5)) && t.ink==t.line
+    assert replay(mut b.pages[0],true) && b.pages[0].shapes[0].fill==.Some(accent)
+    b.pages[0].shapes[0].text = "Hi"
+    let text = drawing_text(workbook_bytes(b)?)?
+    assert text.contains(rule_hex(accent)) && text.contains(rule_hex(shade_rgb(accent,0.5)))
+    let back = reopened(b)?
+    back.ribbon = "Shape Format"
+    back.shape_index = 0
+    view_command(mut back,"shapeStyle:fill:1")
+    assert unpack(workbook_bytes(back)?)?[0].shapes[0].fill==.Some(theme_accent(back.pages[0].theme,1))
+}
+
+test "The rotation handle turns an object, snaps to 15 degrees with Shift and saves xfrm rot" {
+    let b = reopened(format_book())?
+    b.shape_index = 0
+    b.ribbon = "Shape Format"
+    let p = b.pages[0]
+    let s = p.shapes[0]
+    let (x,y,cx,cy) = shape_box_emu(p,s)
+    // The pointer right of the center is 90 degrees, below it 180.
+    let (col,off) = emu_walk(p,true,0,0,x+cx+2000000)
+    let (row,roff) = emu_walk(p,false,0,0,y+cy/2)
+    assert knob_turn(p,s,row*16384+col,off,roff,false)==5400000
+    let (row2,roff2) = emu_walk(p,false,0,0,y+cy+3000000)
+    let (col2,off2) = emu_walk(p,true,0,0,x+cx/2)
+    assert knob_turn(p,s,row2*16384+col2,off2,roff2,false)==10800000
+    // A point 20 degrees right of straight up snaps to 15 with Shift.
+    let up = 500000.0
+    let (col3,off3) = emu_walk(p,true,0,0,(x.to_f64()+cx.to_f64()/2.0+up*0.364).to_u64())
+    let (row3,roff3) = emu_walk(p,false,0,0,y+cy/2-up.to_u64())
+    let free = knob_turn(p,s,row3*16384+col3,off3,roff3,false)
+    assert free>1150000 && free<1250000 && knob_turn(p,s,row3*16384+col3,off3,roff3,true)==900000
+    shape_press_at(mut b,0,s.frame.area.t*16384+s.frame.area.l,0,0,KNOB_HANDLE)
+    b.chart_drag = .Some(ChartDrag { shift: true,..b.chart_drag ?? ChartDrag { tab: 0,index: 0,resize: false,cell: 0,area: s.frame.area } })
+    chart_motion_at(mut b,row3*16384+col3,off3,roff3,false,false)
+    assert b.chart_drag is .Some(d) && d.turn==900000 && b.pages[0].shapes[0].rot==0
+    chart_motion_at(mut b,row3*16384+col3,off3,roff3,false,true)
+    assert b.chart_drag.is_none() && b.pages[0].shapes[0].rot==900000 && b.info=="Rotated to 15°"
+    let saved = workbook_bytes(b)?
+    assert drawing_text(saved)?.contains("rot=\"900000\"") && unpack(saved)?[0].shapes[0].rot==900000
+    assert replay(mut b.pages[0],true) && b.pages[0].shapes[0].rot==0
+    let knob = knob_point(ui.Rect { x: 100.0,y: 100.0,w: 40.0,h: 20.0 },5400000)
+    assert (knob.0-152.0).abs()<0.01 && (knob.1-110.0).abs()<0.01
+}
+
+test "Crop handles save a:srcRect, reload, and Reset Crop brings the whole picture back" {
+    let b = Book { pages: [page("Crop")] }
+    b.pages[0].selected = 16384+1
+    assert insert_picture(mut b,png_bytes(40,20)?)
+    view_command(mut b,"shapeCrop")
+    assert b.shape_crop && b.info=="Drag a corner handle to crop the picture"
+    let p = b.pages[0]
+    let s = p.shapes[0].clone()
+    let (x,y,cx,cy) = shape_box_emu(p,s)
+    // Drag the bottom-right corner a quarter of the way in.
+    let (col,off) = emu_walk(p,true,0,0,x+cx*3/4)
+    let (row,roff) = emu_walk(p,false,0,0,y+cy*3/4)
+    let f = placed_frame(p,s)
+    shape_press_at(mut b,0,f.area.b*16384+f.area.r,f.right,f.bottom,4)
+    assert b.chart_drag is .Some(d) && d.crop
+    chart_motion_at(mut b,row*16384+col,off,roff,false,true)
+    let c = b.pages[0].shapes[0].crop
+    assert c.l==0 && c.t==0 && (c.r-25000).abs()<50 && (c.b-25000).abs()<50 && b.info=="Picture cropped"
+    let saved = workbook_bytes(b)?
+    let text = drawing_text(saved)?
+    assert text.contains("<a:srcRect r=\"") && text.contains(" b=\"")
+    let back = Book { pages: unpack(saved)?,original_xlsx: saved.clone() }
+    assert back.pages[0].shapes[0].crop==c
+    // A loaded picture cropped again rewrites its srcRect.
+    back.ribbon = "Shape Format"
+    back.shape_index = 0
+    view_command(mut back,"shapeCropReset")
+    let whole = back.pages[0].shapes[0]
+    let (_,_,wcx,wcy) = shape_box_emu(back.pages[0],whole)
+    assert crop_none(whole.crop) && (wcx.to_i64()-cx.to_i64()).abs()<20000 && (wcy.to_i64()-cy.to_i64()).abs()<20000
+    assert drawing_text(workbook_bytes(back)?)?.contains("<a:srcRect xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"/>")
+    assert crop_for(0,0,100,100,Crop {},10,0,90,100)==Crop { l: 10000,t: 0,r: 0,b: 0 }
+    assert crop_for(10,0,100,100,Crop {},0,0,110,100).l==0-10000
+    // The cropped picture is drawn from the kept part only.
+    let pic = image.Image { w: 4,h: 1,pixels: [1,1,1,255,2,2,2,255,3,3,3,255,4,4,4,255] }
+    let half = posed_image(pic,FloatShape { crop: Crop { l: 50000 },cx: 200,cy: 100 })
+    assert half.w==8 && half.pixels[0]==3 && half.pixels[(half.w.to_u64()-1)*4]==4
+}
+
+test "Pictures draw at any angle with transparent corners" {
+    let pic = image.Image { w: 2,h: 1,pixels: [1,1,1,255,2,2,2,255] }
+    let s = FloatShape { media: "m",rot: 2700000,cx: 200,cy: 100 }
+    assert media_variant(s)=="m#r450c0,0,0,0a2000"
+    let turned45 = posed_image(pic,s)
+    assert turned45.w==turned45.h && turned45.w>=8
+    assert turned45.pixels[3]==0 && turned45.pixels[(turned45.w.to_u64()*turned45.h.to_u64()/2+turned45.w.to_u64()/2)*4+3]==255
+    let quarter = posed_image(pic,FloatShape { rot: 5400000,cx: 200,cy: 100 })
+    assert quarter.h>quarter.w
+}
+
+test "Groups nest, save as nested grpSp, reload, ungroup and regroup" {
+    let b = reopened(arrange_book())?
+    b.shape_picks = [0,1]
+    view_command(mut b,"shapeGroup")
+    b.shape_picks = [0,1]
+    view_command(mut b,"shapeGroup")
+    let g = b.pages[0].shapes[0].clone()
+    assert b.pages[0].shapes.len()==1 && g.members.len()==2 && g.members[0].kind=="group"
+    let saved = workbook_bytes(b)?
+    let text = drawing_text(saved)?
+    let first = text.find("<xdr:grpSp>") ?? 0
+    assert text[first+10..text.len()].contains("<xdr:grpSp>")
+    let back = unpack(saved)?[0].shapes
+    assert back.len()==1 && back[0].kind=="group" && back[0].members.len()==2
+    let inner = back[0].members[0].clone()
+    assert inner.members.len()==2 && inner.members[0].name=="A" && inner.members[1].name=="B"
+    // The pictures of a nested group are found for drawing.
+    let leaves: Vec<Leaf> = []
+    group_leaves(back[0].members,0.0,0.0,1.0,1.0,0,1000.0,1000.0,mut leaves)
+    assert leaves.len()==3
+    // Ungroup gives back the inner group; Regroup makes the outer again.
+    let c = Book { pages: unpack(saved)?,original_xlsx: saved.clone() }
+    c.ribbon = "Shape Format"
+    c.shape_index = 0
+    c.shape_picks = [0]
+    let name = c.pages[0].shapes[0].name.clone()
+    view_command(mut c,"shapeUngroup")
+    assert c.pages[0].shapes.len()==2 && c.regroup.len()==2
+    view_command(mut c,"shapeRegroup")
+    assert c.pages[0].shapes.len()==1 && c.pages[0].shapes[0].name==name && c.info=="Objects regrouped"
+    view_command(mut c,"shapeRegroup")
+    assert c.info=="Nothing to regroup"
+    let again = unpack(workbook_bytes(c)?)?[0].shapes
+    assert again.len()==1 && again[0].members.len()==2
+}
+
+test "A turned group turns its members about its center" {
+    let m = GroupMember { kind: "rect",fx: 0.0,fy: 0.0,fw: 0.5,fh: 1.0 }
+    let leaves: Vec<Leaf> = []
+    group_leaves([m],50.0,25.0,100.0,50.0,5400000,1000.0,500.0,mut leaves)
+    // The left half of a 100 by 50 group, turned 90°, sits above the center.
+    assert leaves.len()==1 && (leaves[0].x-50.0).abs()<0.01 && (leaves[0].y-0.0).abs()<0.01 && leaves[0].shape.rot==5400000
+    assert leaves[0].shape.cx==500 && leaves[0].shape.cy==500
+}
+
+// A book for scripts/verify-workbook.sh --shape-format: a formatted
+// rectangle, a Shape Style, a cropped picture and a group in a group.
+priv fn shape_format_probe_book() -> Book fails { Invalid } {
+    let b = Book { pages: [page("Shapes")] }
+    b.pages[0].selected = 16384+1
+    insert_shape(mut b,"rect",false)
+    b.pages[0].shapes[0].name = "Fill"
+    pane_op(mut b,"fmt:open")
+    set_pane(mut b,"fmtFill","C00000")
+    set_pane(mut b,"fmtAlpha","25")
+    set_pane(mut b,"fmtLine","00B050")
+    set_pane(mut b,"fmtWeight","2.5")
+    pane_op(mut b,"fmt:dash:dash")
+    set_pane(mut b,"fmtWidth","2")
+    set_pane(mut b,"fmtHeight","1")
+    set_pane(mut b,"fmtRot","30")
+    pane_op(mut b,"fmt:place:absolute")
+    pane_op(mut b,"fmt:ok")
+    b.pages[0].selected = 16384+6
+    insert_shape(mut b,"rect",false)
+    b.pages[0].shapes[1].name = "Outline"
+    view_command(mut b,"shapeStyle:line:2")
+    pane_op(mut b,"fmt:open")
+    set_pane(mut b,"fmtRot","90")
+    pane_op(mut b,"fmt:place:oneCell")
+    pane_op(mut b,"fmt:ok")
+    b.pages[0].selected = 10*16384+1
+    assert insert_picture(mut b,png_bytes(40,20)?)
+    b.pages[0].shapes[2].name = "Cropped"
+    b.pages[0].shapes[2].crop = Crop { l: 10000,r: 20000 }
+    b.pages[0].shapes[2].frame.edit_as = "twoCell"
+    let spots: Vec<(u64,str)> = [(20*16384+1,"A"),(20*16384+4,"B"),(28*16384+1,"C")]
+    for (at,name) in spots {
+        b.pages[0].selected = at
+        insert_shape(mut b,"rect",false)
+        let n = b.pages[0].shapes.len()-1
+        b.pages[0].shapes[n].name = name.clone()
+    }
+    b.shape_picks = [3,4]
+    view_command(mut b,"shapeGroup")
+    b.shape_picks = [3,4]
+    view_command(mut b,"shapeGroup")
+    b.pages[0].shapes[3].name = "Outer"
+    b
+}
+
+priv fn named_shape(p: Page,name: str) -> FloatShape fails { Invalid } {
+    for s in p.shapes { if s.name==name { return s.clone() } }
+    fail .File
+}
+
+test "Excel shape format round trip" {
+    let b = shape_format_probe_book()?
+    let saved = workbook_bytes(b)?
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PROBE_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,saved)? }
+        if std.sys.Env.var("SHEETS_PROBE_IN") is .Some(path) { saved = std.sys.Fs.read(path)? }
+    }
+    let p = unpack(saved)?[0]
+    assert p.shapes.len()==4
+    let fill = named_shape(p,"Fill")?
+    let (_,_,cx,cy) = shape_box_emu(p,fill)
+    assert fill.fill==.Some(0xc00000) && fill.alpha==75000 && fill.line==.Some(0x00b050) && fill.line_w==31750 && fill.dash=="dash"
+    assert fill.rot==1800000 && shape_placement(fill)=="absolute" && (cx.to_i64()-1828800).abs()<12700 && (cy.to_i64()-914400).abs()<12700
+    let outline = named_shape(p,"Outline")?
+    assert outline.rot==5400000 && shape_placement(outline)=="oneCell" && outline.fill==.Some(0xffffff) && outline.line==.Some(theme_accent(p.theme,2))
+    let pic = named_shape(p,"Cropped")?
+    assert pic.kind=="pic" && (pic.crop.l-10000).abs()<100 && (pic.crop.r-20000).abs()<100 && pic.crop.t==0 && pic.crop.b==0 && shape_placement(pic)=="twoCell"
+    let outer = named_shape(p,"Outer")?
+    assert outer.kind=="group" && outer.members.len()==2 && outer.members[0].kind=="group" && outer.members[0].members.len()==2
+}

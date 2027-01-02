@@ -24,7 +24,7 @@ priv fn shape_boxes(b: Book,xs: Vec<Edge>,ys: Vec<Edge>,width: f32,height: f32) 
     let zoom = magnification(p)
     for n in 0..p.shapes.len() {
         let s = p.shapes[n]
-        let f = if b.chart_drag is .Some(d) && d.shape && d.index==n && d.tab==b.tab && d.moved { ChartFrame { area: d.area,left: d.left,top: d.top,right: d.right,bottom: d.bottom } } else { placed_frame(p,s) }
+        let f = if b.chart_drag is .Some(d) && d.shape && d.index==n && d.tab==b.tab && d.moved && d.handle!=KNOB_HANDLE { ChartFrame { area: d.area,left: d.left,top: d.top,right: d.right,bottom: d.bottom } } else { placed_frame(p,s) }
         if s.hidden { continue }
         let r = shape_rect(xs,ys,f.area,f,zoom)
         if r.x>=width || r.y>=height { continue }
@@ -32,7 +32,9 @@ priv fn shape_boxes(b: Book,xs: Vec<Edge>,ys: Vec<Edge>,width: f32,height: f32) 
         r.h = std.num.min(r.h,height-r.y)
         let line = s.kind=="line" || s.kind=="arrow"
         if r.w<1.0 && r.h<1.0 || !line && (r.w<2.0 || r.h<2.0) { continue }
-        boxes.push(ChartBox { index: n,rect: ui.Rect { w: std.num.max(r.w,2.0),h: std.num.max(r.h,2.0),..r },rot: if s.kind=="group" { 0 } else { s.rot } })
+        let turning = b.chart_drag is .Some(d) && d.shape && d.index==n && d.tab==b.tab && d.moved && d.handle==KNOB_HANDLE
+        let rot = if turning && b.chart_drag is .Some(d) { d.turn } else { s.rot }
+        boxes.push(ChartBox { index: n,rect: ui.Rect { w: std.num.max(r.w,2.0),h: std.num.max(r.h,2.0),..r },rot })
         if boxes.len()>=64 { break }
     }
     boxes
@@ -54,6 +56,43 @@ priv fn shape_handle(r: ui.Rect,x: f32,y: f32) -> u64 {
     if bottom && left { return 3 }
     if bottom && right { return 4 }
     0
+}
+
+// The rotation handle is handle 5 of a drag.
+priv const KNOB_HANDLE: u64 = 5
+
+priv fn turnable(b: Book,s: FloatShape) -> bool { !b.pages[b.tab].locked && !s.locked && s.kind!="diagram" && !b.shape_crop }
+
+// The center of the rotation handle: 22 pixels above the middle of the
+// frame's top edge, turned with the object about its center.
+priv fn knob_point(r: ui.Rect,rot: i64) -> (f32,f32) {
+    let a = rot.to_f32()/60000.0*3.14159265/180.0
+    let d = r.h/2.0+22.0
+    (r.x+r.w/2.0+d*std.f32.sin(a),r.y+r.h/2.0-d*std.f32.cos(a))
+}
+
+priv fn knob_hit(b: Book,boxes: Vec<ChartBox>,x: f32,y: f32) -> bool {
+    if !shape_active(b) || shape_picks(b).len()!=1 { return false }
+    let n = b.shape_index
+    if !turnable(b,b.pages[b.tab].shapes[n]) { return false }
+    for item in boxes {
+        if item.index!=n { continue }
+        let (kx,ky) = knob_point(item.rect,item.rot)
+        return (x-kx)*(x-kx)+(y-ky)*(y-ky)<=81.0
+    }
+    false
+}
+
+// Degrees clockwise from straight up, of the pointer about the object's
+// center, in EMU so zoom and line sizes do not matter. Shift snaps to 15°.
+priv fn knob_turn(p: Page,s: FloatShape,cell: u64,dx: u64,dy: u64,snap: bool) -> i64 {
+    let (x,y,cx,cy) = shape_box_emu(p,s)
+    let px = emu_span(p,true,0,0,cell%16384,dx).to_f64()-(x.to_f64()+cx.to_f64()/2.0)
+    let py = emu_span(p,false,0,0,cell/16384,dy).to_f64()-(y.to_f64()+cy.to_f64()/2.0)
+    let deg = std.f64.atan2(px,0.0-py)*180.0/3.14159265358979
+    if deg<0.0 { deg += 360.0 }
+    if snap { deg = (deg/15.0).round()*15.0 }
+    normal_turn((deg*60000.0).round().to_i64())
 }
 
 // The box a turned object covers: its frame turned about its center.
@@ -144,6 +183,25 @@ priv fn shape_drag_frame(p: Page,f: ChartFrame,handle: u64,dx: i64,dy: i64,snap:
     out
 }
 
+// A corner drag of an object with its aspect ratio locked: the larger
+// change wins and the opposite corner stays.
+priv fn aspect_frame(p: Page,original: ChartFrame,frame: ChartFrame,handle: u64) -> ChartFrame {
+    let t = FloatShape { frame: original.clone() }
+    let (x,y,ow,oh) = (emu_span(p,true,0,0,original.area.l,original.left),emu_span(p,false,0,0,original.area.t,original.top),shape_width_emu(p,original),shape_height_emu(p,original))
+    let nw = shape_width_emu(p,frame)
+    let nh = shape_height_emu(p,frame)
+    if ow==0 || oh==0 { return frame.clone() }
+    let scale = std.num.max(nw.to_f64()/ow.to_f64(),nh.to_f64()/oh.to_f64())
+    let tw = (ow.to_f64()*scale).to_u64()
+    let th = (oh.to_f64()*scale).to_u64()
+    let left = handle==1 || handle==3
+    let top = handle==1 || handle==2
+    let tx = if left { if x+ow>tw { x+ow-tw } else { 0 } } else { x }
+    let ty = if top { if y+oh>th { y+oh-th } else { 0 } } else { y }
+    place_shape_emu(p,mut t,tx,ty,tw,th)
+    ChartFrame { changed: frame.changed,..t.frame.clone() }
+}
+
 // The frame a drag to `cell` (with EMU offsets inside it) produces.
 priv fn shape_drag_result(p: Page,d: ChartDrag,f: ChartFrame,cell: u64,dx: u64,dy: u64,snap: bool) -> ChartFrame {
     let x = emu_between(p,true,d.cell%16384,d.dx,cell%16384,dx)
@@ -162,6 +220,7 @@ priv fn shape_press_at(mut b: Book,index: u64,cell: u64,dx: u64,dy: u64,handle: 
     b.context_menu = false
     b.picker = ""
     b.gesture = .None
+    if index!=b.shape_index || s.kind!="pic" { b.shape_crop = false }
     b.shape_index = index
     b.shape_picks = [index]
     b.shape_text = s.text.clone()
@@ -172,7 +231,8 @@ priv fn shape_press_at(mut b: Book,index: u64,cell: u64,dx: u64,dy: u64,handle: 
     if locked { b.info = "Protected object"
         return }
     let frame = placed_frame(p,s)
-    b.chart_drag = .Some(ChartDrag { tab: b.tab,index,resize: handle!=0,cell,area: frame.area,shape: true,handle,dx,dy })
+    b.chart_drag = .Some(ChartDrag { tab: b.tab,index,resize: handle!=0,cell,area: frame.area,shape: true,handle,dx,dy,turn: s.rot,
+        crop: b.shape_crop && s.kind=="pic" && handle>=1 && handle<=4 })
 }
 
 // Replace the sheet's objects in one undo step.
@@ -196,8 +256,25 @@ priv fn shape_motion(mut b: Book,d: ChartDrag,cell: u64,dx: u64,dy: u64,snap: bo
         return
     }
     let p = b.pages[b.tab]
+    if d.handle==KNOB_HANDLE {
+        let rot = knob_turn(p,p.shapes[i],cell,dx,dy,d.shift)
+        if !commit {
+            b.chart_drag = .Some(ChartDrag { turn: rot,moved: true,..d })
+            b.info = "Rotate object • ${trimmed_number(rot.to_f64()/60000.0,1)}°"
+            return
+        }
+        b.chart_drag = .None
+        if !d.moved || rot==p.shapes[i].rot { return }
+        let next = p.shapes.clone()
+        next[i].rot = rot
+        next[i].arranged = true
+        let gone = p.deleted_shapes.clone()
+        commit_shapes(mut b,move next,move gone,"Rotated to ${trimmed_number(rot.to_f64()/60000.0,1)}°")
+        return
+    }
     let original = placed_frame(p,p.shapes[i])
     let frame = shape_drag_result(p,d,original,cell,dx,dy,snap)
+    if p.shapes[i].lock_aspect && !d.crop && d.handle>=1 && d.handle<=4 { frame = aspect_frame(p,original,frame,d.handle) }
     let area = frame.area
     if !commit {
         b.chart_drag = .Some(ChartDrag { area,left: frame.left,top: frame.top,right: frame.right,bottom: frame.bottom,moved: true,..d })
@@ -209,6 +286,15 @@ priv fn shape_motion(mut b: Book,d: ChartDrag,cell: u64,dx: u64,dy: u64,snap: bo
     let next = b.pages[b.tab].shapes.clone()
     next[i].frame = ChartFrame { changed: true,..frame }
     settle_shape(b.pages[b.tab],mut next[i])
+    if d.crop {
+        let (x,y,cx,cy) = shape_box_emu(p,p.shapes[i])
+        let (nx,ny,ncx,ncy) = shape_box_emu(p,next[i])
+        next[i].crop = crop_for(x,y,cx,cy,p.shapes[i].crop,nx,ny,ncx,ncy)
+        next[i].painted = true
+        let gone = b.pages[b.tab].deleted_shapes.clone()
+        commit_shapes(mut b,move next,move gone,"Picture cropped")
+        return
+    }
     let gone = b.pages[b.tab].deleted_shapes.clone()
     commit_shapes(mut b,move next,move gone,"Object ${if d.handle!=0 { "resized" } else { "moved" }} to ${area_text(area)}")
 }
@@ -227,6 +313,7 @@ priv fn new_shape(p: Page,kind: str,text_box: bool,move frame: ChartFrame) -> Fl
     if kind=="pic" {
         s.fill = .None
         s.line = .None
+        s.lock_aspect = true
     }
     s.name = "${shape_label(s)} ${p.shapes.len()+1}"
     s
@@ -441,6 +528,7 @@ priv fn shape_command(mut b: Book,name: str) {
         return }
     if name=="shapeSelectObjects" { select_objects(mut b)
         return }
+    if shape_style_command(mut b,name) { return }
     let _ = arrange_command(mut b,name)
 }
 
@@ -468,6 +556,13 @@ priv fn shape_format_commands(b: Book,mut v: ui.View<Msg>,mut strip: RibbonStrip
         ribbon_button(mut strip,"smartArtText","Text Pane",accent,.Run { op: "smartart:pane" })
         ribbon_button(mut strip,"smartArtLayout","Change Layout",normal,.Run { op: "smartart:layout" })
     }
+    if s.kind=="pic" {
+        ribbon_button(mut strip,"cropPicture","Crop",if b.shape_crop { accent } else { normal },.ViewOption { name: "shapeCrop" })
+        if !crop_none(s.crop) { ribbon_button(mut strip,"resetCrop","Reset Crop",normal,.ViewOption { name: "shapeCropReset" }) }
+    } else if s.kind!="group" && s.kind!="diagram" {
+        ribbon_button(mut strip,"shapeStyles","Shape Styles",normal,.Ribbon { name: "Shape Styles" })
+    }
+    if s.kind!="diagram" && !s.equation { ribbon_button(mut strip,"formatPane","Format Pane",normal,.Run { op: "fmt:open" }) }
     ribbon_button(mut strip,"deleteShape","Delete",normal,.ViewOption { name: "shapeDelete" })
     ribbon_button(mut strip,"altText","Alt Text",normal,.Run { op: "alt:open" })
     arrange_buttons(mut strip,normal)
@@ -491,7 +586,48 @@ priv fn boxed_kind(s: FloatShape) -> bool {
     s.kind=="rect" || s.kind=="roundRect" || s.text_box || !(s.kind=="pic" || s.kind=="ellipse" || s.kind=="line" || s.kind=="arrow" || s.kind=="rightArrow" || s.kind=="group" || s.kind=="diagram")
 }
 
-priv fn styled_box(s: FloatShape) -> bool { boxed_kind(s) && quarter_turns(s.rot).is_some() }
+priv fn styled_box(s: FloatShape) -> bool { boxed_kind(s) && quarter_turns(s.rot).is_some() && s.dash.is_empty() }
+
+// The outline width in pixels at 100%: Excel's default is 1 pt shapes.
+priv fn stroke_px(s: FloatShape) -> f32 {
+    if s.line_w==0 { return if s.kind=="line" || s.kind=="arrow" { 1.5 } else { 1.0 } }
+    std.num.clamp(s.line_w.to_f32()/9525.0,0.5,40.0)
+}
+
+priv fn fill_ink(s: FloatShape,c: u32) -> ui.Color { ui.Color.from_rgb(c,std.num.clamp(s.alpha.to_f32()/100000.0,0.0,1.0)) }
+
+// Dash and gap lengths, in line widths, of each prstDash.
+priv fn dash_pattern(dash: str) -> Vec<f32> {
+    match dash {
+        "sysDot" => [1.0,1.0],
+        "sysDash" => [3.0,1.0],
+        "dash" => [4.0,3.0],
+        "dashDot" => [4.0,3.0,1.0,3.0],
+        "lgDash" => [8.0,3.0],
+        "lgDashDot" => [8.0,3.0,1.0,3.0],
+        "lgDashDotDot" => [8.0,3.0,1.0,3.0,1.0,3.0],
+        _ => [],
+    }
+}
+
+priv fn stroke_line(mut ctx: ui.canvas.Ctx,a: ui.canvas.Pt,z: ui.canvas.Pt,st: ui.canvas.StrokeStyle,dash: str) {
+    let pattern = dash_pattern(dash)
+    let len = a.dist(z)
+    if pattern.is_empty() || !(len>0.0) { ctx.line(a,z,st)
+        return }
+    let unit = std.num.max(st.width,1.0)
+    let at: f32 = 0.0
+    let k: u64 = 0
+    while at<len && k<4096 {
+        let step = pattern[k%pattern.len()]*unit
+        if k%2==0 {
+            let end = std.num.min(at+step,len)
+            ctx.line(ui.canvas.Pt { x: a.x+(z.x-a.x)*at/len,y: a.y+(z.y-a.y)*at/len },ui.canvas.Pt { x: a.x+(z.x-a.x)*end/len,y: a.y+(z.y-a.y)*end/len },st)
+        }
+        at += step
+        k += 1
+    }
+}
 
 @derive(Copy)
 priv struct Turn { w: f32,h: f32,dx: f32,dy: f32,turn: f32,flip_h: bool,flip_v: bool }
@@ -506,8 +642,8 @@ priv fn turn_point(t: Turn,q: ui.canvas.Pt) -> ui.canvas.Pt {
 // the w by h frame, flipped, turned about its center and moved into the
 // bw by bh box the turned frame covers.
 priv fn paint_geometry(mut ctx: ui.canvas.Ctx,s: FloatShape,w: f32,h: f32,bw: f32,bh: f32) {
-    let fill: Option<ui.Color> = if s.fill is .Some(c) { .Some(ui.Color.from_rgb(c,1.0)) } else { .None }
-    let stroke: Option<ui.canvas.StrokeStyle> = if s.line is .Some(c) { .Some(ui.canvas.StrokeStyle { width: 1.5,ink: ui.Color.from_rgb(c,1.0) }) } else { .None }
+    let fill: Option<ui.Color> = if s.fill is .Some(c) { .Some(fill_ink(s,c)) } else { .None }
+    let stroke: Option<ui.canvas.StrokeStyle> = if s.line is .Some(c) { .Some(ui.canvas.StrokeStyle { width: std.num.max(stroke_px(s),1.5),ink: ui.Color.from_rgb(c,1.0) }) } else { .None }
     let center = ui.canvas.Pt { x: w/2.0,y: h/2.0 }
     let turn = s.rot.to_f32()/60000.0*3.14159265/180.0
     let dx = (bw-w)/2.0
@@ -518,7 +654,7 @@ priv fn paint_geometry(mut ctx: ui.canvas.Ctx,s: FloatShape,w: f32,h: f32,bw: f3
         let a = turn_point(turn_at,ui.canvas.Pt { x: if s.flip_h { w } else { 0.0 },y: if s.flip_v { h } else { 0.0 } })
         let z = turn_point(turn_at,ui.canvas.Pt { x: if s.flip_h { 0.0 } else { w },y: if s.flip_v { 0.0 } else { h } })
         let st = stroke ?? ui.canvas.StrokeStyle { width: 1.5,ink: ui.Color.from_rgb(0x4472c4,1.0) }
-        ctx.line(a,z,st)
+        stroke_line(mut ctx,a,z,st,s.dash)
         if s.kind=="arrow" {
             let len = std.num.max(a.dist(z),1.0)
             let ux = (z.x-a.x)/len
@@ -557,22 +693,110 @@ priv fn paint_geometry(mut ctx: ui.canvas.Ctx,s: FloatShape,w: f32,h: f32,bw: f3
         }
     }
     if stroke is .Some(st) {
-        for i in 0..points.len() { ctx.line(points[i],points[(i+1)%points.len()],st) }
+        for i in 0..points.len() { stroke_line(mut ctx,points[i],points[(i+1)%points.len()],st,s.dash) }
     }
 }
 
-// The texture key of a picture: its media, or a turned or flipped copy.
+// The texture key of a picture: its media, or a turned, flipped or
+// cropped copy. Copies at other angles depend on the frame's shape too.
 priv fn media_variant(s: FloatShape) -> str {
-    let q = quarter_turns(s.rot) ?? ((normal_turn(s.rot)+2700000)/5400000%4).to_u64()
-    if q==0 && !s.flip_h && !s.flip_v { return s.media.clone() }
-    "${s.media}#$q${if s.flip_h { "h" } else { "" }}${if s.flip_v { "v" } else { "" }}"
+    let flips = "${if s.flip_h { "h" } else { "" }}${if s.flip_v { "v" } else { "" }}"
+    if crop_none(s.crop) && quarter_turns(s.rot) is .Some(q) {
+        if q==0 && !s.flip_h && !s.flip_v { return s.media.clone() }
+        return "${s.media}#$q$flips"
+    }
+    let aspect = if s.cx>0 && s.cy>0 { s.cx*1000/s.cy } else { 1000 }
+    let c = s.crop
+    "${s.media}#r${normal_turn(s.rot)/6000}${flips}c${c.l},${c.t},${c.r},${c.b}a$aspect"
+}
+
+// A picture cropped by s.crop, stretched to the frame's shape, flipped and
+// turned by any angle about its center, in the box the turned frame covers.
+// Corners outside the turned frame are transparent. At most 1024 pixels on
+// the frame's longer side.
+priv fn posed_image(pic: image.Image,s: FloatShape) -> image.Image {
+    let sw = pic.w.to_f64()
+    let sh = pic.h.to_f64()
+    let c = s.crop
+    let x0 = c.l.to_f64()/100000.0*sw
+    let y0 = c.t.to_f64()/100000.0*sh
+    let rw = std.num.max(sw-c.r.to_f64()/100000.0*sw-x0,1.0)
+    let rh = std.num.max(sh-c.b.to_f64()/100000.0*sh-y0,1.0)
+    let aspect = if s.cx>0 && s.cy>0 { s.cx.to_f64()/s.cy.to_f64() } else { rw/rh }
+    let fw = rw
+    let fh = rw/aspect
+    let big = std.num.max(fw,fh)
+    let scale = if big>1024.0 { 1024.0/big } else if big<8.0 { 8.0/big } else { 1.0 }
+    fw = std.num.max(fw*scale,1.0)
+    fh = std.num.max(fh*scale,1.0)
+    let a = (s.rot/6000*6000).to_f64()/60000.0*3.14159265358979/180.0
+    let cs = std.f64.cos(a)
+    let sn = std.f64.sin(a)
+    let ow = std.num.max((fw*cs.abs()+fh*sn.abs()).round(),1.0).to_u64()
+    let oh = std.num.max((fw*sn.abs()+fh*cs.abs()).round(),1.0).to_u64()
+    let pixels: Vec<u8> = []
+    let w = pic.w.to_u64()
+    for oy in 0..oh {
+        for ox in 0..ow {
+            let u = ox.to_f64()+0.5-ow.to_f64()/2.0
+            let v = oy.to_f64()+0.5-oh.to_f64()/2.0
+            let fx = u*cs+v*sn+fw/2.0
+            let fy = v*cs-u*sn+fh/2.0
+            let gx = if s.flip_h { fw-fx } else { fx }
+            let gy = if s.flip_v { fh-fy } else { fy }
+            let sx = x0+gx/fw*rw
+            let sy = y0+gy/fh*rh
+            if fx<0.0 || fy<0.0 || fx>=fw || fy>=fh || sx<0.0 || sy<0.0 || sx>=sw || sy>=sh {
+                for _ in 0..4 { pixels.push(0) }
+                continue
+            }
+            let at = (sy.to_u64()*w+sx.to_u64())*4
+            for k in 0..4 { pixels.push(pic.pixels[at+k]) }
+        }
+    }
+    image.Image { w: ow.to_u32(),h: oh.to_u32(),pixels }
+}
+
+// The EMU size an object is drawn at now.
+priv fn pose_size(p: Page,s: FloatShape) -> (u64,u64) {
+    let f = placed_frame(p,s)
+    (shape_width_emu(p,f),shape_height_emu(p,f))
+}
+
+// One object of a group as drawn: the center and size of its frame in the
+// top group's box, and in `shape` its turn with the groups that hold it
+// and its EMU size (for picture copies).
+priv struct Leaf { shape: FloatShape = FloatShape {},x: f64 = 0.0,y: f64 = 0.0,w: f64 = 0.0,h: f64 = 0.0 }
+
+// Each group turns its members about its own center, groups in groups too.
+priv fn group_leaves(members: Vec<GroupMember>,gx: f64,gy: f64,gw: f64,gh: f64,rot: i64,ecx: f64,ecy: f64,mut out: Vec<Leaf>) {
+    let a = rot.to_f64()/60000.0*3.14159265358979/180.0
+    let cs = std.f64.cos(a)
+    let sn = std.f64.sin(a)
+    for m in members {
+        if out.len()>=256 { return }
+        let mx = (m.fx+m.fw/2.0-0.5)*gw
+        let my = (m.fy+m.fh/2.0-0.5)*gh
+        let x = gx+mx*cs-my*sn
+        let y = gy+mx*sn+my*cs
+        let turn = normal_turn(rot+m.rot)
+        if m.kind=="group" {
+            group_leaves(m.members,x,y,m.fw*gw,m.fh*gh,turn,ecx*m.fw,ecy*m.fh,mut out)
+            continue
+        }
+        let c = member_shape(m)
+        c.rot = turn
+        c.cx = std.num.max(ecx*m.fw,0.0).to_u64()
+        c.cy = std.num.max(ecy*m.fh,0.0).to_u64()
+        out.push(Leaf { shape: move c,x,y,w: m.fw*gw,h: m.fh*gh })
+    }
 }
 
 priv fn shape_look(mut v: ui.View<Msg>,s: FloatShape,w: f32,h: f32) -> ui.StyleId {
     if !styled_box(s) { return v.style(ui.Style { clip_children: true }) }
     let radius = if s.kind=="roundRect" { std.num.min(w,h)*0.1667 } else { 0.0 }
-    v.style(ui.Style { bg: if s.fill is .Some(c) { color(c) } else { .None },border: if s.line is .Some(c) { color(c) } else { .None },
-        border_w: if s.line.is_some() { 1.0 } else { 0.0 },radius,clip_children: true })
+    v.style(ui.Style { bg: if s.fill is .Some(c) { .Some(fill_ink(s,c)) } else { .None },border: if s.line is .Some(c) { color(c) } else { .None },
+        border_w: if s.line.is_some() { stroke_px(s) } else { 0.0 },radius,clip_children: true })
 }
 
 // The picture, painted geometry and text of one object in a bw by bh box.
@@ -624,12 +848,16 @@ priv fn selection_marks(mut v: ui.View<Msg>,handles: bool) {
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0,y: 0.0,w: 7.0,h: 7.0 },pin_x: .End,pin_y: .End,fill: ink })
 }
 
-// A group draws its members at their fractions of its box.
-priv fn group_members(mut v: ui.View<Msg>,b: Book,s: FloatShape,w: f32,h: f32) {
-    for k in 0..s.members.len() {
-        let m = s.members[k]
-        let c = member_shape(m)
-        let cr = ui.Rect { x: m.fx.to_f32()*w,y: m.fy.to_f32()*h,w: m.fw.to_f32()*w,h: m.fh.to_f32()*h }
+// A group draws its members at their fractions of its w by h frame,
+// turned with it about its center, in the bw by bh box the turned frame
+// covers. Groups in groups draw the same way inside it.
+priv fn group_members(mut v: ui.View<Msg>,b: Book,s: FloatShape,w: f32,h: f32,bw: f32,bh: f32) {
+    let leaves: Vec<Leaf> = []
+    group_leaves(s.members,bw.to_f64()/2.0,bh.to_f64()/2.0,w.to_f64(),h.to_f64(),s.rot,s.cx.to_f64(),s.cy.to_f64(),mut leaves)
+    for k in 0..leaves.len() {
+        let leaf = leaves[k]
+        let c = leaf.shape.clone()
+        let cr = ui.Rect { x: (leaf.x-leaf.w/2.0).to_f32(),y: (leaf.y-leaf.h/2.0).to_f32(),w: leaf.w.to_f32(),h: leaf.h.to_f32() }
         if cr.w<1.0 && cr.h<1.0 { continue }
         let tr = turned_rect(cr,c.rot)
         let look = shape_look(mut v,c,tr.w,tr.h)
@@ -650,6 +878,9 @@ priv fn floating_shape(mut v: ui.View<Msg>,b: Book,item: ChartBox) {
     let frame = item.rect
     let r = turned_rect(frame,item.rot)
     let s = b.pages[b.tab].shapes[n].clone()
+    let (pcx,pcy) = pose_size(b.pages[b.tab],s)
+    s.cx = pcx
+    s.cy = pcy
     let held = shape_held(b,n)
     let primary = held && b.shape_index==n
     // The equation being typed in Shape Format builds up as it is typed.
@@ -658,8 +889,16 @@ priv fn floating_shape(mut v: ui.View<Msg>,b: Book,item: ChartBox) {
     let container = ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { left: std.num.max(0.0,r.x),top: std.num.max(0.0,r.y),specified: true } }
     v.row("shape$n",container) { mut v =>
         v.stack("object",ui.Box { w: .Fixed(r.w),h: .Fixed(r.h),style: look }) { mut v =>
-            if s.kind=="group" { group_members(mut v,b,s,r.w,r.h) } else { shape_content(mut v,b,s,frame.w,frame.h,r.w,r.h) }
+            if s.kind=="group" { group_members(mut v,b,s,frame.w,frame.h,r.w,r.h) } else { shape_content(mut v,b,s,frame.w,frame.h,r.w,r.h) }
             if held { selection_marks(mut v,primary) }
+        }
+    }
+    // The rotation handle above the selected object, turned with it.
+    if primary && shape_picks(b).len()==1 && turnable(b,s) {
+        let (kx,ky) = knob_point(frame,item.rot)
+        let knob = v.style(ui.Style { bg: color(0xffffff),border: color(0x107c41),border_w: 1.5,radius: 6.0 })
+        v.row("turn$n",ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { left: std.num.max(0.0,kx-6.0),top: std.num.max(0.0,ky-6.0),specified: true } }) { mut v =>
+            v.rect("knob",ui.Box { w: .Fixed(12.0),h: .Fixed(12.0),style: knob })
         }
     }
 }
@@ -697,8 +936,12 @@ priv fn shown_pictures(p: Page) -> Vec<FloatShape> {
     let out: Vec<FloatShape> = []
     for s in p.shapes {
         if s.hidden { continue }
-        if s.kind=="pic" { out.push(s.clone()) }
-        for m in s.members { if m.kind=="pic" { out.push(member_shape(m)) } }
+        let (cx,cy) = pose_size(p,s)
+        if s.kind=="pic" { out.push(FloatShape { cx,cy,..s.clone() }) }
+        if s.kind!="group" { continue }
+        let leaves: Vec<Leaf> = []
+        group_leaves(s.members,0.0,0.0,1.0,1.0,s.rot,cx.to_f64(),cy.to_f64(),mut leaves)
+        for leaf in leaves { if leaf.shape.kind=="pic" { out.push(leaf.shape.clone()) } }
     }
     out
 }
@@ -732,8 +975,7 @@ priv fn decode_shape_media(mut b: Book) {
         let px = base.w.to_u64()*base.h.to_u64()
         if b.shape_pixels+px>33554432 { continue }
         b.shape_pixels += px
-        let q = quarter_turns(s.rot) ?? ((normal_turn(s.rot)+2700000)/5400000%4).to_u64()
-        let copy = turned_image(base,q,s.flip_h,s.flip_v)
+        let copy = if crop_none(s.crop) && quarter_turns(s.rot) is .Some(q) { turned_image(base,q,s.flip_h,s.flip_v) } else { posed_image(base,s) }
         b.shape_images.insert(key,move copy)
     }
 }
