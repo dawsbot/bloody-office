@@ -21,7 +21,7 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 87 | 40 | 26 |
+| Ribbon commands (below) | 87 | 44 | 24 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
 
@@ -69,6 +69,13 @@ A later change added Recommended Charts and listed the Excel 2016 chart
 types (Waterfall, Histogram, Treemap, Sunburst, Funnel) apart from Maps,
 which is still missing. The Charts row was split, so the totals differ.
 Before it the ribbon counts were 87 / 31 / 29.
+A later change added Arrange (Bring Forward, Send Backward, Align, Group,
+Rotate), Select Objects and the Selection Pane. Before it the ribbon
+counts were 87 / 33 / 28.
+
+A later change added Header & Footer, Page Layout view, Custom Views and
+Background. The Text and Workbook Views rows were split, so the totals
+differ. Before it the ribbon counts were 87 / 40 / 26.
 
 ## File (Backstage)
 
@@ -149,7 +156,8 @@ Before it the ribbon counts were 87 / 31 / 29.
 | Links | Link | yes | |
 | Comments | Comment (threaded) | missing | Notes work |
 | Text | Text Box | partial | Inserts a white box with a gray outline at the selected cell; type its text in **Shape Format**. Text is one font and size; rich text and fonts from the file are drawn plain |
-| Text | Header & Footer, WordArt, Signature Line, Object | missing | |
+| Text | Header & Footer | partial | New. Opens the editor (and Page Layout view, as in Excel) with left, centre and right boxes for the header, footer and, when turned on, the first-page and even-page versions. Buttons insert Page Number, Number of Pages, Date, Time, File Path, File Name, Sheet Name, Bold, Italic and Underline, and common presets; fields show as `&[Page]` like Excel's dialog. Different First Page, Different Odd & Even Pages, Scale with Document and Align with Page Margins. OK is one undo step. Saved and read as `<headerFooter>` with Excel's codes (`&L &C &R`, `&P &N &D &T &F &A &Z`, `&"font,style"`, size, `&B &I &U &S`, `&K` colours). Print preview and printed or PDF pages draw them in the page margins with live page numbers; the Print pane sample shows them. Pictures in headers (`&G`) and theme colours are not drawn, and a whole section prints in its first run's font |
+| Text | WordArt, Signature Line, Object | missing | |
 | Symbols | Equation, Symbol | missing | |
 | Cells | Row Above, Column Left, Worksheet | partial | Excel puts these on Home → Cells |
 
@@ -163,7 +171,7 @@ Before it the ribbon counts were 87 / 31 / 29.
 | Page Setup | Margins, Orientation, Size | yes | In the Print pane |
 | Page Setup | Print Area | yes | |
 | Page Setup | Breaks | yes | Insert, Remove and Reset All; saved as rowBreaks and colBreaks, and shifted by row and column inserts |
-| Page Setup | Background | missing | |
+| Page Setup | Background | partial | New. **Background** picks a PNG or JPEG that is tiled behind the cells at its own size (scaled with zoom) and never printed; **Delete Background** removes it. Both undo. Saved and read as the worksheet `<picture r:id>` with an image part. Gridlines are not drawn over the picture |
 | Page Setup | Print Titles | yes | |
 | Scale to Fit | Width, Height, Scale | yes | Saved as pageSetup scale, fitToWidth and fitToHeight with fitToPage |
 | Sheet Options | Gridlines and Headings (view and print) | partial | Print gridlines and view gridlines; no headings toggle |
@@ -239,7 +247,8 @@ Before it the ribbon counts were 87 / 31 / 29.
 | Sheet View | Keep, Exit, New, Options | missing | |
 | Workbook Views | Normal | yes | |
 | Workbook Views | Page Break Preview | partial | Shows manual and estimated automatic breaks and grays cells outside the print area; not saved with the sheet view |
-| Workbook Views | Page Layout, Custom Views | missing | |
+| Workbook Views | Page Layout | partial | New. Saved as `view="pageLayout"` on the sheet view. Shows a ruler in inches from the left margin, the first page's header and footer in three boxes above and below the grid (click one to edit it) and gray gaps where pages break. The grid still scrolls as one sheet: pages are not drawn side by side with their own margins |
+| Workbook Views | Custom Views | partial | New. Add, Show and Delete views. A view keeps each sheet's selection, zoom and view mode, and, when chosen, print settings with the header and footer, and hidden rows and columns; Show also moves to the sheet that was active. Saved and read as `<customWorkbookViews>`, `<customSheetViews>` and the `Z_<GUID>_.wvu.Rows` and `.wvu.Cols` names. Filter settings in imported views are kept but not applied; Add and Delete do not undo, as in Excel |
 | Show | Gridlines | yes | |
 | Show | Formula Bar, Headings, Ruler | partial | Formula bar expands and collapses; it cannot be hidden |
 | Zoom | Zoom In, Zoom Out, 100% | yes | |

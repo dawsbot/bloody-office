@@ -132,6 +132,23 @@ has not run.
 | [x] | VBA `Shapes` (Count, Item by index or name, AddShape, AddTextbox, Left, Top, Width, Height, Name, Type, Delete, `TextFrame2.TextRange.Text`, `TextFrame.Characters.Text`, ZOrder, ZOrderPosition, Rotation, IncrementRotation, Flip, Visible, `Shapes.Range(...)` with Count, Item, Group, Ungroup and ZOrder, and `Shape.Ungroup`); see [VBA.md](VBA.md) | Tested in Sheets |
 | [ ] | Drawing turned groups and turned text glyphs, pictures at angles other than quarter turns, groups in groups, effects, gradients, pictures from a URL, cropping, alt text editing, charts in the z-order, charts on copied sheets, copying and pasting charts, and keeping an object's unknown XML when it is copied (copies are rebuilt from the fields Sheets reads, so text formatting beyond the first run's color is dropped) | Not started |
 
+### Page headers, views and backgrounds
+
+| | Feature | Excel |
+|---|---|---|
+| [x] | `<headerFooter>` with oddHeader, oddFooter, evenHeader, evenFooter, firstHeader and firstFooter and the differentFirst, differentOddEven, scaleWithDoc and alignWithMargins flags is read and written; copies inside `customSheetViews` are left alone. An unedited sheet saves byte for byte | Tested in Sheets |
+| [x] | Header codes: `&L`, `&C`, `&R` sections (text before the first goes to the centre), `&P` (with `&P+n`), `&N`, `&D`, `&T`, `&F`, `&A`, `&Z`, `&&`, `&"font,style"`, font size, `&B`, `&I`, `&U`, `&E`, `&S` and `&KRRGGBB` | Tested in Sheets |
+| [x] | Print preview puts headers and footers in CSS page margin boxes with `counter(page)` and `counter(pages)`, with `:first` and `:left` pages for the first-page and even-page versions | Tested in Sheets |
+| [ ] | Header pictures (`&G`, `legacyDrawingHF`), theme colours (`&K01+000`), mixed fonts in one section on the printed page, and page counts that restart for each sheet of a workbook print | Not started |
+| [x] | The first `sheetView`'s `view="pageLayout"` is read and written; other view values are kept | Tested in Sheets |
+| [x] | `customWorkbookViews` (name, GUID, active sheet, includePrintSettings, includeHiddenRowCol) and each sheet's `customSheetView` (scale, view, selection, pageMargins, printOptions, pageSetup, headerFooter) are read; new views are written with the same elements, and imported views are written back unchanged | Tested in Sheets |
+| [x] | Hidden rows and columns of a view are the hidden `Z_<GUID>_.wvu.Rows` and `.wvu.Cols` defined names; they stay out of the Name Manager and are removed with their view | Tested in Sheets |
+| [ ] | Custom view filter settings (`autoFilter` in the view, `.wvu.FilterData`), print areas and titles in views, hidden sheets and window size | Kept in imported views, not applied |
+| [x] | Sheet background: the worksheet `<picture r:id>` and its image relationship are read; Background writes a new media part and relationship, Delete Background removes the element and the relationship | Tested in Sheets |
+
+None of the headers, custom views and backgrounds Sheets writes has been
+opened in desktop Excel yet.
+
 Column widths in Sheets are in pixels with a wider default than Excel, so a
 one-cell or absolute anchor keeps its size in EMU but can land over
 different cells than in Excel. The line-shift rules follow Excel's

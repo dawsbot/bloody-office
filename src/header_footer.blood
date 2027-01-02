@@ -1,0 +1,480 @@
+namespace sheets
+
+// Insert > Header & Footer: the worksheet <headerFooter> element and Excel's
+// code syntax. A header is one string with &L, &C and &R sections; &P, &N,
+// &D, &T, &F, &A and &Z stand for fields and &B, &I, &U, &S, &"font,style",
+// &size and &Kcolour change the look of the text after them.
+
+@derive(Eq)
+priv struct HeaderFooter {
+    odd_header: str = "",
+    odd_footer: str = "",
+    even_header: str = "",
+    even_footer: str = "",
+    first_header: str = "",
+    first_footer: str = "",
+    different_first: bool = false,
+    different_odd_even: bool = false,
+    scale_with_doc: bool = true,
+    align_with_margins: bool = true,
+}
+
+// What the field codes stand for on one printed page.
+priv struct HfContext {
+    page: u64 = 1,
+    pages: u64 = 1,
+    date: str = "",
+    time: str = "",
+    file: str = "",
+    path: str = "",
+    sheet: str = "",
+}
+
+@derive(Eq)
+priv struct HfRun {
+    text: str = "",
+    bold: bool = false,
+    italic: bool = false,
+    underline: bool = false,
+    strike: bool = false,
+    size: u64 = 0,
+    font: str = "",
+    ink: Option<u32> = .None,
+}
+
+priv const HF_PARTS: [str; 6] = ["oddHeader","oddFooter","evenHeader","evenFooter","firstHeader","firstFooter"]
+
+priv fn hf_part(h: HeaderFooter,index: u64) -> str {
+    match index {
+        0 => h.odd_header.clone(), 1 => h.odd_footer.clone(), 2 => h.even_header.clone(),
+        3 => h.even_footer.clone(), 4 => h.first_header.clone(), _ => h.first_footer.clone(),
+    }
+}
+
+priv fn set_hf_part(mut h: HeaderFooter,index: u64,text: str) {
+    match index {
+        0 => h.odd_header = text.clone(), 1 => h.odd_footer = text.clone(), 2 => h.even_header = text.clone(),
+        3 => h.even_footer = text.clone(), 4 => h.first_header = text.clone(), _ => h.first_footer = text.clone(),
+    }
+}
+
+priv fn hf_empty(h: HeaderFooter) -> bool { h==(HeaderFooter {}) }
+
+// Which header (footer when `footer`) a page uses: 0 odd, 2 even, 4 first.
+priv fn hf_page_part(h: HeaderFooter,page: u64,footer: bool) -> u64 {
+    let base = if page==1 && h.different_first { 4 } else if page%2==0 && h.different_odd_even { 2 } else { 0 }
+    base+(if footer { 1 } else { 0 })
+}
+
+// Split a code string into its left, centre and right sections. Text
+// before the first section code belongs to the centre, as in Excel.
+priv fn hf_sections(code: str) -> Vec<str> {
+    let out: Vec<str> = ["","",""]
+    let current: u64 = 1
+    let i: u64 = 0
+    while i<code.len() {
+        if code.byte(i)==38 && i+1<code.len() {
+            let c = code.byte(i+1)
+            if c==76 || c==67 || c==82 {
+                current = if c==76 { 0 } else if c==67 { 1 } else { 2 }
+                i += 2
+                continue
+            }
+            out[current].push(code[i..i+2])
+            i += 2
+            continue
+        }
+        let end = i+1
+        while end<code.len() && code.byte(end)!=38 { end += 1 }
+        out[current].push(code[i..end])
+        i = end
+    }
+    out
+}
+
+priv fn hf_join(sections: Vec<str>) -> str {
+    let out = ""
+    let marks = ["&L","&C","&R"]
+    for i in 0..3 {
+        if i<sections.len() && !sections[i].is_empty() {
+            out.push(marks[i])
+            out.push(sections[i])
+        }
+    }
+    out
+}
+
+priv const HF_FIELDS: [str; 8] = ["P","N","D","T","F","A","Z","G"]
+priv const HF_NAMES: [str; 8] = ["&[Page]","&[Pages]","&[Date]","&[Time]","&[File]","&[Tab]","&[Path]","&[Picture]"]
+
+// The editor shows fields as Excel's dialog does: &[Page] for &P.
+priv fn hf_display(code: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i<code.len() {
+        if code.byte(i)==38 && i+1<code.len() {
+            let pair = code[i+1..i+2]
+            let named = false
+            for n in 0..8 {
+                if pair==HF_FIELDS[n] {
+                    out.push(HF_NAMES[n])
+                    named = true
+                }
+            }
+            if !named { out.push(code[i..i+2]) }
+            i += 2
+            continue
+        }
+        out.push(code[i..i+1])
+        i += 1
+    }
+    out
+}
+
+priv fn hf_stored(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i<text.len() {
+        if text.byte(i)==38 && i+1<text.len() {
+            if text.byte(i+1)==38 {
+                out.push("&&")
+                i += 2
+                continue
+            }
+            let found = false
+            for n in 0..8 {
+                let name = HF_NAMES[n]
+                if !found && i+name.len()<=text.len() && text[i..i+name.len()]==name {
+                    out.push("&${HF_FIELDS[n]}")
+                    i += name.len()
+                    found = true
+                }
+            }
+            if found { continue }
+        }
+        out.push(text[i..i+1])
+        i += 1
+    }
+    out
+}
+
+priv fn hf_field(c: u8,ctx: HfContext) -> str {
+    match c {
+        80 => "${ctx.page}", 78 => "${ctx.pages}", 68 => ctx.date.clone(), 84 => ctx.time.clone(),
+        70 => ctx.file.clone(), 65 => ctx.sheet.clone(), 90 => ctx.path.clone(), _ => "",
+    }
+}
+
+priv fn hf_push(mut runs: Vec<HfRun>,look: HfRun,text: str) {
+    if text.is_empty() { return }
+    let n = runs.len()
+    if n>0 && (HfRun { text: "",..runs[n-1].clone() })==look { runs[n-1].text.push(text) }
+    else { runs.push(HfRun { text: text.clone(),..look.clone() }) }
+}
+
+priv fn hf_digit(c: u8) -> bool { c>=48 && c<=57 }
+
+// One section's text with its fields filled in, as runs of one look.
+priv fn hf_runs(section: str,ctx: HfContext) -> Vec<HfRun> {
+    let runs: Vec<HfRun> = []
+    let look = HfRun {}
+    let i: u64 = 0
+    while i<section.len() {
+        let b = section.byte(i)
+        if b!=38 || i+1>=section.len() {
+            let end = i+1
+            while end<section.len() && section.byte(end)!=38 { end += 1 }
+            hf_push(mut runs,look,section[i..end].clone())
+            i = end
+            continue
+        }
+        let c = section.byte(i+1)
+        i += 2
+        if c==38 { hf_push(mut runs,look,"&") }
+        else if c==80 {
+            // &P+1 and &P-1 offset the page number.
+            let page = ctx.page.to_i64()
+            if i<section.len() && (section.byte(i)==43 || section.byte(i)==45) && i+1<section.len() && hf_digit(section.byte(i+1)) {
+                let minus = section.byte(i)==45
+                let end = i+1
+                while end<section.len() && hf_digit(section.byte(end)) && end<i+6 { end += 1 }
+                let shift = (std.num.parse_u64(section[i+1..end]) ?? 0).to_i64()
+                page = if minus { page-shift } else { page+shift }
+                i = end
+            }
+            hf_push(mut runs,look,"$page")
+        }
+        else if c==78 || c==68 || c==84 || c==70 || c==65 || c==90 { hf_push(mut runs,look,hf_field(c,ctx)) }
+        else if c==66 { look.bold = !look.bold }
+        else if c==73 { look.italic = !look.italic }
+        else if c==85 || c==69 { look.underline = !look.underline }
+        else if c==83 { look.strike = !look.strike }
+        else if c==34 {
+            let end = i
+            while end<section.len() && section.byte(end)!=34 { end += 1 }
+            let spec = section[i..end].clone()
+            i = std.num.min(end+1,section.len())
+            let comma = spec.find(",") ?? spec.len()
+            let family = spec[0..comma].trim()
+            if family!="-" && !family.is_empty() { look.font = family.clone() }
+            if comma<spec.len() {
+                let rest = spec[comma+1..spec.len()].clone()
+                let style = std.text.ascii_lower_str(rest).clone()
+                look.bold = style.contains("bold")
+                look.italic = style.contains("italic") || style.contains("oblique")
+            }
+        }
+        else if hf_digit(c) {
+            let end = i
+            while end<section.len() && end<i+2 && hf_digit(section.byte(end)) { end += 1 }
+            look.size = std.num.parse_u64(section[i-1..end]) ?? 0
+            i = end
+        }
+        else if c==75 {
+            if i+6<=section.len() {
+                let spec = section[i..i+6].clone()
+                look.ink = rule_rgb(spec)
+                // Theme colours (&K01+000) keep the default ink.
+                i += 6
+            }
+        }
+    }
+    runs
+}
+
+priv fn hf_plain(runs: Vec<HfRun>) -> str {
+    let out = ""
+    for r in runs { out.push(r.text) }
+    out
+}
+
+priv fn hf_text(code: str,section: u64,ctx: HfContext) -> str {
+    let parts = hf_sections(code)
+    hf_plain(hf_runs(parts[section],ctx))
+}
+
+// Read <headerFooter> from the worksheet, not the copies in custom views.
+priv fn read_header_footer(text: str) -> HeaderFooter fails { Invalid } {
+    let out = HeaderFooter {}
+    let found = sheet_breaks(text,"headerFooter")?
+    if found.is_empty() { return out }
+    let e = found[0]
+    parse_header_footer(text[e.tag.start..e.end])?
+}
+
+priv fn hf_flag(t: xml.Token,text: str,name: str,default: bool) -> bool {
+    let v = attr(t,text,name)
+    if v.is_empty() { return default }
+    v=="1" || v=="true"
+}
+
+priv fn parse_header_footer(node: str) -> HeaderFooter fails { Invalid } {
+    let out = HeaderFooter {}
+    let root = element(node,"headerFooter")?
+    out.different_first = hf_flag(root.tag,node,"differentFirst",false)
+    out.different_odd_even = hf_flag(root.tag,node,"differentOddEven",false)
+    out.scale_with_doc = hf_flag(root.tag,node,"scaleWithDoc",true)
+    out.align_with_margins = hf_flag(root.tag,node,"alignWithMargins",true)
+    for n in 0..6 {
+        let items = elements(node,HF_PARTS[n])?
+        if items.is_empty() || items[0].tag.kind is .EmptyTag { continue }
+        set_hf_part(mut out,n,xml.decode(node[items[0].tag.end..items[0].close]))
+    }
+    out
+}
+
+priv fn header_footer_xml(h: HeaderFooter) -> str {
+    if hf_empty(h) { return "" }
+    let out = "<headerFooter"
+    if h.different_odd_even { out.push(" differentOddEven=\"1\"") }
+    if h.different_first { out.push(" differentFirst=\"1\"") }
+    if !h.scale_with_doc { out.push(" scaleWithDoc=\"0\"") }
+    if !h.align_with_margins { out.push(" alignWithMargins=\"0\"") }
+    out.push(">")
+    for n in 0..6 {
+        let value = hf_part(h,n)
+        if value.is_empty() { continue }
+        out.push("<${HF_PARTS[n]}>${hf_escaped(value)}</${HF_PARTS[n]}>")
+    }
+    out.push("</headerFooter>")
+    out
+}
+
+priv fn hf_escaped(text: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    xml.escape_text(mut bytes,text)
+    bytes.to_str() ?? ""
+}
+
+priv const HF_FOLLOWING: [str; 14] = ["rowBreaks","colBreaks","customProperties","cellWatches","ignoredErrors","smartTags","drawing","legacyDrawing","legacyDrawingHF","picture","oleObjects","controls","webPublishItems","tableParts"]
+
+priv fn patch_header_footer(source: str,h: HeaderFooter) -> str fails { Invalid } {
+    let node = header_footer_xml(h)
+    let found = sheet_breaks(source,"headerFooter")?
+    if !found.is_empty() { return replace_element(source,found[0],node) }
+    if node.is_empty() { return source.clone() }
+    let following: Vec<str> = []
+    for name in HF_FOLLOWING { following.push(name.clone()) }
+    following.push("extLst")
+    insert_xml(source,"worksheet",following,node)?
+}
+
+// Print preview: CSS margin boxes carry each page's number in the browser.
+priv fn css_string(text: str) -> str {
+    let out = "\""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c==34 || c==92 { out.push("\\${text[i..i+1]}") }
+        else if c==10 { out.push("\\A ") }
+        else if c<32 { out.push(" ") }
+        else { out.push(text[i..i+1]) }
+    }
+    out.push("\"")
+    out
+}
+
+// CSS content for one section: literal text and page counters.
+priv fn hf_css_content(section: str,ctx: HfContext) -> str {
+    let marks = HfContext { page: 1000000001,pages: 1000000002,..ctx.clone() }
+    let text = hf_plain(hf_runs(section,marks))
+    let out = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    while i+10<=text.len() {
+        let piece = text[i..i+10]
+        if piece=="1000000001" || piece=="1000000002" {
+            if i>start { out.push("${css_string(text[start..i])} ") }
+            out.push(if piece=="1000000001" { "counter(page) " } else { "counter(pages) " })
+            i += 10
+            start = i
+        } else { i += 1 }
+    }
+    if start<text.len() { out.push("${css_string(text[start..text.len()])} ") }
+    out
+}
+
+priv fn hf_run_css(runs: Vec<HfRun>) -> str {
+    if runs.is_empty() { return "" }
+    let r = runs[0]
+    let css = ""
+    if r.bold { css.push("font-weight:bold;") }
+    if r.italic { css.push("font-style:italic;") }
+    if r.underline || r.strike { css.push("text-decoration:${if r.underline { "underline" } else { "" }}${if r.strike { " line-through" } else { "" }};") }
+    if r.size>0 { css.push("font-size:${r.size}pt;") }
+    if !r.font.is_empty() { css.push("font-family:${css_string(r.font)};") }
+    if r.ink is .Some(c) { css.push("color:#${rule_hex(c)};") }
+    css
+}
+
+priv fn hf_margin_boxes(code: str,footer: bool,ctx: HfContext) -> str {
+    let parts = hf_sections(code)
+    let places = if footer { ["bottom-left","bottom-center","bottom-right"] } else { ["top-left","top-center","top-right"] }
+    let css = ""
+    for i in 0..3 {
+        if parts[i].is_empty() { continue }
+        let content = hf_css_content(parts[i],ctx)
+        if content.is_empty() { continue }
+        css.push("@${places[i]}{content:$content;white-space:pre;font:10pt Calibri,system-ui;${hf_run_css(hf_runs(parts[i],ctx))}}")
+    }
+    css
+}
+
+// Margin boxes for one <main>'s named page, with first and even pages.
+priv fn hf_page_css(h: HeaderFooter,index: u64,ctx: HfContext) -> str {
+    if hf_empty(h) { return "" }
+    let css = "@page page$index{${hf_margin_boxes(h.odd_header,false,ctx)}${hf_margin_boxes(h.odd_footer,true,ctx)}}"
+    if h.different_odd_even { css.push("@page page$index:left{${hf_margin_boxes(h.even_header,false,ctx)}${hf_margin_boxes(h.even_footer,true,ctx)}}") }
+    if h.different_first { css.push("@page page$index:first{${hf_margin_boxes(h.first_header,false,ctx)}${hf_margin_boxes(h.first_footer,true,ctx)}}") }
+    css
+}
+
+// On screen the preview shows the first page's header above the sheet.
+priv fn hf_html_band(mut out: std.bytes.Bytes,code: str,footer: bool,ctx: HfContext) {
+    if code.is_empty() { return }
+    let parts = hf_sections(code)
+    out.push_str(if footer { "<div class='hf hff'>" } else { "<div class='hf'>" })
+    let aligns = ["left","center","right"]
+    for i in 0..3 {
+        let runs = hf_runs(parts[i],ctx)
+        out.push_str("<span style='text-align:${aligns[i]}'>")
+        for r in runs {
+            let css = hf_run_css([r.clone()])
+            if css.is_empty() { xml.escape_text(mut out,r.text) }
+            else {
+                out.push_str("<span style='")
+                xml.escape_attr(mut out,css)
+                out.push_str("'>")
+                xml.escape_text(mut out,r.text)
+                out.push_str("</span>")
+            }
+        }
+        out.push_str("</span>")
+    }
+    out.push_str("</div>")
+}
+
+// The three sections on one line, for the Print pane's sample.
+priv fn hf_band_text(code: str,ctx: HfContext) -> str {
+    if code.is_empty() { return "" }
+    let parts = hf_sections(code)
+    let shown: Vec<str> = []
+    for i in 0..3 {
+        let text = hf_plain(hf_runs(parts[i],ctx))
+        if !text.is_empty() { shown.push(text) }
+    }
+    std.text.join(shown,"   ·   ")
+}
+
+priv fn hf_context(b: Book,tab: u64,page: u64,pages: u64) -> HfContext {
+    let p = b.pages[tab]
+    let day = if p.data.today>0.0 { p.data.today } else { 45658.0 }
+    let date = number_text(day,"m/d/yyyy") ?? ""
+    let time = number_text(p.data.day_fraction,"h:mm AM/PM") ?? ""
+    let name = std.path.file_name_in(.Posix,b.path) ?? ""
+    let file = if name.is_empty() { "Book1" } else { name.clone() }
+    let dir = std.path.parent_in(.Posix,b.path) ?? ""
+    HfContext { page,pages,date,time,file,path: if dir.is_empty() { "" } else { "$dir/" },sheet: p.name.clone() }
+}
+
+test "Header and footer codes split into sections, show fields and keep their look" {
+    let parts = hf_sections("Top&LLeft &P&RPage &P of &N&CMid&&dle")
+    assert parts[0]=="Left &P" && parts[1]=="TopMid&&dle" && parts[2]=="Page &P of &N"
+    assert hf_join(parts)=="&LLeft &P&CTopMid&&dle&RPage &P of &N"
+    let ctx = HfContext { page: 3,pages: 9,date: "1/2/2027",time: "9:05 AM",file: "Plan.xlsx",sheet: "Budget" }
+    assert hf_plain(hf_runs(parts[2],ctx))=="Page 3 of 9"
+    assert hf_plain(hf_runs(parts[1],ctx))=="TopMid&dle"
+    assert hf_plain(hf_runs("&A &F &D &T &P+1",ctx))=="Budget Plan.xlsx 1/2/2027 9:05 AM 4"
+    let runs = hf_runs("a&B&\"Arial,Italic\"&14&KFF0000b&Uc",ctx)
+    assert runs.len()==3 && runs[0].text=="a" && !runs[0].bold
+    assert runs[1].text=="b" && !runs[1].bold && runs[1].italic && runs[1].font=="Arial" && runs[1].size==14 && runs[1].ink==.Some(0xff0000)
+    assert runs[2].underline
+    assert hf_display("&P of &N && &A")=="&[Page] of &[Pages] && &[Tab]"
+    assert hf_stored("&[Page] of &[Pages] && &[Tab]")=="&P of &N && &A"
+    assert hf_stored(hf_display("&\"Arial,Bold\"&12&[x] &Z&F"))=="&\"Arial,Bold\"&12&[x] &Z&F"
+}
+
+test "headerFooter XML round trips and ignores copies inside custom views" {
+    let nested = "<customSheetViews><customSheetView guid='{A}'><headerFooter><oddHeader>old</oddHeader></headerFooter></customSheetView></customSheetViews>"
+    let source = "<worksheet><sheetData/>$nested<pageMargins left='1'/><headerFooter differentOddEven='1' differentFirst='1' scaleWithDoc='0'><oddHeader>&amp;LLeft&amp;CPage &amp;P</oddHeader><oddFooter>&amp;R&amp;A</oddFooter><evenHeader>Even</evenHeader><firstFooter>First &lt;1&gt;</firstFooter></headerFooter><drawing r:id='rId1'/></worksheet>"
+    let h = read_header_footer(source)?
+    assert h.odd_header=="&LLeft&CPage &P" && h.odd_footer=="&R&A" && h.even_header=="Even" && h.first_footer=="First <1>"
+    assert h.different_first && h.different_odd_even && !h.scale_with_doc && h.align_with_margins
+    let back = parse_header_footer(header_footer_xml(h))?
+    assert back==h
+    h.odd_header = "&CNew & <b>"
+    let patched = patch_header_footer(source,h)?
+    assert patched.contains(nested) && patched.contains("<oddHeader>&amp;CNew &amp; &lt;b&gt;</oddHeader>") && patched.contains("</headerFooter><drawing")
+    assert read_header_footer(patched)?.odd_header=="&CNew & <b>"
+    let fresh = patch_header_footer("<worksheet><sheetData/><pageMargins/><drawing/></worksheet>",HeaderFooter { odd_footer: "&CPage &P" })?
+    assert fresh.contains("<pageMargins/><headerFooter><oddFooter>&amp;CPage &amp;P</oddFooter></headerFooter><drawing/>")
+    let cleared = patch_header_footer(patched,HeaderFooter {})?
+    assert !cleared.contains("CNew") && cleared.contains(nested)
+}
+
+test "Print preview CSS puts page counters in margin boxes" {
+    let h = HeaderFooter { odd_footer: "&LConfidential&CPage &P of &N",different_first: true,first_header: "&C&BCover" }
+    let css = hf_page_css(h,2,HfContext { sheet: "S" })
+    assert css.contains("@page page2{@bottom-left{content:\"Confidential\" ;")
+    assert css.contains("@bottom-center{content:\"Page \" counter(page) \" of \" counter(pages) ;")
+    assert css.contains("@page page2:first{@top-center{content:\"Cover\" ;white-space:pre;font:10pt Calibri,system-ui;font-weight:bold;}}")
+}
