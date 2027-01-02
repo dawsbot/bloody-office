@@ -21,9 +21,13 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 87 | 57 | 17 |
+| Ribbon commands (below) | 87 | 59 | 16 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
+
+Data → Get & Transform gained Existing Connections and Recent Sources,
+and Queries & Connections gained Properties. The Get & Transform row was
+split, so the totals differ. Before it the ribbon counts were 87 / 57 / 17.
 
 Review gained Check Accessibility and Allow Edit Ranges, and Data →
 Queries & Connections gained Edit Links. The Queries & Connections row
@@ -229,10 +233,11 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Group | Command | Status | Notes |
 |---|---|---|---|
 | Get & Transform | From Text/CSV, From Table/Range | partial | See [Get & Transform](EXTERNAL_DATA.md#get--transform-power-query) |
-| Get & Transform | From Web, From Picture, Recent Sources, Existing Connections | missing | |
+| Get & Transform | From Web, From Picture | missing | |
+| Get & Transform | Recent Sources, Existing Connections | partial | New. **Existing Connections** lists the workbook's connections (from xl/connections.xml) and tables with name and description. **Table** loads the choice at a cell you enter (Existing worksheet) or on a new sheet; **Only Create Connection** adds a connection-only query for a table. Inserting runs the Power Query refresh, so a text file, database or web source asks **Allow** or **Deny** first; database sources still cannot connect. The loaded table is saved as values, like other queries made in Sheets. PivotTable Report is missing. **Recent Sources** lists the text files and workbooks you imported from, kept in Sheets' preferences (kind and local path only, never in the workbook). A text source starts the From Text/CSV import; a workbook asks before it opens. See [Connections](EXTERNAL_DATA.md#connections) |
 | Queries & Connections | Refresh All, Queries & Connections | partial | |
 | Queries & Connections | Edit Links | partial | New. **Data → Queries & Connections → Edit Links** lists the workbook's links to other workbooks with Source, Type (Worksheet, DDE or OLE), Update (M: Sheets uses the values saved with the workbook) and Status, and the location of the selected source. **Change Source** points the link at another path, saved as the link part's externalLinkPath target; the saved values stay until the file is refreshed in Excel. **Break Link** asks first, then turns every formula that uses the link, on every sheet and including spilled results, into its saved value in one undo step; once nothing uses the link it leaves the list and is removed from the file on save. **Open Source** opens the linked workbook in place of this one (after the save prompt). **Check Status** shows OK or Error: Source not found. Sheets reads no other file, and does not look whether one exists, until you allow that file, as Power Query asks; the permission lasts for the session. Update Values, Startup Prompt and changing a DDE or OLE link are missing. A broken link with other links after it stays in the file unused, because removing it would renumber the others; defined names that use a link are kept as they are |
-| Queries & Connections | Properties | missing | |
+| Queries & Connections | Properties | partial | New. Connection name, description, background refresh, refresh every N minutes, refresh when opening the file, save password (the password itself is never shown, and turning it off removes it from the connection string), command text or text file, and the query table's Adjust column width and Preserve cell formatting. A save changes only the attributes you changed, in schema order, and keeps unknown attributes and child elements. Periodic refresh never reads a source you have not allowed and stops while a request is open or denied. Refresh on open waits for Refresh All. The Definition tab's connection string, Used In and OLAP settings are missing |
 | Data Types | Stocks, Geography | partial | Saved entity values and fields |
 | Sort & Filter | Sort A to Z, Sort Z to A, Sort | yes | |
 | Sort & Filter | Filter, Clear, Reapply | yes | |

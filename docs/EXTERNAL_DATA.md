@@ -65,6 +65,24 @@ Library: `#table`, `Excel.CurrentWorkbook`, `File.Contents`, `Csv.Document` (del
 
 Queries created in Sheets last only for the session. Saving keeps their loaded values as an ordinary table. They are not yet written to the DataMashup part, so Excel does not see them as queries.
 
+### Connections
+
+**Data → Existing Connections** lists the connections in `xl/connections.xml` and the workbook's tables. Choose one, then **Table** to load it at a cell (for example `=$J$1`, or `'Sheet 2'!C3`) or on a new worksheet, or **Only Create Connection** to add a connection-only query for a table. Sheets builds a session query for the choice and runs the same refresh as Power Query:
+
+- A Power Query connection loads a query that reads the existing one.
+- A text connection reads its `sourceFile` with `File.Contents`, which asks **Allow file …** or **Deny** first.
+- An ODBC or OLE DB connection asks to allow the source by its connection name. After you allow it, it fails with "Sheets cannot connect to … sources yet". The query uses the connection's name and command text, never its connection string or password.
+
+The new table needs an empty cell and the empty cell below it. Like other queries made in Sheets, it is saved as an ordinary table.
+
+**Data → Recent Sources** lists up to 20 text files and workbooks you imported from, newest first. The list is kept beside Sheets' Recent list (`recent-sources-v1.txt`), not in the workbook, and holds only the kind and local path of each source. URLs, relative paths and other file types are never added. A text source starts the From Text/CSV import and asks before reading a file not yet allowed this session. A workbook asks **Allow** or **Deny** before Sheets opens it.
+
+**Data → Queries & Connections → Properties** shows the selected query's connection, with Previous and Next for the others. It edits the name, description, **Enable background refresh**, **Refresh every N minutes** (1 to 32767), **Refresh data when opening the file**, **Save password**, the command text (OLE DB and ODBC) or text file, and the query table's **Adjust column width** and **Preserve cell formatting**. A password is never shown. Turning **Save password** off also removes `Password=` and `PWD=` from the connection string. On save, Sheets rewrites only the attributes that changed, placing new ones in schema order, and keeps every other attribute and child element byte for byte.
+
+Connections that refresh every N minutes refresh their queries while Sheets is open. A periodic refresh waits while a permission request is open, skips a query whose source you denied, and cannot read a source you have not allowed. Sheets does not refresh on open: it says which connections want it and waits for **Refresh All**. Sheets does not apply Adjust column width or Preserve cell formatting itself; they are saved for Excel.
+
+`scripts/verify-workbook.sh --connections` edits the fixture's connection properties and checks them in desktop Excel. It has not been run on the lab machine yet.
+
 ### Known gaps
 
 Dates, times, durations and date types are not supported. `type date` conversions produce cell errors, and `#date` is unknown. Number and text formatting follows en-US only. Custom comparers and key-equality functions are ignored except `Comparer.OrdinalIgnoreCase` in Text.Contains, StartsWith and EndsWith. Query folding, privacy levels, parameters and functions defined as queries have not been tested. Neither have the Query Editor, load-destination changes or undo for a refresh. Refreshing clears that sheet's undo history, as Excel does.

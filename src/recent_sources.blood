@@ -1,0 +1,99 @@
+namespace sheets
+
+// Data → Get & Transform → Recent Sources: text files and workbooks the
+// user imported from, most recent first. The list is a Sheets preference
+// (recent-sources-v1.txt beside the Recent list), never part of a workbook.
+// It holds only the kind and the local path: no URLs, connection strings
+// or credentials.
+
+priv struct RecentSource { kind: str, path: str }
+
+priv const RECENT_SOURCE_LIMIT: u64 = 20
+
+priv fn sources_path(store: str) -> str {
+    if store.is_empty() || !std.path.OsPath.from_str(store).is_absolute() { return "" }
+    let .Ok(dir) = try std.path.parent(store) else { return "" }
+    std.path.join(dir,"recent-sources-v1.txt")
+}
+
+priv fn valid_source(kind: str, path: str) -> bool {
+    if path.is_empty() || path.len()>4096 || path.contains("\n") || path.contains("\r") || path.contains("\t") || path.contains("\0") || path.contains("://") { return false }
+    if !std.path.OsPath.from_str(path).is_absolute() { return false }
+    let lower = std.text.ascii_lower_str(path)
+    if kind=="text" { return lower.ends_with(".csv") || lower.ends_with(".tsv") || lower.ends_with(".txt") || lower.ends_with(".prn") }
+    if kind=="workbook" { return lower.ends_with(".xlsx") || lower.ends_with(".xlsm") || lower.ends_with(".xlsb") || lower.ends_with(".xls") || lower.ends_with(".ods") }
+    false
+}
+
+priv fn load_sources(mut b: Book) needs { std.sys.Fs } {
+    let path = sources_path(b.recent.store)
+    if path.is_empty() { return }
+    let .Ok(meta) = try std.sys.Fs.lstat(path) else { return }
+    if !(meta.kind is .File) || meta.len>200000 { return }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(data) = text else { return }
+    let next: Vec<RecentSource> = []
+    for row in data.split("\n") {
+        let tab = row.find("\t") ?? row.len()
+        if tab>=row.len() { continue }
+        let kind = row[0..tab].clone()
+        let file = row[tab+1..row.len()].clone()
+        if !valid_source(kind,file) { continue }
+        let duplicate = for s in next { if same_recent(s.path,file) { break true } } else { false }
+        if duplicate { continue }
+        next.push(RecentSource { kind,path: file })
+        if next.len()>=RECENT_SOURCE_LIMIT { break }
+    }
+    b.sources = move next
+}
+
+priv fn save_sources(b: Book) -> bool needs { std.sys.Fs } {
+    let path = sources_path(b.recent.store)
+    if path.is_empty() { return true }
+    let data = ""
+    for s in b.sources { data.push("${s.kind}\t${s.path}\n") }
+    let .Ok(dir) = try std.path.parent(path) else { return false }
+    (try std.sys.Fs.make_dir_all(dir)).is_ok() && (try std.sys.Fs.write_atomic(path,data)).is_ok()
+}
+
+priv fn remember_source(mut b: Book, kind: str, path: str) needs { std.sys.Fs } {
+    if !valid_source(kind,path) { return }
+    load_sources(mut b)
+    let next: Vec<RecentSource> = [RecentSource { kind: kind.clone(),path: path.clone() }]
+    for s in b.sources {
+        if same_recent(s.path,path) || next.len()>=RECENT_SOURCE_LIMIT { continue }
+        next.push(s.clone())
+    }
+    b.sources = move next
+    let _ = save_sources(b)
+}
+
+priv fn forget_sources(mut b: Book) needs { std.sys.Fs } {
+    b.sources = []
+    let _ = save_sources(b)
+}
+
+test "Recent Sources keeps local text files and workbooks, newest first, without URLs" {
+    provide { std.sys.MemFs } {
+        let b = Book { pages: [page("Sheet 1")] }
+        b.recent.store = "/state/Blood Sheets/recent-v1.txt"
+        remember_source(mut b,"text","/data/a.csv")
+        remember_source(mut b,"workbook","/data/Rates.xlsx")
+        remember_source(mut b,"text","/data/a.csv")
+        remember_source(mut b,"text","https://user:pass@example.org/a.csv")
+        remember_source(mut b,"text","relative.csv")
+        remember_source(mut b,"workbook","/data/notes.docx")
+        assert b.sources.len()==2 && b.sources[0].path=="/data/a.csv" && b.sources[1].kind=="workbook"
+        let saved = std.sys.Fs.read_text("/state/Blood Sheets/recent-sources-v1.txt")?
+        assert saved=="text\t/data/a.csv\nworkbook\t/data/Rates.xlsx\n"
+        let other = Book { pages: [page("Sheet 1")] }
+        other.recent.store = b.recent.store.clone()
+        load_sources(mut other)
+        assert other.sources.len()==2 && other.sources[1].path=="/data/Rates.xlsx"
+        for i in 0..25 { remember_source(mut other,"text","/data/f$i.csv") }
+        assert other.sources.len()==20 && other.sources[0].path=="/data/f24.csv"
+        forget_sources(mut other)
+        load_sources(mut b)
+        assert b.sources.is_empty()
+    }
+}

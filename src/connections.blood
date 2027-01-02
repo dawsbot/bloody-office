@@ -1,0 +1,431 @@
+namespace sheets
+
+// Workbook data connections (xl/connections.xml) and the query tables bound
+// to them. Data → Queries & Connections → Properties edits what Excel keeps
+// there. A save rewrites only the attributes that changed, in the order the
+// schema gives, and keeps unknown attributes and child elements as they are.
+// Sheets never shows a saved password or a connection string.
+
+priv struct ConnectionTable {
+    path: str = "",
+    adjust_width: bool = true,
+    preserve_formatting: bool = true,
+}
+
+priv struct WorkbookConnection {
+    id: u64 = 0,
+    name: str = "",
+    description: str = "",
+    // The connection type: 1 ODBC, 4 web, 5 OLE DB, 6 text and so on.
+    kind: u64 = 0,
+    refresh_on_load: bool = false,
+    // Refresh every this many minutes; 0 turns it off.
+    interval: u64 = 0,
+    background: bool = false,
+    save_password: bool = false,
+    // dbPr command or textPr sourceFile, and which of the two it is.
+    command: str = "",
+    command_of: str = "",
+    // The query a Power Query connection reads (Location= in dbPr).
+    location: str = "",
+    tables: Vec<ConnectionTable> = [],
+    edited: bool = false,
+    // Minutes counted since the last periodic refresh.
+    waited: u64 = 0,
+}
+
+// CT_Connection, CT_DbPr, CT_TextPr and CT_QueryTable attribute order.
+priv fn connection_attr_order() -> Vec<str> {
+    ["id","sourceFile","odcFile","keepAlive","interval","name","description","type","reconnectionMethod","refreshedVersion",
+        "minRefreshableVersion","savePassword","new","deleted","onlyUseConnectionFile","background","refreshOnLoad","saveData",
+        "credentials","singleSignOnId"]
+}
+
+priv fn db_attr_order() -> Vec<str> { ["connection","command","serverCommand","commandType"] }
+
+priv fn text_attr_order() -> Vec<str> {
+    ["prompt","fileType","codePage","characterSet","firstRow","sourceFile","delimited","decimal","thousands","tab","space",
+        "comma","semicolon","consecutive","qualifier","delimiter"]
+}
+
+priv fn query_table_attr_order() -> Vec<str> {
+    ["name","headers","rowNumbers","disableRefresh","backgroundRefresh","firstBackgroundRefresh","refreshOnLoad","growShrinkType",
+        "fillFormulas","removeDataOnSave","disableEdit","preserveFormatting","adjustColumnWidth","intermediate","connectionId",
+        "autoFormatId","applyNumberFormats","applyBorderFormats","applyFontFormats","applyPatternFormats","applyAlignmentFormats",
+        "applyWidthHeightFormats"]
+}
+
+priv fn xml_flag(text: str, fallback: bool) -> bool {
+    if text=="1" || text=="true" { return true }
+    if text=="0" || text=="false" { return false }
+    fallback
+}
+
+priv fn connection_from(node: str) -> WorkbookConnection fails { Invalid } {
+    let root = elements(node,"connection")?
+    if root.is_empty() { fail .File }
+    let t = root[0].tag
+    let c = WorkbookConnection {
+        id: std.num.parse_u64(attr(t,node,"id")) ?? 0,
+        name: xml.decode(attr(t,node,"name")),
+        description: xml.decode(attr(t,node,"description")),
+        kind: std.num.parse_u64(attr(t,node,"type")) ?? 0,
+        refresh_on_load: xml_flag(attr(t,node,"refreshOnLoad"),false),
+        interval: std.num.parse_u64(attr(t,node,"interval")) ?? 0,
+        background: xml_flag(attr(t,node,"background"),false),
+        save_password: xml_flag(attr(t,node,"savePassword"),false),
+    }
+    let db = elements(node,"dbPr")?
+    if !db.is_empty() {
+        c.location = mashup_location(xml.decode(attr(db[0].tag,node,"connection")))
+        if db[0].tag.attr(node,"command") is .Some(_) {
+            c.command = xml.decode(attr(db[0].tag,node,"command"))
+            c.command_of = "dbPr"
+        }
+    }
+    let text = elements(node,"textPr")?
+    if !text.is_empty() && text[0].tag.attr(node,"sourceFile") is .Some(_) {
+        c.command = xml.decode(attr(text[0].tag,node,"sourceFile"))
+        c.command_of = "textPr"
+    }
+    c
+}
+
+priv fn read_connections(z: zip.Archive) -> Vec<WorkbookConnection> {
+    let out: Vec<WorkbookConnection> = []
+    if z.find("xl/connections.xml").is_none() { return out }
+    let .Ok(text) = try xml_part(z,"xl/connections.xml") else { return out }
+    let .Ok(found) = try elements(text,"connection") else { return out }
+    for e in found {
+        let .Ok(c) = try connection_from(text[e.tag.start..e.end]) else { continue }
+        out.push(move c)
+        if out.len()>=512 { break }
+    }
+    for entry in z.entries() {
+        if !entry.path.starts_with("xl/queryTables/") || !entry.path.ends_with(".xml") || entry.path.contains("_rels") { continue }
+        let .Ok(q) = try xml_part(z,entry.path) else { continue }
+        let .Ok(root) = try elements(q,"queryTable") else { continue }
+        if root.is_empty() { continue }
+        let t = root[0].tag
+        let id = std.num.parse_u64(attr(t,q,"connectionId")) ?? 0
+        let table = ConnectionTable { path: entry.path.clone(),adjust_width: xml_flag(attr(t,q,"adjustColumnWidth"),true),preserve_formatting: xml_flag(attr(t,q,"preserveFormatting"),true) }
+        for i in 0..out.len() { if out[i].id==id { out[i].tables.push(table.clone()) } }
+    }
+    out
+}
+
+priv struct TagAttr { name: str, raw: str }
+
+// One attribute change: a new value, or with remove the attribute goes.
+priv struct AttrSet { name: str, value: str = "", remove: bool = false }
+
+priv fn xml_space(c: u8) -> bool { c==32 || c==9 || c==10 || c==13 }
+
+priv fn tag_name_end(tag: str) -> u64 {
+    let i: u64 = 1
+    while i<tag.len() && !xml_space(tag.byte(i)) && tag.byte(i)!=62 && tag.byte(i)!=47 { i += 1 }
+    i
+}
+
+// The attributes of a start tag in document order, each with its raw text.
+priv fn tag_attributes(tag: str) -> Vec<TagAttr> {
+    let out: Vec<TagAttr> = []
+    let i = tag_name_end(tag)
+    while i<tag.len() {
+        while i<tag.len() && xml_space(tag.byte(i)) { i += 1 }
+        if i>=tag.len() || tag.byte(i)==62 || tag.byte(i)==47 { break }
+        let start = i
+        while i<tag.len() && tag.byte(i)!=61 && !xml_space(tag.byte(i)) { i += 1 }
+        let name = tag[start..i].clone()
+        while i<tag.len() && (xml_space(tag.byte(i)) || tag.byte(i)==61) { i += 1 }
+        if i>=tag.len() { break }
+        let quote = tag.byte(i)
+        i += 1
+        while i<tag.len() && tag.byte(i)!=quote { i += 1 }
+        i = std.num.min(i+1,tag.len())
+        out.push(TagAttr { name, raw: tag[start..i].clone() })
+    }
+    out
+}
+
+priv fn attr_rank(order: Vec<str>, name: str) -> u64 {
+    for i in 0..order.len() { if order[i]==name { return i } }
+    std.u64.MAX
+}
+
+// Rewrite one start tag. Attributes that stay keep their text and order; a
+// new one follows the attributes that come before it in the schema.
+priv fn rewrite_tag(tag: str, order: Vec<str>, sets: Vec<AttrSet>) -> str {
+    let attrs = tag_attributes(tag)
+    for s in sets {
+        let raw = "${s.name}=\"${escaped_attr(s.value)}\""
+        let found = for i in 0..attrs.len() { if attrs[i].name==s.name { break i } } else { attrs.len() }
+        if found<attrs.len() && s.remove {
+            let next: Vec<TagAttr> = []
+            for i in 0..attrs.len() { if i!=found { next.push(attrs[i].clone()) } }
+            attrs = move next
+            continue
+        }
+        if found<attrs.len() {
+            attrs[found].raw = raw
+            continue
+        }
+        if s.remove { continue }
+        // After the last attribute that precedes it in the schema.
+        let rank = attr_rank(order,s.name)
+        let place: u64 = 0
+        for i in 0..attrs.len() {
+            let r = attr_rank(order,attrs[i].name)
+            if r!=std.u64.MAX && r<rank { place = i+1 }
+        }
+        let next: Vec<TagAttr> = []
+        for i in 0..attrs.len() {
+            if i==place { next.push(TagAttr { name: s.name.clone(),raw: raw.clone() }) }
+            next.push(attrs[i].clone())
+        }
+        if place>=attrs.len() { next.push(TagAttr { name: s.name.clone(),raw }) }
+        attrs = move next
+    }
+    let out = tag[0..tag_name_end(tag)].clone()
+    for a in attrs { out.push(" ${a.raw}") }
+    out.push(if tag.ends_with("/>") { "/>" } else { ">" })
+    out
+}
+
+priv fn flag_set(mut sets: Vec<AttrSet>, name: str, was: bool, now: bool, default: bool) {
+    if was==now { return }
+    sets.push(if now==default { AttrSet { name: name.clone(),remove: true } } else { AttrSet { name: name.clone(),value: if now { "1" } else { "0" } } })
+}
+
+// Connection strings keep every part except a password.
+priv fn without_password(connection: str) -> str {
+    let kept: Vec<str> = []
+    for piece in connection.split(";") {
+        let key = std.text.ascii_lower_str(piece[0..piece.find("=") ?? piece.len()].trim())
+        if key=="password" || key=="pwd" { continue }
+        kept.push(piece.clone())
+    }
+    std.text.join(kept,";")
+}
+
+// The connection element with the changes of `c` applied.
+priv fn connection_node(node: str, c: WorkbookConnection) -> str fails { Invalid } {
+    let was = connection_from(node)?
+    let out = node.clone()
+    for child in ["textPr","dbPr"] {
+        let found = elements(out,child)?
+        if found.is_empty() { continue }
+        let e = found[0]
+        let sets: Vec<AttrSet> = []
+        let key = if child=="dbPr" { "command" } else { "sourceFile" }
+        if c.command_of==child && c.command!=was.command { sets.push(AttrSet { name: key.clone(),value: c.command.clone() }) }
+        if child=="dbPr" && was.save_password && !c.save_password {
+            let connection = xml.decode(attr(e.tag,out,"connection"))
+            let bare = without_password(connection)
+            if bare!=connection { sets.push(AttrSet { name: "connection",value: bare }) }
+        }
+        if sets.is_empty() { continue }
+        let tag = out[e.tag.start..e.tag.end].clone()
+        out = splice(out,e.tag.start,e.tag.end,rewrite_tag(tag,if child=="dbPr" { db_attr_order() } else { text_attr_order() },sets))
+    }
+    let sets: Vec<AttrSet> = []
+    if c.name!=was.name { sets.push(AttrSet { name: "name",value: c.name.clone() }) }
+    if c.description!=was.description {
+        sets.push(if c.description.is_empty() { AttrSet { name: "description",remove: true } } else { AttrSet { name: "description",value: c.description.clone() } })
+    }
+    if c.interval!=was.interval {
+        sets.push(if c.interval==0 { AttrSet { name: "interval",remove: true } } else { AttrSet { name: "interval",value: "${c.interval}" } })
+    }
+    flag_set(mut sets,"savePassword",was.save_password,c.save_password,false)
+    flag_set(mut sets,"background",was.background,c.background,false)
+    flag_set(mut sets,"refreshOnLoad",was.refresh_on_load,c.refresh_on_load,false)
+    if sets.is_empty() { return out }
+    let root = elements(out,"connection")?[0]
+    let tag = out[root.tag.start..root.tag.end].clone()
+    splice(out,root.tag.start,root.tag.end,rewrite_tag(tag,connection_attr_order(),sets))
+}
+
+priv fn connections_edited(s: WorkbookQueries) -> bool {
+    for c in s.connections { if c.edited { return true } }
+    false
+}
+
+priv fn save_connections(mut z: zip.Archive, b: Book) fails { Invalid } {
+    if !connections_edited(b.queries) || z.find("xl/connections.xml").is_none() { return }
+    let text = xml_part(z,"xl/connections.xml")?
+    let found = elements(text,"connection")?
+    let out = text.clone()
+    let i = found.len()
+    while i>0 {
+        i -= 1
+        let e = found[i]
+        let id = std.num.parse_u64(attr(e.tag,text,"id")) ?? 0
+        for c in b.queries.connections {
+            if c.id!=id || !c.edited { continue }
+            let node = text[e.tag.start..e.end].clone()
+            let updated = connection_node(node,c)?
+            out = splice(out,e.tag.start,e.end,updated)
+            break
+        }
+    }
+    if out!=text { store_part(mut z,"xl/connections.xml",out)? }
+    for c in b.queries.connections {
+        if !c.edited { continue }
+        for t in c.tables {
+            if z.find(t.path).is_none() { continue }
+            let q = xml_part(z,t.path)?
+            let root = element(q,"queryTable")?
+            let tag = q[root.tag.start..root.tag.end].clone()
+            let sets: Vec<AttrSet> = []
+            flag_set(mut sets,"preserveFormatting",xml_flag(attr(root.tag,q,"preserveFormatting"),true),t.preserve_formatting,true)
+            flag_set(mut sets,"adjustColumnWidth",xml_flag(attr(root.tag,q,"adjustColumnWidth"),true),t.adjust_width,true)
+            if sets.is_empty() { continue }
+            store_part(mut z,t.path,splice(q,root.tag.start,root.tag.end,rewrite_tag(tag,query_table_attr_order(),sets)))?
+        }
+    }
+}
+
+priv fn connections_timed(s: WorkbookQueries) -> bool {
+    for c in s.connections { if c.interval>0 { return true } }
+    false
+}
+
+priv fn refresh_on_open_count(s: WorkbookQueries) -> u64 {
+    let n: u64 = 0
+    for c in s.connections { if c.refresh_on_load { n += 1 } }
+    n
+}
+
+priv fn query_blocked(q: WorkbookQuery) -> bool { q.status.starts_with("Blocked") || q.status=="Waiting for permission" }
+
+// One minute passed. Refresh the queries of connections whose interval is
+// up, unless a permission request is open or the query's source was
+// denied; a refresh never reads a source the user has not allowed.
+priv fn connection_tick(mut b: Book) needs { std.sys.Fs } {
+    if b.pages.is_empty() || b.pages[b.tab].editing || !b.queries.access.pending.is_empty() || b.conn_dialog.is_some() { return }
+    let due: Vec<u64> = []
+    for i in 0..b.queries.connections.len() {
+        let c = b.queries.connections[i].clone()
+        if c.interval==0 { continue }
+        let waited = c.waited+1
+        b.queries.connections[i].waited = if waited>=c.interval { 0 } else { waited }
+        if waited<c.interval { continue }
+        for j in 0..b.queries.items.len() {
+            let q = b.queries.items[j]
+            if q.connection_id==c.id && q.connection_id>0 && !query_blocked(q) && !due.contains(j) { due.push(j) }
+        }
+    }
+    if due.is_empty() { return }
+    b.queries.retry = due.clone()
+    b.info = refresh_queries(mut b,due)
+}
+
+// A workbook built in memory with an OLE DB connection that saves its
+// password and refreshes every 5 minutes, a text connection bound to a
+// query table, and a table to load from. --verify-ribbon uses it too.
+priv fn connection_sample() -> Book fails { Invalid } {
+    let p = page("Data")
+    let rows: Vec<Vec<str>> = [["Item","Qty"],["Pens","3"],["Ink","2"]]
+    for y in 0..rows.len() { for x in 0..2 { put(mut p,y*16384+x,rows[y][x]) } }
+    let .Ok(z) = try zip.Archive.from_bytes(pack([p])?) else { fail .File }
+    let rels = append_xml(xml_part(z,"xl/_rels/workbook.xml.rels")?,"Relationships","<Relationship Id='rId90' Type='$DOC_REL/connections' Target='connections.xml'/>")?
+    let types = append_xml(xml_part(z,"[Content_Types].xml")?,"Types","<Override PartName='/xl/connections.xml' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.connections+xml'/><Override PartName='/xl/queryTables/queryTable1.xml' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.queryTable+xml'/>")?
+    let conns = "<connections xmlns=\"$MAIN_XML\" xmlns:xr16=\"http://schemas.microsoft.com/office/spreadsheetml/2017/revision16\">"
+    conns.push("<connection id=\"1\" keepAlive=\"1\" interval=\"5\" name=\"Sales DB\" description=\"Orders from the sales database\" type=\"5\" refreshedVersion=\"8\" savePassword=\"1\" background=\"1\" xr16:uid=\"{A1}\">")
+    conns.push("<dbPr connection=\"Provider=SQLOLEDB.1;Password=s3cret;User ID=report;Data Source=sales\" command=\"SELECT * FROM Orders\" commandType=\"2\"/><extLst><ext uri=\"{X}\"/></extLst></connection>")
+    conns.push("<connection id=\"2\" name=\"Prices\" type=\"6\" refreshedVersion=\"8\" background=\"1\" saveData=\"1\"><textPr codePage=\"65001\" sourceFile=\"/data/prices.csv\" comma=\"1\"><textFields><textField/></textFields></textPr></connection></connections>")
+    let query = "<queryTable xmlns=\"$MAIN_XML\" name=\"Prices\" connectionId=\"2\" autoFormatId=\"16\" applyNumberFormats=\"0\"/>"
+    store_part(mut z,"xl/_rels/workbook.xml.rels",rels)?
+    store_part(mut z,"[Content_Types].xml",types)?
+    store_part(mut z,"xl/connections.xml",conns)?
+    store_part(mut z,"xl/queryTables/queryTable1.xml",query)?
+    let bytes = z.to_bytes()
+    let b = Book { pages: unpack(bytes)?,original_xlsx: bytes.clone(),path: "/books/Orders.xlsx" }
+    b.queries = read_queries(bytes,b.pages)
+    b.pages[0].anchor = .Some(0)
+    b.pages[0].selected = 2*16384+1
+    b.range_name = "Stock"
+    if !define_selection(mut b,true) { fail .File }
+    b.pages[0].anchor = .None
+    b.pages[0].selected = 0
+    b.dirty = false
+    b
+}
+
+test "connections.xml is read with its settings, command text and query tables" {
+    let b = connection_sample()?
+    let c = b.queries.connections
+    assert c.len()==2
+    assert c[0].name=="Sales DB" && c[0].description=="Orders from the sales database" && c[0].kind==5
+    assert c[0].interval==5 && c[0].background && c[0].save_password && !c[0].refresh_on_load
+    assert c[0].command=="SELECT * FROM Orders" && c[0].command_of=="dbPr" && c[0].tables.is_empty()
+    assert c[1].command=="/data/prices.csv" && c[1].command_of=="textPr" && c[1].tables.len()==1 && c[1].tables[0].adjust_width
+    assert b.pages[0].data.tables.len()==1
+}
+
+test "tag rewrites keep unknown attributes and put new ones in schema order" {
+    let tag = "<connection id=\"1\" keepAlive='1' name=\"A\" type=\"5\" xr16:uid=\"{A1}\">"
+    let sets: Vec<AttrSet> = [AttrSet { name: "interval",value: "10" },AttrSet { name: "refreshOnLoad",value: "1" },AttrSet { name: "keepAlive",remove: true },AttrSet { name: "name",value: "B & C" }]
+    assert rewrite_tag(tag,connection_attr_order(),sets)=="<connection id=\"1\" interval=\"10\" name=\"B &amp; C\" type=\"5\" refreshOnLoad=\"1\" xr16:uid=\"{A1}\">"
+    assert rewrite_tag("<queryTable name=\"Q\" connectionId=\"2\"/>",query_table_attr_order(),[AttrSet { name: "adjustColumnWidth",value: "0" }])=="<queryTable name=\"Q\" adjustColumnWidth=\"0\" connectionId=\"2\"/>"
+    assert without_password("Provider=X;Password=a;User ID=u;PWD=b")=="Provider=X;User ID=u"
+}
+
+test "saving edited connection properties changes only those attributes" {
+    provide { std.sys.MemFs } {
+        let b = connection_sample()?
+        let before = xml_part(zip.Archive.from_bytes(workbook_bytes(b)?)?,"xl/connections.xml")?
+        assert before.contains("Password=s3cret")
+        b.queries.connections[0].interval = 0
+        b.queries.connections[0].refresh_on_load = true
+        b.queries.connections[0].save_password = false
+        b.queries.connections[0].description = ""
+        b.queries.connections[0].command = "SELECT Id FROM Orders"
+        b.queries.connections[0].edited = true
+        b.queries.connections[1].name = "Price list"
+        b.queries.connections[1].tables[0].adjust_width = false
+        b.queries.connections[1].edited = true
+        let z = zip.Archive.from_bytes(workbook_bytes(b)?)?
+        let text = xml_part(z,"xl/connections.xml")?
+        assert text.contains("<connection id=\"1\" keepAlive=\"1\" name=\"Sales DB\" type=\"5\" refreshedVersion=\"8\" background=\"1\" refreshOnLoad=\"1\" xr16:uid=\"{A1}\">")
+        assert text.contains("<dbPr connection=\"Provider=SQLOLEDB.1;User ID=report;Data Source=sales\" command=\"SELECT Id FROM Orders\" commandType=\"2\"/><extLst><ext uri=\"{X}\"/></extLst>")
+        assert text.contains("<connection id=\"2\" name=\"Price list\" type=\"6\"") && text.contains("<textFields><textField/></textFields>")
+        assert !text.contains("s3cret")
+        assert xml_part(z,"xl/queryTables/queryTable1.xml")?.contains("name=\"Prices\" adjustColumnWidth=\"0\" connectionId=\"2\"")
+        let again = read_connections(z)
+        assert again[0].refresh_on_load && again[0].interval==0 && !again[0].save_password && again[1].name=="Price list" && !again[1].tables[0].adjust_width
+    }
+}
+
+test "unedited Power Query connections save byte for byte" {
+    provide { std.sys.Host } {
+        let data = query_fixture_bytes()
+        let b = Book { pages: unpack(data)?, original_xlsx: data.clone() }
+        b.queries = read_queries(data,b.pages)
+        assert b.queries.connections.len()==3 && b.queries.connections[0].location=="RegionTotals" && b.queries.connections[0].tables.len()==1
+        assert workbook_bytes(b)? == data
+    }
+}
+
+test "periodic refresh waits for its interval and never runs while access is pending or denied" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text("/data/prices.csv","Item,Price\nPens,2\n")?
+        let b = connection_sample()?
+        b.queries.connections[1].interval = 2
+        assert connections_timed(b.queries)
+        b.queries.items.push(WorkbookQuery { name: "Prices", formula: "Csv.Document(File.Contents(\"/data/prices.csv\"))", load: "Table", created: true, connection_id: 2 })
+        connection_tick(mut b)
+        assert b.queries.access.pending=="" && b.queries.items[0].status==""
+        connection_tick(mut b)
+        assert b.queries.access.pending=="file:/data/prices.csv" && b.queries.items[0].status=="Waiting for permission"
+        connection_tick(mut b)
+        connection_tick(mut b)
+        assert b.queries.items[0].status=="Waiting for permission"
+        assert !answer_access(mut b,false)
+        assert b.queries.access.denied.contains("file:/data/prices.csv")
+        for _ in 0..4 { connection_tick(mut b) }
+        assert b.queries.access.pending=="" && b.queries.items[0].status.starts_with("Blocked")
+        assert b.pages.len()==1
+    }
+}
