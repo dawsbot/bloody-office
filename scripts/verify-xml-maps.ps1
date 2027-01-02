@@ -34,7 +34,8 @@ try {
     Write-Output "Table $($table.Name) $($table.Range.Address(0,0)) $($paths -join ' ')"
     if (($paths -join ' ') -ne '/Orders/Order/@rush /Orders/Order/ID /Orders/Order/Item /Orders/Order/Qty') { throw 'Column XPath' }
     if ($table.Range.Address(0,0) -ne 'A4:D6') { throw 'Table range' }
-    $exported = $null
+    Write-Output "IsExportable $($map.IsExportable)"
+    $exported = ''
     $result = $map.ExportXml([ref]$exported)
     Write-Output "ExportXml $result $exported"
     if ($result -ne 0 -or !$exported.Contains('<Item>Nuts &amp; washers</Item>')) { throw 'ExportXml' }
