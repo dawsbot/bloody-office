@@ -84,7 +84,7 @@ differ. Before it the ribbon counts were 87 / 40 / 26.
 | Home, New, Open, Info | yes | Windows and Linux Backstage; native File menu on the Mac |
 | Save, Save As, Save a Copy | yes | |
 | Print (with preview and page settings) | yes | |
-| Export (CSV, TSV) | yes | PDF export is missing |
+| Export (PDF, CSV, TSV) | yes | New: Export as PDF and Save As → Save as PDF (on the Mac, File → Export as PDF…) for the active sheet, the entire workbook or the selection. Pages follow Print: print areas, manual and automatic page breaks (down, then over), Scale to Fit and scale percentages, orientation, paper, margins, print titles, gridlines, headings, the sheet name option and headers and footers with live page numbers. Blank pages are left out, as in Excel. Cells use the PDF standard 14 fonts (Arial as Helvetica, Times New Roman as Times, Courier New as Courier) with their metrics; pictures and IMAGE results are JPEG or Flate images; charts are drawn as vector paths from the grid's chart preview. See [FIDELITY.md](FIDELITY.md) for the limits |
 | Share, Publish | missing | |
 | Close | yes | |
 | Options | partial | Sheets preferences and Trust Center settings |

@@ -1,0 +1,324 @@
+namespace sheets
+
+// A small PDF 1.4 writer for File > Export > PDF: numbered objects, one
+// Flate content stream per page, the standard 14 fonts in WinAnsiEncoding
+// and image XObjects (JPEG passed through as DCTDecode, others decoded
+// and stored as Flate RGB with a soft mask for transparency).
+// Object 1 is the catalog, 2 the page tree and 3..14 the fonts.
+
+priv struct PdfWriter {
+    bodies: Vec<Vec<u8>> = [],
+    kids: Vec<u64> = [],
+    // Image object numbers by source key, so a picture is stored once.
+    images: Map<str,u64> = Map.new(),
+    // Images that failed to decode, by key.
+    broken: std.Set<str> = std.Set.new(),
+    title: str = "",
+}
+
+// A page's drawing in points, with y measured down from the top edge.
+priv struct PdfCanvas {
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    height: f64 = 792.0,
+    images: Vec<u64> = [],
+}
+
+priv fn pdf_writer(title: str) -> PdfWriter {
+    let w = PdfWriter { title: title.clone() }
+    w.bodies.push([])
+    w.bodies.push([])
+    for name in PDF_FONT_NAMES {
+        w.bodies.push(std.bytes.of_str("<< /Type /Font /Subtype /Type1 /BaseFont /$name /Encoding /WinAnsiEncoding >>"))
+    }
+    w
+}
+
+priv fn pdf_add(mut w: PdfWriter,move body: Vec<u8>) -> u64 {
+    w.bodies.push(move body)
+    w.bodies.len()
+}
+
+priv fn pdf_stream(dict: str,data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len()+96)
+    out.push_str("<< $dict /Length ${data.len()} >>\nstream\n")
+    out.push_bytes(data)
+    out.push_str("\nendstream")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Numbers with at most two decimals and never an exponent.
+priv fn pdf_num(x: f64) -> str {
+    if !x.is_finite() { return "0" }
+    let scaled = std.f64.round(x*100.0)
+    let negative = scaled<0.0
+    let n = std.num.min(scaled.abs(),9.0e15).to_u64()
+    let whole = n/100
+    let frac = n%100
+    let out = if negative && n>0 { "-" } else { "" }
+    out.push("$whole")
+    if frac>0 {
+        out.push(if frac<10 { ".0" } else { "." })
+        out.push("${if frac%10==0 { frac/10 } else { frac }}")
+    }
+    out
+}
+
+priv fn pdf_rgb(rgb: u32) -> str {
+    let r = (rgb>>16)&255
+    let g = (rgb>>8)&255
+    let b = rgb&255
+    "${pdf_num(r.to_f64()/255.0)} ${pdf_num(g.to_f64()/255.0)} ${pdf_num(b.to_f64()/255.0)}"
+}
+
+priv fn pdf_y(c: PdfCanvas,y: f64) -> f64 { c.height-y }
+
+priv fn pdf_fill_rect(mut c: PdfCanvas,x: f64,y: f64,w: f64,h: f64,rgb: u32) {
+    if w<=0.0 || h<=0.0 { return }
+    c.out.push_str("${pdf_rgb(rgb)} rg ${pdf_num(x)} ${pdf_num(pdf_y(c,y+h))} ${pdf_num(w)} ${pdf_num(h)} re f\n")
+}
+
+priv fn pdf_line(mut c: PdfCanvas,x1: f64,y1: f64,x2: f64,y2: f64,width: f64,rgb: u32) {
+    c.out.push_str("${pdf_rgb(rgb)} RG ${pdf_num(width)} w ${pdf_num(x1)} ${pdf_num(pdf_y(c,y1))} m ${pdf_num(x2)} ${pdf_num(pdf_y(c,y2))} l S\n")
+}
+
+priv fn pdf_stroke_rect(mut c: PdfCanvas,x: f64,y: f64,w: f64,h: f64,width: f64,rgb: u32) {
+    c.out.push_str("${pdf_rgb(rgb)} RG ${pdf_num(width)} w ${pdf_num(x)} ${pdf_num(pdf_y(c,y+h))} ${pdf_num(w)} ${pdf_num(h)} re S\n")
+}
+
+priv fn pdf_clip(mut c: PdfCanvas,x: f64,y: f64,w: f64,h: f64) {
+    c.out.push_str("q ${pdf_num(x)} ${pdf_num(pdf_y(c,y+h))} ${pdf_num(std.num.max(w,0.0))} ${pdf_num(std.num.max(h,0.0))} re W n\n")
+}
+
+priv fn pdf_unclip(mut c: PdfCanvas) { c.out.push_str("Q\n") }
+
+// A closed polygon, filled (and outlined when `line` is set).
+priv fn pdf_polygon(mut c: PdfCanvas,points: Vec<(f64,f64)>,fill: u32,line: Option<u32>) {
+    if points.len()<2 { return }
+    c.out.push_str("${pdf_rgb(fill)} rg ")
+    if line is .Some(l) { c.out.push_str("${pdf_rgb(l)} RG 0.75 w ") }
+    for i in 0..points.len() {
+        let (x,y) = points[i]
+        c.out.push_str("${pdf_num(x)} ${pdf_num(pdf_y(c,y))} ${if i==0 { "m" } else { "l" }} ")
+    }
+    c.out.push_str(if line.is_some() { "h B\n" } else { "h f\n" })
+}
+
+priv fn pdf_polyline(mut c: PdfCanvas,points: Vec<(f64,f64)>,width: f64,rgb: u32) {
+    if points.len()<2 { return }
+    c.out.push_str("${pdf_rgb(rgb)} RG ${pdf_num(width)} w 1 j ")
+    for i in 0..points.len() {
+        let (x,y) = points[i]
+        c.out.push_str("${pdf_num(x)} ${pdf_num(pdf_y(c,y))} ${if i==0 { "m" } else { "l" }} ")
+    }
+    c.out.push_str("S\n")
+}
+
+// An ellipse from four Bézier quarters.
+priv fn pdf_ellipse(mut c: PdfCanvas,x: f64,y: f64,w: f64,h: f64,fill: Option<u32>,line: Option<u32>) {
+    if fill.is_none() && line.is_none() { return }
+    let k = 0.5523
+    let rx = w/2.0
+    let ry = h/2.0
+    let cx = x+rx
+    let cy = pdf_y(c,y+ry)
+    if fill is .Some(f) { c.out.push_str("${pdf_rgb(f)} rg ") }
+    if line is .Some(l) { c.out.push_str("${pdf_rgb(l)} RG 0.75 w ") }
+    c.out.push_str("${pdf_num(cx+rx)} ${pdf_num(cy)} m ")
+    c.out.push_str("${pdf_num(cx+rx)} ${pdf_num(cy+ry*k)} ${pdf_num(cx+rx*k)} ${pdf_num(cy+ry)} ${pdf_num(cx)} ${pdf_num(cy+ry)} c ")
+    c.out.push_str("${pdf_num(cx-rx*k)} ${pdf_num(cy+ry)} ${pdf_num(cx-rx)} ${pdf_num(cy+ry*k)} ${pdf_num(cx-rx)} ${pdf_num(cy)} c ")
+    c.out.push_str("${pdf_num(cx-rx)} ${pdf_num(cy-ry*k)} ${pdf_num(cx-rx*k)} ${pdf_num(cy-ry)} ${pdf_num(cx)} ${pdf_num(cy-ry)} c ")
+    c.out.push_str("${pdf_num(cx+rx*k)} ${pdf_num(cy-ry)} ${pdf_num(cx+rx)} ${pdf_num(cy-ry*k)} ${pdf_num(cx+rx)} ${pdf_num(cy)} c ")
+    c.out.push_str(if fill.is_some() && line.is_some() { "h B\n" } else if fill.is_some() { "h f\n" } else { "h S\n" })
+}
+
+priv fn pdf_string(mut out: std.bytes.Bytes,bytes: [u8]) {
+    out.push_str("(")
+    for b in bytes {
+        if b==40 || b==41 || b==92 {
+            out.push_byte(92)
+            out.push_byte(b)
+        } else if b<32 || b>126 {
+            out.push_byte(92)
+            out.push_byte(48+(b>>6))
+            out.push_byte(48+((b>>3)&7))
+            out.push_byte(48+(b&7))
+        } else { out.push_byte(b) }
+    }
+    out.push_str(")")
+}
+
+// Text with its baseline at `y`, in WinAnsi bytes.
+priv fn pdf_text(mut c: PdfCanvas,x: f64,y: f64,font: u64,size: f64,rgb: u32,bytes: [u8]) {
+    if bytes.is_empty() || size<=0.0 { return }
+    c.out.push_str("BT /F$font ${pdf_num(size)} Tf ${pdf_rgb(rgb)} rg ${pdf_num(x)} ${pdf_num(pdf_y(c,y))} Td ")
+    pdf_string(mut c.out,bytes)
+    c.out.push_str(" Tj ET\n")
+}
+
+priv fn pdf_draw_image(mut c: PdfCanvas,obj: u64,x: f64,y: f64,w: f64,h: f64) {
+    if w<=0.0 || h<=0.0 { return }
+    if !c.images.contains(obj) { c.images.push(obj) }
+    c.out.push_str("q ${pdf_num(w)} 0 0 ${pdf_num(h)} ${pdf_num(x)} ${pdf_num(pdf_y(c,y+h))} cm /Im$obj Do Q\n")
+}
+
+// The image object for encoded picture bytes, stored once per key.
+priv fn pdf_image(mut w: PdfWriter,key: str,bytes: [u8]) -> Option<u64> {
+    if w.images.lookup(key) is .Some(obj) { return .Some(obj) }
+    if w.broken.contains(key) || bytes.is_empty() { return .None }
+    let caps = image.Caps { max_pixels: 16777216,max_chunks: 4096 }
+    let .Ok(info) = try image.inspect(bytes,caps) else {
+        let _ = w.broken.insert(key.clone())
+        return .None
+    }
+    if info.format is .Jpeg && (info.channels==1 || info.channels==3) {
+        let space = if info.channels==1 { "/DeviceGray" } else { "/DeviceRGB" }
+        let obj = pdf_add(mut w,pdf_stream("/Type /XObject /Subtype /Image /Width ${info.w} /Height ${info.h} /ColorSpace $space /BitsPerComponent 8 /Filter /DCTDecode",bytes))
+        w.images.insert(key.clone(),obj)
+        return .Some(obj)
+    }
+    let .Ok(pic) = try image.decode(bytes,caps) else {
+        let _ = w.broken.insert(key.clone())
+        return .None
+    }
+    pdf_raster(mut w,key,pic)
+}
+
+// RGBA pixels as a Flate RGB image with an alpha soft mask when needed.
+priv fn pdf_raster(mut w: PdfWriter,key: str,pic: image.Image) -> Option<u64> {
+    let n = pic.w.to_u64()*pic.h.to_u64()
+    if n==0 || pic.pixels.len()!=n*4 { return .None }
+    let rgb: Vec<u8> = Vec.with_capacity(n*3)
+    let alpha: Vec<u8> = Vec.with_capacity(n)
+    let clear = false
+    for i in 0..n {
+        rgb.push(pic.pixels[i*4])
+        rgb.push(pic.pixels[i*4+1])
+        rgb.push(pic.pixels[i*4+2])
+        let a = pic.pixels[i*4+3]
+        if a<255 { clear = true }
+        alpha.push(a)
+    }
+    let size = "/Width ${pic.w} /Height ${pic.h} /BitsPerComponent 8 /Filter /FlateDecode"
+    let mask = if clear {
+        let packed = std.compress.deflate.deflate_zlib(alpha.view_of())
+        let id = pdf_add(mut w,pdf_stream("/Type /XObject /Subtype /Image $size /ColorSpace /DeviceGray",packed.view_of()))
+        " /SMask $id 0 R"
+    } else { "" }
+    let packed = std.compress.deflate.deflate_zlib(rgb.view_of())
+    let obj = pdf_add(mut w,pdf_stream("/Type /XObject /Subtype /Image $size /ColorSpace /DeviceRGB$mask",packed.view_of()))
+    w.images.insert(key.clone(),obj)
+    .Some(obj)
+}
+
+priv fn pdf_add_page(mut w: PdfWriter,width: f64,height: f64,c: PdfCanvas) {
+    let packed = std.compress.deflate.deflate_zlib(c.out.view_of())
+    let content = pdf_add(mut w,pdf_stream("/Filter /FlateDecode",packed.view_of()))
+    let fonts = ""
+    for i in 0..12 { fonts.push("/F$i ${i+3} 0 R ") }
+    let xobjects = ""
+    if !c.images.is_empty() {
+        xobjects.push(" /XObject << ")
+        for obj in c.images { xobjects.push("/Im$obj $obj 0 R ") }
+        xobjects.push(">>")
+    }
+    let page = pdf_add(mut w,std.bytes.of_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pdf_num(width)} ${pdf_num(height)}] /Resources << /Font << $fonts>>$xobjects >> /Contents $content 0 R >>"))
+    w.kids.push(page)
+}
+
+// Ten-digit zero-padded offsets for the cross-reference table.
+priv fn pdf_offset(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for _ in digits.len()..10 { out.push("0") }
+    out.push(digits)
+    out
+}
+
+priv fn pdf_literal(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    pdf_string(mut out,pdf_encode_text(text).view_of())
+    out.to_str() ?? "()"
+}
+
+priv fn pdf_finish(mut w: PdfWriter) -> Vec<u8> {
+    w.bodies[0] = std.bytes.of_str("<< /Type /Catalog /Pages 2 0 R >>")
+    let kids = ""
+    for k in w.kids { kids.push("$k 0 R ") }
+    w.bodies[1] = std.bytes.of_str("<< /Type /Pages /Kids [$kids] /Count ${w.kids.len()} >>")
+    let info = pdf_add(mut w,std.bytes.of_str("<< /Title ${pdf_literal(w.title)} /Producer (Sheets) >>"))
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n%")
+    for b in [226u8,227,207,211] { out.push_byte(b) }
+    out.push_str("\n")
+    let offsets: Vec<u64> = []
+    for i in 0..w.bodies.len() {
+        offsets.push(out.len())
+        out.push_str("${i+1} 0 obj\n")
+        out.push_bytes(w.bodies[i].view_of())
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ${w.bodies.len()+1}\n0000000000 65535 f \n")
+    for at in offsets { out.push_str("${pdf_offset(at)} 00000 n \n") }
+    out.push_str("trailer\n<< /Size ${w.bodies.len()+1} /Root 1 0 R /Info $info 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// What a structural read of a written PDF finds: each xref offset must
+// start its object, and pages are counted with their MediaBox sizes.
+priv struct PdfSummary {
+    ok: bool = false,
+    objects: u64 = 0,
+    pages: Vec<(f64,f64)> = [],
+}
+
+priv fn pdf_number_at(data: [u8],at: u64) -> (f64,u64) {
+    let i = at
+    while i<data.len() && data[i]==32 { i += 1 }
+    let start = i
+    while i<data.len() && (data[i]>=48 && data[i]<=57 || data[i]==46 || data[i]==45) { i += 1 }
+    let text = std.text.from_utf8_slice(data[start..i]) ?? "0"
+    (std.num.parse_f64(text) ?? 0.0,i)
+}
+
+priv fn pdf_summary(data: [u8]) -> PdfSummary {
+    let out = PdfSummary {}
+    if data.len()<32 || !std.bytes.starts_with(data,std.bytes.of_str("%PDF-").view_of()) { return out }
+    let .Some(tail) = std.bytes.rfind(data,std.bytes.of_str("startxref\n").view_of()) else { return out }
+    let at = tail+10
+    let opt_xref: Option<u64> = try std.bytes.parse_u64(data,10,mut at)
+    let .Some(xref) = opt_xref else { return out }
+    if xref+4>data.len() || !std.bytes.starts_with(data[xref..data.len()],std.bytes.of_str("xref").view_of()) { return out }
+    let cursor = xref+5
+    while cursor<data.len() && data[cursor]==48 { cursor += 1 }
+    if cursor>=data.len() || data[cursor]!=32 { return out }
+    cursor += 1
+    let opt_count: Option<u64> = try std.bytes.parse_u64(data,10,mut cursor)
+    let .Some(count) = opt_count else { return out }
+    cursor += 1
+    if count==0 || cursor+count*20>data.len() { return out }
+    let page_mark = std.bytes.of_str("/Type /Page ")
+    let box_mark = std.bytes.of_str("/MediaBox [0 0 ")
+    for i in 1..count {
+        let row = cursor+i*20
+        let pos = row
+        let opt_offset: Option<u64> = try std.bytes.parse_u64(data,10,mut pos)
+        let .Some(offset) = opt_offset else { return out }
+        let head = std.bytes.of_str("$i 0 obj")
+        if offset+head.len()>xref || !std.bytes.starts_with(data[offset..xref],head.view_of()) { return out }
+        let end = std.bytes.find(data,offset,xref,std.bytes.of_str("endobj").view_of())
+        if end>=xref { return out }
+        let body_end = std.num.min(end,offset+512)
+        let page = std.bytes.find(data,offset,body_end,page_mark.view_of())
+        if page<body_end {
+            let b = std.bytes.find(data,offset,body_end,box_mark.view_of())
+            if b>=body_end { return out }
+            let (w,next) = pdf_number_at(data,b+box_mark.len())
+            let (h,_) = pdf_number_at(data,next)
+            out.pages.push((w,h))
+        }
+    }
+    out.objects = count-1
+    out.ok = true
+    out
+}

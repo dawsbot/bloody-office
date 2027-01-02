@@ -1,0 +1,215 @@
+namespace sheets
+
+// The inflated content stream of each page, in page order.
+priv fn pdf_page_streams(data: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let mark = std.bytes.of_str("<< /Filter /FlateDecode /Length ")
+    let at: u64 = 0
+    while at<data.len() {
+        let found = std.bytes.find(data,at,data.len(),mark.view_of())
+        if found>=data.len() { break }
+        let start = std.bytes.find(data,found,data.len(),std.bytes.of_str("stream\n").view_of())+7
+        let end = std.bytes.find(data,start,data.len(),std.bytes.of_str("\nendstream").view_of())
+        let raw: Option<Vec<u8>> = try std.compress.deflate.inflate_zlib(data[start..end],std.compress.deflate.Options {})
+        out.push(std.text.from_utf8(raw ?? []) ?? "")
+        at = end
+    }
+    out
+}
+
+priv fn pdf_long_sheet(rows: u64) -> Book {
+    let b = Book { pages: [page("Ledger")] }
+    put(mut b.pages[0],0,"Item")
+    put(mut b.pages[0],1,"Amount")
+    for i in 1..rows {
+        put(mut b.pages[0],i*16384,"row ${i+1}")
+        put(mut b.pages[0],i*16384+1,"${i*10}")
+    }
+    recalc(mut b.pages[0])
+    b
+}
+
+priv fn pdf_count(text: str,needle: str) -> u64 { text.split(needle).len()-1 }
+
+// The checks --verify-ribbon also runs: a multi-page sheet with titles,
+// a header and footer, gridlines, headings and a manual break.
+priv fn check_pdf_export() -> bool {
+    let b = pdf_long_sheet(120)
+    b.pages[0].setup.rows = .Some(rect(0,16383))
+    b.pages[0].setup.header_footer = HeaderFooter { odd_footer: "&CPage &P of &N",odd_header: "&L&A" }
+    b.pages[0].setup.row_breaks = [30]
+    b.pages[0].setup.settings.lines = true
+    b.pages[0].setup.settings.headings = true
+    let data = pdf_export_bytes(mut b,print_areas(b,.Sheet))
+    let summary = pdf_summary(data.view_of())
+    let n = summary.pages.len()
+    if !summary.ok || n<3 || n!=pdf_pages(b,print_areas(b,.Sheet)).len() { return false }
+    for size in summary.pages { if size.0!=612.0 || size.1!=792.0 { return false } }
+    let streams = pdf_page_streams(data.view_of())
+    if streams.len()!=n { return false }
+    // The break puts row 31 first on page two; titles repeat on every page.
+    if !streams[0].contains("(row 30)") || streams[0].contains("(row 31)") || !streams[1].contains("(row 31)") { return false }
+    for i in 0..n {
+        if !streams[i].contains("(Item)") || !streams[i].contains("(Page ${i+1} of $n)") || !streams[i].contains("(Ledger)") { return false }
+        if !streams[i].contains("(A)") || !streams[i].contains(" re S") { return false }
+    }
+    streams[n-1].contains("(row 120)") && streams[n-1].contains("(1190)")
+}
+
+test "PDF export paginates a long sheet with breaks, titles, headings, gridlines and a header and footer" {
+    assert check_pdf_export()
+}
+
+test "PDF structure parses: xref offsets, page tree, page count and text" {
+    let b = pdf_long_sheet(150)
+    let data = pdf_export_bytes(mut b,print_areas(b,.Sheet))
+    let summary = pdf_summary(data.view_of())
+    assert summary.ok && summary.pages.len()>=3
+    let doc = pdf.parse_doc(data.view_of())?
+    let check = pdf.check_doc(data.view_of(),mut doc)?
+    assert check.pages==summary.pages.len()
+    let pages = pdf.collect_pages(data.view_of(),mut doc)?
+    let text = std.bytes.Bytes.new()
+    pdf.extract_all_text(data.view_of(),mut doc,pages.view_of(),mut text)?
+    let words = text.to_str()?
+    assert words.contains("row 2") && words.contains("row 150") && words.contains("1490")
+    // A broken offset is caught.
+    let bad = data.clone()
+    let at = std.bytes.rfind(bad.view_of(),std.bytes.of_str(" 00000 n").view_of()) ?? 0
+    bad[at-1] = if bad[at-1]==57 { 48 } else { bad[at-1]+1 }
+    assert !pdf_summary(bad.view_of()).ok
+}
+
+test "Orientation, paper, margins and Scale to Fit set the pages" {
+    let b = pdf_long_sheet(150)
+    b.pages[0].setup.settings.orientation = 2
+    b.pages[0].setup.settings.paper = 2
+    let wide = pdf_summary(pdf_export_bytes(mut b,print_areas(b,.Sheet)).view_of())
+    assert wide.ok && wide.pages[0].0==841.89 && wide.pages[0].1==595.28
+    b.pages[0].setup.settings.orientation = 1
+    b.pages[0].setup.settings.paper = 3
+    let legal = pdf_summary(pdf_export_bytes(mut b,print_areas(b,.Sheet)).view_of())
+    assert legal.pages[0].0==612.0 && legal.pages[0].1==1008.0 && legal.pages.len()<wide.pages.len()
+    b.pages[0].setup.settings.fit_width = 1
+    b.pages[0].setup.settings.fit_height = 1
+    let fit = pdf_export_bytes(mut b,print_areas(b,.Sheet))
+    assert pdf_summary(fit.view_of()).pages.len()==1 && pdf_page_streams(fit.view_of())[0].contains("(row 150)")
+    b.pages[0].setup.settings.fit_width = 0
+    b.pages[0].setup.settings.fit_height = 0
+    b.pages[0].setup.settings.scale = 50
+    let half = pdf_summary(pdf_export_bytes(mut b,print_areas(b,.Sheet)).view_of()).pages.len()
+    assert half*2<=legal.pages.len()+1
+    let narrow = PrintOptions { margins: 1 }
+    let g = pdf_geometry(narrow,false)
+    assert g.left==18.0 && g.top==36.0 && pdf_geometry(PrintOptions { margins: 3,left: 2.0 },false).left==144.0
+    // Wide columns continue on pages to the right, down then over.
+    let cols = Book { pages: [page("Wide")] }
+    for i in 0..20 { put(mut cols.pages[0],i,"col$i") }
+    put(mut cols.pages[0],40*16384,"low")
+    cols.pages[0].setup.settings.orientation = 1
+    let over = pdf_export_bytes(mut cols,print_areas(cols,.Sheet))
+    let streams = pdf_page_streams(over.view_of())
+    // Four bands across, two down; Excel skips the three blank pages.
+    assert streams.len()==5 && streams[1].contains("(low)") && streams[0].contains("(col0)") && !streams[0].contains("(col19)") && streams[streams.len()-1].contains("(col19)")
+}
+
+test "Print areas, selection and entire workbook scopes choose what is exported" {
+    let b = Book { pages: [sample(),pdf_long_sheet(10).pages[0].clone()] }
+    b.pages[0].setup.areas = [rect(0,5*16384)]
+    let sheet = pdf_export_bytes(mut b,print_areas(b,.Sheet))
+    let text = pdf_page_streams(sheet.view_of())
+    assert text.len()==1 && text[0].contains("(Studio budget)") && !text[0].contains("(Planned)")
+    let book = pdf_export_bytes(mut b,print_areas(b,.Workbook))
+    let all = pdf_page_streams(book.view_of())
+    assert all.len()==2 && all[1].contains("(row 10)")
+    b.pages[0].selected = 16385
+    let part = pdf_page_streams(pdf_export_bytes(mut b,print_areas(b,.Selection)).view_of())
+    assert part.len()==1 && part[0].contains("(2400)") && !part[0].contains("(Equipment)")
+}
+
+test "Cell text uses the standard 14 fonts with AFM widths for alignment" {
+    assert pdf_text_width(0,"Hello",10.0)==22.78 || std.f64.round(pdf_text_width(0,"Hello",10.0)*100.0)==2278.0
+    assert std.f64.round(pdf_text_width(5,"Total",10.0)*10.0)==228.0 && std.f64.round(pdf_text_width(1,"Total",10.0)*10.0)==239.0
+    assert pdf_text_width(8,"abc",10.0)==18.0
+    assert pdf_font_index(2,true,true)==7 && pdf_font_index(3,false,false)==8 && pdf_named_family("Courier New")==3
+    assert pdf_encode_text("€ café ∑")==[128u8,32,99,97,102,233,32,63]
+    let p = page("Fonts")
+    put(mut p,0,"Right")
+    p.alignments.insert(0,3)
+    p.fonts.insert(0,CellFont { family: 2,half_points: 24,ink: .Some(0xff0000) })
+    let _ = p.bold.insert(0)
+    let b = Book { pages: [p] }
+    b.pages[0].setup.settings.titles = false
+    let text = pdf_page_streams(pdf_export_bytes(mut b,print_areas(b,.Sheet)).view_of())[0]
+    // Right aligned in a 109 px column: 50.4 + 81.75 - 1.5 - width.
+    let width = pdf_text_width(5,"Right",12.0)
+    assert text.contains("BT /F5 12 Tf 1 0 0 rg ${pdf_num(50.4+81.75-1.5-width)} ")
+    assert pdf_num(-0.004)=="0" && pdf_num(12.5)=="12.5" && pdf_num(3.05)=="3.05"
+}
+
+test "Pictures, shapes and charts print as image XObjects and vector paths" {
+    let b = Book { pages: [sample()] }
+    b.pages[0].shape_media.insert("m",tiny_png())
+    b.pages[0].shapes.push(FloatShape { kind: "pic",media: "m",frame: ChartFrame { area: Rect { l: 0,t: 7,r: 2,b: 12 } } })
+    b.pages[0].shapes.push(FloatShape { kind: "ellipse",text: "Note",frame: ChartFrame { area: Rect { l: 3,t: 7,r: 4,b: 10 } } })
+    b.pages[0].anchor = .Some(0)
+    b.pages[0].selected = 4*16384+1
+    let chart = build_embedded(b,5)?
+    b.pages[0].charts.push(chart)
+    b.pages[0].selected = 0
+    b.pages[0].anchor = .None
+    put(mut b.pages[0],20*16384+5,"end")
+    let data = pdf_export_bytes(mut b,print_areas(b,.Sheet))
+    assert pdf_summary(data.view_of()).ok
+    let streams = pdf_page_streams(data.view_of())
+    let all = std.text.join(streams,"\n")
+    assert all.contains(" Do Q") && all.contains("(Note)") && all.contains(" c ") && all.contains("(Planned)")
+    assert pdf_count(all," re f")>8 && all.contains("(Equipment)")
+    assert std.bytes.find(data.view_of(),0,data.len(),std.bytes.of_str("/Subtype /Image").view_of())<data.len()
+    // SHEETS_PDF_OUT keeps a two-sheet sample to look at.
+    b.pages.push(pdf_long_sheet(90).pages[0].clone())
+    b.pages[0].setup.header_footer = HeaderFooter { odd_header: "&L&\"Times New Roman,Bold\"&14Studio&RPrinted &D",odd_footer: "&C&P of &N" }
+    b.pages[1].setup.header_footer = b.pages[0].setup.header_footer.clone()
+    b.pages[1].setup.settings.lines = true
+    b.pages[1].setup.settings.headings = true
+    b.pages[1].setup.rows = .Some(rect(0,16383))
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SHEETS_PDF_OUT") is .Some(path) { std.sys.Fs.write_atomic(path,pdf_export_bytes(mut b,print_areas(b,.Workbook)))? }
+    }
+}
+
+// File > Export: Entire Workbook, then Export as PDF, written to a probe
+// path instead of the save dialog; Save As offers Save as PDF.
+priv fn check_pdf_ribbon() -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let b = Book { pages: [sample(),pdf_long_sheet(80).pages[0].clone()],file_menu: true,pane: .Export }
+    b.pages[1].setup.header_footer = HeaderFooter { odd_footer: "&CPage &P of &N" }
+    let scene = ui.Scene.new<Msg>(scene_width(),760.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let (pid,nonce) = std.sys.Fs.temp_seed("export")
+    let path = std.path.join(std.sys.temp_dir(),"sheets-export-$pid-$nonce.pdf")
+    b.pdf_probe = path.clone()
+    let content = ui.key("backstage").child("content")
+    if !click_node(mut scene,mut b,mut shell,content.child("pdfScope").child("pdfBook")) || b.print_options.scope!=.Workbook { return false }
+    let clicked = click_node(mut scene,mut b,mut shell,content.child("pdf"))
+    let data = std.sys.Fs.read(path) ?? []
+    let _ = try std.sys.Fs.remove(path)
+    if !clicked || !b.info.starts_with("Exported PDF") { return false }
+    let summary = pdf_summary(data.view_of())
+    let streams = pdf_page_streams(data.view_of())
+    if !summary.ok || summary.pages.len()<3 || streams.len()!=summary.pages.len() { return false }
+    if !streams[0].contains("(Studio budget)") || !streams[streams.len()-1].contains("(row 80)") { return false }
+    if !streams[1].contains("(Page 2 of ${streams.len()})") { return false }
+    // Exporting returns to the sheet, as other file commands do.
+    b.file_menu = true
+    b.pane = .SaveAs
+    scene.invalidate()
+    let _ = scene.step_with(b,mut shell,ui.TestText {},{ book,mut view => draw(book,mut view) })
+    scene.rect_of(content.child("asPdf")).is_some()
+}
+
+test "File Export PDF click-through writes every visible sheet" {
+    provide { std.sys.Host,ui.WindowHost,ui.desktop.DesktopSys,AppKit } {
+        provide { ui.desktop.Host.Live } { assert check_pdf_ribbon() }
+    }
+}

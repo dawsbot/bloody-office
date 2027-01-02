@@ -149,6 +149,22 @@ has not run.
 None of the headers, custom views and backgrounds Sheets writes has been
 opened in desktop Excel yet.
 
+### PDF export
+
+| | Feature | Excel |
+|---|---|---|
+| [x] | File → Export → PDF and Save as PDF write PDF 1.4 with a valid cross-reference table, one page per printed page, for the active sheet, the entire workbook (visible sheets) or the selection | Tested in Sheets |
+| [x] | Pagination matches Print: print areas, print titles repeated on every page, manual breaks, automatic breaks by row height and column width, pages down then over, Scale to Fit (manual breaks ignored, as in Excel) and scale percentages, orientation (Auto turns sheets of seven or more columns), Letter, A4 and Legal paper, and Normal, Narrow, Wide and custom margins. Pages with nothing on them are left out. Without a print area the used range grows to cover charts and shapes | Tested in Sheets |
+| [x] | Headers and footers in the margins at 0.3 inches (0.5 with Wide margins) with `&P`, `&N`, first-page and even-page versions, fonts by name (Times, Courier, else Helvetica), bold, italic, size and `&K` colours; page numbers run through a workbook export | Tested in Sheets |
+| [x] | Cells: displayed values, fills, conditional formatting fills, fonts and data bars, bold, italic, underline, strike, colours, horizontal and vertical alignment, indent, wrap text, merged cells, borders (double as two lines), gridlines and row and column headings. Text uses the standard 14 fonts with AFM widths; left-aligned text runs on over empty cells | Tested in Sheets |
+| [x] | Pictures and IMAGE results are image XObjects (JPEG passed through as DCTDecode, other formats decoded and stored with Flate and an alpha soft mask); rectangles, ellipses, lines and text boxes are vector shapes | Tested in Sheets |
+| [x] | Charts are vector paths from the same data sample the grid previews: columns, bars, lines, areas, pies, doughnuts, scatter and bubble points, with a title, value axis and legend. Charts without a sample (Excel 2016 chart types, stock and surface charts) print as a framed title | Tested in Sheets |
+| [ ] | Characters outside Windows-1252 (printed as `?`; no embedded fonts), Calibri and other fonts (printed as Helvetica), rotated text and objects, groups, conditional formatting icons, sparklines, the sheet background, print quality, first page number, Center on page, comments at end of sheet, black and white and draft, and Excel's exact chart styling | Not started |
+
+No PDF from Sheets has been compared with one Excel exports from the same
+workbook yet.
+
+
 Column widths in Sheets are in pixels with a wider default than Excel, so a
 one-cell or absolute anchor keeps its size in EMU but can land over
 different cells than in Excel. The line-shift rules follow Excel's
