@@ -1,6 +1,7 @@
 """Run checked release benchmarks in balanced pairs on macOS and the Windows lab."""
 import argparse
 import csv
+import json
 import os
 from pathlib import Path
 import re
@@ -10,9 +11,11 @@ import subprocess
 import tempfile
 import uuid
 
+from extended import CASES as EXTRA
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-CASES = 'hot_loop calls arrays strings recursion classes dictionary worksheet'.split()
+CASES = 'hot_loop calls arrays strings recursion classes dictionary worksheet'.split() + list(EXTRA)
 ORDER = 'ABBA' * 2
 LIMIT = 1.02
 
@@ -39,6 +42,10 @@ def build(folder, tag, platforms):
         shutil.copytree(ROOT / 'src', folder / 'src')
         for file in ('package.blood', 'package.lock'):
             shutil.copy(ROOT / file, folder)
+    runner = (HERE / 'run.blood.in').read_text()
+    runner, replacements = re.subn(r'for name in \[.*?\]', 'for name in ' + json.dumps(CASES), runner)
+    if replacements != 1:
+        raise ValueError('Runner workload list missing')
     # Compile identical runners and use the same toolchain on both sides.
     if 'windows' in platforms:
         tools = Path(os.environ.get('SHEETS_TOOLS', ROOT / '.tools')).resolve()
@@ -47,13 +54,13 @@ def build(folder, tag, platforms):
         shutil.copy(ROOT / 'scripts/windows.sh', folder / 'scripts')
         harness = folder / 'benchmarks/vba'
         harness.mkdir(parents=True)
-        for name in ('run.blood.in', 'build-sheets.sh'):
-            shutil.copy(HERE / name, harness)
+        shutil.copy(HERE / 'build-sheets.sh', harness)
+        (harness / 'run.blood.in').write_text(runner)
         run('sh', 'benchmarks/vba/build-sheets.sh', cwd=folder)
     if 'mac' in platforms:
         main = folder / 'src/main.blood'
         main.write_text(run('sed', '/^pub fn main()/,/^}/d', main) + '\n')
-        shutil.copy(HERE / 'run.blood.in', folder / 'src/bench_entry.blood')
+        (folder / 'src/bench_entry.blood').write_text(runner)
         run('blood', 'build', '--release', '--symbols', '-o', folder / 'bench', cwd=folder)
 
 
@@ -102,7 +109,7 @@ def report(platform, batches, writer):
     for case, values in samples.items():
         a, b = [[v for k, v in zip(ORDER, values) if k == side] for side in 'AB']
         ratio = median([y / x for x, y in zip(a, b)])
-        print(f'{platform:7} {case:12} {median(a)/1e6:8.3f} -> {median(b)/1e6:8.3f} ms  {ratio-1:+.1%}')
+        print(f'{platform:7} {case:12} {median(a)/1e6:10.6f} -> {median(b)/1e6:10.6f} ms  {ratio-1:+.2%}')
         if ratio > LIMIT:
             failures.append(f'{platform}/{case}')
     return failures
@@ -121,7 +128,7 @@ def main():
     failures = []
     with tempfile.TemporaryDirectory() as tmp, output.open('w', newline='') as f:
         root = Path(tmp)
-        run('python3', HERE / 'prepare.py', cwd=root)
+        run('python3', HERE / 'prepare.py', '--extended', cwd=root)
         writer = csv.writer(f, lineterminator='\n')
         writer.writerow(['platform', 'case', 'batch', 'version', 'ns'])
         for side in 'AB':

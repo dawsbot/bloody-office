@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import re
+import sys
 
 root = Path(__file__).resolve().parents[2]
 text = (root / 'src/vba_bench.blood').read_text()
@@ -54,6 +55,9 @@ x = x + Cells(i, 1).Value
 Next i
 T = x
 End Function''', 500500)
+if '--extended' in sys.argv:
+    from extended import CASES
+    cases.update(CASES)
 for name, (code, expected) in cases.items():
     folder = Path('cases') / name
     folder.mkdir(exist_ok=True, parents=True)
