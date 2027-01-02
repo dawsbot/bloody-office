@@ -305,7 +305,7 @@ In implementation order. Each box covers the full item.
 - [x] Match desktop Excel on the VBA language and library: 3,656 of 3,659 language cases and 1,714 of 1,717 library expressions recorded from desktop Excel match. [Known gaps](tests/vba_run/known-gaps.txt).
 - [x] Match the Excel object model in macros. Range, Cells, Worksheets, Application, Selection, formulas, formatting and sheet operations match desktop Excel on all 117 recorded [object-model cases](tests/vba_excel/expected.tsv) (3 more stall in Excel and are unrecorded), and 13 of the 15 [business macros](tests/vba_real/README.md) produce Excel's results. The other two need a person (a UserForm) or are blocked by the sandbox by design.
 - [ ] Support Power Query. Sheets keeps query parts intact, shows queries in **Data → Queries & Connections**, and refreshes a subset of M in a sandbox. See [Get & Transform](docs/EXTERNAL_DATA.md#get--transform-power-query) for what works. Not yet verified against desktop Excel.
-- [ ] Open and save Excel Binary Workbooks (.xlsb). Values, formulas, names, styles, sizes, merges and VBA projects round-trip in Sheets; not yet verified against desktop Excel. See [.xlsb support](#xlsb-support).
+- [x] Open and save Excel Binary Workbooks (.xlsb). Values, formulas, names, styles, sizes, merges and VBA projects round-trip; Excel 16 opens the Sheets-written file without repair, matches its values and formulas, and Sheets reads back the copy Excel saves (`verify-workbook.sh --xlsb`, 2027-01-01). See [.xlsb support](#xlsb-support).
 
 ### Working so far
 
