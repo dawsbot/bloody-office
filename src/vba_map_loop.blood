@@ -53,9 +53,26 @@ priv fn vba_map_loop(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,k: VbaM
     if !(st.step.tag is .Long | .Integer) || !(st.limit.tag is .Long | .Integer) || st.step.i==0 { return .None }
     if rt.stack[i].constant || vba_numeric_slot(rt,f,k.input,.Long)!=.Some(i) { return .None }
     let .Long(n) = rt.stack[i].data else { return .None }
-    let .Some(d) = vba_numeric_slot(rt,f,k.dest,.Double) else { return .None }
-    let .Double(seed) = rt.stack[d].data else { return .None }
-    if rt.stack[d].constant || !seed.is_finite() { return .None }
+    if k.dest>=f.slots.len() { return .None }
+    let .Stack(d) = f.slots[k.dest] else { return .None }
+    if d==i || rt.stack[d].constant || rt.stack[d].auto || rt.stack[d].fixed!=0 { return .None }
+    let dynamic = rt.stack[d].decl.is_empty() || rt.stack[d].decl=="VARIANT"
+    let tag = vba_stored_tag(rt.stack[d])
+    // Let the evaluator perform initial coercion. Specialize only when
+    // two consecutive visits agree on a supported numeric subtype.
+    if dynamic && (f.observed_pc!=start || f.observed_tag!=tag) {
+        f.observed_pc = start
+        f.observed_tag = tag
+        return .None
+    }
+    let seed = match rt.stack[d].data {
+        .Double(x) => x,
+        .Long(v) => v.to_f64(),
+        .Dynamic(v) if dynamic && tag==.Double => v.f,
+        .Dynamic(v) if dynamic && tag==.Long => v.i.to_f64(),
+        _ => return .None,
+    }
+    if !seed.is_finite() { return .None }
     for key in k.names {
         if vba_scope_find(rt,f,key).is_some() || rt.constants.contains(key) || vba_find_callable(prog,f,key,false).is_some() { return .None }
     }
@@ -86,12 +103,15 @@ priv fn vba_map_loop(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,k: VbaM
             if k.lower && std.text.is_ascii_upper(b) { term += 32 }
         }
         if x+step< -2147483648 || x+step>2147483647 { break }
-        sum = if k.subtract { sum-term.to_f64() } else { sum+term.to_f64() }
+        let updated = if k.subtract { sum-term.to_f64() } else { sum+term.to_f64() }
+        // Resume at this statement for Variant promotion or typed overflow.
+        if tag==.Long && !vba_fits(.Long,updated) { break }
+        sum = updated
         x += step
         count += 1
     }
     if count==0 { return .None }
-    rt.stack[d].data = .Double(sum)
+    vba_write_slot(mut rt.stack[d],if tag==.Long { vba_long(sum.to_i64()) } else { vba_double(sum) })
     rt.stack[i].data = .Long(x.to_i32())
     rt.steps += count*2-1
     f.line = start+1
