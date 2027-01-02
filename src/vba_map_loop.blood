@@ -1,0 +1,99 @@
+namespace sheets
+
+// Lower map/reduce bodies with a pure integer expression of the counter.
+// Optional ASCII views read one byte directly from the immutable source.
+priv struct VbaMapLoop {
+    input: u64, dest: u64, subtract: bool, defs: Vec<VbaLongDef> = [],
+    source: Option<u64> = .None, names: Vec<str> = [], upper: bool = false, lower: bool = false,
+}
+
+priv fn vba_compile_map(stmt: VbaStatement,input: u64) -> Option<VbaMapLoop> {
+    if stmt.kind!="Assignment" || stmt.expressions.len()!=2 { return .None }
+    let lhs = stmt.expressions[0]
+    let .Some(dest) = lhs.nodes[lhs.root].local else { return .None }
+    let e = stmt.expressions[1]
+    let op = e.nodes[e.root]
+    if op.kind!=.Binary || !(op.text=="+" || op.text=="-") || e.nodes[op.children[0]].local!=.Some(dest) { return .None }
+    let kernel = VbaMapLoop { input, dest, subtract: op.text=="-" }
+    let id = op.children[1]
+    let term = e.nodes[id]
+    if term.kind==.Call {
+        if term.children.len()!=2 { return .None }
+        let fn_name = e.nodes[term.children[0]]
+        if fn_name.kind!=.Name || !(fn_name.key=="ASC" || fn_name.key=="ASCW") { return .None }
+        kernel.names.push(fn_name.key.clone())
+        id = term.children[1]
+        let inner = e.nodes[id]
+        if inner.kind!=.Call { return .None }
+        if inner.children.len()==2 {
+            let change = e.nodes[inner.children[0]]
+            if change.kind!=.Name || !(change.key=="UCASE" || change.key=="LCASE") { return .None }
+            kernel.upper = change.key=="UCASE"
+            kernel.lower = !kernel.upper
+            kernel.names.push(change.key.clone())
+            id = inner.children[1]
+        }
+        let mid = e.nodes[id]
+        if mid.kind!=.Call || !(mid.children.len()==3 || mid.children.len()==4) { return .None }
+        let name = e.nodes[mid.children[0]]
+        if name.kind!=.Name || name.key!="MID" { return .None }
+        if mid.children.len()==4 && (e.nodes[mid.children[3]].integer ?? 0)<=0 { return .None }
+        kernel.names.push(name.key.clone())
+        kernel.source = e.nodes[mid.children[1]].local
+        if kernel.source.is_none() { return .None }
+        id = mid.children[2]
+    }
+    if vba_lower_long(e,id,mut kernel.defs,false,.Some(input)).is_none() { return .None }
+    .Some(kernel)
+}
+
+priv fn vba_map_loop(prog: VbaProgram,mut rt: VbaRuntime,mut f: VbaFrame,k: VbaMapLoop,start: u64,extra: u64) -> Option<u64> {
+    let .Some(st) = f.loops.get_view(start-1) else { return .None }
+    let .Some(.Stack(i)) = st.place else { return .None }
+    if !(st.step.tag is .Long | .Integer) || !(st.limit.tag is .Long | .Integer) || st.step.i==0 { return .None }
+    if rt.stack[i].constant || vba_numeric_slot(rt,f,k.input,.Long)!=.Some(i) { return .None }
+    let .Long(n) = rt.stack[i].data else { return .None }
+    let .Some(d) = vba_numeric_slot(rt,f,k.dest,.Double) else { return .None }
+    let .Double(seed) = rt.stack[d].data else { return .None }
+    if rt.stack[d].constant || !seed.is_finite() { return .None }
+    for key in k.names {
+        if vba_scope_find(rt,f,key).is_some() || rt.constants.contains(key) || vba_find_callable(prog,f,key,false).is_some() { return .None }
+    }
+    let text = ""
+    if k.source is .Some(slot) {
+        if slot>=f.slots.len() { return .None }
+        let .Stack(j) = f.slots[slot] else { return .None }
+        let .Dynamic(v) = rt.stack[j].data else { return .None }
+        if rt.stack[j].auto || v.tag!=.String || v.s.is_empty() || !std.text.is_ascii(v.s) { return .None }
+        text = v.s.clone()
+    }
+    let step = st.step.i
+    let limit = st.limit.i
+    let x = n.to_i64()
+    let sum = seed
+    let count: u64 = 0
+    let plan = VbaPureLong { condition: [], yes: [], no: [] }
+    let run = VbaLongRun {}
+    while count<(extra+1)/2 && (if step>0 { x<=limit } else { x>=limit }) {
+        let arg = VbaLongResult { arg: x }
+        let .Some(value) = vba_long_eval(plan,mut run,k.defs,mut arg,0,0) else { break }
+        let term = value
+        if !text.is_empty() {
+            if value<1 || value.to_u64()>text.len() { break }
+            let b = text.byte(value.to_u64()-1)
+            term = b.to_i64()
+            if k.upper && std.text.is_ascii_lower(b) { term -= 32 }
+            if k.lower && std.text.is_ascii_upper(b) { term += 32 }
+        }
+        if x+step< -2147483648 || x+step>2147483647 { break }
+        sum = if k.subtract { sum-term.to_f64() } else { sum+term.to_f64() }
+        x += step
+        count += 1
+    }
+    if count==0 { return .None }
+    rt.stack[d].data = .Double(sum)
+    rt.stack[i].data = .Long(x.to_i32())
+    rt.steps += count*2-1
+    f.line = start+1
+    .Some(if (if step>0 { x<=limit } else { x>=limit }) { start } else { start+2 })
+}
