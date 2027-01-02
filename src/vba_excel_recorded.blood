@@ -1,0 +1,280 @@
+namespace sheets
+
+// The object model statements Excel's macro recorder writes beyond plain
+// cell edits: Worksheet.Sort with its SortFields, Range.AutoFilter and
+// Worksheet.ShowAllData, Range.AutoFill, Range.Merge and UnMerge, and the
+// alignment properties of a `With Selection` block. Each runs the app's own
+// command through a temporary Book, so a recorded macro replays what the
+// command did.
+
+// Worksheet.Sort: the fields added since the last Clear, the SetRange area
+// and the Header and MatchCase settings, kept per sheet id.
+priv struct VbaSortState { levels: Vec<SortLevel> = [], area: Option<Rect> = .None, header: bool = false, case: bool = false }
+
+// Run `r` as the selection of page `tab` in a temporary Book.
+priv fn vba_xl_lend(mut x: VbaExcel,tab: u64,r: Rect) -> Book {
+    vba_xl_flush(mut x)
+    x.dirty.clear()
+    x.pages[tab].extra_ranges.clear()
+    x.pages[tab].walk = .Some(r)
+    x.pages[tab].anchor = .Some(r.t*16384+r.l)
+    x.pages[tab].selected = r.t*16384+r.l
+    Book { pages: std.mem.take(mut x.pages), tab }
+}
+
+// Take the pages back, restoring the selection they had before `lend`.
+priv fn vba_xl_return(mut x: VbaExcel,mut b: Book,tab: u64,selected: u64,anchor: Option<u64>,walk: Option<Rect>) {
+    x.pages = std.mem.take(mut b.pages)
+    x.pages[tab].selected = selected
+    x.pages[tab].anchor = anchor
+    x.pages[tab].walk = walk
+}
+
+priv fn vba_xl_sort_state(rt: VbaRuntime,id: u64) -> VbaSortState { rt.excel.sorts.get(id) ?? VbaSortState {} }
+
+priv fn vba_xl_sort_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let id = rt.objects[h].host.sheet
+    let tab = vba_xl_tab_of(rt,id)?
+    let state = vba_xl_sort_state(rt,id)
+    match key {
+        "SORTFIELDS" => vba_xl_object(mut rt,"SORTFIELDS",0,VbaHostRef { book: 1, sheet: id })?,
+        "SETRANGE" => {
+            let .Some(v) = vba_arg(args,0,"RNG") else { fail vba_fail(449) }
+            let (_,areas) = vba_xl_area_of(prog,mut rt,tab,v)?
+            state.area = .Some(areas[0])
+            rt.excel.sorts.insert(id,state)
+            vba_empty()
+        },
+        "APPLY" => {
+            vba_xl_sort_apply(mut rt,tab,state)?
+            vba_empty()
+        },
+        "RANGE" => if state.area is .Some(a) { vba_xl_range(mut rt,tab,a,VBA_XL_CELLS)? } else { vba_nothing() },
+        "HEADER" => vba_long(if state.header { 1 } else { 2 }),
+        "MATCHCASE" => vba_bool(state.case),
+        "ORIENTATION" | "SORTMETHOD" => vba_long(1),
+        "PARENT" => vba_xl_sheet(mut rt,tab)?,
+        "APPLICATION" => vba_xl_app(mut rt)?,
+        _ => fail vba_fail(438),
+    }
+}
+
+priv fn vba_xl_sort_set(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,move value: VbaValue) fails { VbaError } {
+    let id = rt.objects[h].host.sheet
+    let state = vba_xl_sort_state(rt,id)
+    let v = vba_xl_scalar(prog,mut rt,value)?
+    match key {
+        // xlYes reads the first row as headers; xlNo and xlGuess sort it.
+        "HEADER" => state.header = vba_to_tag(v,.Long)?.i==1,
+        "MATCHCASE" => state.case = vba_truth(v)?,
+        "ORIENTATION" => {
+            if vba_to_tag(v,.Long)?.i!=1 { fail vba_xl_error(1004,"Sheets sorts rows (xlTopToBottom) only") }
+        },
+        "SORTMETHOD" => {},
+        _ => fail vba_fail(438),
+    }
+    rt.excel.sorts.insert(id,state)
+}
+
+priv fn vba_xl_sort_fields_member(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,args: Vec<VbaArg>) -> VbaValue fails { VbaError } {
+    let id = rt.objects[h].host.sheet
+    let tab = vba_xl_tab_of(rt,id)?
+    let state = vba_xl_sort_state(rt,id)
+    match key {
+        "CLEAR" => {
+            state.levels.clear()
+            rt.excel.sorts.insert(id,state)
+            vba_empty()
+        },
+        "ADD" | "ADD2" => {
+            let .Some(k) = vba_arg(args,0,"KEY") else { fail vba_fail(449) }
+            let (_,areas) = vba_xl_area_of(prog,mut rt,tab,k)?
+            if vba_arg(args,1,"SORTON") is .Some(on) && vba_xl_long(prog,mut rt,on)?!=0 {
+                fail vba_xl_error(1004,"Sheets sorts on cell values only")
+            }
+            let order = if vba_arg(args,2,"ORDER") is .Some(o) { vba_xl_long(prog,mut rt,o)? } else { 1 }
+            state.levels.push(SortLevel { col: areas[0].l, descending: order==2 })
+            rt.excel.sorts.insert(id,state)
+            vba_bool(true)
+        },
+        "COUNT" => vba_long(state.levels.len().to_i64()),
+        "PARENT" => vba_xl_object(mut rt,"SORT",0,VbaHostRef { book: 1, sheet: id })?,
+        _ => fail vba_fail(438),
+    }
+}
+
+// Sort.Apply: the Sort dialog's own sort over the SetRange area.
+priv fn vba_xl_sort_apply(mut rt: VbaRuntime,tab: u64,state: VbaSortState) fails { VbaError } {
+    let .Some(area) = state.area else { fail vba_xl_error(1004,"The sort reference is not valid.") }
+    let levels = state.levels.clone()
+    for l in levels { if l.col<area.l || l.col>area.r { fail vba_xl_error(1004,"The sort reference is not valid.") } }
+    if levels.is_empty() { levels.push(SortLevel { col: area.l }) }
+    vba_xl_flush(mut rt.excel)
+    let b = Book { pages: std.mem.take(mut rt.excel.pages), tab }
+    b.sort_dialog = .Some(SortDialog { levels, header: state.header, sensitive: state.case, area, tab })
+    grid_tool(mut b,.CustomSort)
+    rt.excel.pages = std.mem.take(mut b.pages)
+    if !b.info.starts_with("Sorted") && b.info!="Ready" { fail vba_xl_error(1004,b.info) }
+}
+
+// Range.AutoFilter: with no Field it turns the worksheet filter on or off
+// as Data → Filter does; with Field it filters that column of the range to
+// Criteria1, starting the filter when there is none.
+priv fn vba_xl_auto_filter(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,r: Rect,args: Vec<VbaArg>) fails { VbaError } {
+    let field = if vba_arg(args,0,"FIELD") is .Some(v) { vba_xl_long(prog,mut rt,v)? } else { 0 }
+    let values: Vec<str> = []
+    if vba_arg(args,1,"CRITERIA1") is .Some(v) {
+        let text = vba_xl_text(prog,mut rt,v)?
+        values.push(if text.starts_with("=") { text[1..text.len()].clone() } else { text })
+    }
+    let p = rt.excel.pages[tab]
+    let (selected,anchor,walk) = (p.selected,p.anchor,p.walk)
+    let b = vba_xl_lend(mut rt.excel,tab,r)
+    let ok = true
+    if field<=0 {
+        toggle_range_filter(mut b)
+        ok = b.info.starts_with("Filter")
+    } else {
+        if b.pages[tab].range_filter.is_none() { ok = start_range_filter(mut b,r) }
+        let area = if b.pages[tab].range_filter is .Some(def) { def.area } else { r }
+        let col = area.l+field.to_u64()-1
+        if !ok || col>area.r { ok = false }
+        else {
+            update_filter(mut b.pages[tab],area,col,values)
+            recalc_links(mut b.pages,false)
+            sync_filters(mut b)
+        }
+    }
+    vba_xl_return(mut rt.excel,mut b,tab,selected,anchor,walk)
+    if !ok { fail vba_xl_error(1004,"AutoFilter method of Range class failed") }
+}
+
+// Worksheet.ShowAllData: Data → Clear.
+priv fn vba_xl_show_all(mut rt: VbaRuntime,tab: u64) fails { VbaError } {
+    let p = rt.excel.pages[tab]
+    let (selected,anchor,walk) = (p.selected,p.anchor,p.walk)
+    let b = vba_xl_lend(mut rt.excel,tab,rect(selected,selected))
+    filter_command(mut b,"clearAll")
+    vba_xl_return(mut rt.excel,mut b,tab,selected,anchor,walk)
+}
+
+// Range.AutoFill: the fill handle dragged from the range to Destination,
+// with Type as the Auto Fill Options choice.
+priv fn vba_xl_auto_fill(prog: VbaProgram,mut rt: VbaRuntime,tab: u64,r: Rect,args: Vec<VbaArg>) fails { VbaError } {
+    let .Some(d) = vba_arg(args,0,"DESTINATION") else { fail vba_fail(449) }
+    let (dtab,areas) = vba_xl_area_of(prog,mut rt,tab,d)?
+    let dest = areas[0]
+    let kind = if vba_arg(args,1,"TYPE") is .Some(v) { vba_xl_long(prog,mut rt,v)? } else { 0 }
+    let modes: Vec<AutoMode> = [.Auto,.Copy,.Series,.Formats,.Values,.Days,.Weekdays,.Months,.Years]
+    let vertical = dest.l==r.l && dest.r==r.r && dest.t<=r.t && dest.b>=r.b && (dest.t<r.t || dest.b>r.b)
+    let across = dest.t==r.t && dest.b==r.b && dest.l<=r.l && dest.r>=r.r && (dest.l<r.l || dest.r>r.r)
+    if dtab!=tab || kind<0 || kind>8 || !vertical && !across { fail vba_xl_error(1004,"AutoFill method of Range class failed") }
+    let f = AutoFill { source: r, area: dest, vertical, reverse: if vertical { dest.t<r.t } else { dest.l<r.l }, mode: modes[kind.to_u64()], tab,
+        dates: calendar_seed(rt.excel.pages[tab],r.t*16384+r.l).is_some() }
+    let p = rt.excel.pages[tab]
+    let (selected,anchor,walk) = (p.selected,p.anchor,p.walk)
+    let b = vba_xl_lend(mut rt.excel,tab,r)
+    let ok = apply_auto_fill(mut b,move f)
+    let info = b.info.clone()
+    vba_xl_return(mut rt.excel,mut b,tab,selected,anchor,walk)
+    if !ok { fail vba_xl_error(1004,info) }
+}
+
+// Range.Merge (Across:=True merges each row) and Range.UnMerge, with the
+// app's Merge Cells, Merge Across and Unmerge Cells checks.
+priv fn vba_xl_merge(mut rt: VbaRuntime,tab: u64,r: Rect,op: str) fails { VbaError } {
+    let p = rt.excel.pages[tab]
+    if op!="unmerge" && (r.l==r.r && r.t==r.b || merge_at(p,r.t*16384+r.l)==.Some(r)) { return }
+    let (selected,anchor,walk) = (p.selected,p.anchor,p.walk)
+    let b = vba_xl_lend(mut rt.excel,tab,r)
+    let ok = merge_selection(mut b,op)
+    let info = b.info.clone()
+    vba_xl_return(mut rt.excel,mut b,tab,selected,anchor,walk)
+    if !ok && op!="unmerge" { fail vba_xl_error(1004,info) }
+}
+
+// True when every cell of `r` is in a merge that lies inside `r`, False
+// when none is merged, Null for a mix, as Range.MergeCells reads.
+priv fn vba_xl_merged(p: Page,r: Rect) -> VbaValue {
+    let inside = false
+    let outside = false
+    for m in p.merges {
+        if !intersects(m,r) { continue }
+        if m.l>=r.l && m.r<=r.r && m.t>=r.t && m.b<=r.b { inside = true } else { outside = true }
+    }
+    if !inside && !outside { return vba_bool(false) }
+    let covered: u64 = 0
+    for m in p.merges { if intersects(m,r) && m.l>=r.l && m.r<=r.r && m.t>=r.t && m.b<=r.b { covered += (m.r-m.l+1)*(m.b-m.t+1) } }
+    if !outside && covered==(r.r-r.l+1)*(r.b-r.t+1) { vba_bool(true) } else { vba_null() }
+}
+
+// VerticalAlignment, WrapText, Orientation and IndentLevel on every cell
+// of the range; AddIndent, ShrinkToFit and ReadingOrder are accepted at
+// their defaults, which are the only settings Sheets draws.
+priv fn vba_xl_set_lines(prog: VbaProgram,mut rt: VbaRuntime,h: u64,key: str,move value: VbaValue) fails { VbaError } {
+    let v = vba_xl_scalar(prog,mut rt,value)?
+    let fault = vba_xl_error(1004,"Unable to set the ${key} property of the Range class")
+    let vertical: u64 = 0
+    let wrap = false
+    let rotation: u64 = 0
+    let indent: u64 = 0
+    match key {
+        "VERTICALALIGNMENT" => vertical = match vba_to_tag(v,.Long)?.i { -4160 => 1, -4108 => 2, -4107 => 3, _ => fail fault },
+        "WRAPTEXT" => wrap = vba_truth(v)?,
+        "ORIENTATION" => {
+            let n = vba_to_tag(v,.Long)?.i
+            rotation = match n { -4128 => 0, -4166 => 255, -4171 => 90, -4170 => 180, _ => {
+                if n< -90 || n>90 { fail fault }
+                if n>=0 { n.to_u64() } else { (90-n).to_u64() }
+            } }
+        },
+        "INDENTLEVEL" => {
+            let n = vba_to_tag(v,.Long)?.i
+            if n<0 || n>15 { fail fault }
+            indent = n.to_u64()
+        },
+        "ADDINDENT" | "SHRINKTOFIT" => {
+            if vba_truth(v)? { fail vba_xl_error(1004,"Sheets does not ${if key=="ADDINDENT" { "add indents" } else { "shrink text to fit" }}") }
+            return
+        },
+        _ => {
+            if vba_to_tag(v,.Long)?.i!= -5002 && vba_to_tag(v,.Long)?.i!= -5003 { fail vba_xl_error(1004,"Sheets reads text left to right only") }
+            return
+        },
+    }
+    let tab = vba_xl_tab_of(rt,rt.objects[h].host.sheet)?
+    for a in vba_xl_all_areas(rt,h) {
+        if (a.r-a.l+1)*(a.b-a.t+1)>4000000 { fail vba_fail(7) }
+        for y in a.t..=a.b {
+            for c in a.l..=a.r {
+                let k = y*16384+c
+                let look = look_at(rt.excel.pages[tab],k)
+                match key {
+                    "VERTICALALIGNMENT" => { look.lines.vertical = vertical
+                        look.lines.set_vertical = true },
+                    "WRAPTEXT" => { look.lines.wrapped = wrap
+                        look.lines.set_wrap = true },
+                    "ORIENTATION" => { look.lines.rotation = rotation
+                        look.lines.set_rotation = true },
+                    _ => { look.lines.indent = indent
+                        look.lines.set_indent = true },
+                }
+                look.change_alignment = true
+                assign_look(mut rt.excel.pages[tab],k,look)
+            }
+        }
+    }
+}
+
+// Reads of the same properties from the first cell.
+priv fn vba_xl_lines_value(p: Page,k: u64,key: str) -> VbaValue {
+    let lines = p.lines.get(k) ?? CellLines {}
+    match key {
+        "VERTICALALIGNMENT" => vba_long(match lines.vertical { 1 => -4160, 2 => -4108, _ => -4107 }),
+        "WRAPTEXT" => vba_bool(lines.wrapped),
+        "ORIENTATION" => vba_long(if lines.rotation==255 { -4166 } else if lines.rotation>90 { 90-lines.rotation.to_i64() } else { lines.rotation.to_i64() }),
+        "INDENTLEVEL" => vba_long(lines.indent.to_i64()),
+        "READINGORDER" => vba_long(-5002),
+        _ => vba_bool(false),
+    }
+}
