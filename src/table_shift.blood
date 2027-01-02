@@ -24,7 +24,7 @@ priv fn removed_fields(b: Book,ctx: LineShift) -> Vec<RemovedField> {
     let out: Vec<RemovedField> = []
     if ctx.row || !ctx.remove { return out }
     for def in b.pages[0].data.tables {
-        if def.area.t/1048576!=b.tab || ctx.at+ctx.count<=def.area.l || ctx.at>def.area.r { continue }
+        if def.area.t/1048576!=b.tab || ctx.at+ctx.count<=def.area.l || ctx.at>def.area.r || !table_in_band(ctx,def.area) { continue }
         let names: std.Set<str> = std.Set.new()
         for key in def.columns.keys_view() {
             if def.columns.lookup(key) is .Some(index) && line_deleted(ctx,index) { let _ = names.insert(key.clone()) }
@@ -133,19 +133,39 @@ priv fn shift_table_columns(mut def: TableRef,ctx: LineShift,mut inserts: Map<u6
     }
 }
 
+// Whether a table lies wholly in the band of a banded edit (Insert or
+// Delete Cells); a whole-line edit's band covers every table.
+priv fn table_in_band(ctx: LineShift,area: Rect) -> bool {
+    let r = local_area(area)
+    if ctx.row { line_in_band(ctx,r.l,r.r) } else { line_in_band(ctx,r.t,r.b) }
+}
+
 priv fn plan_table_lines(b: Book,ctx: LineShift,fields: Vec<RemovedField>,mut result: LineEdits,mut budget: u64) fails { Invalid } {
+    let changes = table_line_deltas(b,ctx,fields,mut result.inserts,mut budget)?
+    plan_filter_lines(b,ctx,changes,mut result,mut budget)?
+    if !changes.is_empty() {
+        let layout = LayoutChange.TableChanges { changes }
+        result.groups[0].push(Edit { id: b.pages[0].selected,before: "",after: "",layout: boxed_layout(move layout) })
+    }
+}
+
+// The new definition of every table the edit moves, resizes or whose
+// calculated column formulas it rewrites. `inserts` gets the cells the
+// edit writes: generated column names and calculated formulas for new rows.
+// A table with a fixed layout (query, XML map, sort state) may only move.
+priv fn table_line_deltas(b: Book,ctx: LineShift,fields: Vec<RemovedField>,mut inserts: Map<u64,str>,mut budget: u64) -> Vec<TableDelta> fails { Invalid } {
     let changes: Vec<TableDelta> = []
     for index in 0..b.pages[0].data.tables.len() {
         let before = b.pages[0].data.tables[index]
         let tab = before.area.t/1048576
         let local = tab==b.tab
         let r = local_area(before.area)
-        let moving = local && ctx.at<=(if ctx.row { r.b } else { r.r })
+        let moving = local && ctx.at<=(if ctx.row { r.b } else { r.r }) && table_in_band(ctx,before.area)
         if !moving && before.calculated.is_empty() { continue }
         let after = before.clone()
         let changed = moving
         if moving {
-            if !ctx.row { shift_table_columns(mut after,ctx,mut result.inserts) }
+            if !ctx.row { shift_table_columns(mut after,ctx,mut inserts) }
             else {
                 let .Some(area) = line_rect(r,ctx,false) else { fail .File }
                 after.area = table_bounds(tab,area)
@@ -167,26 +187,25 @@ priv fn plan_table_lines(b: Book,ctx: LineShift,fields: Vec<RemovedField>,mut re
             let dest = if moving && !ctx.row { shifted_table_col(x,ctx) } else { x }
             if moving && ctx.row && !ctx.remove && ctx.at>r.t {
                 if ctx.at==r.t+1 { formula = translate_formula(formula,y+16384*ctx.count,y) }
-                if result.inserts.len()+ctx.count>200000 { fail .File }
+                if inserts.len()+ctx.count>200000 { fail .File }
                 move_charge(mut budget,(formula.len()+1)*ctx.count)?
                 for row in ctx.at..ctx.at+ctx.count {
                     let id = row*16384+dest
-                    result.inserts.insert(id,translate_formula(formula,y,id))
+                    inserts.insert(id,translate_formula(formula,y,id))
                 }
             }
             if formula!=raw { changed = true }
             after.calculated.insert(dest,formula)
         }
         if !changed { continue }
-        if b.pages[0].locked || b.pages[tab].locked || before.fixed_layout { fail .File }
+        let b0 = before.area
+        let a0 = after.area
+        let moved_only = moving && b0.r-b0.l==a0.r-a0.l && b0.b-b0.t==a0.b-a0.t
+        if b.pages[0].locked || b.pages[tab].locked || before.fixed_layout && !moved_only { fail .File }
         after.edited = true
         changes.push(TableDelta { index,before: before.clone(),after })
     }
-    plan_filter_lines(b,ctx,changes,mut result,mut budget)?
-    if !changes.is_empty() {
-        let layout = LayoutChange.TableChanges { changes }
-        result.groups[0].push(Edit { id: b.pages[0].selected,before: "",after: "",layout: boxed_layout(move layout) })
-    }
+    changes
 }
 
 // Filters and table resizing may change a definition outside cell history.

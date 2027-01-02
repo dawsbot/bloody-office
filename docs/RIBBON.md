@@ -21,9 +21,15 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 90 | 57 | 15 |
+| Ribbon commands (below) | 93 | 54 | 15 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
+
+Home → Cells → Insert Cells and Delete Cells now move a whole table,
+add and remove table rows and columns, and refuse only shifts that
+would split a table, as Excel does. Home → Editing → Clear All and Clear
+Formats now take conditional formats off the cleared cells. Those three
+rows are now yes. Before it the ribbon counts were 90 / 57 / 15.
 
 Insert gained Comment, Home → Cells gained Insert Sheet Rows, Insert
 Sheet Columns and Insert Sheet, Formulas gained Use in Formula and Review
@@ -151,8 +157,8 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Styles | Conditional Formatting | yes | Color scales, data bars, icons, top/bottom, duplicates, formulas, Manage Rules |
 | Styles | Format as Table | partial | Table styles from **Insert → Table** |
 | Styles | Cell Styles | partial | 16 built-in styles (Good, Bad, Neutral, headings, Input, Output, Note and more) applied as direct formatting and saved in cellStyles; no custom or modified styles |
-| Cells | Insert Cells (shift right or down, entire row or column) | partial | New. Moves the block with Cut and Paste, so formulas follow the cells. A shift that would move cells of a table is refused with Excel's message; Excel refuses this for part of a table but moves a whole table, which Sheets cannot yet |
-| Cells | Delete Cells (shift left or up, entire row or column) | partial | New. References to deleted cells become #REF!, and ranges in the shifted band shrink or move, as in Excel. A shift that would move cells of a table is refused with Excel's message; Excel refuses this for part of a table but moves a whole table, which Sheets cannot yet |
+| Cells | Insert Cells (shift right or down, entire row or column) | yes | New. Moves the block with Cut and Paste, so formulas follow the cells, in one undo step. A table in the shifted cells moves whole (range, autofilter, totals row, columns, query binding; structured references keep working). Shifting down inside a table adds table rows with its calculated columns; shifting right adds fields named Column1, Column2 and so on. A shift that would split a table, including one that pushes a table's cells across another table, is refused with Excel's message. Sheets also refuses to resize a table with a query, XML map, sort state or totals formula (it can move one), and to shift a filtered table |
+| Cells | Delete Cells (shift left or up, entire row or column) | yes | New. References to deleted cells become #REF!, and ranges in the shifted band shrink or move, as in Excel. A table in the shifted cells moves whole. Deleting data rows or columns inside a table removes them from the table; structured references to a deleted column become #REF!. Partial overlaps that would split a table are refused with Excel's message. Deleting a table's header row, totals row, every data row or every column, or cells that reach past its edge, is also refused: Excel's result there is not checked yet (`verify-workbook.sh --table-shift` compares them) |
 | Cells | Insert or delete sheet rows and columns | yes | |
 | Cells | Row Height, Column Width | partial | Taller, Shorter, Wider, Narrower steps and header drag |
 | Cells | AutoFit Row Height and Column Width | yes | Under **Cells**, or double-click a header border. Widths use the grid's font metrics |
@@ -164,7 +170,7 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Editing | AutoSum (Sum, Average, Count, Max, Min) | yes | |
 | Editing | Fill (Down, Right, Up, Left, Series, Flash Fill) | yes | |
 | Editing | Clear Contents, Clear Formats | yes | |
-| Editing | Clear All, Clear Comments, Clear Hyperlinks | partial | New. **Home → Clear** opens Clear All, Clear Formats, Clear Contents, Clear Comments and Notes, Clear Hyperlinks and Remove Hyperlinks, each one undo step over every selected area. Clear All empties contents, formats, links, notes and threaded comments; Clear Hyperlinks keeps the blue underlined look, as Excel keeps the Hyperlink style, and Remove Hyperlinks also clears the linked cells' formats. Clear All and Clear Formats keep conditional formatting rules, which Excel takes off the cleared cells: a Sheets rule covers one rectangle, so it cannot lose part of its range |
+| Editing | Clear All, Clear Comments, Clear Hyperlinks | yes | New. **Home → Clear** opens Clear All, Clear Formats, Clear Contents, Clear Comments and Notes, Clear Hyperlinks and Remove Hyperlinks, each one undo step over every selected area. Clear All empties contents, formats, links, notes and threaded comments; Clear Hyperlinks keeps the blue underlined look, as Excel keeps the Hyperlink style, and Remove Hyperlinks also clears the linked cells' formats. Clear All and Clear Formats take conditional formats off the cleared cells, as Excel does: a rule's range keeps the other cells (A1:A10 becomes A1:A4 A6:A10) and a rule with no cells left is deleted. This covers Sheets' own rules, imported rules, data bars, icon sets, color scales and x14 extension rules; formulas keep pointing at the same cells. Only rules Sheets cannot read keep their ranges |
 | Editing | Sort & Filter | yes | On the Data tab and the Home key tips |
 | Editing | Find, Replace, Go To, Go To Special | yes | |
 | Editing | Select Objects | partial | New. **Home → Find → Select Objects** selects every visible picture, shape, text box and group on the sheet at once, ready for Align, Group or Delete. Excel's pointer mode that draws a selection rectangle is missing |

@@ -1,0 +1,104 @@
+namespace sheets
+
+// Home → Cells → Insert and Delete Cells next to and inside tables, as in
+// Excel 365. Shifting cells down or up moves the cells in the selected
+// columns from the selection to the sheet's edge (right and left: the
+// selected rows). For each table in that region:
+// - The band must hold all of the table's columns (rows for a sideways
+//   shift). Otherwise the shift would split the table, and Excel refuses it
+//   with TABLE_SHIFT_REFUSED. This also covers shifting one table's cells
+//   across another table that is only partly in the band.
+// - A table wholly past the inserted or deleted cells moves with them: its
+//   ref, autofilter, totals row, columns and query binding follow, and
+//   structured references keep naming it.
+// - Inserting inside a table grows it: rows below its header gain table
+//   rows (calculated columns filled in), columns gain ColumnN fields.
+// - Deleting data rows or columns inside a table shrinks it; structured
+//   references to deleted columns become #REF!. Deleting the header row,
+//   the totals row, every data row or every column, or cells that reach
+//   outside the table, stays refused: Excel's result there is not checked.
+priv const TABLE_SHIFT_REFUSED: str = "This operation is not allowed. The operation is attempting to shift cells in a table on your worksheet."
+
+priv struct TableCellShift {
+    error: str = "",
+    // Table definitions, for the root page's history.
+    tables: Vec<Edit> = [],
+    // Cells the shift writes: new column names and calculated formulas.
+    cells: Vec<Edit> = [],
+    fields: Vec<RemovedField> = [],
+}
+
+// Whether the shift changes a table from inside: rows or columns inserted
+// below its header or to the right of its first column, or removed there.
+priv fn table_shift_inside(def: TableRef,r: Rect,ctx: LineShift) -> bool {
+    let end = ctx.at+ctx.count-1
+    if !ctx.remove { return ctx.at>(if ctx.row { r.t } else { r.l }) }
+    if ctx.row { return end>=r.t }
+    end>=r.l
+}
+
+// Whether Excel's result for this shift inside the table is known and
+// Sheets can match it. See the notes at the top of the file.
+priv fn table_shift_known(def: TableRef,r: Rect,ctx: LineShift) -> bool {
+    let end = ctx.at+ctx.count-1
+    if ctx.row {
+        if def.headers!=1 { return false }
+        if !ctx.remove { return true }
+        let first = r.t+1
+        let last = r.b-def.totals
+        if r.b<def.totals || last<first { return false }
+        ctx.at>=first && end<=last && !(ctx.at==first && end==last)
+    } else {
+        if !ctx.remove { return true }
+        ctx.at>=r.l && end<=r.r && !(ctx.at==r.l && end==r.r)
+    }
+}
+
+priv fn table_cell_shift(b: Book,ctx: LineShift) -> TableCellShift {
+    let out = TableCellShift {}
+    let p = b.pages[b.tab]
+    let involved = false
+    for def in b.pages[0].data.tables {
+        if def.area.t/1048576!=b.tab { continue }
+        let r = local_area(def.area)
+        let lo = if ctx.row { r.l } else { r.t }
+        let hi = if ctx.row { r.r } else { r.b }
+        let last = if ctx.row { r.b } else { r.r }
+        if last<ctx.at || hi<ctx.band_lo || lo>ctx.band_hi { continue }
+        if !line_in_band(ctx,lo,hi) { out.error = TABLE_SHIFT_REFUSED
+            return out }
+        if table_shift_inside(def,r,ctx) {
+            if !table_shift_known(def,r,ctx) { out.error = TABLE_SHIFT_REFUSED
+                return out }
+            if def.fixed_layout || def.opaque_filter { out.error = "Sheets cannot yet resize a table with a query, XML map, sort or totals formula"
+                return out }
+        }
+        // Row visibility and the page's filter rules stay put when cells
+        // shift, so a filtered table would lose its filter state.
+        if !def.criteria.is_empty() || def.opaque_filter { out.error = "Clear the table's filter before shifting its cells"
+            return out }
+        if ctx.row {
+            for y in r.t..=r.b {
+                if p.data.filtered.contains(y) { out.error = "Clear the table's filter before shifting its cells"
+                    return out }
+            }
+        }
+        involved = true
+    }
+    if !involved { return out }
+    out.fields = removed_fields(b,ctx)
+    let inserts: Map<u64,str> = Map.new()
+    let budget: u64 = 32000000
+    let .Ok(changes) = try table_line_deltas(b,ctx,out.fields,mut inserts,mut budget) else {
+        out.error = "Cannot safely update the table. Check protection and formula sizes"
+        return out
+    }
+    if !changes.is_empty() {
+        let layout = LayoutChange.TableChanges { changes }
+        out.tables.push(Edit { id: b.pages[0].selected,before: "",after: "",layout: boxed_layout(move layout) })
+    }
+    let keys = inserts.keys_view().to_vec()
+    keys.sort()
+    for k in keys { out.cells.push(Edit { id: k,before: "",after: inserts.get(k) ?? "" }) }
+    out
+}
