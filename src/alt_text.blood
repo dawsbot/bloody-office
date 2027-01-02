@@ -1,0 +1,171 @@
+namespace sheets
+
+// Alt text on pictures, shapes, groups and charts: the cNvPr descr
+// attribute, and Mark as Decorative, which Office writes as an
+// adec:decorative extension inside cNvPr. Everything else in the element,
+// other extensions included, is kept byte for byte.
+
+priv const DECORATIVE_URI: str = "{C183D7F6-B498-43B3-948B-1728B52AA6E4}"
+priv const DECORATIVE_NS: str = "http://schemas.microsoft.com/office/drawing/2017/decorative"
+priv const DRAWING_MAIN_NS: str = "http://schemas.openxmlformats.org/drawingml/2006/main"
+
+// The descr and decorative flag of one cNvPr element.
+priv fn alt_props(piece: str) -> (str,bool) {
+    let .Ok(node) = try first_element(piece,"cNvPr") else { return ("",false) }
+    let descr = attr(node.tag,piece,"descr")
+    let decorative = false
+    for flag in elements(piece,"decorative") ?? [] {
+        if xml_true(attr(flag.tag,piece,"val")) { decorative = true }
+    }
+    (descr,decorative)
+}
+
+// The first cNvPr of an anchor: a chart's graphic frame (or the chartex
+// choice, which comes before its fallback shape).
+priv fn anchor_alt(body: str) -> (str,bool) {
+    let .Ok(node) = try first_element(body,"cNvPr") else { return ("",false) }
+    alt_props(body[node.tag.start..node.end])
+}
+
+priv fn decorative_ext() -> str {
+    "<a:ext xmlns:a=\"$DRAWING_MAIN_NS\" uri=\"$DECORATIVE_URI\"><adec:decorative xmlns:adec=\"$DECORATIVE_NS\" val=\"1\"/></a:ext>"
+}
+
+// Rewrite descr and the decorative extension of one cNvPr element.
+priv fn alt_piece(source: str,descr: str,decorative: bool) -> str fails { Invalid } {
+    let piece = source.clone()
+    let node = first_element(piece,"cNvPr")?
+    piece = if descr.is_empty() { drop_attr(piece,node.tag,"descr") } else { set_text_attr(piece,node.tag,"descr",escaped_attr(descr)) }
+    // Take out the old flag, then the extLst if nothing else is left in it.
+    for ext in elements(piece,"ext")? {
+        if attr(ext.tag,piece,"uri")==DECORATIVE_URI {
+            piece = replace_element(piece,ext,"")
+            break
+        }
+    }
+    let lists = elements(piece,"extLst")?
+    if lists.len()==1 && lists[0].tag.kind is .StartTag && piece[lists[0].tag.end..lists[0].close].trim().is_empty() {
+        piece = replace_element(piece,lists[0],"")
+    }
+    if !decorative { return piece }
+    let lists2 = elements(piece,"extLst")?
+    if lists2.len()==1 {
+        let list = lists2[0]
+        if list.tag.kind is .EmptyTag {
+            let name = piece[list.tag.name_start..list.tag.name_end].clone()
+            return splice(piece,list.close,list.end,">${decorative_ext()}</$name>")
+        }
+        return splice(piece,list.close,list.close,decorative_ext())
+    }
+    let top = first_element(piece,"cNvPr")?
+    let list = "<a:extLst xmlns:a=\"$DRAWING_MAIN_NS\">${decorative_ext()}</a:extLst>"
+    if top.tag.kind is .EmptyTag {
+        let name = piece[top.tag.name_start..top.tag.name_end].clone()
+        return splice(piece,top.close,top.end,">$list</$name>")
+    }
+    splice(piece,top.close,top.close,list)
+}
+
+// The object's own cNvPr (a group's, not its members').
+priv fn set_object_alt(body: str,f: ChartFrame) -> str fails { Invalid } {
+    let obj = shape_object(body)?
+    let part = body[obj.tag.start..obj.end].clone()
+    let node = first_element(part,"cNvPr")?
+    let piece = alt_piece(part[node.tag.start..node.end].clone(),f.descr,f.decorative)?
+    let next = splice(part,node.tag.start,node.end,piece)
+    splice(body,obj.tag.start,obj.end,next)
+}
+
+// Every cNvPr of the chart's anchor: a chartex anchor has one in the
+// choice and one in the fallback shape.
+priv fn set_chart_alt(text: str,f: ChartFrame) -> str fails { Invalid } {
+    if f.id.is_empty() { fail .File }
+    let target: Option<Element> = .None
+    for node in elements(text,"twoCellAnchor")? {
+        let body = text[node.tag.start..node.end]
+        if (anchor_chart_id(body) ?? "")!=f.id { continue }
+        if target.is_some() { fail .File }
+        target = .Some(node.clone())
+    }
+    let .Some(node) = target else { fail .File }
+    let body = text[node.tag.start..node.end].clone()
+    let names = elements(body,"cNvPr")?
+    let i = names.len()
+    while i>0 {
+        i -= 1
+        let n = names[i]
+        let piece = alt_piece(body[n.tag.start..n.end].clone(),f.descr,f.decorative)?
+        body = splice(body,n.tag.start,n.end,piece)
+    }
+    replace_element(text,node,body)
+}
+
+// cNvPr of an object Sheets writes.
+priv fn new_alt_names(id: u64,name: str,hidden: str,f: ChartFrame) -> str {
+    let base = "<xdr:cNvPr id=\"$id\" name=\"${escaped_attr(name)}\"$hidden/>"
+    if f.descr.is_empty() && !f.decorative { return base }
+    alt_piece(base,f.descr,f.decorative) ?? base
+}
+
+// Charts whose alt text changed, in their drawing parts.
+priv fn save_chart_alt(mut z: zip.Archive,pages: Vec<Page>) fails { Invalid } {
+    for p in pages {
+        for c in p.charts {
+            if !c.frame.alt_changed || c.embedded || c.frame.drawing.is_empty() || c.frame.id.is_empty() { continue }
+            let drawing = c.frame.drawing
+            store_part(mut z,drawing,set_chart_alt(xml_part(z,drawing)?,c.frame)?)?
+        }
+    }
+}
+
+test "Alt text and Mark as Decorative write cNvPr descr and the adec extension" {
+    let plain = "<xdr:cNvPr id=\"2\" name=\"Picture 1\"/>"
+    let described = alt_piece(plain,"Sales by region & year",false)?
+    assert described=="<xdr:cNvPr descr=\"Sales by region &amp; year\" id=\"2\" name=\"Picture 1\"/>"
+    assert alt_props(described)==("Sales by region & year",false)
+    let flagged = alt_piece(described,"",true)?
+    assert alt_props(flagged)==("",true)
+    assert flagged.contains("<a:extLst xmlns:a=\"$DRAWING_MAIN_NS\"><a:ext xmlns:a=\"$DRAWING_MAIN_NS\" uri=\"$DECORATIVE_URI\">")
+    assert alt_piece(flagged,"",false)?=="<xdr:cNvPr id=\"2\" name=\"Picture 1\"></xdr:cNvPr>"
+    // Other extensions stay where they are.
+    let other = "<xdr:cNvPr id='91' name='Oval 91' descr='Old'><a:extLst><a:ext uri='{FF2B5EF4-FFF2-40B4-BE49-F238E27FC236}'><a16:creationId xmlns:a16='x' id='{1}'/></a:ext></a:extLst></xdr:cNvPr>"
+    let both = alt_piece(other,"New",true)?
+    assert alt_props(both)==("New",true) && both.contains("<a:ext uri='{FF2B5EF4-FFF2-40B4-BE49-F238E27FC236}'><a16:creationId xmlns:a16='x' id='{1}'/></a:ext>")
+    let back = alt_piece(both,"New",false)?
+    assert back=="<xdr:cNvPr id='91' name='Oval 91' descr='New'><a:extLst><a:ext uri='{FF2B5EF4-FFF2-40B4-BE49-F238E27FC236}'><a16:creationId xmlns:a16='x' id='{1}'/></a:ext></a:extLst></xdr:cNvPr>"
+    assert new_alt_names(5,"Chart 5","",ChartFrame { descr: "Trend" })=="<xdr:cNvPr descr=\"Trend\" id=\"5\" name=\"Chart 5\"/>"
+}
+
+test "Alt text and decorative flags round trip on pictures, shapes and charts" {
+    let b = shape_example()?
+    let original = with_unknown(b.original_xlsx)?
+    let c = Book { pages: unpack(original)?,original_xlsx: original }
+    let n = c.pages[0].shapes.len()
+    assert n==4 && c.pages[0].shapes[3].name=="Oval 91"
+    apply_alt(mut c,AltDraft { object: 0,text: "Red and blue logo" })
+    apply_alt(mut c,AltDraft { object: 2,decorative: true })
+    apply_alt(mut c,AltDraft { object: 3,text: "Alert <b> & \"mark\"" })
+    let saved = workbook_bytes(c)?
+    let text = drawing_text(saved)?
+    assert text.contains("descr=\"Red and blue logo\"") && text.contains("<adec:decorative xmlns:adec=\"$DECORATIVE_NS\" val=\"1\"/>")
+    assert text.contains("<unknown xmlns='urn:test' keep='yes'/>")
+    let d = Book { pages: unpack(saved)?,original_xlsx: saved }
+    let s = d.pages[0].shapes
+    assert s[0].frame.descr=="Red and blue logo" && !s[0].frame.decorative
+    assert s[1].frame.descr=="" && !s[1].frame.decorative
+    assert s[2].frame.decorative && s[3].frame.descr=="Alert <b> & \"mark\""
+    // Clearing the flag takes the extension out again.
+    apply_alt(mut d,AltDraft { object: 2 })
+    let cleared = workbook_bytes(d)?
+    assert !drawing_text(cleared)?.contains("decorative") && !unpack(cleared)?[0].shapes[2].frame.decorative
+    // New objects and charts write their alt text when first saved.
+    let e = embedded_example()?
+    e.pages[0].charts[0].frame.descr = "Output by month"
+    let first = workbook_bytes(e)?
+    let f = Book { pages: unpack(first)?,original_xlsx: first }
+    assert f.pages[0].charts[0].frame.descr=="Output by month"
+    apply_alt(mut f,AltDraft { object: 0,chart: true,decorative: true })
+    let again = workbook_bytes(f)?
+    let g = unpack(again)?
+    assert g[0].charts[0].frame.decorative && g[0].charts[0].frame.descr=="" && g[0].charts[0].title=="Output"
+}
