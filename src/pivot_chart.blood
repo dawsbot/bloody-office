@@ -1,0 +1,343 @@
+namespace sheets
+
+// Insert → PivotChart. A PivotChart is a chart whose chartSpace names a
+// PivotTable in <c:pivotSource>: `source` is that name as Excel writes it,
+// [Book.xlsx]Sheet!PivotTable1, `table` the PivotTable's name and `fmt` the
+// fmtId, which the PivotTable's chartFormat attribute counts past. Its
+// series are the laid-out cells of the PivotTable on the same sheet, so the
+// chart follows a field change, a filter, a slicer pick, Refresh and Undo.
+priv struct PivotChartLink { source: str = "", table: str = "", fmt: u64 = 0 }
+
+// The chart types Excel offers for a PivotChart, in ribbon order; XY
+// (Scatter), Bubble, Stock and the Excel 2016 types are not allowed.
+priv fn pivot_chart_modes() -> Vec<u64> { [5,0,1,2,6,7,9] }
+
+priv fn pivot_chart_label(mode: u64) -> str {
+    match mode { 0 => "Bar",1 => "Line",2 => "Pie",5 => "Column",6 => "Area",7 => "Doughnut",9 => "Radar",_ => "" }
+}
+
+priv fn pivot_chart_source(book: str,sheet: str,table: str) -> str { "[$book]$sheet!$table" }
+
+// The workbook part of a pivotSource name: the file name of the path, or
+// Excel's name for a workbook that was never saved.
+priv fn pivot_book_name(path: str) -> str {
+    let name = std.path.file_name_in(.Posix,path.replace("\\","/")) ?? ""
+    if name.is_empty() { "Book1.xlsx" } else { name.clone() }
+}
+
+// The PivotTable and sheet named by a pivotSource name. The sheet may be
+// quoted ('My Sheet'!PivotTable1) and the workbook part is optional.
+priv fn pivot_source_parts(name: str) -> (str,str) {
+    let text = name.trim()
+    if text.starts_with("[") && (try std.text.find(text,"]")) is .Ok(cut) {
+        let rest = text[cut+1..text.len()].clone()
+        text = rest
+    }
+    let .Ok(bang) = try std.text.rfind(text,"!") else { return ("",text.clone()) }
+    let sheet = text[0..bang].clone()
+    if sheet.len()>=2 && sheet.starts_with("'") && sheet.ends_with("'") {
+        let inner = sheet[1..sheet.len()-1].clone().replace("''","'")
+        sheet = inner
+    }
+    (sheet,text[bang+1..text.len()].clone())
+}
+
+// One series per innermost column item (or the one value column), over the
+// innermost row items. The row items must form one block of cells, as they
+// do for one row field, or several in tabular layout without subtotals.
+priv fn pivot_chart_series(p: Page,m: PivotModel) -> Vec<ChartSeries> fails { Invalid } {
+    let r = render_pivot(m)?
+    if r.chart_rows.is_empty() || r.chart_cols.is_empty() || r.chart_cols.len()>255 || r.chart_rows.len()>10000 { fail .File }
+    for i in 1..r.chart_rows.len() { if r.chart_rows[i]!=r.chart_rows[i-1]+1 { fail .File } }
+    let loc = m.location
+    let top = loc.t+r.chart_rows[0]
+    let bottom = loc.t+r.chart_rows[r.chart_rows.len()-1]
+    let labels = loc.l+r.label_col
+    let out: Vec<ChartSeries> = []
+    for x in r.chart_cols {
+        let col = loc.l+x
+        let name = input_label(r.cells.get(r.name_row*16384+x) ?? "")
+        if std.text.char_count(name)>255 { fail .File }
+        out.push(ChartSeries { origin: out.len(),changed: true,name_changed: true,linked: true,name,
+            name_ref: "${sheet_title(p.name)}!${absolute_cell(col,loc.t+r.name_row)}",
+            categories: definition_target(p.name,Rect { l: labels,t: top,r: labels,b: bottom }),
+            values: definition_target(p.name,Rect { l: col,t: top,r: col,b: bottom }) })
+    }
+    out
+}
+
+// Pivot!$A$4:$A$5 and 'Pivot'!A4:A5 name the same cells.
+priv fn pivot_ref_key(text: str) -> str {
+    let plain = std.text.upper(text.trim()).replace("$","")
+    let .Ok(bang) = try std.text.rfind(plain,"!") else { return plain }
+    let sheet = plain[0..bang].clone()
+    if sheet.len()>=2 && sheet.starts_with("'") && sheet.ends_with("'") {
+        let inner = sheet[1..sheet.len()-1].clone().replace("''","'")
+        sheet = inner
+    }
+    "$sheet!${plain[bang+1..plain.len()]}"
+}
+
+priv fn same_pivot_series(a: Vec<ChartSeries>,b: Vec<ChartSeries>) -> bool {
+    if a.len()!=b.len() { return false }
+    for i in 0..a.len() {
+        for pair in [(a[i].categories.clone(),b[i].categories.clone()),(a[i].values.clone(),b[i].values.clone()),(a[i].name_ref.clone(),b[i].name_ref.clone())] {
+            if pivot_ref_key(pair.0)!=pivot_ref_key(pair.1) { return false }
+        }
+    }
+    true
+}
+
+// Point the PivotCharts of PivotTable `m` on sheet `p` at its new layout.
+// Series keep their colours by position. A layout Sheets cannot chart
+// (several row fields in compact form) leaves the series as they were.
+priv fn sync_pivot_charts(mut p: Page,m: PivotModel) {
+    for i in 0..p.charts.len() {
+        let .Some(link) = p.charts[i].pivot else { continue }
+        let (sheet,table) = pivot_source_parts(link.source)
+        if std.text.upper(table)!=std.text.upper(m.name) || !sheet.is_empty() && std.text.upper(sheet)!=std.text.upper(p.name) { continue }
+        // A chart read from a file whose series Sheets could not read
+        // (multi-level categories) keeps its XML.
+        if !p.charts[i].embedded && p.charts[i].series.is_empty() { continue }
+        let .Ok(series) = try pivot_chart_series(p,m) else { continue }
+        let old = p.charts[i].series.clone()
+        if same_pivot_series(old,series) { continue }
+        for j in 0..std.num.min(old.len(),series.len()) {
+            series[j].paint = old[j].paint
+            series[j].trend = old[j].trend
+            series[j].marker = old[j].marker
+        }
+        p.charts[i].series = series
+        p.charts[i].series_changed = true
+    }
+}
+
+// After Undo or Redo the PivotTables on the sheet may be laid out differently.
+priv fn resync_pivot_charts(mut p: Page) {
+    for k in 0..p.native_pivots.len() {
+        let m = p.native_pivots[k].model.clone()
+        sync_pivot_charts(mut p,m)
+    }
+}
+
+// The next chartFormat of PivotTable `name`: one past the largest fmtId of
+// its PivotCharts on the sheet, 0 when it has none.
+priv fn pivot_chart_next(p: Page,name: str) -> u64 {
+    let next: u64 = 0
+    for c in p.charts {
+        let .Some(link) = c.pivot else { continue }
+        let (_,table) = pivot_source_parts(link.source)
+        if std.text.upper(table)==std.text.upper(name) { next = std.num.max(next,link.fmt+1) }
+    }
+    next
+}
+
+// pivotTableDefinition@chartFormat must stay past every fmtId in use.
+priv fn chart_format_xml(text: str,next: u64) -> str fails { Invalid } {
+    if next==0 { return text.clone() }
+    let root = element(text,"pivotTableDefinition")?
+    let current = std.num.parse_u64(attr(root.tag,text,"chartFormat")) ?? 0
+    if current>=next { return text.clone() }
+    set_attr(text,root.tag,"chartFormat",next)
+}
+
+priv fn save_pivot_chart_formats(mut z: zip.Archive,pages: Vec<Page>) fails { Invalid } {
+    for p in pages {
+        for n in p.native_pivots {
+            if n.fresh || n.model.table_path.is_empty() { continue }
+            let next = pivot_chart_next(p,n.model.name)
+            if next==0 { continue }
+            let table = xml_part(z,n.model.table_path)?
+            let updated = chart_format_xml(table,next)?
+            if updated!=table { store_part(mut z,n.model.table_path,updated)? }
+        }
+    }
+}
+
+// The parts Excel adds to a PivotChart's chartSpace: pivotSource first,
+// one pivotFmt per series in c:chart, and the field buttons (c14:pivotOptions
+// in the chartSpace extLst, MS-ODRAWXML 2.3.4).
+priv fn pivot_chart_xml(source: str,link: PivotChartLink,count: u64) -> str fails { Invalid } {
+    let name = "<c:pivotSource xmlns:c='$CHART_NS'><c:name>${escaped_attr(link.source)}</c:name><c:fmtId val='${link.fmt}'/></c:pivotSource>"
+    let text = insert_xml(source,"chartSpace",["protection","chart","spPr","txPr","externalData","printSettings","userShapes","extLst"],name)?
+    let fmts = "<c:pivotFmts xmlns:c='$CHART_NS'>"
+    for i in 0..std.num.max(count,1) { fmts.push("<c:pivotFmt><c:idx val='$i'/></c:pivotFmt>") }
+    fmts.push("</c:pivotFmts>")
+    text = insert_xml(text,"chart",["view3D","floor","sideWall","backWall","plotArea"],fmts)?
+    let c14 = "http://schemas.microsoft.com/office/drawing/2007/8/2/chart"
+    let buttons = "<c:extLst xmlns:c='$CHART_NS'><c:ext uri='{781A3756-C4B2-4CAC-9D66-4F8BD8637D16}' xmlns:c14='$c14'><c14:pivotOptions><c14:dropZoneFilter val='1'/><c14:dropZoneCategories val='1'/><c14:dropZoneData val='1'/><c14:dropZoneSeries val='1'/><c14:dropZonesVisible val='1'/></c14:pivotOptions></c:ext></c:extLst>"
+    insert_xml(text,"chartSpace",[],buttons)?
+}
+
+// Series of a PivotChart read from a file follow the PivotTable, so their
+// number can change. Reuse the last series as the pattern for new ones.
+priv fn store_pivot_series(source: str,chart: ChartDetails,pages: Vec<Page>) -> str fails { Invalid } {
+    if !chart.series_changed { return source.clone() }
+    let nodes = elements(source,"ser")?
+    if nodes.len()==chart.series.len() { return store_series(source,chart,pages)? }
+    if nodes.is_empty() || chart.series.is_empty() || chart.series.len()>255 { fail .File }
+    for i in 1..nodes.len() { if !source[nodes[i-1].end..nodes[i].tag.start].trim().is_empty() { fail .File } }
+    let out = std.bytes.Bytes.new()
+    for i in 0..chart.series.len() {
+        let node = nodes[std.num.min(i,nodes.len()-1)]
+        let part = source[node.tag.start..node.end].clone()
+        for key in ["idx","order"] { part = set_attr(part,element(part,key)?.tag,"val",i) }
+        if i>=nodes.len() {
+            // A copied fill would paint every new series like the last one.
+            let fill = elements(part,"spPr")?
+            let data = elements(part,if (try element(part,"cat")).is_ok() { "cat" } else { "val" })?
+            if !fill.is_empty() && !data.is_empty() && fill[0].end<=data[0].tag.start { part = replace_element(part,fill[0],"") }
+        }
+        let trace = chart.series[i].clone()
+        trace.changed = true
+        trace.name_changed = true
+        trace.trend.changed = false
+        trace.paint.changed = false
+        out.push_str(write_series_trace(part,trace,pages)?)
+        if out.len()>16777216 { fail .File }
+    }
+    let .Ok(data) = try out.to_str() else { fail .File }
+    splice(source,nodes[0].tag.start,nodes[nodes.len()-1].end,data)
+}
+
+// Read <c:pivotSource> of a chart part, if it has one.
+priv fn read_pivot_link(text: str) -> Option<PivotChartLink> fails { Invalid } {
+    let list = elements(text,"pivotSource")?
+    if list.is_empty() { return .None }
+    let node = text[list[0].tag.start..list[0].end]
+    let name = ""
+    if (try element(node,"name")) is .Ok(e) && e.tag.kind is .StartTag { name = xml.decode(node[e.tag.end..e.close]) }
+    let fmt: u64 = 0
+    if (try element(node,"fmtId")) is .Ok(e) { fmt = std.num.parse_u64(attr(e.tag,node,"val")) ?? 0 }
+    .Some(PivotChartLink { source: name,table: pivot_source_parts(name).1,fmt })
+}
+
+// Before a save, name the new PivotCharts' sources after the file and their
+// sheets, as Excel does.
+priv fn name_pivot_charts(mut b: Book,path: str) {
+    let book = pivot_book_name(path)
+    for i in 0..b.pages.len() {
+        let sheet = b.pages[i].name.clone()
+        for j in 0..b.pages[i].charts.len() {
+            if !b.pages[i].charts[j].embedded { continue }
+            let .Some(link) = b.pages[i].charts[j].pivot else { continue }
+            let (_,table) = pivot_source_parts(link.source)
+            b.pages[i].charts[j].pivot = .Some(PivotChartLink { source: pivot_chart_source(book,sheet,table),..link.clone() })
+        }
+    }
+}
+
+priv fn build_pivot_chart(b: Book,mode: u64) -> ChartDetails fails { Invalid } {
+    let p = b.pages[b.tab]
+    let .Some(k) = native_pivot_at(p) else { fail .File }
+    if !pivot_chart_modes().contains(mode) || p.charts.len()>=128 { fail .File }
+    let m = p.native_pivots[k].model
+    let series = pivot_chart_series(p,m)?
+    let n = p.charts.len()
+    let left = std.num.min(m.location.r+2,16375)
+    let top = std.num.min(m.location.t,1048560)
+    let frame = ChartFrame { id: "embedded$n",area: Rect { l: left,t: top,r: left+7,b: top+14 } }
+    let link = PivotChartLink { source: pivot_chart_source(pivot_book_name(b.path),p.name,m.name),table: m.name.clone(),fmt: pivot_chart_next(p,m.name) }
+    let c = ChartDetails { embedded: true,frame,preview_mode: if mode==5 { 0 } else { mode },can_change_type: chart_table_mode(mode),
+        extras: new_extras(mode),bars: initial_bars(mode),legend: "r",legend_changed: true,series,pivot: .Some(link) }
+    if p.worksheet_path.is_empty() { let _ = embedded_chart_xml(c,b.pages)? }
+    else {
+        let .Ok(z) = try zip.Archive.from_bytes_with(b.original_xlsx,xlsx_limits()) else { fail .File }
+        append_embedded(mut z,p.worksheet_path,c,b.pages)?
+    }
+    c
+}
+
+priv fn insert_pivot_chart(mut b: Book,mode: u64) {
+    let p = b.pages[b.tab]
+    if p.locked { b.info = "Protected sheet"
+        return }
+    let .Some(k) = native_pivot_at(p) else { b.info = "Select a PivotTable, then insert a PivotChart"
+        return }
+    if !pivot_chart_modes().contains(mode) { b.info = "A PivotChart cannot be an XY (Scatter), Bubble or Stock chart"
+        return }
+    let name = p.native_pivots[k].model.name.clone()
+    let .Ok(chart) = try build_pivot_chart(b,mode) else {
+        b.info = "Sheets charts PivotTables whose row items form one block: one row field, or several in tabular layout"
+        return
+    }
+    place_chart(mut b,move chart)
+    b.info = "PivotChart inserted for $name"
+}
+
+// The position of `text` among the items of field `f`, as pageField@item counts.
+priv fn pivot_page_item(m: PivotModel,f: u64,text: str) -> Option<u64> {
+    let wanted = std.text.upper(text)
+    for i in 0..m.fields[f].items.len() {
+        if std.text.upper(input_label(pivot_item_input(m,f,i)))!=wanted { continue }
+        let order = m.setup[f].order
+        if order.is_empty() { return .Some(i) }
+        return order.find_index { x => x==i }
+    }
+    .None
+}
+
+// pick Region East shows only East; pick Region (All) clears the filter.
+priv fn pivot_pick_item(mut m: PivotModel,rest: str) fails { Invalid } {
+    for j in 0..m.filters.len() {
+        let f = m.filters[j].field
+        let field = m.fields[f].name
+        if rest.len()<=field.len() || std.text.upper(rest[0..field.len()])!=std.text.upper(field) || rest.byte(field.len())!=32 { continue }
+        let item = rest[field.len()+1..rest.len()].trim()
+        if item=="(All)" {
+            m.filters[j].item = .None
+            return
+        }
+        let .Some(x) = pivot_page_item(m,f,item) else { fail .File }
+        m.filters[j].item = .Some(x)
+        return
+    }
+    fail .File
+}
+
+// The first report filter's current item, as its ribbon button shows it.
+priv fn pivot_page_caption(m: PivotModel) -> str {
+    if m.filters.is_empty() { return "" }
+    let f = m.filters[0].field
+    let .Some(pick) = m.filters[0].item else { return "${m.fields[f].name}: (All)" }
+    let order = m.setup[f].order
+    let i = if pick<order.len() { order[pick] } else { pick }
+    if i>=m.fields[f].items.len() { return "${m.fields[f].name}: (All)" }
+    "${m.fields[f].name}: ${input_label(pivot_item_input(m,f,i))}"
+}
+
+// Step the first report filter to its next item, then back to (All).
+priv fn next_pivot_page(mut b: Book) {
+    let p = b.pages[b.tab]
+    let .Some(k) = native_pivot_at(p) else { b.info = "Select a PivotTable"
+        return }
+    let m = p.native_pivots[k].model
+    if m.filters.is_empty() { b.info = "Add a field to Filters in the Field List first"
+        return }
+    let f = m.filters[0].field
+    let count = if m.setup[f].order.is_empty() { m.fields[f].items.len() } else { m.setup[f].order.len() }
+    let next = match m.filters[0].item { .None => 0,.Some(x) => x+1 }
+    let item = "(All)"
+    if next<count {
+        let order = m.setup[f].order
+        let i = if next<order.len() { order[next] } else { next }
+        item = input_label(pivot_item_input(m,f,i))
+    }
+    let _ = edit_native_pivot(mut b,"pick ${m.fields[f].name} $item")
+}
+
+priv fn pivot_chart_command(mut b: Book,op: str) -> bool {
+    if op=="pvc:page" {
+        next_pivot_page(mut b)
+        return true
+    }
+    if !op.starts_with("pvc:") { return false }
+    insert_pivot_chart(mut b,std.num.parse_u64(op[4..op.len()]) ?? 99)
+    true
+}
+
+priv fn pivot_chart_buttons(mut strip: RibbonStrip,normal: ui.StyleId,accent: ui.StyleId) {
+    for mode in pivot_chart_modes() {
+        ribbon_button(mut strip,"pvc$mode",pivot_chart_label(mode),if mode==5 { accent } else { normal },.Run { op: "pvc:$mode" })
+    }
+}
