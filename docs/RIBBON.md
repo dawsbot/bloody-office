@@ -21,9 +21,13 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 87 | 51 | 21 |
+| Ribbon commands (below) | 87 | 54 | 19 |
 | Windows shortcuts | 135 | 4 | 10 |
 | Mac shortcuts | 94 | 8 | 4 |
+
+Page Layout → Themes gained Themes and Effects, and Insert → Tables gained
+Recommended PivotTables. The Themes row was split, so the totals differ.
+Before the change the ribbon counts were 87 / 51 / 21.
 
 Developer → Controls gained Insert (Form Controls) and Format Control
 with Assign Macro. The Controls row was split, so the totals differ.
@@ -154,7 +158,7 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Group | Command | Status | Notes |
 |---|---|---|---|
 | Tables | PivotTable | yes | Rows, columns, values, date groups, slicer |
-| Tables | Recommended PivotTables | missing | |
+| Tables | Recommended PivotTables | partial | New. **Insert → Recommended PivotTables** (after PivotTable) reads the selection, or the data region around a single cell, and suggests up to five PivotTables from the kinds of its columns, as Excel does: the first number field summed by each of the first two text fields, the same sum by a date field grouped by years (by months when every date is in one year), the second number field by the first text field, and a count by category. Headers must be present and distinct. A preview of each shows its first rows; choosing one, in the preview or on the ribbon, puts the PivotTable at A3 of a new sheet named like Excel's (Sheet2). It is a full PivotTable, so the Field List, Refresh and GETPIVOTDATA work on it, and it saves as PivotTable parts that Excel refreshes on open. Undo removes the new sheet in one step until you edit it. Excel's blank-PivotTable button, its wider set of layouts (several values, column fields, averages) and the dialog's live field preview are missing |
 | Tables | Table | yes | Calculated columns, totals, styles |
 | Illustrations | Pictures, Shapes | partial | **Pictures** inserts a PNG or JPEG from a file at its own size (at most 480 by 360) at the selected cell. **Shapes** offers Rectangle, Rounded Rectangle, Oval, Line, Arrow and Block Arrow. Click an object to select it: drag to move it, drag a corner to resize it, press Delete or use **Shape Format → Delete**. **Shape Format → Apply Text** sets a shape's text. Each step undoes on its own. Pictures and shapes from the file are drawn at their anchors and scroll and zoom with the sheet. Move and resize snap to whole cells; rotation, grouping, styles, effects, cropping and the Format Shape pane are missing |
 | Illustrations | Icons, SmartArt, Screenshot | missing | Cell pictures from IMAGE work |
@@ -181,7 +185,8 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 |---|---|---|---|
 | Themes | Colors | partial | New. **Page Layout → Colors** offers Office (2023+), Office 2013 - 2022, Office 2007 - 2010, Grayscale, Blue, Green, Marquee and Paper, copied from Excel's built-in theme files. Cells with theme colours recolour; one undo step; saved in the theme part. **Fill Color** and **Font Color** show the ten theme colours and, one row at a time, their five tints as in Excel's grid. Custom colour sets are missing |
 | Themes | Fonts | partial | New. **Page Layout → Fonts** sets the theme's heading and body fonts (Office, Office 2013 - 2022, Office 2007 - 2010, Arial, Georgia), undoable and saved. The grid does not draw the theme font |
-| Themes | Themes, Effects | missing | Whole themes and effect schemes |
+| Themes | Themes | partial | New. **Page Layout → Themes** applies a whole theme: Office, Office 2013 - 2022, Office 2007 - 2010, Facet, Badge, Berlin and Vapor Trail, with the colours, heading and body fonts and effect scheme Office ships for each. Theme colours in cells, borders, conditional formats, sparklines, tabs and charts recolour, and theme fonts in the styles part are renamed on save. One undo step across all sheets; saved as the theme part (`a:theme` name, colour, font and format schemes and the theme family) and read back. Excel's other built-in themes, Browse for Themes and Save Current Theme are missing, and the grid does not draw theme fonts |
+| Themes | Effects | partial | New. **Page Layout → Effects** switches the effect scheme (`a:fmtScheme`) among Office, Office 2013 - 2022 and Office 2007 - 2010 without touching colours or fonts; one undo step, saved in the theme part and recognised on reopen. Sheets draws no shape effects, and Excel's other effect schemes (Subtle Solids, Glossy and so on) are missing |
 | Page Setup | Margins, Orientation, Size | yes | In the Print pane |
 | Page Setup | Print Area | yes | |
 | Page Setup | Breaks | yes | Insert, Remove and Reset All; saved as rowBreaks and colBreaks, and shifted by row and column inserts |

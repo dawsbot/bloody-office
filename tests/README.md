@@ -162,6 +162,8 @@ Run `./scripts/verify-workbook.sh --fonts` to check typefaces, emphasis, colors,
 
 Run `./scripts/verify-workbook.sh --tabs` to check hidden worksheets, the active tab, renamed sources, worksheet formulas, table references and report links in Excel.
 
+Run `./scripts/verify-workbook.sh --themes` to have desktop Excel open a workbook that Sheets switched to the Facet theme with the Office 2007 - 2010 effects, check the theme's accent and dark colours, its heading and body fonts and a fill bound to Accent 1 at Lighter 40%, then save it for Sheets to read back. This has not been run yet.
+
 Run `./scripts/verify-workbook.sh --pivots` to refresh six layouts in desktop Excel, check grouped values, weighted averages and four multi-field GETPIVOTDATA lookups, then save, reopen and reimport the results in Sheets.
 
 Run `./scripts/verify-workbook.sh` with the same SSH configuration. It generates a synthetic workbook in a temporary directory and sends only that workbook to the lab. Excel opens the file with macros and events disabled, recalculates the formulas, refreshes the native PivotTable and checks all three bar chart values. The runner also checks 14 modern formulas on the first sheet, including LET, XLOOKUP, MINIFS and TEXTJOIN, before and after Excel saves the file. Excel also checks that SEQUENCE and SORT produce live two-column spills and that SUM(J1#) totals the spilled range. Sheets then imports the saved copy and checks the same results. Changing B2 from 12 to 20 and back must move the PivotTable and both SUM results from 37 to 45 and back.
