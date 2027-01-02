@@ -1,0 +1,161 @@
+namespace sheets
+
+// A loop may update a local through a ByRef procedure, or scatter
+// integers then read a different element. Only lower closed expressions
+// of the induction variable. Other effects require ordinary dispatch.
+priv struct VbaUpdate { op: VbaLongOp, defs: Vec<VbaLongDef> = [] }
+priv struct VbaEffect {
+    counter: u64, dest: u64,
+    callee: str = "", array: u64 = std.u64.MAX,
+    selector: Vec<VbaLongDef> = [], yes: VbaUpdate, no: VbaUpdate,
+}
+
+priv fn vba_update(s: VbaStatement) -> Option<VbaUpdate> {
+    if s.kind!="Assignment" || s.expressions.len()!=2 { return .None }
+    let lhs = s.expressions[0]
+    if lhs.nodes[lhs.root].local!=.Some(0) { return .None }
+    let rhs = s.expressions[1]
+    let root = rhs.nodes[rhs.root]
+    if root.kind!=.Binary || rhs.nodes[root.children[0]].local!=.Some(0) { return .None }
+    let op: VbaLongOp = match root.text { "+" => .Add, "-" => .Sub, "*" => .Mul, _ => return .None }
+    let update = VbaUpdate { op }
+    if vba_lower_long(rhs,root.children[1],mut update.defs,false,.Some(1)).is_none() { return .None }
+    .Some(update)
+}
+
+priv fn vba_ref_effect(prog: VbaProgram,module: u64,s: VbaStatement) -> Option<VbaEffect> {
+    if s.kind!="Call" || s.expressions.len()!=1 { return .None }
+    let e = s.expressions[0]
+    let call = e.nodes[e.root]
+    if call.kind!=.Call || call.children.len()!=3 { return .None }
+    let fn_name = e.nodes[call.children[0]]
+    if fn_name.kind!=.Name || fn_name.local.is_some() { return .None }
+    let .Some(dest) = e.nodes[call.children[1]].local else { return .None }
+    let .Some(counter) = e.nodes[call.children[2]].local else { return .None }
+    let .Some(p) = vba_find_in(prog,module,fn_name.key) else { return .None }
+    let m = prog.modules[module]
+    let i = p.stmt
+    let sub = m.statements[i]
+    if sub.kind!="Sub" || sub.parameters.len()!=2 || sub.mate!=.Some(i+6) { return .None }
+    if sub.parameters[0].mode=="ByVal" || sub.parameters[1].mode!="ByVal" { return .None }
+    for param in sub.parameters {
+        if param.array || param.variadic || vba_decl_name(param.type_name)!="LONG" { return .None }
+    }
+    for j in i+1..i+6 { if !prog.plans[module].active[j] { return .None } }
+    let cond = m.statements[i+1]
+    if cond.kind!="If" || cond.expressions.len()!=1 || m.statements[i+3].kind!="Else" || m.statements[i+5].kind!="End If" { return .None }
+    let predicate = cond.expressions[0]
+    let selector: Vec<VbaLongDef> = []
+    if vba_lower_long(predicate,predicate.root,mut selector,true,.Some(1)).is_none() { return .None }
+    let .Some(yes) = vba_update(m.statements[i+2]) else { return .None }
+    let .Some(no) = vba_update(m.statements[i+4]) else { return .None }
+    .Some(VbaEffect { counter, dest, callee: fn_name.key.clone(), selector, yes, no })
+}
+
+priv fn vba_array_effect(write: VbaStatement,read: VbaStatement,counter: u64) -> Option<VbaEffect> {
+    if write.kind!="Assignment" || read.kind!="Assignment" || write.expressions.len()!=2 || read.expressions.len()!=2 { return .None }
+    let lhs = write.expressions[0]
+    let put = lhs.nodes[lhs.root]
+    if put.kind!=.Call || put.children.len()!=2 { return .None }
+    let .Some(array) = lhs.nodes[put.children[0]].local else { return .None }
+    let acc = read.expressions[0]
+    let .Some(dest) = acc.nodes[acc.root].local else { return .None }
+    let rhs = read.expressions[1]
+    let op = rhs.nodes[rhs.root]
+    if op.kind!=.Binary || !(op.text=="+" || op.text=="-") || rhs.nodes[op.children[0]].local!=.Some(dest) { return .None }
+    let get = rhs.nodes[op.children[1]]
+    if get.kind!=.Call || get.children.len()!=2 || rhs.nodes[get.children[0]].local!=.Some(array) { return .None }
+    let yes = VbaUpdate { op: .Argument }
+    let no = VbaUpdate { op: if op.text=="+" { .Add } else { .Sub } }
+    let selector: Vec<VbaLongDef> = []
+    let value = write.expressions[1]
+    if vba_lower_long(lhs,put.children[1],mut selector,false,.Some(counter)).is_none() ||
+        vba_lower_long(value,value.root,mut yes.defs,false,.Some(counter)).is_none() ||
+        vba_lower_long(rhs,get.children[1],mut no.defs,false,.Some(counter)).is_none() { return .None }
+    .Some(VbaEffect { counter, dest, array, selector, yes, no })
+}
+
+priv fn vba_link_effects(mut prog: VbaProgram) {
+    for m in 0..prog.modules.len() {
+        for end in 0..prog.plans[m].code.len() {
+            let next = prog.plans[m].code[end]
+            if next.op!=.NextLong { continue }
+            let start = next.dest.slot+1
+            if end!=start+1 || !prog.plans[m].active[start] { continue }
+            if vba_ref_effect(prog,m,prog.modules[m].statements[start]) is .Some(k) {
+                prog.plans[m].effects.insert(start,move k)
+                prog.plans[m].code[start].effect = true
+            }
+        }
+    }
+}
+
+// Keep the destination in a register. Commit array writes only after
+// both subscripts pass, so fallback can replay the current iteration.
+priv fn vba_effect_loop(mut rt: VbaRuntime,mut f: VbaFrame,k: VbaEffect,start: u64,extra: u64) -> Option<u64> {
+    let .Some(st) = f.loops.get_view(start-1) else { return .None }
+    let .Some(.Stack(i)) = st.place else { return .None }
+    if !(st.step.tag is .Long | .Integer) || !(st.limit.tag is .Long | .Integer) || st.step.i==0 { return .None }
+    if rt.stack[i].constant || vba_numeric_slot(rt,f,k.counter,.Long)!=.Some(i) { return .None }
+    let .Long(initial) = rt.stack[i].data else { return .None }
+    let byref = !k.callee.is_empty()
+    let .Some(d) = vba_numeric_slot(rt,f,k.dest,if byref { .Long } else { .Double }) else { return .None }
+    if i==d || rt.stack[d].constant { return .None }
+    let sum = match rt.stack[d].data { .Long(n) => n.to_f64(), .Double(x) => x, _ => return .None }
+    if !sum.is_finite() { return .None }
+    let h: u64 = 0
+    let lower: i64 = 0
+    let upper: i64 = 0
+    if byref {
+        if f.me!=0 || rt.depth>=rt.depth_limit || vba_scope_find(rt,f,k.callee).is_some() { return .None }
+    } else {
+        if k.array>=f.slots.len() { return .None }
+        let .Stack(slot) = f.slots[k.array] else { return .None }
+        let (tag,handle) = vba_slot_reference(rt.stack[slot])
+        if tag!=.Array || handle<0 || handle.to_u64()>=rt.arrays.len() || rt.stack[slot].constant { return .None }
+        h = handle.to_u64()
+        let a = rt.arrays[h]
+        if !a.live || a.lower.len()!=1 || a.longs.is_empty() { return .None }
+        lower = a.lower[0]
+        upper = a.upper[0]
+        if upper-lower+1!=a.longs.len().to_i64() { return .None }
+    }
+    let step = st.step.i
+    let limit = st.limit.i
+    let cost: u64 = if byref { 5 } else { 3 }
+    let x = initial.to_i64()
+    let count: u64 = 0
+    let run = VbaLongRun {}
+    let plan = VbaPureLong { condition: [], yes: [], no: [] }
+    while count<(extra+1)/cost && (if step>0 { x<=limit } else { x>=limit }) {
+        if x+step< -2147483648 || x+step>2147483647 { break }
+        let arg = VbaLongResult { arg: x }
+        let .Some(selector) = vba_long_eval(plan,mut run,k.selector,mut arg,0,0) else { break }
+        if byref {
+            let branch = if selector!=0 { k.yes } else { k.no }
+            let .Some(n) = vba_long_eval(plan,mut run,branch.defs,mut arg,0,0) else { break }
+            let updated = match branch.op { .Add => sum+n.to_f64(), .Sub => sum-n.to_f64(), _ => sum*n.to_f64() }
+            if !vba_fits(.Long,updated) { break }
+            sum = updated
+        } else {
+            let .Some(n) = vba_long_eval(plan,mut run,k.yes.defs,mut arg,0,0) else { break }
+            let .Some(index) = vba_long_eval(plan,mut run,k.no.defs,mut arg,0,0) else { break }
+            if selector<lower || selector>upper || index<lower || index>upper { break }
+            rt.arrays[h].longs[(selector-lower).to_u64()] = n.to_i32()
+            let value = rt.arrays[h].longs[(index-lower).to_u64()].to_f64()
+            sum = if k.no.op==.Add { sum+value } else { sum-value }
+        }
+        count += 1
+        x += step
+    }
+    if count==0 { return .None }
+    if byref {
+        rt.calls += count
+        rt.stack[d].data = .Long(sum.to_i32())
+    } else { rt.stack[d].data = .Double(sum) }
+    rt.stack[i].data = .Long(x.to_i32())
+    rt.steps += count*cost-1
+    f.line = if byref { start+1 } else { start+2 }
+    let again = if step>0 { x<=limit } else { x>=limit }
+    .Some(if again { start } else { f.line+1 })
+}
