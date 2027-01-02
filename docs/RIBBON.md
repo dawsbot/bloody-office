@@ -21,11 +21,13 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 94 | 66 | 7 |
+| Ribbon commands (below) | 94 | 67 | 6 |
 | Windows shortcuts | 137 | 4 | 9 |
 | Mac shortcuts | 96 | 8 | 3 |
 
-Insert gained Icons, SmartArt and Screenshot. The Illustrations row was
+Insert → Maps gained Filled Map, so the Maps row moved from missing to
+partial. Before it the ribbon counts were 94 / 66 / 7.
+A later change: Insert gained Icons, SmartArt and Screenshot. The Illustrations row was
 split into three partial rows. Before it the ribbon counts were
 94 / 63 / 8.
 
@@ -221,7 +223,7 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Charts | Column, Bar, Line, Pie, Area, Scatter, Bubble, Radar, Doughnut, Combo | yes | |
 | Charts | Recommended Charts | partial | **Insert → Recommended Charts** suggests three to five types from the selection: one series with labels gives column, line, pie, bar and doughnut; labels with several series give clustered column, line, bar and area; two number columns give scatter; label columns before one number column (a hierarchy) give treemap, sunburst and column; one number column gives histogram, box and whisker and Pareto. A single cell uses its current region. No previews and no All Charts tab |
 | Charts | Waterfall, Histogram (and Pareto), Box & Whisker, Treemap, Sunburst, Funnel | partial | **Insert → Charts → Place on This Sheet**. Excel's default layouts: waterfall without totals, automatic histogram bins (Scott's rule), treemap and sunburst from the label columns. Saved as chartex parts with style and color parts. Whether Excel opens the saved files has not been verified yet. Bins, quartile method, axis titles and colors cannot be edited |
-| Charts | Maps | missing | |
+| Charts | Maps | partial | New. **Insert → Charts → Place on This Sheet → Filled Map** from region names (countries or US states, by name, common alias or ISO code; an optional outer column such as the country) and one column of values. Sheets cannot ask Bing, so it matches names against bundled Natural Earth 1:110m outlines (public domain) with no network access: most rows decide whether the map shows countries or US states, rows it cannot place are named in a warning, and a selection with none is refused with Excel's "Map charts can't be created from this data". Drawn with Excel's sequential two-colour fill, a legend and the series name as title, and regions without data in grey. **Chart Design → Map Projection** cycles Automatic (Albers for US states, Miller for countries), Mercator, Miller, Robinson and Albers, and **Map Area** cycles Automatic, Only regions with data and World. Saved as a chartex `regionMap` part with `cx:geography` (en-US, attribution Natural Earth) and a clear `cx:geoCache` holding each region's entity ID and pcaRings outline. Filled maps Excel wrote open with their geoCache outlines when the cache is in clear form or decodes to it; otherwise the bundled outlines are drawn. Their parts are kept byte for byte until edited. No data labels, custom colours, diverging scales, Alaska and Hawaii insets, or region names finer than US states. `scripts/verify-workbook.sh --filled-map` has not been run in Excel yet |
 | Charts | PivotChart | partial | Chart view of a PivotTable |
 | Sparklines | Line, Column, Win/Loss | partial | **Insert → Sparklines** uses the selection as the data range and puts one sparkline per row just right of it (below a single column). **Clear Sparklines** removes those in the selection. Both undo in one step. Saved and read as x14 sparklineGroups. Sparklines and their data ranges move with row and column inserts and deletes, Insert and Delete Cells, and cut and paste (also to another sheet); one whose cell or whole data range is deleted is removed. Data on another sheet is drawn. High, low, first, last, negative and marker points, the axis and rgb, indexed and theme colors (with tints) from the file are drawn and kept; the Sparkline tab to edit them, axis scaling, line weight and empty-cell options are missing |
 | Filters | Slicer | partial | One linked PivotTable slicer |
