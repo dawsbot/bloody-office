@@ -26,16 +26,17 @@ priv struct MacroRecorder {
 
 // `op` is a ribbon border command and `tool` a row or column insert or
 // delete, which the undo entries alone do not name; `area` and `active`
-// are the selection before the message.
+// are the selection before the message. `add`, `sheets` and `name` catch a
+// new sheet and a rename, which leave no undo entry.
 priv struct MacroRecordMark { on: bool = false, tab: u64 = 0, undo: u64 = 0, runs: u64 = 0, drag: bool = false, op: str = "", tool: Option<Tool> = .None,
-    area: Rect = Rect { l: 0, t: 0, r: 0, b: 0 }, active: u64 = 0 }
+    area: Rect = Rect { l: 0, t: 0, r: 0, b: 0 }, active: u64 = 0, add: bool = false, sheets: u64 = 0, name: str = "" }
 
 priv fn macro_record_mark(b: Book,msg: Msg) -> MacroRecordMark {
     if !b.macros.recorder.active || b.tab>=b.pages.len() { return MacroRecordMark {} }
     let op = if msg is .Decorate { op } && op.starts_with("border") { op.clone() } else { "" }
     let tool: Option<Tool> = if msg is .Action { tool } && (tool is .InsertRow | .RemoveRow | .InsertCol | .RemoveCol) { .Some(tool) } else { .None }
     MacroRecordMark { on: true, tab: b.tab, undo: b.pages[b.tab].undo.len(), runs: b.macros.runs, drag: msg is .Drag | .SizeMove | .ChartMotion, op, tool,
-        area: selection(b.pages[b.tab]), active: b.pages[b.tab].selected }
+        area: selection(b.pages[b.tab]), active: b.pages[b.tab].selected, add: msg is .Add, sheets: b.pages.len(), name: b.pages[b.tab].name.clone() }
 }
 
 priv fn macro_record_quote(s: str) -> str { "\"${s.replace("\"","\"\"")}\"" }
@@ -57,6 +58,23 @@ priv fn macro_record_target(rec: MacroRecorder,base: u64,r: Rect) -> str {
     let size = macro_record_address(Rect { l: 0, t: 0, r: r.r-r.l, b: r.b-r.t })
     let at = if dr==0 && dc==0 { "ActiveCell" } else { "ActiveCell.Offset($dr, $dc)" }
     "$at.Range(${macro_record_quote(size)})"
+}
+
+// A column width in characters or a row height in points, as Excel
+// records them: at most two decimals.
+priv fn macro_record_number(x: f64) -> str {
+    let text = std.text.fmt_f64_fixed(x,2)
+    while text.ends_with("0") { text = text[0..text.len()-1].clone() }
+    if text.ends_with(".") { text = text[0..text.len()-1].clone() }
+    text
+}
+
+// A dragged column border becomes Columns("B:B").ColumnWidth in Excel's
+// character units (the grid draws 7 pixels a character plus 5 of padding),
+// a row border Rows("3:3").RowHeight in points. Neither selects anything.
+priv fn macro_record_size(mut rec: MacroRecorder,col: bool,index: u64,size: f32) {
+    if col { macro_record_line(mut rec,"Columns(\"${column(index)}:${column(index)}\").ColumnWidth = ${macro_record_number((size.to_f64()-5.0)/7.0)}") }
+    else { macro_record_line(mut rec,"Rows(\"${index+1}:${index+1}\").RowHeight = ${macro_record_number(size.to_f64()*0.75)}") }
 }
 
 priv fn macro_record_line(mut rec: MacroRecorder,line: str) {
@@ -208,6 +226,19 @@ priv fn macro_record_check(mut b: Book,mark: MacroRecordMark) {
     let rec = std.mem.take(mut b.macros.recorder)
     defer { b.macros.recorder = move rec }
     let p = b.pages[b.tab]
+    if mark.add && b.pages.len()>mark.sheets && b.tab==b.pages.len()-1 {
+        // Excel adds after the active sheet; Sheets adds at the end. Sheets
+        // names it "Sheet N", which Excel would not, so the name is set too.
+        macro_record_line(mut rec,if rec.tab+1==mark.sheets { "Sheets.Add After:=ActiveSheet" } else { "Sheets.Add After:=Sheets(Sheets.Count)" })
+        macro_record_line(mut rec,"ActiveSheet.Name = ${macro_record_quote(p.name)}")
+        rec.tab = b.tab
+        macro_record_follow(mut rec,p)
+        return
+    }
+    if b.tab==mark.tab && b.pages.len()==mark.sheets && p.name!=mark.name {
+        macro_record_line(mut rec,"Sheets(${macro_record_quote(mark.name)}).Name = ${macro_record_quote(p.name)}")
+        return
+    }
     if b.tab!=rec.tab {
         macro_record_line(mut rec,"Sheets(${macro_record_quote(p.name)}).Select")
         rec.tab = b.tab
@@ -223,6 +254,7 @@ priv fn macro_record_check(mut b: Book,mark: MacroRecordMark) {
         for k in mark.undo..p.undo.len() {
             let e = p.undo[k]
             if edit_looks(e) is .Some(c) { looks.push(c) }
+            else if edit_layout(e) is .Some(.Size { col,index,after,.. }) { macro_record_size(mut rec,col,index,after) }
             else if e.layout.is_none() && e.before!=e.after {
                 cells.push(e.id)
                 values.push(p.data.raw.get(e.id) ?? "")
