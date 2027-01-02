@@ -1,0 +1,933 @@
+namespace sheets
+
+// Insert → SmartArt (ECMA-376 Part 1, §21.4). A SmartArt graphic is an
+// xdr:graphicFrame whose a:graphicData (uri .../drawingml/2006/diagram)
+// holds dgm:relIds: r:dm, r:lo, r:qs and r:cs name the data model, layout
+// definition, quick style and colour parts. The data model's dsp:dataModelExt
+// names the drawing cache (dsp:drawing, Office's extension), the shapes
+// last laid out. Sheets writes all five parts for five layouts (Basic Block
+// List, Basic Process, Basic Cycle, Hierarchy, Vertical Bullet List) and
+// lays them out itself; SmartArt of other layouts is drawn from its cache
+// and kept byte for byte.
+
+priv const DGM_NS: str = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+priv const DSP_NS: str = "http://schemas.microsoft.com/office/drawing/2008/diagram"
+priv const DML_NS: str = "http://schemas.openxmlformats.org/drawingml/2006/main"
+priv const DGM_LAYOUT_URN: str = "urn:microsoft.com/office/officeart/2005/8/layout/"
+priv const DGM_STYLE_ID: str = "urn:microsoft.com/office/officeart/2005/8/quickstyle/simple1"
+priv const DGM_COLORS_ID: str = "urn:microsoft.com/office/officeart/2005/8/colors/accent1_2"
+priv const DGM_DRAWING_REL: str = "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing"
+priv const DGM_TYPE: str = "application/vnd.openxmlformats-officedocument.drawingml.diagram"
+priv const DGM_DRAWING_TYPE: str = "application/vnd.ms-office.drawingml.diagramDrawing+xml"
+// Excel inserts SmartArt five by three inches.
+priv const SMARTART_CX: u64 = 4572000
+priv const SMARTART_CY: u64 = 2743200
+priv const SMARTART_NODES: u64 = 64
+
+// One node of the data model; level 0 is the top.
+@derive(Eq)
+priv struct DiagramNode { text: str = "", level: u64 = 0 }
+
+// One shape of the drawing cache, in EMU inside the frame.
+priv struct DiagramCell {
+    kind: str = "rect",
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    w: f64 = 0.0,
+    h: f64 = 0.0,
+    rot: i64 = 0,
+    flip_h: bool = false,
+    flip_v: bool = false,
+    fill: Option<u32> = .None,
+    line: Option<u32> = .None,
+    line_w: f64 = 12700.0,
+    text: str = "",
+    ink: u32 = 0xffffff,
+    // Font size in hundredths of a point; 0 for none.
+    size: u64 = 0,
+    left: bool = false,
+    // The text box (txXfrm), the shape's box when it has none.
+    tx: f64 = 0.0,
+    ty: f64 = 0.0,
+    tw: f64 = 0.0,
+    th: f64 = 0.0,
+    // Custom geometry (a:custGeom) as polylines: x, y pairs as fractions
+    // of the box, each polyline ended by a NaN pair.
+    path: Vec<f64> = [],
+    // A Sheets layout's empty node: drawn as [Text].
+    placeholder: bool = false,
+}
+
+priv struct Diagram {
+    on: bool = false,
+    // The layout definition's uniqueId.
+    layout: str = "",
+    nodes: Vec<DiagramNode> = [],
+    // The drawing cache of a file's SmartArt, laid out for cx by cy EMU.
+    cells: Vec<DiagramCell> = [],
+    cx: u64 = 0,
+    cy: u64 = 0,
+    // data, layout, quickStyle, colors and drawing part paths (the last is
+    // empty without a cache), and the cache's relationship id.
+    parts: Vec<str> = [],
+    cache_rid: str = "",
+    // The five parts' XML for layouts Sheets does not write, so a copied
+    // sheet carries them.
+    raw: Vec<str> = [],
+    // The nodes or layout changed: the save writes the data model, the
+    // layout and the drawing cache again.
+    changed: bool = false,
+}
+
+priv struct SmartArtLayout { key: str, name: str, cat: str, about: str }
+
+priv fn smartart_layouts() -> Vec<SmartArtLayout> {
+    [
+        SmartArtLayout { key: "default",name: "Basic Block List",cat: "list",about: "Shows blocks of information that are not in order, filling the space across and down." },
+        SmartArtLayout { key: "vList2",name: "Vertical Bullet List",cat: "list",about: "Shows groups of text as bars with their bullet points below. Suits long text." },
+        SmartArtLayout { key: "process1",name: "Basic Process",cat: "process",about: "Shows the steps of a task or workflow in order, left to right with arrows." },
+        SmartArtLayout { key: "cycle2",name: "Basic Cycle",cat: "cycle",about: "Shows stages that repeat, as circles around a ring with arrows between them." },
+        SmartArtLayout { key: "hierarchy1",name: "Hierarchy",cat: "hierarchy",about: "Shows a hierarchy from the top down, with each level's boxes joined to their parent." },
+    ]
+}
+
+priv fn smartart_categories() -> Vec<(str,str)> { [("All",""),("List","list"),("Process","process"),("Cycle","cycle"),("Hierarchy","hierarchy")] }
+
+// The layout a uniqueId names, when Sheets writes it.
+priv fn smartart_layout(id: str) -> Option<SmartArtLayout> {
+    for l in smartart_layouts() { if id=="$DGM_LAYOUT_URN${l.key}" { return .Some(l.clone()) } }
+    .None
+}
+
+priv fn diagram_editable(d: Diagram) -> bool { smartart_layout(d.layout).is_some() }
+
+priv fn smartart_default_nodes(key: str) -> Vec<DiagramNode> {
+    let levels: Vec<u64> = match key {
+        "process1" => [0,0,0],
+        "hierarchy1" => [0,1,2,2,1,2],
+        "vList2" => [0,1,0,1],
+        _ => [0,0,0,0,0],
+    }
+    let out: Vec<DiagramNode> = []
+    for l in levels { out.push(DiagramNode { level: l }) }
+    out
+}
+
+// Levels rise at most one step at a time and start at 0.
+priv fn settle_levels(mut nodes: Vec<DiagramNode>) {
+    let prev: u64 = 0
+    for i in 0..nodes.len() {
+        let top = if i==0 { 0 } else { prev+1 }
+        if nodes[i].level>top { nodes[i].level = top }
+        prev = nodes[i].level
+    }
+}
+
+// Each node's parent index (MAX for a top node).
+priv fn node_parents(nodes: Vec<DiagramNode>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..nodes.len() {
+        let lv = nodes[i].level
+        let parent = std.u64.MAX
+        if lv>0 {
+            let j = i
+            while j>0 {
+                j -= 1
+                if nodes[j].level==lv-1 { parent = j
+                    break }
+            }
+        }
+        out.push(parent)
+    }
+    out
+}
+
+// A top node's text with its descendants as bullet lines, as block and
+// process layouts show them.
+priv fn node_block_text(nodes: Vec<DiagramNode>,i: u64) -> str {
+    let out = nodes[i].text.clone()
+    let j = i+1
+    while j<nodes.len() && nodes[j].level>nodes[i].level {
+        out.push("\n• ${nodes[j].text}")
+        j += 1
+    }
+    out
+}
+
+priv fn top_nodes(nodes: Vec<DiagramNode>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..nodes.len() { if nodes[i].level==0 { out.push(i) } }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Laying out the five layouts, in EMU inside a cx by cy frame.
+
+priv const DGM_ACCENT: u32 = 0x4472c4
+priv const DGM_TINT: u32 = 0x8faadc
+priv const DGM_SHADE: u32 = 0x2f5597
+
+// One font size for all the given texts in boxes of w by h EMU, as
+// SmartArt keeps the primary font size equal: at most `max_pt` points.
+priv fn fit_font(texts: Vec<str>,w: f64,h: f64,max_pt: f64) -> u64 {
+    let pt = max_pt
+    let wp = w/12700.0
+    let hp = h/12700.0
+    for t in texts {
+        let lines = std.num.max(t.split("\n").len(),1).to_f64()
+        let widest: u64 = 0
+        for line in t.split("\n") { widest = std.num.max(widest,std.num.max(line.len(),6)) }
+        let by_w = wp*0.86/(widest.to_f64()*0.55)
+        let by_h = hp*0.8/(lines*1.2)
+        pt = std.f64.min(pt,std.f64.min(by_w,by_h))
+    }
+    (std.f64.max(std.f64.floor(pt*2.0)/2.0,6.0)*100.0).to_u64()
+}
+
+priv fn node_cell(kind: str,x: f64,y: f64,w: f64,h: f64,text: str,blank: bool) -> DiagramCell {
+    DiagramCell { kind: kind.clone(),x,y,w,h,fill: .Some(DGM_ACCENT),line: .Some(0xffffff),text: if blank { "" } else { text.clone() },ink: 0xffffff,tx: x,ty: y,tw: w,th: h,placeholder: blank }
+}
+
+priv fn line_cell(x: f64,y: f64,w: f64,h: f64) -> DiagramCell {
+    DiagramCell { kind: "line",x,y,w,h,line: .Some(DGM_SHADE),line_w: 12700.0 }
+}
+
+priv fn diagram_cells(layout: str,nodes_in: Vec<DiagramNode>,cx_u: u64,cy_u: u64) -> Vec<DiagramCell> {
+    let nodes = nodes_in.clone()
+    settle_levels(mut nodes)
+    let cx = std.num.max(cx_u,12700).to_f64()
+    let cy = std.num.max(cy_u,12700).to_f64()
+    let key = if layout.starts_with(DGM_LAYOUT_URN) { layout[DGM_LAYOUT_URN.len()..layout.len()].clone() } else { layout.clone() }
+    match key {
+        "process1" => process_cells(nodes,cx,cy),
+        "cycle2" => cycle_cells(nodes,cx,cy),
+        "hierarchy1" => hierarchy_cells(nodes,cx,cy),
+        "vList2" => bullet_list_cells(nodes,cx,cy),
+        _ => block_cells(nodes,cx,cy),
+    }
+}
+
+priv fn block_cells(nodes: Vec<DiagramNode>,cx: f64,cy: f64) -> Vec<DiagramCell> {
+    let tops = top_nodes(nodes)
+    let out: Vec<DiagramCell> = []
+    let n = tops.len()
+    if n==0 { return out }
+    let best_w: f64 = 0.0
+    let cols: u64 = 1
+    for c in 1..=n {
+        let rows = (n+c-1)/c
+        let w = std.f64.min(cx/(c.to_f64()+0.1*(c-1).to_f64()),cy/(0.6*rows.to_f64()+0.1*(rows-1).to_f64()))
+        if w>best_w { best_w = w
+            cols = c }
+    }
+    let w = best_w
+    let h = 0.6*w
+    let gap = 0.1*w
+    let rows = (n+cols-1)/cols
+    let top = (cy-(rows.to_f64()*h+(rows-1).to_f64()*gap))/2.0
+    let texts: Vec<str> = []
+    for i in tops { texts.push(node_block_text(nodes,i)) }
+    let size = fit_font(texts,w,h,65.0)
+    for k in 0..n {
+        let r = k/cols
+        let in_row = std.num.min(cols,n-r*cols)
+        let left = (cx-(in_row.to_f64()*w+(in_row-1).to_f64()*gap))/2.0
+        let c = k%cols
+        let cell = node_cell("rect",left+c.to_f64()*(w+gap),top+r.to_f64()*(h+gap),w,h,texts[k],nodes[tops[k]].text.is_empty())
+        cell.size = size
+        out.push(move cell)
+    }
+    out
+}
+
+priv fn process_cells(nodes: Vec<DiagramNode>,cx: f64,cy: f64) -> Vec<DiagramCell> {
+    let tops = top_nodes(nodes)
+    let out: Vec<DiagramCell> = []
+    let n = tops.len()
+    if n==0 { return out }
+    let w = std.f64.min(cx/(n.to_f64()+0.55*(n-1).to_f64()),cy/0.6)
+    let h = 0.6*w
+    let aw = 0.22*w
+    let ah = 0.26*w
+    let step = w*1.55
+    let left = (cx-(n.to_f64()*w+(n-1).to_f64()*0.55*w))/2.0
+    let top = (cy-h)/2.0
+    let texts: Vec<str> = []
+    for i in tops { texts.push(node_block_text(nodes,i)) }
+    let size = fit_font(texts,w,h,65.0)
+    for k in 0..n {
+        let x = left+k.to_f64()*step
+        let cell = node_cell("roundRect",x,top,w,h,texts[k],nodes[tops[k]].text.is_empty())
+        cell.size = size
+        out.push(move cell)
+        if k+1<n {
+            out.push(DiagramCell { kind: "rightArrow",x: x+w+(0.55*w-aw)/2.0,y: top+(h-ah)/2.0,w: aw,h: ah,fill: .Some(DGM_TINT),line: .None })
+        }
+    }
+    out
+}
+
+priv fn cycle_cells(nodes: Vec<DiagramNode>,cx: f64,cy: f64) -> Vec<DiagramCell> {
+    let tops = top_nodes(nodes)
+    let out: Vec<DiagramCell> = []
+    let n = tops.len()
+    if n==0 { return out }
+    let m = std.f64.min(cx,cy)
+    let mx = cx/2.0
+    let my = cy/2.0
+    let texts: Vec<str> = []
+    for i in tops { texts.push(nodes[i].text.clone()) }
+    if n==1 {
+        let d = 0.6*m
+        let cell = node_cell("ellipse",mx-d/2.0,my-d/2.0,d,d,texts[0],texts[0].is_empty())
+        cell.size = fit_font(texts,d*0.72,d*0.72,65.0)
+        out.push(move cell)
+        return out
+    }
+    let pi = 3.141592653589793
+    let sn = std.f64.sin(pi/n.to_f64())
+    let rad = (m/2.0)/(1.0+0.62*sn)
+    let d = std.f64.min(2.0*rad*sn*0.62,m*0.45)
+    let size = fit_font(texts,d*0.72,d*0.72,65.0)
+    for k in 0..n {
+        let a = 0.0-pi/2.0+2.0*pi*k.to_f64()/n.to_f64()
+        let x = mx+rad*std.f64.cos(a)-d/2.0
+        let y = my+rad*std.f64.sin(a)-d/2.0
+        let cell = node_cell("ellipse",x,y,d,d,texts[k],texts[k].is_empty())
+        cell.tx = x+d*0.146
+        cell.ty = y+d*0.146
+        cell.tw = d*0.708
+        cell.th = d*0.708
+        cell.size = size
+        out.push(move cell)
+        // An arrow halfway to the next node, along the ring.
+        let mid = a+pi/n.to_f64()
+        let gap = 2.0*rad*sn-d
+        let aw = std.f64.max(std.f64.min(gap*0.62,d*0.36),d*0.12)
+        let ah = aw*0.7
+        let ax = mx+rad*std.f64.cos(mid)-aw/2.0
+        let ay = my+rad*std.f64.sin(mid)-ah/2.0
+        let deg = (mid*180.0/pi)+90.0
+        let rot = normal_turn(std.f64.round(deg*60000.0).to_i64())
+        out.push(DiagramCell { kind: "rightArrow",x: ax,y: ay,w: aw,h: ah,rot,fill: .Some(DGM_TINT),line: .None })
+    }
+    out
+}
+
+// Subtree widths in units of one node width, with a quarter between
+// sibling subtrees.
+priv fn subtree_units(nodes: Vec<DiagramNode>,kids: Vec<Vec<u64>>,i: u64) -> f64 {
+    if kids[i].is_empty() { return 1.0 }
+    let total: f64 = 0.0
+    for k in 0..kids[i].len() {
+        if k>0 { total += 0.25 }
+        total += subtree_units(nodes,kids,kids[i][k])
+    }
+    std.f64.max(total,1.0)
+}
+
+// Place node i's subtree with its left edge at `left` (units); returns
+// the node's centre in units.
+priv fn place_subtree(nodes: Vec<DiagramNode>,kids: Vec<Vec<u64>>,i: u64,left: f64,mut centres: Vec<f64>) -> f64 {
+    if kids[i].is_empty() {
+        centres[i] = left+0.5
+        return centres[i]
+    }
+    let total = subtree_units(nodes,kids,i)
+    let inner: f64 = 0.0
+    for k in 0..kids[i].len() {
+        if k>0 { inner += 0.25 }
+        inner += subtree_units(nodes,kids,kids[i][k])
+    }
+    let x = left+(total-inner)/2.0
+    let first: f64 = 0.0
+    let last: f64 = 0.0
+    for k in 0..kids[i].len() {
+        if k>0 { x += 0.25 }
+        let c = place_subtree(nodes,kids,kids[i][k],x,mut centres)
+        if k==0 { first = c }
+        last = c
+        x += subtree_units(nodes,kids,kids[i][k])
+    }
+    centres[i] = (first+last)/2.0
+    centres[i]
+}
+
+priv fn hierarchy_cells(nodes: Vec<DiagramNode>,cx: f64,cy: f64) -> Vec<DiagramCell> {
+    let out: Vec<DiagramCell> = []
+    let n = nodes.len()
+    if n==0 { return out }
+    let parents = node_parents(nodes)
+    let kids: Vec<Vec<u64>> = Vec.filled(n,[])
+    let roots: Vec<u64> = []
+    let depth: u64 = 1
+    for i in 0..n {
+        depth = std.num.max(depth,nodes[i].level+1)
+        if parents[i]==std.u64.MAX { roots.push(i) } else { kids[parents[i]].push(i) }
+    }
+    let units: f64 = 0.0
+    for k in 0..roots.len() {
+        if k>0 { units += 0.25 }
+        units += subtree_units(nodes,kids,roots[k])
+    }
+    let levels = depth.to_f64()
+    let w = std.f64.min(cx/units,cy/(levels*0.667+(levels-1.0)*0.333))
+    let h = 0.667*w
+    let gy = 0.333*w
+    let left = (cx-units*w)/2.0
+    let top = (cy-(levels*h+(levels-1.0)*gy))/2.0
+    let centres: Vec<f64> = Vec.filled(n,0.0)
+    let x: f64 = 0.0
+    for k in 0..roots.len() {
+        if k>0 { x += 0.25 }
+        let _ = place_subtree(nodes,kids,roots[k],x,mut centres)
+        x += subtree_units(nodes,kids,roots[k])
+    }
+    let texts: Vec<str> = []
+    for e in nodes { texts.push(e.text.clone()) }
+    let size = fit_font(texts,w,h,65.0)
+    // Connectors first, so the boxes draw over them.
+    for i in 0..n {
+        if kids[i].is_empty() { continue }
+        let px = left+centres[i]*w
+        let py = top+nodes[i].level.to_f64()*(h+gy)+h
+        let bar = py+gy/2.0
+        out.push(line_cell(px,py,0.0,gy/2.0))
+        let first = left+centres[kids[i][0]]*w
+        let last = left+centres[kids[i][kids[i].len()-1]]*w
+        if last>first { out.push(line_cell(first,bar,last-first,0.0)) }
+        for c in kids[i] { out.push(line_cell(left+centres[c]*w,bar,0.0,gy/2.0)) }
+    }
+    for i in 0..n {
+        let cell = node_cell("roundRect",left+centres[i]*w-w/2.0,top+nodes[i].level.to_f64()*(h+gy),w,h,texts[i],texts[i].is_empty())
+        cell.size = size
+        out.push(move cell)
+    }
+    out
+}
+
+priv fn bullet_list_cells(nodes: Vec<DiagramNode>,cx: f64,cy: f64) -> Vec<DiagramCell> {
+    let tops = top_nodes(nodes)
+    let out: Vec<DiagramCell> = []
+    let n = tops.len()
+    if n==0 { return out }
+    let lines: f64 = 0.0
+    for i in 0..nodes.len() { if nodes[i].level>0 { lines += 1.0 } }
+    let units = n.to_f64()+lines*0.62+(n-1).to_f64()*0.12
+    let h = std.f64.min(cy/units,cx*0.22)
+    let top = (cy-units*h)/2.0
+    let texts: Vec<str> = []
+    for i in tops { texts.push(nodes[i].text.clone()) }
+    let size = fit_font(texts,cx*0.92,h,65.0)
+    let y = top
+    for k in 0..n {
+        let i = tops[k]
+        let bar = node_cell("roundRect",0.0,y,cx,h,texts[k],texts[k].is_empty())
+        bar.size = size
+        bar.left = true
+        bar.tx = h*0.2
+        bar.tw = cx-h*0.4
+        out.push(move bar)
+        y += h
+        let body = ""
+        let count: f64 = 0.0
+        let j = i+1
+        while j<nodes.len() && nodes[j].level>0 {
+            if count>0.0 { body.push("\n") }
+            let pad = "  ".repeat(nodes[j].level-1)
+            body.push("$pad• ${if nodes[j].text.is_empty() { "[Text]" } else { nodes[j].text.clone() }}")
+            count += 1.0
+            j += 1
+        }
+        if count>0.0 {
+            let bh = count*0.62*h
+            out.push(DiagramCell { kind: "rect",x: 0.0,y,w: cx,h: bh,text: body,ink: 0x000000,size: std.num.max(size*4/5,600),left: true,tx: h*0.5,ty: y,tw: cx-h*0.6,th: bh })
+            y += bh
+        }
+        y += 0.12*h
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Writing the five parts.
+
+priv fn dgm_id(kind: u64,i: u64) -> str {
+    let digits = "${kind*100000000+i}"
+    "{5DA7A0C1-0000-4000-8000-${"0".repeat(12-std.num.min(digits.len(),12))}$digits}"
+}
+
+priv fn dgm_text_body(text: str) -> str {
+    let out = "<dgm:t><a:bodyPr/><a:lstStyle/>"
+    if text.is_empty() { out.push("<a:p><a:endParaRPr lang=\"en-US\"/></a:p>") }
+    else { for line in text.split("\n") { out.push("<a:p><a:r><a:rPr lang=\"en-US\"/><a:t>${escaped_attr(line)}</a:t></a:r></a:p>") } }
+    out.push("</dgm:t>")
+    out
+}
+
+priv fn diagram_data_xml(d: Diagram,cache_rid: str) -> str {
+    let nodes = d.nodes.clone()
+    settle_levels(mut nodes)
+    let parents = node_parents(nodes)
+    let cat = if smartart_layout(d.layout) is .Some(l) { l.cat.clone() } else { "list" }
+    let empty = "<dgm:t><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang=\"en-US\"/></a:p></dgm:t>"
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<dgm:dataModel xmlns:dgm=\"$DGM_NS\" xmlns:a=\"$DML_NS\"><dgm:ptLst>"
+    out.push("<dgm:pt modelId=\"${dgm_id(1,0)}\" type=\"doc\"><dgm:prSet loTypeId=\"${escaped_attr(d.layout)}\" loCatId=\"$cat\" qsTypeId=\"$DGM_STYLE_ID\" qsCatId=\"simple\" csTypeId=\"$DGM_COLORS_ID\" csCatId=\"accent1\" phldr=\"1\"/><dgm:spPr/>$empty</dgm:pt>")
+    for i in 0..nodes.len() {
+        let blank = nodes[i].text.is_empty()
+        out.push("<dgm:pt modelId=\"${dgm_id(2,i)}\"><dgm:prSet phldrT=\"[Text]\"${if blank { " phldr=\"1\"" } else { "" }}/><dgm:spPr/>${dgm_text_body(nodes[i].text)}</dgm:pt>")
+        out.push("<dgm:pt modelId=\"${dgm_id(3,i)}\" type=\"parTrans\" cxnId=\"${dgm_id(5,i)}\"><dgm:prSet/><dgm:spPr/>$empty</dgm:pt>")
+        out.push("<dgm:pt modelId=\"${dgm_id(4,i)}\" type=\"sibTrans\" cxnId=\"${dgm_id(5,i)}\"><dgm:prSet/><dgm:spPr/>$empty</dgm:pt>")
+    }
+    out.push("</dgm:ptLst><dgm:cxnLst>")
+    for i in 0..nodes.len() {
+        let src = if parents[i]==std.u64.MAX { dgm_id(1,0) } else { dgm_id(2,parents[i]) }
+        let ord: u64 = 0
+        for j in 0..i { if parents[j]==parents[i] { ord += 1 } }
+        out.push("<dgm:cxn modelId=\"${dgm_id(5,i)}\" srcId=\"$src\" destId=\"${dgm_id(2,i)}\" srcOrd=\"$ord\" destOrd=\"0\" parTransId=\"${dgm_id(3,i)}\" sibTransId=\"${dgm_id(4,i)}\"/>")
+    }
+    out.push("</dgm:cxnLst><dgm:bg/><dgm:whole/>")
+    if !cache_rid.is_empty() { out.push("<dgm:extLst><a:ext uri=\"http://schemas.microsoft.com/office/drawing/2008/diagram\"><dsp:dataModelExt xmlns:dsp=\"$DSP_NS\" relId=\"$cache_rid\" minVer=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\"/></a:ext></dgm:extLst>") }
+    out.push("</dgm:dataModel>")
+    out
+}
+
+priv fn dgm_color(rgb: u32) -> str { "<a:srgbClr val=\"${rule_hex(rgb)}\"/>" }
+
+priv fn diagram_drawing_xml(cells: Vec<DiagramCell>) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<dsp:drawing xmlns:dgm=\"$DGM_NS\" xmlns:dsp=\"$DSP_NS\" xmlns:a=\"$DML_NS\"><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id=\"0\" name=\"\"/><dsp:cNvGrpSpPr/></dsp:nvGrpSpPr><dsp:grpSpPr/>"
+    for k in 0..cells.len() {
+        let c = cells[k]
+        let rot = if c.rot!=0 { " rot=\"${c.rot}\"" } else { "" }
+        let box = "<a:off x=\"${c.x.to_u64()}\" y=\"${c.y.to_u64()}\"/><a:ext cx=\"${c.w.to_u64()}\" cy=\"${c.h.to_u64()}\"/>"
+        let fill = if c.fill is .Some(f) { "<a:solidFill>${dgm_color(f)}</a:solidFill>" } else { "<a:noFill/>" }
+        let line = if c.line is .Some(l) { "<a:ln w=\"${c.line_w.to_u64()}\" cap=\"flat\" cmpd=\"sng\" algn=\"ctr\"><a:solidFill>${dgm_color(l)}</a:solidFill><a:prstDash val=\"solid\"/><a:miter lim=\"800000\"/></a:ln>" } else { "<a:ln><a:noFill/></a:ln>" }
+        out.push("<dsp:sp modelId=\"${dgm_id(6,k)}\"><dsp:nvSpPr><dsp:cNvPr id=\"0\" name=\"\"/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm$rot>$box</a:xfrm><a:prstGeom prst=\"${c.kind}\"><a:avLst/></a:prstGeom>$fill$line<a:effectLst/></dsp:spPr>")
+        out.push("<dsp:style><a:lnRef idx=\"2\"><a:scrgbClr r=\"0\" g=\"0\" b=\"0\"/></a:lnRef><a:fillRef idx=\"1\"><a:scrgbClr r=\"0\" g=\"0\" b=\"0\"/></a:fillRef><a:effectRef idx=\"0\"><a:scrgbClr r=\"0\" g=\"0\" b=\"0\"/></a:effectRef><a:fontRef idx=\"minor\"><a:schemeClr val=\"lt1\"/></a:fontRef></dsp:style>")
+        if c.kind!="line" && c.kind!="rightArrow" {
+            let ins = std.num.max(c.size,600)*127/10
+            out.push("<dsp:txBody><a:bodyPr spcFirstLastPara=\"0\" vert=\"horz\" wrap=\"square\" lIns=\"$ins\" tIns=\"$ins\" rIns=\"$ins\" bIns=\"$ins\" numCol=\"1\" spcCol=\"1270\" anchor=\"${if c.left && c.ink!=0xffffff { "t" } else { "ctr" }}\" anchorCtr=\"0\"><a:noAutofit/></a:bodyPr><a:lstStyle/>")
+            let lines: Vec<str> = if c.text.is_empty() { [""] } else { c.text.split("\n") }
+            for line in lines {
+                let bullet = line.starts_with("• ") || line.trim().starts_with("• ")
+                let words = if bullet { line.trim()[4..line.trim().len()].clone() } else { line.clone() }
+                let algn = if c.left || bullet { "l" } else { "ctr" }
+                let marl = if bullet { " marL=\"${c.size*127/10*2}\" indent=\"-${c.size*127/10}\"" } else { " marL=\"0\" indent=\"0\"" }
+                out.push("<a:p><a:pPr$marl lvl=\"${if bullet { "1" } else { "0" }}\" algn=\"$algn\" defTabSz=\"${c.size*127/10*4}\"><a:lnSpc><a:spcPct val=\"90000\"/></a:lnSpc><a:spcBef><a:spcPct val=\"0\"/></a:spcBef><a:spcAft><a:spcPct val=\"35000\"/></a:spcAft>${if bullet { "<a:buChar char=\"•\"/>" } else { "<a:buNone/>" }}</a:pPr>")
+                if words.is_empty() { out.push("<a:endParaRPr lang=\"en-US\" sz=\"${c.size}\" kern=\"1200\"/></a:p>") }
+                else { out.push("<a:r><a:rPr lang=\"en-US\" sz=\"${c.size}\" kern=\"1200\"><a:solidFill>${dgm_color(c.ink)}</a:solidFill></a:rPr><a:t>${escaped_attr(words)}</a:t></a:r></a:p>") }
+            }
+            out.push("</dsp:txBody><dsp:txXfrm><a:off x=\"${c.tx.to_u64()}\" y=\"${c.ty.to_u64()}\"/><a:ext cx=\"${c.tw.to_u64()}\" cy=\"${c.th.to_u64()}\"/></dsp:txXfrm>")
+        }
+        out.push("</dsp:sp>")
+    }
+    out.push("</dsp:spTree></dsp:drawing>")
+    out
+}
+
+// The layout definitions, written in the layout language of §21.4.2 so
+// that Excel can lay the diagram out again when it is edited there.
+priv fn dgm_node_layout(name: str,shape: str,style: str,adj: str) -> str {
+    "<dgm:layoutNode name=\"$name\"$style><dgm:varLst><dgm:bulletEnabled val=\"1\"/></dgm:varLst><dgm:alg type=\"tx\"/><dgm:shape type=\"$shape\" r:blip=\"\"><dgm:adjLst>$adj</dgm:adjLst></dgm:shape><dgm:presOf axis=\"desOrSelf\" ptType=\"node\"/><dgm:constrLst><dgm:constr type=\"lMarg\" refType=\"primFontSz\" fact=\"0.3\"/><dgm:constr type=\"rMarg\" refType=\"primFontSz\" fact=\"0.3\"/><dgm:constr type=\"tMarg\" refType=\"primFontSz\" fact=\"0.3\"/><dgm:constr type=\"bMarg\" refType=\"primFontSz\" fact=\"0.3\"/></dgm:constrLst><dgm:ruleLst><dgm:rule type=\"primFontSz\" val=\"5\" fact=\"NaN\" max=\"NaN\"/></dgm:ruleLst></dgm:layoutNode>"
+}
+
+priv fn dgm_space(name: str) -> str { "<dgm:layoutNode name=\"$name\"><dgm:alg type=\"sp\"/><dgm:shape r:blip=\"\"><dgm:adjLst/></dgm:shape><dgm:presOf/><dgm:constrLst/><dgm:ruleLst/></dgm:layoutNode>" }
+
+priv fn dgm_connector(name: str,extra: str) -> str {
+    "<dgm:layoutNode name=\"$name\" styleLbl=\"sibTrans2D1\"><dgm:alg type=\"conn\">$extra</dgm:alg><dgm:shape type=\"conn\" r:blip=\"\"><dgm:adjLst/></dgm:shape><dgm:presOf axis=\"self\"/><dgm:constrLst><dgm:constr type=\"h\" refType=\"w\" fact=\"0.62\"/><dgm:constr type=\"connDist\"/><dgm:constr type=\"begPad\" refType=\"connDist\" fact=\"0.25\"/><dgm:constr type=\"endPad\" refType=\"connDist\" fact=\"0.22\"/></dgm:constrLst><dgm:ruleLst/></dgm:layoutNode>"
+}
+
+priv fn diagram_layout_xml(layout: str) -> str {
+    let l = smartart_layout(layout) ?? smartart_layouts()[0].clone()
+    let head = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<dgm:layoutDef xmlns:dgm=\"$DGM_NS\" xmlns:a=\"$DML_NS\" xmlns:r=\"$DOC_REL\" uniqueId=\"$DGM_LAYOUT_URN${l.key}\"><dgm:title val=\"\"/><dgm:desc val=\"\"/><dgm:catLst><dgm:cat type=\"${l.cat}\" pri=\"400\"/></dgm:catLst>"
+    let root = "<dgm:varLst><dgm:dir/><dgm:resizeHandles val=\"exact\"/></dgm:varLst>"
+    let body = match l.key {
+        "process1" => "<dgm:layoutNode name=\"Name0\">$root<dgm:alg type=\"lin\"/><dgm:shape r:blip=\"\"><dgm:adjLst/></dgm:shape><dgm:presOf/><dgm:constrLst><dgm:constr type=\"w\" for=\"ch\" forName=\"node\" refType=\"w\"/><dgm:constr type=\"h\" for=\"ch\" forName=\"node\" refType=\"w\" refFor=\"ch\" refForName=\"node\" fact=\"0.6\"/><dgm:constr type=\"w\" for=\"ch\" forName=\"sibTrans\" refType=\"w\" refFor=\"ch\" refForName=\"node\" fact=\"0.4\"/><dgm:constr type=\"primFontSz\" for=\"ch\" forName=\"node\" op=\"equ\" val=\"65\"/></dgm:constrLst><dgm:ruleLst/><dgm:forEach name=\"Name1\" axis=\"ch\" ptType=\"node\">${dgm_node_layout("node","roundRect"," styleLbl=\"node1\"","<dgm:adj idx=\"1\" val=\"0.1\"/>")}<dgm:forEach name=\"Name2\" axis=\"followSib\" ptType=\"sibTrans\" cnt=\"1\">${dgm_connector("sibTrans","")}</dgm:forEach></dgm:forEach></dgm:layoutNode>",
+        "cycle2" => "<dgm:layoutNode name=\"cycle\">$root<dgm:alg type=\"cycle\"><dgm:param type=\"stAng\" val=\"0\"/><dgm:param type=\"spanAng\" val=\"360\"/></dgm:alg><dgm:shape r:blip=\"\"><dgm:adjLst/></dgm:shape><dgm:presOf/><dgm:constrLst><dgm:constr type=\"w\" for=\"ch\" forName=\"node\" refType=\"w\"/><dgm:constr type=\"h\" for=\"ch\" forName=\"node\" refType=\"w\" refFor=\"ch\" refForName=\"node\"/><dgm:constr type=\"w\" for=\"ch\" forName=\"sibTrans\" refType=\"w\" refFor=\"ch\" refForName=\"node\" fact=\"0.35\"/><dgm:constr type=\"sp\" refType=\"w\" refFor=\"ch\" refForName=\"node\" fact=\"0.5\"/><dgm:constr type=\"primFontSz\" for=\"ch\" forName=\"node\" op=\"equ\" val=\"65\"/></dgm:constrLst><dgm:ruleLst/><dgm:forEach name=\"Name0\" axis=\"ch\" ptType=\"node\">${dgm_node_layout("node","ellipse"," styleLbl=\"node1\"","")}<dgm:forEach name=\"Name1\" axis=\"followSib\" ptType=\"sibTrans\" cnt=\"1\">${dgm_connector("sibTrans","<dgm:param type=\"begPts\" val=\"auto\"/><dgm:param type=\"endPts\" val=\"auto\"/>")}</dgm:forEach></dgm:forEach></dgm:layoutNode>",
+        "hierarchy1" => {
+            let child = "<dgm:layoutNode name=\"hierRoot2\"><dgm:alg type=\"hierRoot\"/><dgm:shape r:blip=\"\"><dgm:adjLst/></dgm:shape><dgm:presOf/><dgm:constrLst/><dgm:ruleLst/>${dgm_node_layout("node2","roundRect"," styleLbl=\"node2\"","<dgm:adj idx=\"1\" val=\"0.1\"/>")}<dgm:layoutNode name=\"hierChild3\"><dgm:alg type=\"hierChild\"/><dgm:shape r:blip=\"\"><dgm:adjLst/></dgm:shape><dgm:presOf/><dgm:constrLst/><dgm:ruleLst/><dgm:forEach name=\"Repeat\" ref=\"Name2\"/></dgm:layoutNode></dgm:layoutNode>"
+            let conn = "<dgm:layoutNode name=\"Name4\" styleLbl=\"parChTrans1D2\"><dgm:alg type=\"conn\"><dgm:param type=\"dim\" val=\"1D\"/><dgm:param type=\"endSty\" val=\"noArr\"/><dgm:param type=\"connRout\" val=\"bend\"/><dgm:param type=\"begPts\" val=\"bCtr\"/><dgm:param type=\"endPts\" val=\"tCtr\"/></dgm:alg><dgm:shape type=\"conn\" r:blip=\"\"><dgm:adjLst/></dgm:shape><dgm:presOf axis=\"self\"/><dgm:constrLst><dgm:constr type=\"begPad\"/><dgm:constr type=\"endPad\"/></dgm:constrLst><dgm:ruleLst/></dgm:layoutNode>"
+            "<dgm:layoutNode name=\"hierChild1\"><dgm:varLst><dgm:orgChart val=\"1\"/><dgm:chPref val=\"1\"/><dgm:dir/><dgm:animOne val=\"branch\"/><dgm:animLvl val=\"lvl\"/><dgm:resizeHandles/></dgm:varLst><dgm:alg type=\"hierChild\"/><dgm:shape r:blip=\"\"><dgm:adjLst/></dgm:shape><dgm:presOf/><dgm:constrLst><dgm:constr type=\"w\" for=\"des\" forName=\"node1\" refType=\"w\" fact=\"0.2\"/><dgm:constr type=\"h\" for=\"des\" forName=\"node1\" refType=\"w\" refFor=\"des\" refForName=\"node1\" fact=\"0.667\"/><dgm:constr type=\"w\" for=\"des\" forName=\"node2\" refType=\"w\" refFor=\"des\" refForName=\"node1\"/><dgm:constr type=\"h\" for=\"des\" forName=\"node2\" refType=\"h\" refFor=\"des\" refForName=\"node1\"/><dgm:constr type=\"sibSp\" refType=\"w\" refFor=\"des\" refForName=\"node1\" fact=\"0.25\"/><dgm:constr type=\"primFontSz\" for=\"des\" ptType=\"node\" op=\"equ\" val=\"65\"/></dgm:constrLst><dgm:ruleLst/><dgm:forEach name=\"Name0\" axis=\"ch\" ptType=\"node\"><dgm:layoutNode name=\"hierRoot1\"><dgm:alg type=\"hierRoot\"/><dgm:shape r:blip=\"\"><dgm:adjLst/></dgm:shape><dgm:presOf/><dgm:constrLst/><dgm:ruleLst/>${dgm_node_layout("node1","roundRect"," styleLbl=\"node0\"","<dgm:adj idx=\"1\" val=\"0.1\"/>")}<dgm:layoutNode name=\"hierChild2\"><dgm:alg type=\"hierChild\"/><dgm:shape r:blip=\"\"><dgm:adjLst/></dgm:shape><dgm:presOf/><dgm:constrLst/><dgm:ruleLst/><dgm:forEach name=\"Name2\" axis=\"ch\"><dgm:forEach name=\"Name3\" axis=\"self\" ptType=\"parTrans\">$conn</dgm:forEach><dgm:forEach name=\"Name5\" axis=\"self\" ptType=\"node\">$child</dgm:forEach></dgm:forEach></dgm:layoutNode></dgm:layoutNode></dgm:forEach></dgm:layoutNode>"
+        },
+        "vList2" => {
+            let child = "<dgm:layoutNode name=\"childText\" styleLbl=\"revTx\"><dgm:varLst><dgm:bulletEnabled val=\"1\"/></dgm:varLst><dgm:alg type=\"tx\"><dgm:param type=\"stBulletLvl\" val=\"1\"/><dgm:param type=\"lnSpAfChP\" val=\"20\"/></dgm:alg><dgm:shape type=\"rect\" r:blip=\"\"><dgm:adjLst/></dgm:shape><dgm:presOf axis=\"des\" ptType=\"node\"/><dgm:constrLst><dgm:constr type=\"tMarg\" refType=\"primFontSz\" fact=\"0.1\"/><dgm:constr type=\"bMarg\" refType=\"primFontSz\" fact=\"0.1\"/><dgm:constr type=\"lMarg\" refType=\"w\" fact=\"0.09\"/></dgm:constrLst><dgm:ruleLst><dgm:rule type=\"h\" val=\"INF\" fact=\"NaN\" max=\"NaN\"/></dgm:ruleLst></dgm:layoutNode>"
+            "<dgm:layoutNode name=\"linear\"><dgm:varLst><dgm:animLvl val=\"lvl\"/><dgm:resizeHandles val=\"exact\"/></dgm:varLst><dgm:alg type=\"lin\"><dgm:param type=\"linDir\" val=\"fromT\"/><dgm:param type=\"vertAlign\" val=\"mid\"/></dgm:alg><dgm:shape r:blip=\"\"><dgm:adjLst/></dgm:shape><dgm:presOf/><dgm:constrLst><dgm:constr type=\"w\" for=\"ch\" forName=\"parentText\" refType=\"w\"/><dgm:constr type=\"h\" for=\"ch\" forName=\"parentText\" refType=\"primFontSz\" refFor=\"ch\" refForName=\"parentText\" fact=\"0.52\"/><dgm:constr type=\"w\" for=\"ch\" forName=\"childText\" refType=\"w\"/><dgm:constr type=\"h\" for=\"ch\" forName=\"childText\" refType=\"primFontSz\" refFor=\"ch\" refForName=\"parentText\" fact=\"0.46\"/><dgm:constr type=\"primFontSz\" for=\"ch\" forName=\"parentText\" op=\"equ\" val=\"65\"/><dgm:constr type=\"primFontSz\" for=\"ch\" forName=\"childText\" refType=\"primFontSz\" refFor=\"ch\" refForName=\"parentText\" op=\"equ\"/><dgm:constr type=\"h\" for=\"ch\" forName=\"spacer\" refType=\"primFontSz\" refFor=\"ch\" refForName=\"parentText\" fact=\"0.08\"/></dgm:constrLst><dgm:ruleLst><dgm:rule type=\"primFontSz\" for=\"ch\" forName=\"parentText\" val=\"5\" fact=\"NaN\" max=\"NaN\"/></dgm:ruleLst><dgm:forEach name=\"Name0\" axis=\"ch\" ptType=\"node\">${dgm_node_layout("parentText","roundRect"," styleLbl=\"node1\"","")}<dgm:choose name=\"Name1\"><dgm:if name=\"Name2\" axis=\"ch\" ptType=\"node\" func=\"cnt\" op=\"gte\" val=\"1\">$child</dgm:if><dgm:else name=\"Name3\"/></dgm:choose><dgm:forEach name=\"Name4\" axis=\"followSib\" ptType=\"sibTrans\" cnt=\"1\">${dgm_space("spacer")}</dgm:forEach></dgm:forEach></dgm:layoutNode>"
+        },
+        _ => "<dgm:layoutNode name=\"diagram\">$root<dgm:choose name=\"Name0\"><dgm:if name=\"Name1\" func=\"var\" arg=\"dir\" op=\"equ\" val=\"norm\"><dgm:alg type=\"snake\"><dgm:param type=\"grDir\" val=\"tL\"/><dgm:param type=\"flowDir\" val=\"row\"/><dgm:param type=\"contDir\" val=\"sameDir\"/><dgm:param type=\"off\" val=\"ctr\"/></dgm:alg></dgm:if><dgm:else name=\"Name2\"><dgm:alg type=\"snake\"><dgm:param type=\"grDir\" val=\"tR\"/><dgm:param type=\"flowDir\" val=\"row\"/><dgm:param type=\"contDir\" val=\"sameDir\"/><dgm:param type=\"off\" val=\"ctr\"/></dgm:alg></dgm:else></dgm:choose><dgm:shape r:blip=\"\"><dgm:adjLst/></dgm:shape><dgm:presOf/><dgm:constrLst><dgm:constr type=\"w\" for=\"ch\" forName=\"node\" refType=\"w\"/><dgm:constr type=\"h\" for=\"ch\" forName=\"node\" refType=\"w\" refFor=\"ch\" refForName=\"node\" fact=\"0.6\"/><dgm:constr type=\"w\" for=\"ch\" forName=\"sibTrans\" refType=\"w\" refFor=\"ch\" refForName=\"node\" fact=\"0.1\"/><dgm:constr type=\"sp\" refType=\"w\" refFor=\"ch\" refForName=\"sibTrans\"/><dgm:constr type=\"primFontSz\" for=\"ch\" forName=\"node\" op=\"equ\" val=\"65\"/></dgm:constrLst><dgm:ruleLst/><dgm:forEach name=\"Name3\" axis=\"ch\" ptType=\"node\">${dgm_node_layout("node","rect"," styleLbl=\"node1\"","")}<dgm:forEach name=\"Name4\" axis=\"followSib\" ptType=\"sibTrans\" cnt=\"1\">${dgm_space("sibTrans")}</dgm:forEach></dgm:forEach></dgm:layoutNode>",
+    }
+    "$head$body</dgm:layoutDef>"
+}
+
+// The style labels the layouts above use, with each one's kind: shapes
+// that hold node text, connectors and accents, or plain text.
+priv fn dgm_labels() -> Vec<(str,u64)> {
+    [("node0",0u64),("node1",0),("node2",0),("node3",0),("node4",0),("lnNode1",0),("vennNode1",0),("alignNode1",0),("asst0",0),("asst1",0),
+        ("sibTrans2D1",1),("fgSibTrans2D1",1),("bgSibTrans2D1",1),("sibTrans1D1",1),("parChTrans1D1",1),("parChTrans1D2",1),("parChTrans1D3",1),("parChTrans2D1",1),
+        ("fgAcc1",1),("conFgAcc1",1),("alignAcc1",1),("trAlignAcc1",1),("bgAcc1",1),("bgShp",2),("fgShp",1),("revTx",2),("callout",1),("fgImgPlace1",1),("bgImgPlace1",1)]
+}
+
+priv fn diagram_style_xml() -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<dgm:styleDef xmlns:dgm=\"$DGM_NS\" xmlns:a=\"$DML_NS\" uniqueId=\"$DGM_STYLE_ID\"><dgm:title val=\"\"/><dgm:desc val=\"\"/><dgm:catLst><dgm:cat type=\"simple\" pri=\"10100\"/></dgm:catLst><dgm:scene3d><a:camera prst=\"orthographicFront\"/><a:lightRig rig=\"threePt\" dir=\"t\"/></dgm:scene3d>"
+    for (name,kind) in dgm_labels() {
+        let (ln,fill,font) = match kind { 0 => ("2","1","lt1"), 1 => ("1","1","lt1"), _ => ("0","0","tx1") }
+        out.push("<dgm:styleLbl name=\"$name\"><dgm:scene3d><a:camera prst=\"orthographicFront\"/><a:lightRig rig=\"threePt\" dir=\"t\"/></dgm:scene3d><dgm:sp3d/><dgm:txPr/><dgm:style><a:lnRef idx=\"$ln\"><a:scrgbClr r=\"0\" g=\"0\" b=\"0\"/></a:lnRef><a:fillRef idx=\"$fill\"><a:scrgbClr r=\"0\" g=\"0\" b=\"0\"/></a:fillRef><a:effectRef idx=\"0\"><a:scrgbClr r=\"0\" g=\"0\" b=\"0\"/></a:effectRef><a:fontRef idx=\"minor\"><a:schemeClr val=\"$font\"/></a:fontRef></dgm:style></dgm:styleLbl>")
+    }
+    out.push("</dgm:styleDef>")
+    out
+}
+
+priv fn diagram_colors_xml() -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<dgm:colorsDef xmlns:dgm=\"$DGM_NS\" xmlns:a=\"$DML_NS\" uniqueId=\"$DGM_COLORS_ID\"><dgm:title val=\"\"/><dgm:desc val=\"\"/><dgm:catLst><dgm:cat type=\"accent1\" pri=\"11200\"/></dgm:catLst>"
+    let tint = "<a:schemeClr val=\"accent1\"><a:tint val=\"60000\"/></a:schemeClr>"
+    for (name,kind) in dgm_labels() {
+        let (fill,line,text) = match kind {
+            0 => ("<a:schemeClr val=\"accent1\"/>","<a:schemeClr val=\"lt1\"/>","<a:schemeClr val=\"lt1\"/>"),
+            1 => (tint.clone(),tint.clone(),"<a:schemeClr val=\"lt1\"/>"),
+            _ => ("<a:schemeClr val=\"lt1\"><a:alpha val=\"0\"/></a:schemeClr>","<a:schemeClr val=\"lt1\"><a:alpha val=\"0\"/></a:schemeClr>","<a:schemeClr val=\"tx1\"/>"),
+        }
+        out.push("<dgm:styleLbl name=\"$name\"><dgm:fillClrLst meth=\"repeat\">$fill</dgm:fillClrLst><dgm:linClrLst meth=\"repeat\">$line</dgm:linClrLst><dgm:effectClrLst/><dgm:txLinClrLst/><dgm:txFillClrLst meth=\"repeat\">$text</dgm:txFillClrLst><dgm:txEffectClrLst/></dgm:styleLbl>")
+    }
+    out.push("</dgm:colorsDef>")
+    out
+}
+
+// The graphic frame an anchor holds; Excel writes a zero xfrm for frames
+// in a sheet and places them by the anchor.
+priv fn diagram_frame_xml(names: str,rids: Vec<str>) -> str {
+    "<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr>$names<xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"$DGM_NS\"><dgm:relIds xmlns:dgm=\"$DGM_NS\" xmlns:r=\"$DOC_REL\" r:dm=\"${rids[0]}\" r:lo=\"${rids[1]}\" r:qs=\"${rids[2]}\" r:cs=\"${rids[3]}\"/></a:graphicData></a:graphic></xdr:graphicFrame>"
+}
+
+priv fn free_diagram_index(z: zip.Archive) -> u64 fails { Invalid } {
+    let types = xml_part(z,"[Content_Types].xml")?
+    let n: u64 = 1
+    loop {
+        let used = for stem in ["data","layout","quickStyle","colors","drawing"] {
+            let path = "xl/diagrams/$stem$n.xml"
+            if z.find(path).is_some() || types.contains("/$path") { break true }
+        } else { false }
+        if !used { return n }
+        n += 1
+        if n>65535 { fail .File }
+    }
+}
+
+// Write a new diagram's five parts, linked from the sheet's drawing part;
+// returns the dm, lo, qs and cs relationship ids.
+priv fn save_new_diagram(mut z: zip.Archive,drawing: str,d: Diagram,cx: u64,cy: u64) -> Vec<str> fails { Invalid } {
+    let n = free_diagram_index(z)?
+    let paths: Vec<str> = []
+    for stem in ["data","layout","quickStyle","colors","drawing"] { paths.push("xl/diagrams/$stem$n.xml") }
+    let kinds = ["diagramData","diagramLayout","diagramQuickStyle","diagramColors"]
+    let rids: Vec<str> = []
+    for k in 0..4 { rids.push(link_part(mut z,drawing,"$DOC_REL/${kinds[k]}",paths[k])?) }
+    let cache = link_part(mut z,drawing,DGM_DRAWING_REL,paths[4])?
+    let texts: Vec<str> = if diagram_editable(d) || d.raw.len()!=5 {
+        [diagram_data_xml(d,cache),diagram_layout_xml(d.layout),diagram_style_xml(),diagram_colors_xml(),diagram_drawing_xml(diagram_cells(d.layout,d.nodes,cx,cy))]
+    } else {
+        [relink_cache(d.raw[0],cache)?,d.raw[1].clone(),d.raw[2].clone(),d.raw[3].clone(),d.raw[4].clone()]
+    }
+    let types = ["${DGM_TYPE}Data+xml","${DGM_TYPE}Layout+xml","${DGM_TYPE}Style+xml","${DGM_TYPE}Colors+xml",DGM_DRAWING_TYPE]
+    for k in 0..5 {
+        store_part(mut z,paths[k],texts[k])?
+        add_override(mut z,paths[k],types[k])?
+    }
+    rids
+}
+
+// A copied data model points at its own new drawing cache.
+priv fn relink_cache(data: str,rid: str) -> str fails { Invalid } {
+    let nodes = elements(data,"dataModelExt")?
+    if nodes.len()!=1 { return data.clone() }
+    set_text_attr(data,nodes[0].tag,"relId",rid)
+}
+
+// A file's diagram whose nodes or layout changed: its data model, layout
+// and drawing cache are written again at their paths.
+priv fn save_diagram_parts(mut z: zip.Archive,drawing: str,p: Page,s: FloatShape) fails { Invalid } {
+    let d = s.diagram
+    if d.parts.len()!=5 || !diagram_editable(d) { return }
+    let (_,_,cx,cy) = shape_box_emu(p,s)
+    let rid = d.cache_rid.clone()
+    let cache = d.parts[4].clone()
+    if cache.is_empty() || rid.is_empty() {
+        let n = free_diagram_index(z)?
+        cache = "xl/diagrams/drawing$n.xml"
+        rid = link_part(mut z,drawing,DGM_DRAWING_REL,cache)?
+        add_override(mut z,cache,DGM_DRAWING_TYPE)?
+    }
+    store_part(mut z,d.parts[0],diagram_data_xml(d,rid))?
+    store_part(mut z,d.parts[1],diagram_layout_xml(d.layout))?
+    store_part(mut z,cache,diagram_drawing_xml(diagram_cells(d.layout,d.nodes,cx,cy)))?
+}
+
+// ---------------------------------------------------------------------------
+// Reading.
+
+priv fn diagram_body(body: str) -> bool {
+    body.contains("graphicFrame") && body.contains(DGM_NS) && body.contains("relIds") && !body.contains("AlternateContent")
+}
+
+// Every internal relationship of a part, by id: (type, path).
+priv fn part_links(z: zip.Archive,path: str) -> Map<str,(str,str)> fails { Invalid } {
+    let out: Map<str,(str,str)> = Map.new()
+    let rels = drawing_rels_path(path)
+    if z.find(rels).is_none() { return out }
+    let links = xml_part(z,rels)?
+    let dir = std.path.parent_in(.Posix,path) ?? ""
+    for e in elements(links,"Relationship")? {
+        if attr(e.tag,links,"TargetMode")=="External" { continue }
+        let target = attr(e.tag,links,"Target")
+        let full = if target.starts_with("/") { target[1..target.len()].clone() } else { std.path.normalize_in(.Posix,"$dir/$target") }
+        if full.contains("..") || !full.starts_with("xl/") { continue }
+        out.insert(attr(e.tag,links,"Id"),(attr(e.tag,links,"Type"),full))
+    }
+    out
+}
+
+priv fn dgm_point_text(pt: str) -> str fails { Invalid } {
+    let lines: Vec<str> = []
+    for para in elements(pt,"p")? {
+        if para.tag.kind is .EmptyTag { continue }
+        let node = pt[para.tag.start..para.end]
+        let line = ""
+        for span in elements(node,"t")? {
+            if span.tag.kind is .StartTag { line.push(xml.decode(node[span.tag.end..span.close])) }
+        }
+        lines.push(line)
+    }
+    std.text.join(lines," ")
+}
+
+// The nodes of a data model: the doc point's descendants through parOf
+// connections, in srcOrd order.
+priv fn read_diagram_nodes(data: str) -> (str,Vec<DiagramNode>) fails { Invalid } {
+    let texts: Map<str,str> = Map.new()
+    let kinds: Map<str,str> = Map.new()
+    let doc = ""
+    let layout = ""
+    let list = element(data,"ptLst")?
+    let pts = data[list.tag.start..list.end].clone()
+    for pt in elements(pts,"pt")? {
+        let id = attr(pt.tag,pts,"modelId")
+        let kind = attr(pt.tag,pts,"type")
+        let kind_name = if kind.is_empty() { "node" } else { kind.clone() }
+        kinds.insert(id.clone(),kind_name.clone())
+        if kind_name=="doc" {
+            doc = id.clone()
+            for set in elements(pts[pt.tag.start..pt.end],"prSet")? { layout = attr(set.tag,pts[pt.tag.start..pt.end],"loTypeId") }
+        }
+        if kind_name=="node" && pt.tag.kind is .StartTag { texts.insert(id.clone(),dgm_point_text(pts[pt.tag.start..pt.end])?) }
+    }
+    if doc.is_empty() { fail .File }
+    let links: Vec<(str,str,u64)> = []
+    for c in elements(data,"cxn")? {
+        let kind = attr(c.tag,data,"type")
+        if !kind.is_empty() && kind!="parOf" { continue }
+        links.push((attr(c.tag,data,"srcId"),attr(c.tag,data,"destId"),std.num.parse_u64(attr(c.tag,data,"srcOrd")) ?? 0))
+    }
+    let nodes: Vec<DiagramNode> = []
+    // Depth-first from the doc point, with a stack of (id, level).
+    let stack: Vec<(str,u64)> = [(doc.clone(),0)]
+    let seen = std.Set.new<str>()
+    while stack.len()>0 && nodes.len()<SMARTART_NODES {
+        let .Ok((id,level)) = try stack.pop() else { break }
+        if !seen.insert(id.clone()) { continue }
+        if id!=doc { nodes.push(DiagramNode { text: texts.get(id) ?? "",level: level-1 }) }
+        let kids: Vec<(str,u64)> = []
+        for (src,dest,ord) in links {
+            if src==id && (kinds.get(dest) ?? "")=="node" { kids.push((dest.clone(),ord)) }
+        }
+        kids.sort_by { a,b => b.1.cmp(a.1) }
+        for (dest,_) in kids { stack.push((dest.clone(),level+1)) }
+    }
+    (layout,nodes)
+}
+
+priv fn dsp_number(text: str,node: Element,key: str) -> f64 { (std.num.parse_i64(attr(node.tag,text,key)) ?? 0).to_f64() }
+
+// Colours of a shape's spPr, falling back to its style's references.
+priv fn dsp_fill(sp: str,props: str) -> Option<u32> {
+    let outside = props.clone()
+    for ln in elements(props,"ln") ?? [] { outside = splice(props,ln.tag.start,ln.end,"")
+        break }
+    if outside.contains("noFill") { return .None }
+    for name in ["solidFill","gradFill"] {
+        for f in elements(outside,name) ?? [] { return drawing_color(outside[f.tag.start..f.end]) }
+    }
+    for r in elements(sp,"fillRef") ?? [] {
+        if attr(r.tag,sp,"idx")=="0" { return .None }
+        return drawing_color(sp[r.tag.start..r.end])
+    }
+    .None
+}
+
+priv fn dsp_line(sp: str,props: str) -> Option<u32> {
+    for ln in elements(props,"ln") ?? [] {
+        let node = props[ln.tag.start..ln.end].clone()
+        if node.contains("noFill") { return .None }
+        if drawing_color(node) is .Some(c) { return .Some(c) }
+    }
+    for r in elements(sp,"lnRef") ?? [] {
+        if attr(r.tag,sp,"idx")=="0" { return .None }
+        return drawing_color(sp[r.tag.start..r.end])
+    }
+    .None
+}
+
+// a:custGeom paths as polylines in fractions of the box; curves are
+// sampled, arcs drawn as straight lines.
+priv fn dsp_custom_path(geom: str) -> Vec<f64> fails { Invalid } {
+    let out: Vec<f64> = []
+    let nan = std.f64.from_bits(0x7ff8000000000000)
+    for path in elements(geom,"path")? {
+        let text = geom[path.tag.start..path.end].clone()
+        let pw = std.num.max(std.num.parse_u64(attr(path.tag,geom,"w")) ?? 0,1).to_f64()
+        let ph = std.num.max(std.num.parse_u64(attr(path.tag,geom,"h")) ?? 0,1).to_f64()
+        let sc = xml.Scanner.new()
+        sc.push(text)
+        sc.finish()
+        let started = false
+        loop {
+            let .Ok(step) = try sc.next() else { fail .File }
+            let .Token { token: t } = step else { break }
+            if !(t.kind is .EmptyTag) { continue }
+            if t.named(text,"pt") {
+                let x = (std.num.parse_i64(attr(t,text,"x")) ?? 0).to_f64()/pw
+                let y = (std.num.parse_i64(attr(t,text,"y")) ?? 0).to_f64()/ph
+                out.push(x)
+                out.push(y)
+                started = true
+            }
+            if out.len()>8192 { break }
+        }
+        if started {
+            out.push(nan)
+            out.push(nan)
+        }
+    }
+    out
+}
+
+priv fn read_diagram_cache(text: str) -> Vec<DiagramCell> fails { Invalid } {
+    let out: Vec<DiagramCell> = []
+    for node in elements(text,"sp")? {
+        if node.tag.kind is .EmptyTag { continue }
+        let sp = text[node.tag.start..node.end].clone()
+        let props = elements(sp,"spPr")?
+        if props.len()!=1 { continue }
+        let pr = sp[props[0].tag.start..props[0].end].clone()
+        let frames = elements(pr,"xfrm")?
+        if frames.len()!=1 { continue }
+        let xf = pr[frames[0].tag.start..frames[0].end].clone()
+        let off = element(xf,"off")?
+        let ext = element(xf,"ext")?
+        let c = DiagramCell { x: dsp_number(xf,off,"x"),y: dsp_number(xf,off,"y"),w: dsp_number(xf,ext,"cx"),h: dsp_number(xf,ext,"cy") }
+        c.rot = normal_turn(std.num.parse_i64(attr(frames[0].tag,pr,"rot")) ?? 0)
+        c.flip_h = xml_true(attr(frames[0].tag,pr,"flipH"))
+        c.flip_v = xml_true(attr(frames[0].tag,pr,"flipV"))
+        let geoms = elements(pr,"prstGeom")?
+        if geoms.len()==1 { c.kind = attr(geoms[0].tag,pr,"prst") }
+        else if (try element(pr,"custGeom")) is .Ok(g) { c.kind = "path"
+            c.path = dsp_custom_path(pr[g.tag.start..g.end])? }
+        c.fill = dsp_fill(sp,pr)
+        c.line = dsp_line(sp,pr)
+        for ln in elements(pr,"ln")? {
+            let w = std.num.parse_u64(attr(ln.tag,pr,"w")) ?? 12700
+            c.line_w = w.to_f64()
+        }
+        c.tx = c.x
+        c.ty = c.y
+        c.tw = c.w
+        c.th = c.h
+        for tx in elements(sp,"txXfrm")? {
+            let tt = sp[tx.tag.start..tx.end].clone()
+            if (try element(tt,"off")) is .Ok(o) && (try element(tt,"ext")) is .Ok(e) {
+                c.tx = dsp_number(tt,o,"x")
+                c.ty = dsp_number(tt,o,"y")
+                c.tw = dsp_number(tt,e,"cx")
+                c.th = dsp_number(tt,e,"cy")
+            }
+        }
+        for body in elements(sp,"txBody")? {
+            let tb = sp[body.tag.start..body.end].clone()
+            let lines: Vec<str> = []
+            for para in elements(tb,"p")? {
+                if para.tag.kind is .EmptyTag { continue }
+                let pnode = tb[para.tag.start..para.end].clone()
+                let line = ""
+                for span in elements(pnode,"t")? {
+                    if span.tag.kind is .StartTag { line.push(xml.decode(pnode[span.tag.end..span.close])) }
+                }
+                if pnode.contains("buChar") && !line.is_empty() { line = "• $line" }
+                for pp in elements(pnode,"pPr")? { if attr(pp.tag,pnode,"algn")=="l" { c.left = true } }
+                lines.push(line)
+            }
+            c.text = std.text.join(lines,"\n").trim().clone()
+            for r in elements(tb,"rPr")? {
+                c.size = std.num.parse_u64(attr(r.tag,tb,"sz")) ?? 0
+                if r.tag.kind is .StartTag && drawing_color(tb[r.tag.start..r.end]) is .Some(ink) { c.ink = ink }
+                else if (try element(sp,"fontRef")) is .Ok(f) && drawing_color(sp[f.tag.start..f.end]) is .Some(ink) { c.ink = ink }
+                break
+            }
+            if c.size==0 { c.size = 1800 }
+        }
+        out.push(move c)
+        if out.len()>=512 { break }
+    }
+    out
+}
+
+// Resolve a diagram graphic frame's parts and read its nodes and cache.
+priv fn load_diagram(z: zip.Archive,drawing: str,p: Page,mut s: FloatShape) fails { Invalid } {
+    let links = part_links(z,drawing)?
+    let rids = s.diagram.parts.clone()
+    if rids.len()!=4 { fail .File }
+    let paths: Vec<str> = []
+    for rid in rids {
+        let (_,path) = links.get(rid) ?? ("","")
+        if path.is_empty() { fail .File }
+        if z.find(path).is_none() { fail .File }
+        paths.push(path)
+    }
+    let data = xml_part(z,paths[0])?
+    let (layout,nodes) = read_diagram_nodes(data)?
+    let lo = xml_part(z,paths[1])?
+    let def_id = if (try element(lo,"layoutDef")) is .Ok(e) { attr(e.tag,lo,"uniqueId") } else { "" }
+    s.diagram.layout = if def_id.is_empty() { layout } else { def_id }
+    s.diagram.nodes = nodes
+    s.diagram.cache_rid = ""
+    let cache = ""
+    for ext in elements(data,"dataModelExt")? {
+        let rid = attr(ext.tag,data,"relId")
+        let (kind,path) = links.get(rid) ?? ("","")
+        if kind==DGM_DRAWING_REL && z.find(path).is_some() {
+            cache = path.clone()
+            s.diagram.cache_rid = rid.clone()
+        }
+    }
+    if !cache.is_empty() { s.diagram.cells = read_diagram_cache(xml_part(z,cache)?)? }
+    paths.push(cache.clone())
+    s.diagram.parts = paths.clone()
+    let (_,_,cx,cy) = shape_box_emu(p,s)
+    s.diagram.cx = cx
+    s.diagram.cy = cy
+    if !diagram_editable(s.diagram) {
+        s.diagram.raw = []
+        for k in 0..4 { s.diagram.raw.push(xml_part(z,paths[k])?) }
+        s.diagram.raw.push(if cache.is_empty() { "" } else { xml_part(z,cache)? })
+    }
+}
+
+priv fn read_diagram_frame(mut s: FloatShape,part: str) fails { Invalid } {
+    let ids = element(part,"relIds")?
+    let rids: Vec<str> = []
+    for key in ["dm","lo","qs","cs"] {
+        let id = attr(ids.tag,part,key)
+        if id.is_empty() { fail .File }
+        rids.push(id)
+    }
+    s.kind = "diagram"
+    s.fill = .None
+    s.line = .None
+    s.diagram = Diagram { on: true,parts: rids }
+}

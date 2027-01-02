@@ -1,0 +1,412 @@
+namespace sheets
+
+// The Choose a SmartArt Graphic dialog, the text pane, and SmartArt on the
+// sheet. The graphic's model and parts are in smartart.blood.
+
+priv struct SmartArtDraft {
+    // 0 is All; k is smartart_categories()[k].
+    category: u64 = 0,
+    // Index into smartart_layouts().
+    pick: u64 = 0,
+    // Change Layout of the selected graphic rather than insert one.
+    change: bool = false,
+}
+
+priv struct SmartArtPane {
+    index: u64 = 0,
+    layout: str = "",
+    nodes: Vec<DiagramNode> = [],
+    at: u64 = 0,
+}
+
+priv fn diagram_selected(b: Book) -> bool { shape_active(b) && b.pages[b.tab].shapes[b.shape_index].kind=="diagram" }
+
+priv fn smartart_shown(d: SmartArtDraft) -> Vec<u64> {
+    let cat = smartart_categories()[std.num.min(d.category,smartart_categories().len()-1)].1.clone()
+    let out: Vec<u64> = []
+    let all = smartart_layouts()
+    for i in 0..all.len() { if cat.is_empty() || all[i].cat==cat { out.push(i) } }
+    out
+}
+
+priv fn open_smartart(mut b: Book,change: bool) {
+    if b.pages[b.tab].locked { b.info = "Protected sheet"
+        return }
+    let d = SmartArtDraft { change }
+    if change {
+        if !diagram_selected(b) { b.info = "Select a SmartArt graphic to change its layout"
+            return }
+        let s = b.pages[b.tab].shapes[b.shape_index]
+        let all = smartart_layouts()
+        for i in 0..all.len() { if s.diagram.layout=="$DGM_LAYOUT_URN${all[i].key}" { d.pick = i } }
+    }
+    b.smartart_dialog = .Some(d)
+}
+
+// Insert a graphic of the picked layout at the active cell, five by three
+// inches with Excel's placeholder nodes, and open its text pane.
+priv fn insert_smartart(mut b: Book,pick: u64) {
+    let tab = b.tab
+    if b.pages[tab].locked { b.info = "Protected sheet"
+        return }
+    let all = smartart_layouts()
+    if pick>=all.len() { return }
+    if b.pages[tab].shapes.len()>=256 { b.info = "This sheet has too many objects"
+        return }
+    let l = all[pick].clone()
+    let next = b.pages[tab].shapes.clone()
+    let selected = b.pages[tab].selected
+    let col = std.num.min(selected%16384,16380)
+    let row = std.num.min(selected/16384,1048568)
+    let x = emu_span(b.pages[tab],true,0,0,col,0)
+    let y = emu_span(b.pages[tab],false,0,0,row,0)
+    let s = new_shape(b.pages[tab],"diagram",false,move ChartFrame { changed: true })
+    s.fill = .None
+    s.line = .None
+    s.diagram = Diagram { on: true,layout: "$DGM_LAYOUT_URN${l.key}",nodes: smartart_default_nodes(l.key),changed: true }
+    place_shape_emu(b.pages[tab],mut s,x,y,SMARTART_CX,SMARTART_CY)
+    next.push(move s)
+    let gone = b.pages[tab].deleted_shapes.clone()
+    commit_shapes(mut b,move next,move gone,"SmartArt inserted: ${l.name}")
+    b.shape_index = b.pages[tab].shapes.len()-1
+    b.shape_picks = [b.shape_index]
+    b.shape_name = b.pages[tab].shapes[b.shape_index].name.clone()
+    b.shape_text = ""
+    b.ribbon = "Shape Format"
+    b.ribbon_page = 0
+    open_text_pane(mut b)
+}
+
+// Change Layout keeps the nodes; a file's graphic of a layout Sheets does
+// not write becomes one Sheets writes.
+priv fn change_smartart_layout(mut b: Book,pick: u64) {
+    if !diagram_selected(b) { return }
+    let tab = b.tab
+    let i = b.shape_index
+    let s = b.pages[tab].shapes[i]
+    if b.pages[tab].locked || s.locked { b.info = "Protected object"
+        return }
+    let all = smartart_layouts()
+    if pick>=all.len() { return }
+    let id = "$DGM_LAYOUT_URN${all[pick].key}"
+    if s.diagram.layout==id { return }
+    if s.diagram.parts.len()!=5 && !s.added { b.info = "This SmartArt graphic cannot be changed"
+        return }
+    let next = b.pages[tab].shapes.clone()
+    next[i].diagram.layout = id
+    next[i].diagram.raw = []
+    next[i].diagram.changed = true
+    if next[i].diagram.nodes.is_empty() { next[i].diagram.nodes = smartart_default_nodes(all[pick].key) }
+    let gone = b.pages[tab].deleted_shapes.clone()
+    commit_shapes(mut b,move next,move gone,"SmartArt layout: ${all[pick].name}")
+}
+
+priv fn open_text_pane(mut b: Book) {
+    if !diagram_selected(b) { b.info = "Select a SmartArt graphic to edit its text"
+        return }
+    let s = b.pages[b.tab].shapes[b.shape_index]
+    if !diagram_editable(s.diagram) { b.info = "Sheets keeps this SmartArt layout as it is: use Change Layout to edit its text"
+        return }
+    let nodes = s.diagram.nodes.clone()
+    if nodes.is_empty() { nodes.push(DiagramNode {}) }
+    b.smartart_pane = .Some(SmartArtPane { index: b.shape_index,layout: s.diagram.layout.clone(),nodes })
+}
+
+priv fn apply_text_pane(mut b: Book,d: SmartArtPane) {
+    let tab = b.tab
+    if d.index>=b.pages[tab].shapes.len() || b.pages[tab].shapes[d.index].kind!="diagram" { return }
+    let nodes = d.nodes.clone()
+    settle_levels(mut nodes)
+    if b.pages[tab].shapes[d.index].diagram.nodes==nodes { return }
+    let next = b.pages[tab].shapes.clone()
+    next[d.index].diagram.nodes = nodes
+    next[d.index].diagram.changed = true
+    let gone = b.pages[tab].deleted_shapes.clone()
+    commit_shapes(mut b,move next,move gone,"SmartArt text updated")
+}
+
+priv fn pane_command(mut d: SmartArtPane,rest: str) {
+    let n = d.nodes.len()
+    if d.at>=n { d.at = n-1 }
+    let at = d.at
+    if rest.starts_with("node:") {
+        let k = std.num.parse_u64(rest[5..rest.len()]) ?? std.u64.MAX
+        if k<n { d.at = k }
+    } else if rest=="add" {
+        if n<SMARTART_NODES {
+            let _ = try d.nodes.insert(at+1,DiagramNode { level: d.nodes[at].level })
+            d.at = at+1
+        }
+    } else if rest=="delete" {
+        if n>1 {
+            let _ = try d.nodes.remove(at)
+            d.at = std.num.min(at,n-2)
+        }
+    } else if rest=="promote" {
+        if d.nodes[at].level>0 { d.nodes[at].level -= 1 }
+    } else if rest=="demote" {
+        if at>0 && d.nodes[at].level<=d.nodes[at-1].level && d.nodes[at].level<8 { d.nodes[at].level += 1 }
+    } else if rest=="up" {
+        if at>0 { d.nodes.swap(at,at-1)
+            d.at = at-1 }
+    } else if rest=="down" {
+        if at+1<n { d.nodes.swap(at,at+1)
+            d.at = at+1 }
+    }
+    settle_levels(mut d.nodes)
+}
+
+priv fn smartart_command(mut b: Book,op: str) -> bool {
+    if op=="screenshot:open" {
+        b.info = "Screenshot is not available: Sheets cannot capture other windows or the screen. Save a screenshot as a file and use Insert > Pictures."
+        return true
+    }
+    if !op.starts_with("smartart:") { return false }
+    let rest = op[9..op.len()].clone()
+    if rest=="open" { open_smartart(mut b,false)
+        return true }
+    if rest=="layout" { open_smartart(mut b,true)
+        return true }
+    if rest=="pane" { open_text_pane(mut b)
+        return true }
+    if rest.starts_with("pane:") {
+        let .Some(d) = b.smartart_pane.clone() else { return true }
+        let what = rest[5..rest.len()].clone()
+        if what=="close" { b.smartart_pane = .None
+            return true }
+        if what=="apply" {
+            b.smartart_pane = .None
+            apply_text_pane(mut b,d)
+            return true
+        }
+        pane_command(mut d,what)
+        b.smartart_pane = .Some(d)
+        return true
+    }
+    let .Some(d) = b.smartart_dialog.clone() else { return true }
+    if rest=="cancel" { b.smartart_dialog = .None
+        return true }
+    if rest.starts_with("cat:") {
+        d.category = std.num.min(std.num.parse_u64(rest[4..rest.len()]) ?? 0,smartart_categories().len()-1)
+        let shown = smartart_shown(d)
+        if !shown.contains(d.pick) && !shown.is_empty() { d.pick = shown[0] }
+    } else if rest.starts_with("pick:") {
+        let k = std.num.parse_u64(rest[5..rest.len()]) ?? std.u64.MAX
+        if k<smartart_layouts().len() { d.pick = k }
+    } else if rest=="ok" {
+        b.smartart_dialog = .None
+        if d.change { change_smartart_layout(mut b,d.pick) } else { insert_smartart(mut b,d.pick) }
+        return true
+    }
+    b.smartart_dialog = .Some(d)
+    true
+}
+
+priv fn smartart_setting(mut b: Book,key: str,text: str) -> bool {
+    if !key.starts_with("saNode") { return false }
+    let .Some(d) = b.smartart_pane.clone() else { return false }
+    let k = std.num.parse_u64(key[6..key.len()]) ?? std.u64.MAX
+    if k>=d.nodes.len() { return true }
+    d.nodes[k].text = text.replace("\n"," ")
+    d.at = k
+    b.smartart_pane = .Some(d)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Drawing.
+
+priv fn cell_is_line(kind: str) -> bool {
+    kind=="line" || kind=="straightConnector1" || kind.starts_with("bentConnector") || kind.starts_with("curvedConnector")
+}
+
+// Cells laid out for cx by cy EMU, drawn in a bw by bh box. `mag` is the
+// sheet's zoom, so text keeps its point size.
+priv fn diagram_canvas(mut v: ui.View<Msg>,cells: Vec<DiagramCell>,cx: f64,cy: f64,bw: f32,bh: f32,show_text: bool) {
+    let sx = bw.to_f64()/std.f64.max(cx,1.0)
+    let sy = bh.to_f64()/std.f64.max(cy,1.0)
+    let links = false
+    for c in cells { if cell_is_line(c.kind) { links = true } }
+    if links {
+        v.canvas_static("links",ui.Size { w: bw,h: bh }) { mut ctx =>
+            for c in cells {
+                if !cell_is_line(c.kind) { continue }
+                let x0 = if c.flip_h { c.x+c.w } else { c.x }
+                let x1 = if c.flip_h { c.x } else { c.x+c.w }
+                let y0 = if c.flip_v { c.y+c.h } else { c.y }
+                let y1 = if c.flip_v { c.y } else { c.y+c.h }
+                let ink = c.line ?? DGM_SHADE
+                let width = std.f64.max(c.line_w*sx*9525.0/12700.0,1.0).to_f32()
+                ctx.line(ui.canvas.Pt { x: (x0*sx).to_f32(),y: (y0*sy).to_f32() },ui.canvas.Pt { x: (x1*sx).to_f32(),y: (y1*sy).to_f32() },ui.canvas.StrokeStyle { width,ink: ui.Color.from_rgb(ink,1.0) })
+            }
+        }
+    }
+    for k in 0..cells.len() {
+        let c = cells[k]
+        if cell_is_line(c.kind) { continue }
+        let cr = ui.Rect { x: (c.x*sx).to_f32(),y: (c.y*sy).to_f32(),w: (c.w*sx).to_f32(),h: (c.h*sy).to_f32() }
+        if cr.w<1.0 || cr.h<1.0 { continue }
+        let kind = if c.kind=="path" { "path" } else { c.kind.clone() }
+        let f = FloatShape { kind,fill: c.fill,line: c.line,rot: c.rot,flip_h: c.flip_h,flip_v: c.flip_v }
+        let tr = turned_rect(cr,c.rot)
+        let look = if c.kind=="path" { v.style(ui.Style {}) } else { shape_look(mut v,f,tr.w,tr.h) }
+        v.row("cell$k",ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { left: std.num.max(0.0,tr.x),top: std.num.max(0.0,tr.y),specified: true } }) { mut v =>
+            v.stack("shape",ui.Box { w: .Fixed(std.num.max(tr.w,1.0)),h: .Fixed(std.num.max(tr.h,1.0)),style: look }) { mut v =>
+                if c.kind=="path" {
+                    v.canvas_static("outline",ui.Size { w: cr.w,h: cr.h }) { mut ctx => paint_cell_path(mut ctx,c,cr.w,cr.h) }
+                } else if !styled_box(f) {
+                    v.canvas_static("geometry",ui.Size { w: tr.w,h: tr.h }) { mut ctx => paint_geometry(mut ctx,f,cr.w,cr.h,tr.w,tr.h) }
+                }
+            }
+        }
+    }
+    if !show_text { return }
+    for k in 0..cells.len() {
+        let c = cells[k]
+        let words = if c.placeholder { "[Text]" } else { c.text.clone() }
+        if words.is_empty() || cell_is_line(c.kind) { continue }
+        let tw = (c.tw*sx).to_f32()
+        let th = (c.th*sy).to_f32()
+        if tw<4.0 || th<4.0 { continue }
+        let pt = std.num.max(c.size,600).to_f64()/100.0*sx*9525.0
+        let look = v.style(ui.Style { color: color(c.ink),clip_children: true,font: ui.Font { size_pt: std.f64.max(pt,4.0).to_f32(),align: if c.left { .Left } else { .Center } } })
+        v.row("text$k",ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { left: std.num.max(0.0,(c.tx*sx).to_f32()),top: std.num.max(0.0,(c.ty*sy).to_f32()),specified: true } }) { mut v =>
+            v.row("box",ui.Box { w: .Fixed(tw),h: .Fixed(th),align: if c.left { .Start } else { .Center },justify: if c.left && c.ink!=0xffffff { .Start } else { .Center } }) { mut v =>
+                v.text("words",words,look)
+            }
+        }
+    }
+}
+
+priv fn paint_cell_path(mut ctx: ui.canvas.Ctx,c: DiagramCell,w: f32,h: f32) {
+    let ink = c.line ?? (c.fill ?? DGM_ACCENT)
+    let st = ui.canvas.StrokeStyle { width: 2.0,ink: ui.Color.from_rgb(c.fill ?? ink,1.0) }
+    let i: u64 = 0
+    while i+3<c.path.len() {
+        let x0 = c.path[i]
+        let x1 = c.path[i+2]
+        if x0!=x0 || x1!=x1 { i += 2
+            continue }
+        ctx.line(ui.canvas.Pt { x: x0.to_f32()*w,y: c.path[i+1].to_f32()*h },ui.canvas.Pt { x: x1.to_f32()*w,y: c.path[i+3].to_f32()*h },st)
+        i += 2
+    }
+}
+
+// A graphic on the sheet: Sheets' own layouts are laid out for the
+// current size; other layouts draw their drawing cache, scaled.
+priv fn diagram_content(mut v: ui.View<Msg>,b: Book,s: FloatShape,bw: f32,bh: f32) {
+    let d = s.diagram
+    if diagram_editable(d) {
+        let (_,_,cx,cy) = shape_box_emu(b.pages[b.tab],s)
+        diagram_canvas(mut v,diagram_cells(d.layout,d.nodes,cx,cy),cx.to_f64(),cy.to_f64(),bw,bh,true)
+    } else if !d.cells.is_empty() {
+        diagram_canvas(mut v,d.cells,d.cx.to_f64(),d.cy.to_f64(),bw,bh,true)
+    } else {
+        let empty = v.style(ui.Style { bg: color(0xf3f3f3),border: color(0xaab7bf),border_w: 1.0,color: color(0x516256) })
+        v.text_box("placeholder","SmartArt",.Fill,.Fill,empty)
+    }
+    v.describe_image(s.name)
+}
+
+priv fn smartart_preview(mut v: ui.View<Msg>,key: str,layout: str,nodes: Vec<DiagramNode>,w: f32,h: f32,show_text: bool) {
+    let cx = (w.to_f64()*9525.0).to_u64()
+    let cy = (h.to_f64()*9525.0).to_u64()
+    v.stack(key,ui.Box { w: .Fixed(w),h: .Fixed(h) }) { mut v =>
+        diagram_canvas(mut v,diagram_cells(layout,nodes,cx,cy),cx.to_f64(),cy.to_f64(),w,h,show_text)
+    }
+}
+
+priv fn smartart_dialog_view(d: SmartArtDraft,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let cell = v.style(ui.Style { bg: color(0xffffff),hover_bg: color(0xe8f3ec),border: color(0xd0d7d3),border_w: 1.0,radius: 3.0,pad: ui.Insets.xy(6.0,6.0) })
+    let picked = v.style(ui.Style { bg: color(0xd6ecdf),hover_bg: color(0xc8e4d4),border: color(0x107c41),border_w: 2.0,radius: 3.0,pad: ui.Insets.xy(6.0,6.0) })
+    v.key(.Enter,ui.Mods {},.Run { op: "smartart:ok" })
+    v.key(.Escape,ui.Mods {},.Run { op: "smartart:cancel" })
+    let all = smartart_layouts()
+    let cats = smartart_categories()
+    let shown = smartart_shown(d)
+    let chosen = all[std.num.min(d.pick,all.len()-1)]
+    macro_frame(mut v,s,"smartart",780.0,520.0) { mut v =>
+        v.text_box("title",if d.change { "Change SmartArt Layout" } else { "Choose a SmartArt Graphic" },.Fill,.Fixed(28.0),s.title)
+        v.row("body",ui.Box { h: .Fill,gap: 12.0 }) { mut v =>
+            v.col("categories",ui.Box { w: .Fixed(150.0),h: .Fill,gap: 2.0 }) { mut v =>
+                for i in 0..cats.len() {
+                    v.button_box("cat$i",cats[i].0,.Fill,.Fixed(26.0),if d.category==i { s.chosen } else { s.row },.Run { op: "smartart:cat:$i" })
+                }
+            }
+            v.scroll("layouts",ui.Box { w: .Fixed(300.0),h: .Fill,gap: 8.0 }) { mut v =>
+                let row: u64 = 0
+                while row*2<shown.len() {
+                    v.row("r$row",ui.Box { h: .Fixed(118.0),gap: 8.0 }) { mut v =>
+                        for j in row*2..std.num.min(row*2+2,shown.len()) {
+                            let k = shown[j]
+                            v.col("l$k",ui.Box { w: .Fixed(140.0),h: .Fixed(118.0),style: if k==d.pick { picked } else { cell },gap: 2.0 }) { mut v =>
+                                v.on_click(.Run { op: "smartart:pick:$k" })
+                                smartart_preview(mut v,"art","$DGM_LAYOUT_URN${all[k].key}",smartart_default_nodes(all[k].key),126.0,76.0,false)
+                                v.text_box("name",all[k].name,.Fill,.Fixed(22.0),s.muted)
+                            }
+                        }
+                    }
+                    row += 1
+                }
+            }
+            v.col("about",ui.Box { w: .Fill,h: .Fill,gap: 8.0 }) { mut v =>
+                v.stack("preview",ui.Box { w: .Fill,h: .Fixed(170.0),style: s.list }) { mut v =>
+                    smartart_preview(mut v,"art","$DGM_LAYOUT_URN${chosen.key}",smartart_default_nodes(chosen.key),250.0,160.0,true)
+                }
+                v.text_box("name",chosen.name,.Fill,.Fixed(26.0),s.strong)
+                v.text_box("about",chosen.about,.Fill,.Fill,s.text)
+            }
+        }
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("ok","OK",.Fixed(96.0),.Fill,s.primary,.Run { op: "smartart:ok" })
+            v.button_box("cancel","Cancel",.Fixed(96.0),.Fill,s.plain,.Run { op: "smartart:cancel" })
+        }
+    }
+}
+
+priv fn smartart_pane_view(d: SmartArtPane,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0xb7c6bc),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    let current = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 2.0,font: ui.Font { size_pt: 14.0 } })
+    v.key(.Escape,ui.Mods {},.Run { op: "smartart:pane:close" })
+    let name = if smartart_layout(d.layout) is .Some(l) { l.name.clone() } else { "SmartArt" }
+    macro_frame(mut v,s,"smartartPane",820.0,560.0) { mut v =>
+        v.text_box("title","Type your text here",.Fill,.Fixed(28.0),s.title)
+        v.row("body",ui.Box { h: .Fill,gap: 12.0 }) { mut v =>
+            v.col("text",ui.Box { w: .Fixed(360.0),h: .Fill,gap: 6.0 }) { mut v =>
+                v.scroll("nodes",ui.Box { w: .Fill,h: .Fill,gap: 4.0 }) { mut v =>
+                    for i in 0..d.nodes.len() {
+                        let n = d.nodes[i]
+                        v.row("n$i",ui.Box { h: .Fixed(32.0),gap: 4.0 }) { mut v =>
+                            v.spacer("indent",.Fixed(n.level.to_f32()*20.0),.Fill)
+                            v.button_box("pick","•",.Fixed(24.0),.Fill,if i==d.at { s.chosen } else { s.row },.Run { op: "smartart:pane:node:$i" })
+                            v.field("saNode$i","[Text]",n.text,ui.FieldSpec { style: if i==d.at { current } else { field },h: .Fixed(30.0) }) { move t => .Setting { key: "saNode$i",text: t } }
+                        }
+                    }
+                }
+                v.row("edit",ui.Box { h: .Fixed(30.0),gap: 4.0 }) { mut v =>
+                    v.button_box("add","Add",.Fill,.Fill,s.plain,.Run { op: "smartart:pane:add" })
+                    v.button_box("delete","Delete",.Fill,.Fill,s.plain,.Run { op: "smartart:pane:delete" })
+                    v.button_box("promote","Promote",.Fill,.Fill,s.plain,.Run { op: "smartart:pane:promote" })
+                    v.button_box("demote","Demote",.Fill,.Fill,s.plain,.Run { op: "smartart:pane:demote" })
+                    v.button_box("up","↑",.Fixed(34.0),.Fill,s.plain,.Run { op: "smartart:pane:up" })
+                    v.button_box("down","↓",.Fixed(34.0),.Fill,s.plain,.Run { op: "smartart:pane:down" })
+                }
+            }
+            v.col("look",ui.Box { w: .Fill,h: .Fill,gap: 8.0 }) { mut v =>
+                v.stack("preview",ui.Box { w: .Fill,h: .Fixed(260.0),style: s.list }) { mut v =>
+                    smartart_preview(mut v,"art",d.layout,d.nodes,400.0,240.0,true)
+                }
+                v.text_box("name",name,.Fill,.Fixed(26.0),s.strong)
+                v.text_box("hint","Promote and Demote set a node's level. Apply writes the text to the graphic in one undo step.",.Fill,.Fill,s.muted)
+            }
+        }
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("apply","Apply",.Fixed(96.0),.Fill,s.primary,.Run { op: "smartart:pane:apply" })
+            v.button_box("close","Cancel",.Fixed(96.0),.Fill,s.plain,.Run { op: "smartart:pane:close" })
+        }
+    }
+}
