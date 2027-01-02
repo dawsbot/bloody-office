@@ -1,0 +1,556 @@
+namespace sheets
+
+// Filled map charts (chartex layoutId='regionMap'). Sheets cannot ask Bing
+// for outlines, so it matches region names against the Natural Earth
+// 1:110m countries and US states bundled in MAP_DATA (src/map_data.blood),
+// with no network access. Outlines use Bing's point compression algorithm,
+// the pcaRings format of a chartex geoCache, so the bundled set and the
+// outlines Excel caches in a workbook decode the same way.
+
+priv const PCA_CHARS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+
+// One bundled region. Rings are longitude, latitude pairs.
+priv struct MapRegion {
+    state: bool = false,
+    id: str = "",
+    name: str = "",
+    names: Vec<str> = [],
+    codes: Vec<str> = [],
+    rings: Vec<Vec<f64>> = [],
+}
+
+// An outline read from a workbook's geoCache.
+priv struct MapShape { name: str = "", id: str = "", rings: Vec<Vec<f64>> = [] }
+
+// Each row's region, at the country or the US state level.
+priv struct MapMatch {
+    state: bool = false,
+    hits: Vec<Option<u64>> = [],
+    missing: Vec<str> = [],
+}
+
+// The drawn map: art to rasterize, value range and the legend colours.
+priv struct MapPicture {
+    art: SvgArt = SvgArt {},
+    low: f64 = 0.0,
+    high: f64 = 0.0,
+    shown: u64 = 0,
+    missing: Vec<str> = [],
+    projection: str = "",
+}
+
+priv const MAP_LOW: u32 = 0xdae3f3
+priv const MAP_HIGH: u32 = 0x2f5597
+priv const MAP_EMPTY: u32 = 0xe3e3e3
+priv const MAP_STEPS: u64 = 12
+
+priv fn pca_value(c: u8) -> u64 {
+    if c>=65 && c<=90 { return (c-65).to_u64() }
+    if c>=97 && c<=122 { return (c-97).to_u64()+26 }
+    if c>=48 && c<=57 { return (c-48).to_u64()+52 }
+    if c==95 { return 62 }
+    if c==45 { return 63 }
+    99
+}
+
+// Decode one pcaRings string into longitude, latitude pairs.
+priv fn pca_decode(text: str) -> Vec<f64> fails { Invalid } {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    let x: i64 = 0
+    let y: i64 = 0
+    let t = text.trim()
+    while i<t.len() {
+        let n: u64 = 0
+        let k: u64 = 0
+        loop {
+            if i>=t.len() || k>55 { fail .File }
+            let b = pca_value(t.byte(i))
+            i += 1
+            if b>63 { fail .File }
+            n = n|((b&31)<<k)
+            k += 5
+            if b<32 { break }
+        }
+        let d = std.f64.floor((std.f64.sqrt(8.0*n.to_f64()+5.0)-1.0)/2.0).to_u64()
+        while d>0 && d*(d+1)/2>n { d -= 1 }
+        while (d+1)*(d+2)/2<=n { d += 1 }
+        let ny = n-d*(d+1)/2
+        let nx = d-ny
+        x += pca_unzig(nx)
+        y += pca_unzig(ny)
+        out.push(x.to_f64()/100000.0)
+        out.push(y.to_f64()/100000.0)
+        if out.len()>4000000 { fail .File }
+    }
+    out
+}
+
+priv fn pca_unzig(z: u64) -> i64 { if z%2==0 { (z/2).to_i64() } else { -((z+1)/2).to_i64() } }
+
+priv fn pca_zig(v: i64) -> u64 { if v>=0 { (v*2).to_u64() } else { (-v*2-1).to_u64() } }
+
+// Encode longitude, latitude pairs the way Bing and Excel's geoCache do.
+priv fn pca_encode(points: Vec<f64>) -> str {
+    let out = ""
+    let lat: i64 = 0
+    let lon: i64 = 0
+    let first = true
+    let i: u64 = 0
+    while i+1<points.len() {
+        let nx = std.f64.round(points[i]*100000.0).to_i64()
+        let ny = std.f64.round(points[i+1]*100000.0).to_i64()
+        i += 2
+        if !first && nx==lon && ny==lat { continue }
+        first = false
+        let dy = pca_zig(ny-lat)
+        let dx = pca_zig(nx-lon)
+        lat = ny
+        lon = nx
+        let index = (dy+dx)*(dy+dx+1)/2+dy
+        while index>0 {
+            let rem = index&31
+            index = (index-rem)/32
+            if index>0 { rem += 32 }
+            out.push(PCA_CHARS[rem..rem+1])
+        }
+    }
+    out
+}
+
+priv fn map_regions() -> Vec<MapRegion> {
+    let out: Vec<MapRegion> = []
+    let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(MAP_DATA).view_of(),.Standard) else { return out }
+    let .Ok(raw) = try std.compress.deflate.inflate_zlib(bytes.view_of(),std.compress.deflate.Options { max_out: 1048576 }) else { return out }
+    let .Ok(text) = try raw.to_str() else { return out }
+    for line in text.split("\n") {
+        let f = line.split("\t")
+        if f.len()!=6 { continue }
+        let r = MapRegion { state: f[0]=="s",id: f[1].clone(),name: f[2].clone() }
+        if !f[3].is_empty() { r.names = f[3].split("|") }
+        if !f[4].is_empty() { r.codes = f[4].split("|") }
+        for ring in f[5].split(",") {
+            let .Ok(pts) = try pca_decode(ring) else { continue }
+            if pts.len()>=6 { r.rings.push(move pts) }
+        }
+        out.push(move r)
+    }
+    out
+}
+
+// Letters and digits only, lower case: "Côte d'Ivoire", "cote divoire"
+// and "COTE D'IVOIRE" meet, and a leading "The " is dropped.
+priv fn map_key(name: str) -> str {
+    let t = std.text.lower(name.trim())
+    if t.starts_with("the ") { t = t[4..t.len()].clone() }
+    let out = ""
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if (c>=97 && c<=122) || (c>=48 && c<=57) { out.push(t[i..i+1]) }
+    }
+    out
+}
+
+priv fn map_index(regions: Vec<MapRegion>,state: bool) -> Map<str,u64> {
+    let index: Map<str,u64> = Map.new()
+    for i in 0..regions.len() {
+        let r = regions[i]
+        if r.state!=state { continue }
+        let keys: Vec<str> = [map_key(r.name),map_key(r.id)]
+        for n in r.names { keys.push(map_key(n)) }
+        for c in r.codes { keys.push(map_key(c)) }
+        for k in keys { if !k.is_empty() && !index.contains(k) { index.insert(k.clone(),i) } }
+    }
+    index
+}
+
+priv fn map_label(path: Vec<str>) -> str {
+    let label = ""
+    for t in path { if !t.trim().is_empty() { label = t.trim() } }
+    label
+}
+
+// Match each row at the level most rows fit: US states when more rows
+// name a state than a country, otherwise countries.
+priv fn map_match(regions: Vec<MapRegion>,paths: Vec<Vec<str>>) -> MapMatch {
+    let countries = map_index(regions,false)
+    let states = map_index(regions,true)
+    let (c,s) = (0u64,0u64)
+    for p in paths {
+        let k = map_key(map_label(p))
+        if k.is_empty() { continue }
+        if countries.contains(k) { c += 1 }
+        if states.contains(k) { s += 1 }
+    }
+    let m = MapMatch { state: s>c }
+    let index = if m.state { states } else { countries }
+    for p in paths {
+        let label = map_label(p)
+        let hit = index.lookup(map_key(label))
+        if hit.is_none() && !label.is_empty() && m.missing.len()<64 { m.missing.push(label.clone()) }
+        m.hits.push(hit)
+    }
+    m
+}
+
+priv fn map_radians(d: f64) -> f64 { d*std.f64.PI/180.0 }
+
+// Robinson's table, every 5 degrees of latitude.
+priv fn map_robinson(lat: f64) -> (f64,f64) {
+    let xs: Vec<f64> = [1.0,0.9986,0.9954,0.99,0.9822,0.973,0.96,0.9427,0.9216,0.8962,0.8679,0.835,0.7986,0.7597,0.7186,0.6732,0.6213,0.5722,0.5322]
+    let ys: Vec<f64> = [0.0,0.062,0.124,0.186,0.248,0.31,0.372,0.434,0.4958,0.5571,0.6176,0.6769,0.7346,0.7903,0.8435,0.8936,0.9394,0.9761,1.0]
+    let a = std.f64.min(lat.abs(),90.0)/5.0
+    let i = std.num.min(std.f64.floor(a).to_u64(),17u64)
+    let t = a-i.to_f64()
+    let x = xs[i]+(xs[i+1]-xs[i])*t
+    let y = ys[i]+(ys[i+1]-ys[i])*t
+    (x,if lat<0.0 { -y } else { y })
+}
+
+// Project to plane units with y up. Albers uses the usual conterminous US
+// parallels (29.5 and 45.5 degrees north, centred on 96 degrees west).
+priv fn map_project(kind: str,lon: f64,lat: f64) -> (f64,f64) {
+    let l = map_radians(lon)
+    match kind {
+        "mercator" => {
+            let p = map_radians(std.f64.clamp(lat,-85.0,85.0))
+            (l,std.f64.ln(std.f64.tan(std.f64.PI/4.0+p/2.0)))
+        },
+        "robinson" => {
+            let (x,y) = map_robinson(lat)
+            (0.8487*x*l,1.3523*y)
+        },
+        "albers" => {
+            let (p1,p2,p0,l0) = (map_radians(29.5),map_radians(45.5),map_radians(23.0),map_radians(-96.0))
+            let n = (std.f64.sin(p1)+std.f64.sin(p2))/2.0
+            let c = std.f64.cos(p1)*std.f64.cos(p1)+2.0*n*std.f64.sin(p1)
+            let r0 = std.f64.sqrt(c-2.0*n*std.f64.sin(p0))/n
+            let dl = l-l0
+            let dl2 = if dl>std.f64.PI { dl-2.0*std.f64.PI } else if dl< -std.f64.PI { dl+2.0*std.f64.PI } else { dl }
+            let r = std.f64.sqrt(std.f64.max(c-2.0*n*std.f64.sin(map_radians(lat)),0.0))/n
+            let t = n*dl2
+            (r*std.f64.sin(t),r0-r*std.f64.cos(t))
+        },
+        _ => {
+            let p = map_radians(std.f64.clamp(lat,-89.0,89.0))
+            (l,1.25*std.f64.ln(std.f64.tan(std.f64.PI/4.0+0.4*p)))
+        },
+    }
+}
+
+// Automatic is Albers for US states and Miller for countries.
+priv fn map_projection(ex: ChartEx,state: bool) -> str {
+    if !ex.projection.is_empty() { return ex.projection.clone() }
+    if state { "albers" } else { "miller" }
+}
+
+priv fn map_mix(a: u32,b: u32,t: f64) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32,8,0] {
+        let x = ((a>>shift)&255).to_f64()
+        let y = ((b>>shift)&255).to_f64()
+        out = out|(std.f64.round(x+(y-x)*t).to_u64().to_u32()<<shift)
+    }
+    out
+}
+
+priv fn map_step_color(step: u64) -> u32 { map_mix(MAP_LOW,MAP_HIGH,step.to_f64()/(MAP_STEPS-1).to_f64()) }
+
+priv fn map_step(v: f64,low: f64,high: f64) -> u64 {
+    if high<=low { return MAP_STEPS-1 }
+    std.num.min(std.f64.round((v-low)/(high-low)*(MAP_STEPS-1).to_f64()).to_u64(),MAP_STEPS-1)
+}
+
+priv struct MapBox { x0: f64 = 1e300, y0: f64 = 1e300, x1: f64 = -1e300, y1: f64 = -1e300 }
+
+priv fn map_rings(kind: str,rings: Vec<Vec<f64>>,mut bx: MapBox,grow: bool) -> Vec<SvgSub> {
+    let out: Vec<SvgSub> = []
+    for r in rings {
+        let n = r.len()/2
+        if n<3 { continue }
+        let sub = SvgSub { closed: true }
+        let (px,py) = map_project(kind,r[0],r[1])
+        let (fx,fy) = (px,-py)
+        let (lx,ly) = (fx,fy)
+        for i in 0..n {
+            let (x,y) = map_project(kind,r[2*i],r[2*i+1])
+            let y2 = -y
+            if grow {
+                bx.x0 = std.f64.min(bx.x0,x)
+                bx.x1 = std.f64.max(bx.x1,x)
+                bx.y0 = std.f64.min(bx.y0,y2)
+                bx.y1 = std.f64.max(bx.y1,y2)
+            }
+            if i>0 { sub.segs.push(svg_line_seg(lx,ly,x,y2)) }
+            lx = x
+            ly = y2
+        }
+        sub.segs.push(svg_line_seg(lx,ly,fx,fy))
+        out.push(move sub)
+    }
+    out
+}
+
+// Build the map of a regionMap chart: outlines from the workbook's
+// geoCache when it has the region, else from the bundled set.
+priv fn map_picture(ex: ChartEx,view: ExView) -> MapPicture {
+    let regions = map_regions()
+    let m = map_match(regions,view.paths)
+    let pic = MapPicture { missing: m.missing.clone() }
+    let cache: Map<str,u64> = Map.new()
+    for i in 0..ex.geo_cache.len() {
+        let k = map_key(ex.geo_cache[i].name)
+        if !k.is_empty() && !cache.contains(k) { cache.insert(k,i) }
+    }
+    let values: Vec<Option<f64>> = if view.values.is_empty() { [] } else { view.values[0].clone() }
+    let data: Vec<(Vec<Vec<f64>>,f64)> = []
+    let used = std.Set.new<u64>()
+    let low: f64 = 1e300
+    let high: f64 = -1e300
+    for i in 0..view.paths.len() {
+        if i>=values.len() { continue }
+        let .Some(v) = values[i] else { continue }
+        let label = map_label(view.paths[i])
+        let rings: Vec<Vec<f64>> = []
+        if cache.lookup(map_key(label)) is .Some(c) { rings = ex.geo_cache[c].rings.clone() }
+        else if i<m.hits.len() && m.hits[i] is .Some(r) {
+            if used.contains(r) { continue }
+            let _ = used.insert(r)
+            rings = regions[r].rings.clone()
+        }
+        if rings.is_empty() {
+            if !label.is_empty() && !pic.missing.contains(label) && pic.missing.len()<64 { pic.missing.push(label.clone()) }
+            continue
+        }
+        low = std.f64.min(low,v)
+        high = std.f64.max(high,v)
+        data.push((move rings,v))
+    }
+    if data.is_empty() { return pic }
+    pic.low = low
+    pic.high = high
+    pic.shown = data.len()
+    let kind = map_projection(ex,m.state)
+    pic.projection = kind.clone()
+    let bx = MapBox {}
+    let steps: Vec<SvgPiece> = []
+    for s in 0..MAP_STEPS { steps.push(SvgPiece { fill: .Some(map_step_color(s)) }) }
+    let border = SvgPiece { stroke: .Some(0xffffff),width: 1.0 }
+    for (rings,v) in data {
+        let subs = map_rings(kind,rings,mut bx,ex.map_area!="world")
+        let k = map_step(v,low,high)
+        for sub in subs {
+            border.subs.push(sub.clone())
+            steps[k].subs.push(sub.clone())
+        }
+    }
+    let back = SvgPiece { fill: .Some(MAP_EMPTY) }
+    if ex.map_area!="dataOnly" {
+        for i in 0..regions.len() {
+            let r = regions[i]
+            if used.contains(i) || r.id=="ATA" || (r.state && !m.state) { continue }
+            let world = ex.map_area=="world" && !r.state
+            for sub in map_rings(kind,r.rings,mut bx,world) {
+                border.subs.push(sub.clone())
+                back.subs.push(sub.clone())
+            }
+        }
+    }
+    if bx.x1<=bx.x0 || bx.y1<=bx.y0 { return pic }
+    let padx = (bx.x1-bx.x0)*0.03
+    let pady = (bx.y1-bx.y0)*0.03
+    let art = SvgArt { vx: bx.x0-padx,vy: bx.y0-pady,vw: bx.x1-bx.x0+2.0*padx,vh: bx.y1-bx.y0+2.0*pady }
+    art.pieces.push(move back)
+    for p in steps { if !p.subs.is_empty() { art.pieces.push(p.clone()) } }
+    art.pieces.push(move border)
+    pic.art = move art
+    pic
+}
+
+// A raster size within 800 by 500 that keeps the map's proportions.
+priv fn map_raster_size(art: SvgArt) -> (u64,u64) {
+    if art.vw<=0.0 || art.vh<=0.0 { return (0,0) }
+    let scale = std.f64.min(800.0/art.vw,500.0/art.vh)
+    (std.num.max((art.vw*scale).to_u64(),1u64),std.num.max((art.vh*scale).to_u64(),1u64))
+}
+
+priv fn map_image(pic: MapPicture) -> image.Image {
+    let (w,h) = map_raster_size(pic.art)
+    let art = pic.art.clone()
+    let scale = std.f64.min(w.to_f64()/art.vw,h.to_f64()/art.vh)
+    let last = art.pieces.len()-1
+    // Borders about a pixel wide whatever the map's scale.
+    art.pieces[last].width = 1.2/scale
+    svg_raster(art,w,h,0x000000)
+}
+
+// The picture cache key of a map chart: its data and options.
+priv fn map_image_key(c: ChartDetails,view: ExView) -> str {
+    let .Some(ex) = c.ex else { return "" }
+    let key = "map#${c.path}#${c.frame.id}#${ex.projection}#${ex.map_area}#${ex.geo_cache.len()}"
+    let values: Vec<Option<f64>> = if view.values.is_empty() { [] } else { view.values[0].clone() }
+    for i in 0..view.paths.len() {
+        key.push("|${map_label(view.paths[i])}=")
+        if i<values.len() && values[i] is .Some(v) { key.push(display(.Num(v))) }
+    }
+    key
+}
+
+// Rasterize the map charts on the current sheet before a frame, and drop
+// the pictures of maps that changed or went away.
+priv fn decode_map_art(mut b: Book) {
+    if b.tab>=b.pages.len() { return }
+    let wanted = std.Set.new<str>()
+    for c in b.pages[b.tab].charts {
+        let .Some(ex) = c.ex else { continue }
+        if ex.kind!="regionMap" { continue }
+        let view = ex_resolve(b.pages,b.tab,ex)
+        let key = map_image_key(c,view)
+        let _ = wanted.insert(key.clone())
+        if b.shape_images.contains(key) || b.shape_invalid.contains(key) { continue }
+        let pic = map_picture(ex,view)
+        let (w,h) = map_raster_size(pic.art)
+        if w==0 || b.shape_pixels+w*h>33554432 {
+            let _ = b.shape_invalid.insert(key.clone())
+            continue
+        }
+        b.shape_pixels += w*h
+        b.shape_images.insert(key.clone(),map_image(pic))
+    }
+    let old: Vec<str> = []
+    for k in b.shape_images.keys_view() { if k.starts_with("map#") && !wanted.contains(k) { old.push(k.clone()) } }
+    for k in old {
+        if b.shape_images.remove(k) is .Some(pic) { b.shape_pixels -= std.num.min(b.shape_pixels,pic.w.to_u64()*pic.h.to_u64()) }
+    }
+}
+
+// Excel's message when no row names a place, and its warning for rows it
+// could not place.
+priv fn map_message(m: MapMatch,rows: u64) -> str {
+    if m.missing.is_empty() { return "" }
+    let shown = ""
+    for i in 0..std.num.min(m.missing.len(),3) {
+        if i>0 { shown.push(", ") }
+        shown.push(m.missing[i])
+    }
+    if m.missing.len()>3 { shown.push(" and ${m.missing.len()-3} more") }
+    "Map chart: ${m.missing.len()} of $rows locations couldn't be matched and aren't shown ($shown)"
+}
+
+// Read outlines from a geoCache's clear form: each geoData names its
+// entity and holds geoPolygon pcaRings.
+priv fn map_read_clear(text: str) -> Vec<MapShape> fails { Invalid } {
+    let out: Vec<MapShape> = []
+    for g in elements(text,"geoData")? {
+        let body = text[g.tag.start..g.end]
+        let s = MapShape { name: xml.decode(attr(g.tag,text,"entityName")),id: xml.decode(attr(g.tag,text,"entityId")) }
+        for p in elements(body,"geoPolygon")? {
+            let rings = attr(p.tag,body,"pcaRings")
+            for part in rings.split(",") {
+                let .Ok(pts) = try pca_decode(part) else { continue }
+                if pts.len()>=6 { s.rings.push(move pts) }
+            }
+        }
+        if !s.rings.is_empty() { out.push(move s) }
+        if out.len()>4096 { break }
+    }
+    out
+}
+
+// Excel usually stores the cache as cx:binary. When it decodes to the same
+// XML (base64, then zlib or raw deflate), use it; otherwise keep the part
+// and draw from the bundled outlines.
+priv fn map_read_binary(text: str) -> Vec<MapShape> {
+    let clean = text.replace("\n","").replace("\r","").replace(" ","")
+    let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(clean).view_of(),.Standard) else { return [] }
+    let opts = std.compress.deflate.Options { max_out: 33554432 }
+    let raw: Vec<u8> = []
+    if (try std.compress.deflate.inflate_zlib(bytes.view_of(),opts)).ok() is .Some(z) { raw = z }
+    else if (try std.compress.deflate.inflate(bytes.view_of(),opts)).ok() is .Some(d) { raw = d }
+    let .Ok(xml_text) = try std.text.from_utf8(raw) else { return [] }
+    if !xml_text.contains("geoData") { return [] }
+    map_read_clear(xml_text) ?? []
+}
+
+priv fn map_read_geography(body: str,mut ex: ChartEx) fails { Invalid } {
+    for g in elements(body,"geography")? {
+        ex.projection = attr(g.tag,body,"projectionType")
+        let area = attr(g.tag,body,"viewedRegionType")
+        ex.map_area = if area=="dataOnly" || area=="world" { area } else { "" }
+        ex.geo_culture = attr(g.tag,body,"cultureLanguage")
+        let part = body[g.tag.start..g.end]
+        let clears = elements(part,"clear")?
+        if !clears.is_empty() { ex.geo_cache = map_read_clear(part)? }
+        else {
+            for bin in elements(part,"binary")? {
+                if bin.tag.kind is .StartTag { ex.geo_cache = map_read_binary(part[bin.tag.end..bin.close]) }
+            }
+        }
+    }
+}
+
+// The series layoutPr of a new filled map: geography with Sheets' culture
+// and attribution, and a clear geoCache holding each matched region's
+// entity and outline.
+priv fn map_geography_xml(ex: ChartEx,view: ExView) -> str {
+    let regions = map_regions()
+    let m = map_match(regions,view.paths)
+    let attrs = ""
+    if !ex.projection.is_empty() { attrs.push(" projectionType='${ex.projection}'") }
+    if !ex.map_area.is_empty() { attrs.push(" viewedRegionType='${ex.map_area}'") }
+    let queries = ""
+    let entities = ""
+    let done = std.Set.new<u64>()
+    for i in 0..m.hits.len() {
+        let .Some(r) = m.hits[i] else { continue }
+        if !done.insert(r) { continue }
+        let reg = regions[r]
+        let kind = if reg.state { "AdminDivision1" } else { "CountryRegion" }
+        let label = map_label(view.paths[i])
+        let country = if reg.state { " countryRegion='US' adminDistrict1='${escaped_attr(label)}'" } else { " countryRegion='${escaped_attr(label)}'" }
+        queries.push("<cx:geoLocationQueryResult><cx:geoLocationQuery$country entityType='$kind'/><cx:geoLocations><cx:geoLocation latitude='0' longitude='0' entityName='${escaped_attr(label)}' entityType='$kind'><cx:address${if reg.state { " adminDistrict1='${escaped_attr(reg.name)}' countryRegion='United States'" } else { " countryRegion='${escaped_attr(reg.name)}'" }}/></cx:geoLocation></cx:geoLocations></cx:geoLocationQueryResult>")
+        let rings: Vec<str> = []
+        let count: u64 = 0
+        for ring in reg.rings {
+            rings.push(pca_encode(ring))
+            count += ring.len()/2
+        }
+        entities.push("<cx:geoDataEntityQueryResult><cx:geoDataEntityQuery entityType='$kind' entityId='${reg.id}'/><cx:geoData entityName='${escaped_attr(label)}' entityId='${reg.id}' east='0' west='0' north='0' south='0'><cx:geoPolygons><cx:geoPolygon polygonId='${reg.id}' numPoints='$count' pcaRings='${std.text.join(rings,",")}'/></cx:geoPolygons><cx:copyrights><cx:copyright>Natural Earth (public domain)</cx:copyright></cx:copyrights></cx:geoData></cx:geoDataEntityQueryResult>")
+    }
+    "<cx:layoutPr><cx:geography$attrs cultureLanguage='en-US' cultureRegion='US' attribution='Natural Earth'><cx:geoCache provider='{E9337A44-BEBE-4D9F-B70C-5C5E7DAFC167}'><cx:clear><cx:geoLocationQueryResults>$queries</cx:geoLocationQueryResults><cx:geoDataEntityQueryResults>$entities</cx:geoDataEntityQueryResults></cx:clear></cx:geoCache></cx:geography></cx:layoutPr>"
+}
+
+// Series Options > Map projection and Map area on a saved part.
+priv fn map_set_geography(text: str,ex: ChartEx) -> str fails { Invalid } {
+    let out = text.clone()
+    for (name,value) in [("projectionType",ex.projection.clone()),("viewedRegionType",ex.map_area.clone())] {
+        let list = elements(out,"geography")?
+        if list.len()!=1 { fail .File }
+        let t = list[0].tag
+        out = if value.is_empty() { drop_attr(out,t,name) } else { set_text_attr(out,t,name,value) }
+    }
+    out
+}
+
+priv fn map_projection_name(p: str) -> str {
+    match p { "mercator" => "Mercator", "miller" => "Miller", "robinson" => "Robinson", "albers" => "Albers", _ => "Automatic" }
+}
+
+priv fn map_area_name(a: str) -> str {
+    match a { "dataOnly" => "Only regions with data", "world" => "World", _ => "Automatic" }
+}
+
+// Cycle Series Options > Map projection or Map area.
+priv fn map_cycle(mut c: ChartDetails,what: str) -> bool {
+    let .Some(ex) = c.ex else { return false }
+    if ex.kind!="regionMap" { return false }
+    let next = ex.clone()
+    if what=="projection" {
+        next.projection = match ex.projection { "" => "mercator", "mercator" => "miller", "miller" => "robinson", "robinson" => "albers", _ => "" }
+    } else {
+        next.map_area = match ex.map_area { "" => "dataOnly", "dataOnly" => "world", _ => "" }
+    }
+    next.geo_changed = true
+    c.ex = .Some(move next)
+    true
+}
