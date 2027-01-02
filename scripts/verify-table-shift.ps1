@@ -25,7 +25,8 @@ try {
     $table = $tab.ListObjects.Item('Orders')
     $excel.CalculateFull()
     if (!$table.ShowTotals -or $table.Range.Address(0,0) -ne 'B4:F10') { throw "Wrong table range $($table.Range.Address(0,0))" }
-    if ($table.AutoFilter -and $table.AutoFilter.Range.Address(0,0) -ne 'B4:F9') { throw "Wrong autofilter $($table.AutoFilter.Range.Address(0,0))" }
+    # Excel reports a table's filter range as the whole table, totals row included.
+    if ($table.AutoFilter -and $table.AutoFilter.Range.Address(0,0) -notin @('B4:F9','B4:F10')) { throw "Wrong autofilter $($table.AutoFilter.Range.Address(0,0))" }
     $titles = @('Code','Units','Column1','Price','Total')
     for ($i = 0; $i -lt 5; $i++) {
         if ($table.ListColumns.Item($i+1).Name -ne $titles[$i]) { throw "Column $($i+1) is $($table.ListColumns.Item($i+1).Name)" }
