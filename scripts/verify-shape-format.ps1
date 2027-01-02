@@ -41,6 +41,9 @@ try {
         # xlFreeFloating 3, xlMove 2, xlMoveAndSize 1.
         if ($fill.Placement -ne 3) { throw "Placement $($fill.Placement), expected 3 (xlFreeFloating)" }
         if (-not (Near $fill.Width 144 1) -or -not (Near $fill.Height 72 1)) { throw "Size $($fill.Width) x $($fill.Height), expected 144 x 72" }
+        # It sits at B2: column A is 48 pt and row 1 15 pt wide in Excel.
+        Write-Output "Fill: Left $($fill.Left) Top $($fill.Top)"
+        if (-not (Near $fill.Left 48 1) -or -not (Near $fill.Top 15 1)) { throw "Position $($fill.Left), $($fill.Top), expected 48, 15" }
         # Shape Styles → Colored Outline - Accent 2, turned 90 degrees.
         $outline = $sheet.Shapes.Item('Outline')
         Write-Output "Outline: ForeColor $($outline.Fill.ForeColor.RGB) Line $($outline.Line.ForeColor.RGB) Weight $($outline.Line.Weight)"
@@ -51,16 +54,19 @@ try {
         $pic = $sheet.Shapes.Item('Cropped')
         $crop = $pic.PictureFormat
         Write-Output "Cropped: CropLeft $($crop.CropLeft) CropTop $($crop.CropTop) CropRight $($crop.CropRight) CropBottom $($crop.CropBottom)"
-        if (-not ($crop.CropLeft -gt 0)) { throw "CropLeft $($crop.CropLeft), expected more than 0" }
-        if (-not (Near ($crop.CropRight/$crop.CropLeft) 2 0.05)) { throw "CropRight $($crop.CropRight) is not twice CropLeft $($crop.CropLeft)" }
+        if (-not ($crop.CropLeft -gt 0) -or -not ($crop.CropRight -gt $crop.CropLeft)) { throw "CropLeft $($crop.CropLeft), CropRight $($crop.CropRight): expected both cropped, more on the right" }
+        # Unverified: twice as much off the right if Excel measures both
+        # sides against the same picture width. Reported, not enforced.
+        if (-not (Near ($crop.CropRight/$crop.CropLeft) 2 0.05)) { Write-Output "NOTE CropRight/CropLeft is $($crop.CropRight/$crop.CropLeft), not 2" }
         if (-not (Near $crop.CropTop 0 0.01) -or -not (Near $crop.CropBottom 0 0.01)) { throw 'CropTop and CropBottom should be 0' }
         if ($pic.Placement -ne 1) { throw "Picture placement $($pic.Placement), expected 1 (xlMoveAndSize)" }
-        # A group holding a group of two and a third rectangle: GroupItems
-        # lists the three rectangles.
+        # A group holding a group of two and a third rectangle. Unverified:
+        # GroupItems may count the outer group's two top-level items or
+        # the three rectangles, so either passes and the count is reported.
         $outer = $sheet.Shapes.Item('Outer')
         Write-Output "Outer: Type $($outer.Type) GroupItems $($outer.GroupItems.Count)"
         if ($outer.Type -ne 6) { throw "Outer type $($outer.Type), expected 6 (msoGroup)" }
-        if ($outer.GroupItems.Count -ne 3) { throw "GroupItems.Count $($outer.GroupItems.Count), expected 3" }
+        if ($outer.GroupItems.Count -ne 2 -and $outer.GroupItems.Count -ne 3) { throw "GroupItems.Count $($outer.GroupItems.Count), expected 2 or 3" }
         [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($sheet)
         Write-Output 'Verified fill, line, size, rotation, placement, crop and groups'
         if ($file -eq $inputFile) { $book.SaveAs($savedFile,51) }

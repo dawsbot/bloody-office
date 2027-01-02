@@ -96,12 +96,72 @@ priv struct GroupMember {
 priv const SHAPE_MEDIA_LIMIT: u64 = 8388608
 priv const EMU_PER_PIXEL: u64 = 9525
 
+// A line's EMU size follows Excel's grid (excel_line_emu), not Sheets' own
+// screen sizes, so anchors Sheets writes land where Excel puts them.
 // Hidden rows and columns are zero EMU high or wide, as in Excel.
-priv fn emu_size(p: Page,col: bool,index: u64) -> u64 {
-    if col && p.hidden_cols.contains(index) || !col && (p.data.manual_hidden.contains(index) || p.data.filtered.contains(index)) { return 0 }
-    let px = axis_size(p,col,index)
-    if !(px>0.0) { return 0 }
-    (px*9525.0).to_u64()
+priv fn emu_size(p: Page,col: bool,index: u64) -> u64 { excel_line_emu(p,col,index) }
+
+// Screen pixels a line takes at the sheet's zoom, with its gridline, as the
+// grid draws it; zero when hidden. EMU map onto the screen cell by cell:
+// an offset is the same fraction of the line on screen as of its EMU size.
+priv fn screen_size(p: Page,col: bool,index: u64) -> f64 {
+    if col && p.hidden_cols.contains(index) || !col && row_hidden(p,index) { return 0.0 }
+    display_size(p,col,index).to_f64()+1.0
+}
+
+// Screen pixels from the start of line `index` to `offset` EMU inside it.
+priv fn screen_part(p: Page,col: bool,index: u64,offset: u64) -> f64 {
+    let emu = emu_size(p,col,index)
+    if emu==0 { return 0.0 }
+    std.f64.min(offset.to_f64()/emu.to_f64(),1.0)*screen_size(p,col,index)
+}
+
+// The EMU offset `px` screen pixels into line `index`.
+priv fn screen_emu(p: Page,col: bool,index: u64,px: f64) -> u64 {
+    let size = screen_size(p,col,index)
+    let emu = emu_size(p,col,index)
+    if !(px>0.0) || !(size>0.0) { return 0 }
+    std.num.min((px/size*emu.to_f64()).round().to_u64(),emu)
+}
+
+// Signed screen pixels from point a to point b on one axis.
+priv fn screen_between(p: Page,col: bool,a: u64,a_off: u64,b: u64,b_off: u64) -> f64 {
+    let lo = std.num.min(a,b)
+    let hi = std.num.max(a,b)
+    let total: f64 = 0.0
+    let i = lo
+    while i<hi && i-lo<100000 {
+        total += screen_size(p,col,i)
+        i += 1
+    }
+    let span = if b>=a { total } else { 0.0-total }
+    span+screen_part(p,col,b,b_off)-screen_part(p,col,a,a_off)
+}
+
+// Move an anchor point by a signed screen distance, so an object follows
+// the pointer on screen whatever the EMU size of the lines it crosses.
+priv fn screen_move(p: Page,col: bool,index: u64,offset: u64,delta: f64) -> (u64,u64) {
+    if delta==0.0 { return (index,offset) }
+    let limit: u64 = if col { 16383 } else { 1048575 }
+    let pos = screen_part(p,col,index,offset)+delta
+    let i = index
+    let steps: u64 = 0
+    if pos>=0.0 {
+        loop {
+            let size = screen_size(p,col,i)
+            if pos<size || i>=limit || steps>=100000 { return (i,screen_emu(p,col,i,pos)) }
+            pos -= size
+            i += 1
+            steps += 1
+        }
+    }
+    while i>0 && steps<100000 {
+        i -= 1
+        steps += 1
+        pos += screen_size(p,col,i)
+        if pos>=0.0 { return (i,screen_emu(p,col,i,pos)) }
+    }
+    (0,0)
 }
 
 // Walk `offset+length` EMU from the start of line `index`. The result is
@@ -135,38 +195,6 @@ priv fn emu_span(p: Page,col: bool,from: u64,from_off: u64,to: u64,to_off: u64) 
 
 priv fn shape_width_emu(p: Page,f: ChartFrame) -> u64 { emu_span(p,true,f.area.l,f.left,f.area.r,f.right) }
 priv fn shape_height_emu(p: Page,f: ChartFrame) -> u64 { emu_span(p,false,f.area.t,f.top,f.area.b,f.bottom) }
-
-// Walk a signed EMU distance from a point, backwards when negative.
-priv fn emu_move(p: Page,col: bool,index: u64,offset: u64,delta: i64) -> (u64,u64) {
-    if delta>=0 { return emu_walk(p,col,index,0,offset+delta.to_u64()) }
-    let back = (0-delta).to_u64()
-    if back<=offset { return (index,offset-back) }
-    let rest = back-offset
-    let i = index
-    let steps: u64 = 0
-    while i>0 && steps<100000 {
-        i -= 1
-        steps += 1
-        let size = emu_size(p,col,i)
-        if rest<=size { return (i,size-rest) }
-        rest -= size
-    }
-    (0,0)
-}
-
-// Signed EMU from point a to point b on one axis.
-priv fn emu_between(p: Page,col: bool,a: u64,a_off: u64,b: u64,b_off: u64) -> i64 {
-    let lo = std.num.min(a,b)
-    let hi = std.num.max(a,b)
-    let total: u64 = 0
-    let i = lo
-    while i<hi && i-lo<100000 {
-        total += emu_size(p,col,i)
-        i += 1
-    }
-    let span = if b>=a { total.to_i64() } else { 0-total.to_i64() }
-    span+b_off.to_i64()-a_off.to_i64()
-}
 
 // Excel's placement: a one-cell anchor moves without sizing, an absolute
 // anchor neither moves nor sizes, and a two-cell anchor follows editAs.

@@ -1,0 +1,115 @@
+namespace sheets
+
+// Drawing anchors follow Excel's grid: 609600-EMU (64-pixel) columns and
+// 190500-EMU (20-pixel) rows by default, custom sizes as Excel reads what
+// Sheets saves. The screen maps EMU onto each cell in proportion.
+
+test "Excel line sizes come from the widths and heights Sheets saves" {
+    let p = page("Lines")
+    assert excel_line_emu(p,true,0)==609600 && excel_line_emu(p,false,0)==190500
+    // 200 pixels save as width 200/7, which Excel shows as 200 pixels.
+    p.widths.insert(1,200.0)
+    p.widths.insert(2,80.6)
+    p.heights.insert(1,40.0)
+    assert excel_line_emu(p,true,1)==200*9525 && excel_line_emu(p,true,2)==81*9525
+    // 40 pixels save as 30 points.
+    assert excel_line_emu(p,false,1)==30*12700
+    let _ = p.hidden_cols.insert(3)
+    let _ = p.data.manual_hidden.insert(4)
+    assert excel_line_emu(p,true,3)==0 && excel_line_emu(p,false,4)==0
+    assert col_twips(p,0)==960.0 && row_twips(p,0)==300.0 && col_twips(p,1)==3000.0 && row_twips(p,1)==600.0
+}
+
+test "A 2 in by 1 in absolute shape at B2 anchors to the cells Excel computes" {
+    let b = Book { pages: [page("Geo")] }
+    b.pages[0].selected = 16384+1
+    insert_shape(mut b,"rect",false)
+    let p = b.pages[0]
+    let s = p.shapes[0].clone()
+    s.frame.edit_as = "absolute"
+    place_shape_emu(p,mut s,emu_span(p,true,0,0,1,0),emu_span(p,false,0,0,1,0),1828800,914400)
+    // 1828800 EMU is three 609600-EMU columns: B to E + 0. 914400 EMU is
+    // 4.8 rows of 190500: row 2 to row 6 + 0.8*190500 = 152400.
+    assert s.x==609600 && s.y==190500
+    assert s.frame.area==(Rect { l: 1,t: 1,r: 4,b: 5 }) && s.frame.left==0 && s.frame.top==0 && s.frame.right==0 && s.frame.bottom==152400
+    b.pages[0].shapes[0] = s.clone()
+    let text = drawing_text(workbook_bytes(b)?)?
+    assert text.contains("editAs=\"absolute\"")
+    assert text.contains("<xdr:to><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>5</xdr:row><xdr:rowOff>152400</xdr:rowOff></xdr:to>")
+    assert text.contains("<a:ext cx=\"1828800\" cy=\"914400\"/>")
+}
+
+test "VBA Shape geometry is in Excel points" {
+    let add = "Set s = ActiveSheet.Shapes.AddShape(msoShapeRectangle, 48, 15, 144, 72)\n"
+    assert vba_xl_eval("Sheet1",vba_xl_fn("${add}T = s.Left & \"|\" & s.Top & \"|\" & s.Width & \"|\" & s.Height"))=="String:48|15|144|72"
+    let session = vba_xl_session("Sheet1",vba_xl_fn("${add}T = 1"),"T")
+    assert session.out.ok
+    let p = session.rt.excel.pages[0]
+    let f = placed_frame(p,p.shapes[0])
+    // B2 to E6 + 152400, as Excel anchors it.
+    assert f.area==(Rect { l: 1,t: 1,r: 4,b: 5 }) && f.left==0 && f.top==0 && f.right==0 && f.bottom==152400
+}
+
+test "Opened absolute and one-cell anchors land in the cells Excel puts them in" {
+    let p = page("Open")
+    p.widths.insert(1,50.0)
+    // 914400 EMU from A1 is a column and a half of Excel's: half of B.
+    let abs = "<xdr:absoluteAnchor xmlns:xdr='x'><xdr:pos x='914400' y='285750'/><xdr:ext cx='9525' cy='9525'/><xdr:sp><xdr:nvSpPr><xdr:cNvPr id='5' name='A'/></xdr:nvSpPr></xdr:sp></xdr:absoluteAnchor>"
+    let f = shape_frame(p,abs,"abs",shape_object(abs)?)?
+    // A is 609600; B is 50 pixels (476250), so 304800 falls 304800 into B.
+    assert f.area.l==1 && f.left==304800 && f.area.t==1 && f.top==95250
+    let xs: Vec<Edge> = [Edge { index: 0,end: 157.0 },Edge { index: 1,end: 208.0 },Edge { index: 2,end: 318.0 }]
+    let ys: Vec<Edge> = [Edge { index: 0,end: 54.0 },Edge { index: 1,end: 81.0 }]
+    // 304800 of B's 476250 EMU is that share of its 51 pixels on screen;
+    // half of row 2's 190500 is half of its 27 pixels.
+    assert (anchor_edge(p,true,xs,1,f.left,47.0)-(157.0+304800.0/476250.0*51.0)).abs()<0.001
+    assert (anchor_edge(p,false,ys,1,f.top,27.0)-67.5).abs()<0.001
+}
+
+test "Pointer offsets, screen moves and drags stay on the pointer across mixed columns" {
+    let p = page("Drag")
+    p.widths.insert(2,200.0)
+    p.heights.insert(3,60.0)
+    let xs: Vec<Edge> = [Edge { index: 0,end: 157.0 },Edge { index: 1,end: 267.0 },Edge { index: 2,end: 468.0 },Edge { index: 3,end: 578.0 }]
+    // Every pointer position comes back from its EMU offset.
+    for x in [50.0f32,120.0,200.0,300.0,467.0,500.0] {
+        let cell = chart_cell(xs,[Edge { index: 0,end: 54.0 }],x,30.0)
+        let back = anchor_edge(p,true,xs,cell%16384,chart_offset(p,true,xs,x,47.0),47.0)
+        assert (back-x).abs()<0.01
+    }
+    // Moving 150 screen pixels from 30 pixels into B lands 70 into C.
+    let start: u64 = 166255
+    assert (screen_part(p,true,1,start)-30.0).abs()<0.01
+    let (col,off) = screen_move(p,true,1,start,150.0)
+    assert col==2 && (screen_part(p,true,col,off)-70.0).abs()<0.01
+    assert (screen_between(p,true,1,start,col,off)-150.0).abs()<0.01
+    let (back,back_off) = screen_move(p,true,col,off,-150.0)
+    assert back==1 && (screen_part(p,true,back,back_off)-30.0).abs()<0.01
+    // A drag from B to D moves the object's left edge the pointer's screen
+    // distance, not the pointer's EMU distance, and keeps its EMU size.
+    let f = ChartFrame { area: Rect { l: 1,t: 1,r: 2,b: 2 },left: 304800,right: 100000 }
+    let d = ChartDrag { tab: 0,index: 0,resize: false,cell: 16384+1,area: f.area,shape: true,handle: 0,dx: 0,dy: 0 }
+    let moved = shape_drag_result(p,d,f,16384+3,304800,0,false)
+    let pointer = screen_between(p,true,1,0,3,304800)
+    assert (screen_between(p,true,f.area.l,f.left,moved.area.l,moved.left)-pointer).abs()<0.05
+    assert shape_width_emu(p,moved)==shape_width_emu(p,f) && moved.area.t==1 && moved.top==0
+    // A corner drag down over the 60-pixel row follows the pointer too.
+    let grown = shape_drag_result(p,ChartDrag { handle: 4,..d },f,4*16384+2,100000,95250,false)
+    let down = screen_between(p,false,1,0,4,95250)
+    assert (screen_between(p,false,f.area.b,f.bottom,grown.area.b,grown.bottom)-down).abs()<0.05
+}
+
+test "A Design Mode drag moves an ActiveX control as far on screen as the pointer" {
+    let b = Book { pages: [page("Ax")] }
+    b.pages[0].widths.insert(2,200.0)
+    let p = b.pages[0]
+    b.pages[0].activex.push(ax_new(p,"CommandButton",emu_span(p,true,0,0,1,0),emu_span(p,false,0,0,1,0)))
+    let before = b.pages[0].activex[0].frame.clone()
+    ax_grab(mut b,0,16384+1,0,0,false)
+    ax_drag_to(mut b,16384+3,304800,0,false)
+    let after = b.pages[0].activex[0].frame.clone()
+    let q = b.pages[0]
+    let pointer = screen_between(q,true,1,0,3,304800)
+    assert (screen_between(q,true,before.area.l,before.left,after.area.l,after.left)-pointer).abs()<0.05
+    assert shape_width_emu(q,after)==shape_width_emu(q,before) && after.area.t==before.area.t && after.top==before.top
+}
