@@ -312,14 +312,19 @@ class Session:
         timer.start()
         try:
             return self.calc.evaluate(formula)
-        except Exception:
-            if not fired:
+        except Exception as e:
+            message = str(getattr(e, 'Message', '') or e)
+            crashed = self.proc.poll() is not None or 'disposed' in message.lower()
+            if not fired and not crashed:
                 raise
         finally:
             timer.cancel()
-        info('%s: %s ran past %g seconds; restarting soffice' % (name, formula, self.limit))
+        if fired:
+            info('%s: %s ran past %g seconds; restarting soffice' % (name, formula, self.limit))
+        else:
+            info('%s: soffice crashed on %s; restarting it' % (name, formula))
         self.stop()
-        return 'timed out'
+        return 'timed out' if fired else 'crashed soffice'
 
     def stop(self):
         if self.calc is not None:
