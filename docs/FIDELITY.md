@@ -120,13 +120,20 @@ has not run.
 | [x] | Move, resize and text edits splice only the anchor's from/to (or ext and pos), the object's `a:xfrm` extent and the text paragraphs; the first run's formatting, `bodyPr`, `lstStyle`, extLst and every other anchor stay byte for byte | Tested in Sheets |
 | [x] | Groups, charts, ink, `mc:AlternateContent` and objects whose cNvPr id is shared are not loaded and stay in the file untouched; objects with noMove, noResize or noSelect locks are drawn but cannot be moved, resized or deleted | Tested in Sheets |
 | [x] | Insert → Pictures, Shapes and Text Box write a new two-cell anchor, a new `xl/media` part with a Default content type and a drawing relationship; Delete removes only that object's anchor and keeps the media part | Tested in Sheets |
-| [ ] | Rotation, groups, effects, gradients, pictures from a URL, cropping, alt text editing, the Selection Pane, copy and paste of objects, shapes moving with inserted or deleted rows and columns, and objects on copied sheets | Not started |
+| [x] | Inserting or deleting rows and columns follows the placement: Move and size with cells (`editAs="twoCell"` or no editAs) moves both corners with their cells, and deleting every line an object covers leaves it zero high or wide; Move but don't size (`oneCell` and one-cell anchors) moves the top-left corner and keeps the EMU size; Don't move or size (`absolute` and absolute anchors) keeps the EMU position. The objects change in the same undo step as the cells. Insert or Delete Cells with a shift leaves objects where they are | Unverified |
+| [x] | Resizing or hiding rows and columns (filters too) sizes only move-and-size objects; the others keep their EMU size and position, and the save rewrites their far corner | Unverified |
+| [x] | Charts take part in the same row and column edits with their editAs placement; a chart keeps at least one row and column, and a Move but don't size chart keeps its line count rather than its EMU size | Unverified |
+| [x] | Move or Copy (Create a copy) copies pictures, shapes and text boxes; the save writes a new drawing part for the copy, new `xl/media` parts and new relationships. Worksheet.Copy in VBA does the same | Tested in Sheets |
+| [x] | Moving and resizing keep EMU offsets inside cells, as in Excel; hold Alt (Option on Mac) to snap the dragged edges to gridlines | Tested in Sheets |
+| [x] | Cut, Copy and Paste of the selected object, within a sheet and between sheets: the object is pasted at the active cell with its EMU size and placement; a picture gets a new media part. Copying cells forgets the copied object | Tested in Sheets |
+| [x] | VBA `Shapes` (Count, Item by index or name, AddShape, AddTextbox, Left, Top, Width, Height, Name, Type, Delete, `TextFrame2.TextRange.Text`, `TextFrame.Characters.Text`); see [VBA.md](VBA.md) | Tested in Sheets |
+| [ ] | Rotation, groups, effects, gradients, pictures from a URL, cropping, alt text editing, the Selection Pane, charts on copied sheets, copying and pasting charts, and keeping an object's unknown XML when it is copied (copies are rebuilt from the fields Sheets reads, so text formatting beyond the first run's color is dropped) | Not started |
 
 Column widths in Sheets are in pixels with a wider default than Excel, so a
 one-cell or absolute anchor keeps its size in EMU but can land over
-different cells than in Excel. Moving or resizing snaps to whole cells and
-keeps the offsets inside the corner cells. None of this has been opened in
-desktop Excel yet.
+different cells than in Excel. The line-shift rules follow Excel's
+documented placement options and have not been compared with desktop Excel
+yet. None of this has been opened in desktop Excel yet.
 
 ### Conditional formatting
 

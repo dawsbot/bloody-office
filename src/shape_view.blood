@@ -24,8 +24,8 @@ priv fn shape_boxes(b: Book,xs: Vec<Edge>,ys: Vec<Edge>,width: f32,height: f32) 
     let zoom = magnification(p)
     for n in 0..p.shapes.len() {
         let s = p.shapes[n]
-        let area = if b.chart_drag is .Some(d) && d.shape && d.index==n && d.tab==b.tab { d.area } else { s.frame.area }
-        let r = shape_rect(xs,ys,area,s.frame,zoom)
+        let f = if b.chart_drag is .Some(d) && d.shape && d.index==n && d.tab==b.tab && d.moved { ChartFrame { area: d.area,left: d.left,top: d.top,right: d.right,bottom: d.bottom } } else { placed_frame(p,s) }
+        let r = shape_rect(xs,ys,f.area,f,zoom)
         if r.x>=width || r.y>=height { continue }
         r.w = std.num.min(r.w,width-r.x)
         r.h = std.num.min(r.h,height-r.y)
@@ -66,27 +66,83 @@ priv fn shape_hit(boxes: Vec<ChartBox>,x: f32,y: f32) -> Option<ChartBox> {
     .None
 }
 
-priv fn shape_drag_area(d: ChartDrag,cell: u64,area: Rect) -> Rect {
-    let dx = (cell%16384).to_i64()-(d.cell%16384).to_i64()
-    let dy = (cell/16384).to_i64()-(d.cell/16384).to_i64()
-    if cell==d.cell { return area }
-    let l = area.l.to_i64()
-    let t = area.t.to_i64()
-    let r = area.r.to_i64()
-    let b = area.b.to_i64()
-    if d.handle==0 {
-        let nl = std.num.clamp(l+dx,0,16383-(r-l))
-        let nt = std.num.clamp(t+dy,0,1048575-(b-t))
-        return Rect { l: nl.to_u64(),t: nt.to_u64(),r: (nl+r-l).to_u64(),b: (nt+b-t).to_u64() }
-    }
-    if d.handle==1 || d.handle==3 { l = std.num.clamp(l+dx,0,r-1) }
-    if d.handle==2 || d.handle==4 { r = std.num.clamp(r+dx,l+1,16383) }
-    if d.handle==1 || d.handle==2 { t = std.num.clamp(t+dy,0,b-1) }
-    if d.handle==3 || d.handle==4 { b = std.num.clamp(b+dy,t+1,1048575) }
-    Rect { l: l.to_u64(),t: t.to_u64(),r: r.to_u64(),b: b.to_u64() }
+// The EMU point nearest a gridline, for Alt-dragging.
+priv fn snap_point(p: Page,col: bool,index: u64,offset: u64) -> (u64,u64) {
+    let size = emu_size(p,col,index)
+    let limit: u64 = if col { 16383 } else { 1048575 }
+    if offset*2>=size && size>0 && index<limit { return (index+1,0) }
+    (index,0)
 }
 
-priv fn shape_press(mut b: Book,index: u64,cell: u64,handle: u64) {
+// Move or resize a frame by a signed EMU distance. Handle 0 moves the whole
+// object and keeps its size; 1 to 4 drag one corner. Offsets inside cells
+// are kept, as in Excel; `snap` (Alt) puts the dragged edges on gridlines.
+priv fn shape_drag_frame(p: Page,f: ChartFrame,handle: u64,dx: i64,dy: i64,snap: bool) -> ChartFrame {
+    let out = f.clone()
+    let width = shape_width_emu(p,f)
+    let height = shape_height_emu(p,f)
+    let left = handle==0 || handle==1 || handle==3
+    let right = handle==0 || handle==2 || handle==4
+    let top = handle==0 || handle==1 || handle==2
+    let bottom = handle==0 || handle==3 || handle==4
+    if left {
+        let (l,off) = emu_move(p,true,f.area.l,f.left,dx)
+        let (l2,off2) = if snap { snap_point(p,true,l,off) } else { (l,off) }
+        out.area.l = l2
+        out.left = off2
+    }
+    if top {
+        let (t,off) = emu_move(p,false,f.area.t,f.top,dy)
+        let (t2,off2) = if snap { snap_point(p,false,t,off) } else { (t,off) }
+        out.area.t = t2
+        out.top = off2
+    }
+    if handle==0 {
+        let (r,right_off) = emu_walk(p,true,out.area.l,0,out.left+width)
+        let (b,bottom_off) = emu_walk(p,false,out.area.t,0,out.top+height)
+        out.area.r = r
+        out.right = right_off
+        out.area.b = b
+        out.bottom = bottom_off
+        return out
+    }
+    if right {
+        let (r,off) = emu_move(p,true,f.area.r,f.right,dx)
+        let (r2,off2) = if snap { snap_point(p,true,r,off) } else { (r,off) }
+        out.area.r = r2
+        out.right = off2
+    }
+    if bottom {
+        let (b,off) = emu_move(p,false,f.area.b,f.bottom,dy)
+        let (b2,off2) = if snap { snap_point(p,false,b,off) } else { (b,off) }
+        out.area.b = b2
+        out.bottom = off2
+    }
+    // A corner dragged past the opposite one stops there.
+    if out.area.r<out.area.l || out.area.r==out.area.l && out.right<out.left {
+        if left { out.area.l = out.area.r
+            out.left = out.right } else { out.area.r = out.area.l
+            out.right = out.left }
+    }
+    if out.area.b<out.area.t || out.area.b==out.area.t && out.bottom<out.top {
+        if top { out.area.t = out.area.b
+            out.top = out.bottom } else { out.area.b = out.area.t
+            out.bottom = out.top }
+    }
+    out
+}
+
+// The frame a drag to `cell` (with EMU offsets inside it) produces.
+priv fn shape_drag_result(p: Page,d: ChartDrag,f: ChartFrame,cell: u64,dx: u64,dy: u64,snap: bool) -> ChartFrame {
+    let x = emu_between(p,true,d.cell%16384,d.dx,cell%16384,dx)
+    let y = emu_between(p,false,d.cell/16384,d.dy,cell/16384,dy)
+    if x==0 && y==0 && !snap { return f.clone() }
+    shape_drag_frame(p,f,d.handle,x,y,snap)
+}
+
+priv fn shape_press(mut b: Book,index: u64,cell: u64,handle: u64) { shape_press_at(mut b,index,cell,0,0,handle) }
+
+priv fn shape_press_at(mut b: Book,index: u64,cell: u64,dx: u64,dy: u64,handle: u64) {
     let p = b.pages[b.tab]
     if p.editing || index>=p.shapes.len() { return }
     let s = p.shapes[index].clone()
@@ -101,7 +157,8 @@ priv fn shape_press(mut b: Book,index: u64,cell: u64,handle: u64) {
     b.info = if s.name.is_empty() { shape_label(s) } else { s.name.clone() }
     if locked { b.info = "Protected object"
         return }
-    b.chart_drag = .Some(ChartDrag { tab: b.tab,index,resize: handle!=0,cell,area: s.frame.area,shape: true,handle })
+    let frame = placed_frame(p,s)
+    b.chart_drag = .Some(ChartDrag { tab: b.tab,index,resize: handle!=0,cell,area: frame.area,shape: true,handle,dx,dy })
 }
 
 // Replace the sheet's objects in one undo step.
@@ -118,30 +175,33 @@ priv fn commit_shapes(mut b: Book,move shapes: Vec<FloatShape>,move gone: Vec<Ch
     b.info = info.clone()
 }
 
-priv fn shape_motion(mut b: Book,d: ChartDrag,cell: u64,commit: bool) {
+priv fn shape_motion(mut b: Book,d: ChartDrag,cell: u64,dx: u64,dy: u64,snap: bool,commit: bool) {
     let i = d.index
     if d.tab!=b.tab || i>=b.pages[b.tab].shapes.len() || b.pages[b.tab].locked {
         b.chart_drag = .None
         return
     }
-    let original = b.pages[b.tab].shapes[i].frame.area
-    let area = shape_drag_area(d,cell,original)
+    let p = b.pages[b.tab]
+    let original = placed_frame(p,p.shapes[i])
+    let frame = shape_drag_result(p,d,original,cell,dx,dy,snap)
+    let area = frame.area
     if !commit {
-        b.chart_drag = .Some(ChartDrag { area,..d })
+        b.chart_drag = .Some(ChartDrag { area,left: frame.left,top: frame.top,right: frame.right,bottom: frame.bottom,moved: true,..d })
         b.info = "${if d.handle!=0 { "Resize" } else { "Move" }} object • ${area_text(area)}"
         return
     }
     b.chart_drag = .None
-    if area==original { return }
+    if same_place(frame,original) { return }
     let next = b.pages[b.tab].shapes.clone()
-    next[i].frame.area = area
-    next[i].frame.changed = true
+    next[i].frame = ChartFrame { changed: true,..frame }
+    settle_shape(b.pages[b.tab],mut next[i])
     let gone = b.pages[b.tab].deleted_shapes.clone()
     commit_shapes(mut b,move next,move gone,"Object ${if d.handle!=0 { "resized" } else { "moved" }} to ${area_text(area)}")
 }
 
 priv fn new_shape(p: Page,kind: str,text_box: bool,move frame: ChartFrame) -> FloatShape {
     let s = FloatShape { frame,kind: kind.clone(),added: true,text_box,anchor: "two" }
+    if kind=="pic" { s.frame.edit_as = "oneCell" }
     if text_box {
         s.fill = .Some(0xffffff)
         s.line = .Some(0x7f7f7f)
@@ -160,6 +220,7 @@ priv fn new_shape(p: Page,kind: str,text_box: bool,move frame: ChartFrame) -> Fl
 
 priv fn place_shape(mut b: Book,move s: FloatShape) {
     let tab = b.tab
+    settle_shape(b.pages[tab],mut s)
     let next = b.pages[tab].shapes.clone()
     next.push(s.clone())
     let gone = b.pages[tab].deleted_shapes.clone()
@@ -252,6 +313,73 @@ priv fn delete_shape(mut b: Book) {
     commit_shapes(mut b,move next,move gone,"Object deleted")
     b.ribbon = "Home"
     b.ribbon_page = 0
+}
+
+// Copy or cut the selected object. Its EMU size travels with it.
+priv fn copy_shape(mut b: Book,cut: bool) {
+    if !shape_active(b) { return }
+    let p = b.pages[b.tab]
+    let s = p.shapes[b.shape_index].clone()
+    if cut && (p.locked || s.locked) { b.info = "Protected object"
+        return }
+    let c = s.clone()
+    c.frame = placed_frame(p,s)
+    settle_shape(p,mut c)
+    if c.anchor!="two" {
+        c.frame.edit_as = shape_placement(s)
+        c.anchor = "two"
+    }
+    b.shape_clip_media = if s.kind=="pic" { p.shape_media.get(s.media) ?? [] } else { [] }
+    b.shape_clip = .Some(move c)
+    if cut {
+        delete_shape(mut b)
+        b.info = "Object cut"
+    } else { b.info = "Object copied" }
+}
+
+// Paste the copied object with its top-left corner at the active cell.
+priv fn paste_shape(mut b: Book) -> bool {
+    let .Some(clip) = b.shape_clip.clone() else { return false }
+    let p = b.pages[b.tab]
+    if p.locked { b.info = "Protected sheet"
+        return true }
+    if p.shapes.len()>=256 { b.info = "This sheet has too many objects"
+        return true }
+    if clip.kind=="pic" && b.shape_clip_media.is_empty() { b.info = "The picture is no longer available"
+        return true }
+    let l = std.num.min(p.selected%16384,16380)
+    let t = std.num.min(p.selected/16384,1048568)
+    let (r,right) = emu_walk(p,true,l,0,clip.cx)
+    let (bottom_row,bottom) = emu_walk(p,false,t,0,clip.cy)
+    let s = clip.clone()
+    s.frame = ChartFrame { area: Rect { l,t,r,b: bottom_row },right,bottom,changed: true,edit_as: clip.frame.edit_as.clone() }
+    s.added = true
+    s.locked = false
+    s.text_changed = false
+    s.name = "${shape_label(s)} ${p.shapes.len()+1}"
+    if s.kind=="pic" {
+        let key = picture_key(b.pages,media_extension(b.shape_clip_media[0..b.shape_clip_media.len()]))
+        s.media = key.clone()
+        b.pages[b.tab].shape_media.insert(key,b.shape_clip_media.clone())
+    }
+    place_shape(mut b,move s)
+    b.info = "Object pasted"
+    true
+}
+
+// Cut, Copy and Paste act on objects when one is selected or was copied
+// last; copying cells forgets the object.
+priv fn shape_clipboard(mut b: Book,msg: Msg) -> bool {
+    if msg is .Copy | .Cut {
+        if shape_active(b) {
+            copy_shape(mut b,msg is .Cut)
+            return true
+        }
+        b.shape_clip = .None
+        return false
+    }
+    if msg is .Paste && b.shape_clip.is_some() { return paste_shape(mut b) }
+    false
 }
 
 priv fn shape_has_text(s: FloatShape) -> bool { s.kind!="pic" && s.kind!="line" && s.kind!="arrow" }

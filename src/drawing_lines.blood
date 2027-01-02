@@ -1,0 +1,86 @@
+namespace sheets
+
+// Floating pictures, shapes, text boxes and charts across Insert and Delete
+// rows or columns, following Excel's object placement:
+// - Move and size with cells (twoCell): both corners move with their cells.
+//   Deleting every line an object covers leaves it zero high or wide.
+// - Move but don't size (oneCell): the near corner moves; the size in EMU
+//   is kept (placed_frame derives the far corner for shapes).
+// - Don't move or size (absolute): the object keeps its EMU position.
+// The change joins the structural edit's undo batch.
+
+// One anchor point (line and EMU offset inside it) across the edit. A point
+// inside a deleted block moves to the start of the first line after it.
+priv fn shift_anchor_point(ctx: LineShift,index: u64,offset: u64) -> (u64,u64) {
+    if index<ctx.at { return (index,offset) }
+    if ctx.remove {
+        if index<ctx.at+ctx.count { return (ctx.at,0) }
+        return (index-ctx.count,offset)
+    }
+    let edge = line_edge(ctx)
+    if index+ctx.count>edge { return (edge,offset) }
+    (index+ctx.count,offset)
+}
+
+// `extra` is 1 for chart frames, whose area ends one line before the `to`
+// cell, and 0 for shapes.
+priv fn shift_object_frame(f: ChartFrame,ctx: LineShift,mode: str,extra: u64) -> ChartFrame {
+    if mode=="absolute" { return f.clone() }
+    let row = ctx.row
+    let a = if row { f.area.t } else { f.area.l }
+    let a_off = if row { f.top } else { f.left }
+    let z = (if row { f.area.b } else { f.area.r })+extra
+    let z_off = if row { f.bottom } else { f.right }
+    let (na,na_off) = shift_anchor_point(ctx,a,a_off)
+    let edge = line_edge(ctx)
+    let (nz,nz_off) = if mode=="oneCell" {
+        let span = if z>a { z-a } else { 0 }
+        (std.num.min(na+span,edge),z_off)
+    } else { shift_anchor_point(ctx,z,z_off) }
+    // A chart keeps at least one line: its frame cannot be empty.
+    if extra>0 && nz<=na {
+        nz = std.num.min(na+1,edge)
+        nz_off = 0
+        if nz<=na { return f.clone() }
+    }
+    let out = f.clone()
+    if row {
+        out.area.t = na
+        out.top = na_off
+        out.area.b = nz-extra
+        out.bottom = nz_off
+    } else {
+        out.area.l = na
+        out.left = na_off
+        out.area.r = nz-extra
+        out.right = nz_off
+    }
+    out
+}
+
+priv fn plan_line_objects(p: Page,ctx: LineShift,mut group: Vec<Edit>) {
+    // Insert or Delete Cells with a shift leaves objects where they are.
+    if ctx.band_lo!=0 || ctx.band_hi!=std.u64.MAX { return }
+    let shapes = p.shapes.clone()
+    let moved = false
+    for i in 0..shapes.len() {
+        let f = shift_object_frame(shapes[i].frame,ctx,shape_placement(shapes[i]),0)
+        if same_place(f,shapes[i].frame) { continue }
+        shapes[i].frame = ChartFrame { changed: true,..f }
+        moved = true
+    }
+    if moved {
+        let change = LayoutChange.ShapeChange { before: p.shapes.clone(),after: move shapes,gone_before: p.deleted_shapes.clone(),gone_after: p.deleted_shapes.clone() }
+        group.push(Edit { id: p.selected,before: "",after: "",layout: boxed_layout(move change) })
+    }
+    for n in 0..p.charts.len() {
+        let c = p.charts[n]
+        if c.frame.id.is_empty() { continue }
+        let f = shift_object_frame(c.frame,ctx,frame_placement(c.frame),1)
+        if same_place(f,c.frame) || f.area.r>=16383 || f.area.b>=1048575 { continue }
+        let after = c.clone()
+        after.frame = ChartFrame { changed: true,..f }
+        let change = LayoutChange.ChartChange { n,before: c.clone(),after: move after }
+        group.push(Edit { id: p.selected,before: "",after: "",layout: boxed_layout(move change) })
+    }
+}
