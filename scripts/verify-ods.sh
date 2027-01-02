@@ -15,8 +15,7 @@ case ${1:---libreoffice} in
     *) echo "Usage: $0 [--libreoffice|--excel]" >&2; exit 2 ;;
 esac
 probe='ODS LibreOffice and Excel round trip'
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+if [ -n "${SHEETS_KEEP_WORK:-}" ]; then work=$SHEETS_KEEP_WORK; mkdir -p "$work"; else work=$(mktemp -d); trap 'rm -rf "$work"' EXIT; fi
 export BLOOD_NO_VERDICT_CACHE=1
 unset SHEETS_PROBE_IN SHEETS_PROBE_OUT SHEETS_EDIT_OUT SHEETS_EDITED
 SHEETS_PROBE_OUT="$work/input.ods" blood test -k "$probe"

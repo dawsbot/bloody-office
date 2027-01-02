@@ -98,7 +98,7 @@ try {
         if ($data.Range('E2').NumberFormat -ne '0.0%' -or !(Test-Value $data.Range('E2') (3.75/10.25)) -or $data.Range('E2').Text -ne '36.6%') {
             throw "Percent format $($data.Range('E2').NumberFormat) gave $($data.Range('E2').Text)"
         }
-        if ($data.Range('A8').Text -ne '0042') { throw 'Leading-zero text changed' }
+        if ($data.Range('A9').Text -ne '0042') { throw "Leading-zero text changed: A9 shows $($data.Range('A9').Text)" }
         Write-Output 'Verified merges, bold, italic, fill and number formats'
         $saved = Join-Path $dir 'saved-excel.ods'
         $book.SaveAs($saved,60)
