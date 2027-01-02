@@ -1,6 +1,8 @@
 # VBA benchmark on Windows
 
-## Optimized Sheets vs Excel
+See the [latest twelve-workload comparison](RUNTIME.md) for the current runtime, regression results and compilation costs.
+
+## Earlier eight-workload comparison
 
 The optimized build and Excel 16.0 build 20729 ran on the same Windows lab machine in Sheets, Excel, Excel, Sheets order. Each batch discarded two warmups and retained nine checked calls per workload. [Raw timings](excel-comparison.csv) are in milliseconds. See [release comparisons](PERFORMANCE.md) for the separate regression gate.
 
