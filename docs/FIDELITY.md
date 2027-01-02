@@ -172,8 +172,7 @@ A rule's differential style is drawn property by property: the first
 rule by priority that sets a property (fill, font color, bold, italic,
 underline, strikethrough, borders, number format) wins it, and later rules
 may still set the others. A dxf with no fill no longer paints the default
-pink. Only RGB colors are read; theme and indexed colors in a dxf are
-ignored. Borders draw with one color and the dxf weight; dashed styles
+pink. RGB, theme (with tint) and indexed colors are read. Borders draw with one color and the dxf weight; dashed styles
 draw solid. Print preview and the backstage thumbnail still use the fill
 only. Rule Colors sets font color, Bold, Italic, Underline, Strike, a thin
 border on all sides and a number format for new rules and for Apply
@@ -220,10 +219,29 @@ choice has not been measured.
 | [x] | Theme colours with tints in cell fonts and solid fills resolve with Excel's tint rule (whole-number HLS, 240 steps) | Verified: all 616 colours desktop Excel reported for 28 base colours and 22 tints match (`theme_tint` tests) |
 | [x] | Cells keep their theme reference: a theme change recolours them, and edited cells save `theme` and `tint` again | Tested in Sheets |
 | [x] | A changed theme saves by replacing only the colour scheme and the two Latin typefaces in the theme part; new workbooks get a theme part | Tested in Sheets |
-| [ ] | Theme colours in borders (border colours are not kept), conditional format dxfs, sparklines, charts and tab colours | Not started |
+| [x] | Border colours are kept per edge (`rgb`, `theme` with `tint`, `indexed`, automatic), drawn, recoloured by a theme change and saved back; untouched edges keep their XML. Home → Borders → Line Color (Automatic, standard, theme grid, #RRGGBB) sets the pen for the next borders, as in Excel. VBA `Borders(...).Color`, `ColorIndex`, `ThemeColor` and `TintAndShade` read and write them | Tested in Sheets (`theme_color_checks`) |
+| [x] | Theme and indexed colours with tints in conditional format dxfs (fill, font, border), colour scales and data bars, sparklines and sheet tab colours; dxf fonts and borders, sparklines and tabs save their theme references, and a theme change recolours dxf fills and fonts, sparklines and tabs | Tested in Sheets |
+| [x] | Chart series `a:schemeClr` fills and lines with `lumMod`, `lumOff`, `satMod`, `tint` and `shade` resolve with DrawingML's rules and follow a theme change until the series colour is edited | lumMod/lumOff: matches Office's theme grid for Accent 1 of Office 2013 - 2022 (DAE3F3, B4C7E7, 8FAADC, 2F5597, 203864); tint and shade unverified |
+| [x] | Indexed colours use the legacy 64-colour palette, or the workbook's `<colors><indexedColors>`, which is kept on save; 64 is automatic | Palette from ECMA-376 §18.8.27; tested in Sheets |
+| [ ] | Theme colours in shapes, text boxes, chart titles, axes, data points and chartex parts; gradient fills | Not started |
 | [ ] | Theme fonts change the grid's font (the grid draws Arial, Times New Roman, Courier New or its own font) | Not started |
 
 Text 1 with no tint is read as the automatic text colour, since every
-built-in palette makes it black. Tints are saved as the shortest decimal
+built-in palette makes it black.
+
+Cell colours and DrawingML colours lighten and darken differently. A cell
+`tint` steps luminance in Excel's whole-number 240-level HLS, so Accent 1
+Lighter 40% of the 2013 - 2022 palette is 8EA9DB in a cell. A chart's
+`lumMod='60000' lumOff='40000'` multiplies and offsets a fractional HSL
+luminance and rounds once at the end, giving 8FAADC, the colour PowerPoint
+and Excel charts show. DrawingML `tint` and `shade` mix with white or black
+in linear light (sRGB companding), which no Office colour has been checked
+against. Automatic border edges draw black, as in Excel. Borders drawn in
+Sheets before a Line Color is chosen keep the grey-blue (465466) Sheets has
+always used; an edge Sheets writes without a colour of its own saves as
+`indexed='64'`, as Excel writes automatic. A sheet's Line Color pen is not
+saved. A rule edited in Manage Rules or Rule Colors writes plain rgb for the
+colours it sets, and a colour scale or data bar saved after an edit loses
+its theme reference. Tints are saved as the shortest decimal
 that reads back as the same number, so a tint Excel wrote as
 `0.39997558519241921` is saved as `0.3999755851924192` when a cell is edited.

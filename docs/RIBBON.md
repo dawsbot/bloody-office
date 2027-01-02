@@ -90,7 +90,7 @@ Before it the ribbon counts were 87 / 31 / 29.
 | Font | Font family and size | yes | |
 | Font | Increase and decrease font size | yes | A+ and A- under **Font**; Command+Shift+> and < on the Mac |
 | Font | Bold, Italic, Underline, Strikethrough | yes | |
-| Font | Borders | yes | |
+| Font | Borders | yes | **Line Color** sets the pen for the next borders (Automatic, standard and theme colours with tints, or #RRGGBB), as in Excel; theme edges recolour with the theme. Line Style beyond the weights and Draw Borders are missing |
 | Font | Fill Color, Font Color | yes | |
 | Alignment | Top, Middle, Bottom | yes | |
 | Alignment | Left, Center, Right | yes | |
@@ -138,7 +138,7 @@ Before it the ribbon counts were 87 / 31 / 29.
 | Charts | Waterfall, Histogram (and Pareto), Box & Whisker, Treemap, Sunburst, Funnel | partial | **Insert → Charts → Place on This Sheet**. Excel's default layouts: waterfall without totals, automatic histogram bins (Scott's rule), treemap and sunburst from the label columns. Saved as chartex parts with style and color parts. Whether Excel opens the saved files has not been verified yet. Bins, quartile method, axis titles and colors cannot be edited |
 | Charts | Maps | missing | |
 | Charts | PivotChart | partial | Chart view of a PivotTable |
-| Sparklines | Line, Column, Win/Loss | partial | **Insert → Sparklines** uses the selection as the data range and puts one sparkline per row just right of it (below a single column). **Clear Sparklines** removes those in the selection. Both undo in one step. Saved and read as x14 sparklineGroups. Sparklines and their data ranges move with row and column inserts and deletes, Insert and Delete Cells, and cut and paste (also to another sheet); one whose cell or whole data range is deleted is removed. Data on another sheet is drawn. High, low, first, last, negative and marker points, the axis and plain rgb colors from the file are drawn and kept; the Sparkline tab to edit them, theme colors, axis scaling, line weight and empty-cell options are missing |
+| Sparklines | Line, Column, Win/Loss | partial | **Insert → Sparklines** uses the selection as the data range and puts one sparkline per row just right of it (below a single column). **Clear Sparklines** removes those in the selection. Both undo in one step. Saved and read as x14 sparklineGroups. Sparklines and their data ranges move with row and column inserts and deletes, Insert and Delete Cells, and cut and paste (also to another sheet); one whose cell or whole data range is deleted is removed. Data on another sheet is drawn. High, low, first, last, negative and marker points, the axis and rgb, indexed and theme colors (with tints) from the file are drawn and kept; the Sparkline tab to edit them, axis scaling, line weight and empty-cell options are missing |
 | Filters | Slicer | partial | One linked PivotTable slicer |
 | Filters | Timeline | missing | |
 | Links | Link | yes | |

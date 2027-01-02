@@ -15,6 +15,8 @@ priv struct WorkbookTheme {
     fonts_name: str = "Office",
     major: str = "Aptos Display",
     minor: str = "Aptos Narrow",
+    // A custom indexed palette from styles.xml; empty is the legacy default.
+    indexed: Vec<u32> = [],
     changed: bool = false,
 }
 
@@ -124,16 +126,25 @@ priv fn theme_color_xml(tag: str,c: ThemeColor) -> str {
 }
 
 // Reads the colour in `tag` under `node`: a theme reference wins over rgb,
-// as in Excel. Indexed and automatic colours give neither.
+// as in Excel, and rgb over indexed. Automatic colours give neither.
 priv fn style_color(node: str,tag: str,t: WorkbookTheme) -> (Option<u32>,Option<ThemeColor>) {
     let .Ok(e) = try element(node,tag) else { return (.None,.None) }
-    let slot: Option<u64> = try std.num.parse_u64(attr(e.tag,node,"theme"))
+    tag_color(e.tag,node,t)
+}
+
+// The colour attributes of one start or empty tag.
+priv fn tag_color(tag: xml.Token,node: [u8],t: WorkbookTheme) -> (Option<u32>,Option<ThemeColor>) {
+    let slot: Option<u64> = try std.num.parse_u64(attr(tag,node,"theme"))
     if slot is .Some(n) && n<12 {
-        let tint: Option<f64> = try std.num.parse_f64(attr(e.tag,node,"tint"))
+        let tint: Option<f64> = try std.num.parse_f64(attr(tag,node,"tint"))
         let c = ThemeColor { slot: n,tint: std.num.clamp(tint ?? 0.0,-1.0,1.0) }
         return (.Some(theme_rgb(t,c)),.Some(c))
     }
-    (xml_rule_rgb(attr(e.tag,node,"rgb")),.None)
+    let rgb = xml_rule_rgb(attr(tag,node,"rgb"))
+    if rgb.is_some() { return (rgb,.None) }
+    let index: Option<u64> = try std.num.parse_u64(attr(tag,node,"indexed"))
+    if index is .Some(n) { return (indexed_rgb(t,n),.None) }
+    (.None,.None)
 }
 
 priv fn theme_path(z: zip.Archive) -> str fails { Invalid } {
@@ -183,8 +194,9 @@ priv fn parse_theme(source: str) -> WorkbookTheme {
 // Workbooks without a theme part use Excel's Office theme.
 priv fn read_theme(z: zip.Archive) -> WorkbookTheme fails { Invalid } {
     let path = theme_path(z)?
-    if path.is_empty() || z.find(path).is_none() { return WorkbookTheme {} }
-    parse_theme(xml_part(z,path)?)
+    let t = if path.is_empty() || z.find(path).is_none() { WorkbookTheme {} } else { parse_theme(xml_part(z,path)?) }
+    t.indexed = workbook_indexed(z)
+    t
 }
 
 priv fn scheme_xml(t: WorkbookTheme) -> str {
@@ -257,7 +269,9 @@ priv fn add_theme_part(mut a: Additions) {
     a.type_tags.push("<Override PartName=\"/xl/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>")
 }
 
-// Recolours every cell whose font or fill colour is a theme reference.
+// Recolours everything on the sheet that refers to a theme colour: cell
+// fonts, fills and borders, the Line Color pen, the tab, conditional format
+// styles, sparklines and chart series.
 priv fn recolor_page(mut p: Page) {
     let keys: Vec<u64> = []
     for k in p.fonts.keys_view() { keys.push(k) }
@@ -270,6 +284,28 @@ priv fn recolor_page(mut p: Page) {
             changed = true }
         if changed { p.fonts.insert(k,face) }
     }
+    let bordered: Vec<u64> = []
+    for k in p.edges.keys_view() { bordered.push(k) }
+    for k in bordered {
+        let e = p.edges.get(k) ?? CellEdges {}
+        let next = recolor_edges(e,p.theme)
+        if next!=e { p.edges.insert(k,next) }
+    }
+    if p.line_pen.theme is .Some(c) { p.line_pen.rgb = .Some(theme_rgb(p.theme,c)) }
+    if p.tab_theme is .Some(c) { p.tab_color = .Some(theme_rgb(p.theme,c)) }
+    for i in 0..p.rule_looks.len() { p.rule_looks[i] = recolor_rule_look(p.rule_looks[i],p.theme) }
+    for i in 0..p.rules.len() {
+        let .Some(id) = p.rules[i].dxf else { continue }
+        if p.rules[i].changed || p.rules[i].recolored || p.rules[i].paint.is_none() { continue }
+        if p.dxf_themes.lookup(id) is .Some(c) { p.rules[i].paint = .Some(theme_rgb(p.theme,c)) }
+    }
+    for i in 0..p.shown_rules.rules.len() {
+        let .Some(id) = p.shown_rules.rules[i].dxf else { continue }
+        if p.shown_rules.rules[i].edited || p.shown_rules.rules[i].paint.is_none() { continue }
+        if p.dxf_themes.lookup(id) is .Some(c) { p.shown_rules.rules[i].paint = .Some(theme_rgb(p.theme,c)) }
+    }
+    for i in 0..p.sparklines.len() { p.sparklines[i].look = recolor_spark_look(p.sparklines[i].look,p.theme) }
+    theme_chart_paints(mut p.charts,p.theme)
 }
 
 priv fn share_theme(mut pages: Vec<Page>,t: WorkbookTheme) {

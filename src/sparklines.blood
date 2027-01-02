@@ -8,8 +8,8 @@ priv const SPARK_URI: str = "{05C60535-1F16-4fd2-B633-F4F36F0B64E0}"
 priv const SPARK_X14: str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
 priv const SPARK_XM: str = "http://schemas.microsoft.com/office/excel/2006/main"
 
-// The group options Excel shows under Sparkline → Show and Style. Only
-// the flags and plain rgb colors are kept; theme colors read as defaults.
+// The group options Excel shows under Sparkline → Show and Style: the
+// flags and the eight colours, which may be theme references with tints.
 @derive(Copy,Eq)
 priv struct SparkLook {
     markers: bool = false,
@@ -27,6 +27,45 @@ priv struct SparkLook {
     last_ink: u32 = 0xd00000,
     high_ink: u32 = 0xd00000,
     low_ink: u32 = 0xd00000,
+    // Theme references behind the colours above, in the order of spark_inks.
+    series_theme: Option<ThemeColor> = .None,
+    negative_theme: Option<ThemeColor> = .None,
+    axis_theme: Option<ThemeColor> = .None,
+    marker_theme: Option<ThemeColor> = .None,
+    first_theme: Option<ThemeColor> = .None,
+    last_theme: Option<ThemeColor> = .None,
+    high_theme: Option<ThemeColor> = .None,
+    low_theme: Option<ThemeColor> = .None,
+}
+
+// The colours in XML order, each with its theme reference.
+priv fn spark_inks(l: SparkLook) -> Vec<(str,u32,Option<ThemeColor>)> {
+    [("Series",l.series,l.series_theme),("Negative",l.negative_ink,l.negative_theme),("Axis",l.axis_ink,l.axis_theme),
+        ("Markers",l.marker_ink,l.marker_theme),("First",l.first_ink,l.first_theme),("Last",l.last_ink,l.last_theme),
+        ("High",l.high_ink,l.high_theme),("Low",l.low_ink,l.low_theme)]
+}
+
+priv fn with_spark_ink(l: SparkLook,i: u64,rgb: u32,theme: Option<ThemeColor>) -> SparkLook {
+    match i {
+        0 => SparkLook { series: rgb,series_theme: theme,..l },
+        1 => SparkLook { negative_ink: rgb,negative_theme: theme,..l },
+        2 => SparkLook { axis_ink: rgb,axis_theme: theme,..l },
+        3 => SparkLook { marker_ink: rgb,marker_theme: theme,..l },
+        4 => SparkLook { first_ink: rgb,first_theme: theme,..l },
+        5 => SparkLook { last_ink: rgb,last_theme: theme,..l },
+        6 => SparkLook { high_ink: rgb,high_theme: theme,..l },
+        _ => SparkLook { low_ink: rgb,low_theme: theme,..l },
+    }
+}
+
+priv fn recolor_spark_look(l: SparkLook,t: WorkbookTheme) -> SparkLook {
+    let out = l
+    let inks = spark_inks(l)
+    for i in 0..inks.len() {
+        let (_,_,ref) = inks[i]
+        if ref is .Some(c) { out = with_spark_ink(out,i,theme_rgb(t,c),ref) }
+    }
+    out
 }
 
 // kind: 0 line, 1 column, 2 win/loss (Excel's "stacked"). `sheet` names the
@@ -238,7 +277,7 @@ priv fn read_sparklines(mut p: Page,frame: str) {
         let kind_text = attr(g.tag,frame,"type")
         let kind: u64 = if kind_text=="column" { 1 } else if kind_text=="stacked" { 2 } else { 0 }
         let body = frame[g.tag.start..g.end].clone()
-        let look = spark_look(g.tag,frame,body)
+        let look = spark_look(g.tag,frame,body,p.theme)
         let .Ok(lines) = try elements(body,"sparkline") else { continue }
         for line in lines {
             let node = body[line.tag.start..line.end].clone()
@@ -257,22 +296,21 @@ priv fn spark_flag(tag: xml.Token,frame: str,name: str) -> bool {
     v=="1" || v=="true"
 }
 
-priv fn spark_ink(body: str,name: str,fallback: u32) -> u32 {
-    let .Ok(e) = try element(body,name) else { return fallback }
-    xml_rule_rgb(attr(e.tag,body,"rgb")) ?? fallback
-}
-
-priv fn spark_look(tag: xml.Token,frame: str,body: str) -> SparkLook {
-    let d = SparkLook {}
-    SparkLook {
+priv fn spark_look(tag: xml.Token,frame: str,body: str,theme: WorkbookTheme) -> SparkLook {
+    let look = SparkLook {
         markers: spark_flag(tag,frame,"markers"),high: spark_flag(tag,frame,"high"),low: spark_flag(tag,frame,"low"),
         first: spark_flag(tag,frame,"first"),last: spark_flag(tag,frame,"last"),negative: spark_flag(tag,frame,"negative"),
         axis: spark_flag(tag,frame,"displayXAxis"),
-        series: spark_ink(body,"colorSeries",d.series),negative_ink: spark_ink(body,"colorNegative",d.negative_ink),
-        axis_ink: spark_ink(body,"colorAxis",d.axis_ink),marker_ink: spark_ink(body,"colorMarkers",d.marker_ink),
-        first_ink: spark_ink(body,"colorFirst",d.first_ink),last_ink: spark_ink(body,"colorLast",d.last_ink),
-        high_ink: spark_ink(body,"colorHigh",d.high_ink),low_ink: spark_ink(body,"colorLow",d.low_ink),
     }
+    // The colours sit before <x14:sparklines>, so the cells' own XML is skipped.
+    let head = if (try element(body,"sparklines")) is .Ok(e) { body[0..e.tag.start].clone() } else { body.clone() }
+    let inks = spark_inks(look)
+    for i in 0..inks.len() {
+        let (name,_,_) = inks[i]
+        let (rgb,ref) = style_color(head,"color$name",theme)
+        if rgb is .Some(c) { look = with_spark_ink(look,i,c,ref) }
+    }
+    look
 }
 
 priv fn spark_source(text: str) -> Option<(str,Rect)> {
@@ -309,8 +347,9 @@ priv fn spark_look_xml(look: SparkLook) -> (str,str) {
         if on { flags.push(" $name=\"1\"") }
     }
     let inks = ""
-    for (name,rgb) in [("Series",look.series),("Negative",look.negative_ink),("Axis",look.axis_ink),("Markers",look.marker_ink),("First",look.first_ink),("Last",look.last_ink),("High",look.high_ink),("Low",look.low_ink)] {
-        inks.push("<x14:color$name rgb=\"FF${rule_hex(rgb)}\"/>")
+    for (name,rgb,ref) in spark_inks(look) {
+        if ref is .Some(c) { inks.push(theme_color_xml("x14:color$name",c)) }
+        else { inks.push("<x14:color$name rgb=\"FF${rule_hex(rgb)}\"/>") }
     }
     (flags,inks)
 }
