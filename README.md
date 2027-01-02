@@ -38,7 +38,7 @@ Large workbooks have their own benchmarks: 200,000 × 20 values, 50,000 chained 
 
 ## 🧮 Give it a workout
 
-Open a CSV, TSV or simple XLSX. Or click **Example** for a budget you can edit right away.
+Open a CSV, TSV, simple XLSX or Excel 97-2003 XLS. Or click **Example** for a budget you can edit right away.
 
 | Try this | Formula |
 |---|---|
@@ -93,7 +93,7 @@ The [function inventory](tests/functions.md) lists the supported and missing fun
 - **Workbook Info** displays the saved location, size, sheet counts and protection state. Use Copy Path or open the file location in the native file manager.
 - **File** lives in the macOS menu bar. On Windows and Linux, click the **File** tab or press Alt+F. Press Escape to return to the grid.
 - **Print** with ⌘P or Ctrl+P. Choose **Print Selection** for the highlighted cells or **Entire Workbook** for visible worksheets. Disjoint areas start on separate pages. Page Layout saves print areas, repeating titles, paper, margins, orientation, headings and gridlines per worksheet in XLSX. Browser preview repeats top rows and fits the columns to the page. The browser controls final pagination.
-- **Save** as XLSX to keep formulas and sheets. Choose **Save a Copy** under File → Save As on Windows or directly in File on Mac to write an XLSX without switching workbooks or clearing unsaved changes. CSV and TSV export the active sheet’s values.
+- **Save** as XLSX to keep formulas and sheets, or as XLS for Excel 97-2003, which keeps values, formulas and cell formatting but drops charts and other newer features. Choose **Save a Copy** under File → Save As on Windows or directly in File on Mac to write an XLSX without switching workbooks or clearing unsaved changes. CSV and TSV export the active sheet’s values.
 
 ### ⚠️ Keep your originals
 
@@ -306,6 +306,7 @@ In implementation order. Each box covers the full item.
 - [x] Match the Excel object model in macros. Range, Cells, Worksheets, Application, Selection, formulas, formatting and sheet operations match desktop Excel on all 117 recorded [object-model cases](tests/vba_excel/expected.tsv) (3 more stall in Excel and are unrecorded), and 13 of the 15 [business macros](tests/vba_real/README.md) produce Excel's results. The other two need a person (a UserForm) or are blocked by the sandbox by design.
 - [ ] Support Power Query. Sheets keeps query parts intact, shows queries in **Data → Queries & Connections**, and refreshes a subset of M in a sandbox. See [Get & Transform](docs/EXTERNAL_DATA.md#get--transform-power-query) for what works. Not yet verified against desktop Excel.
 - [x] Open and save Excel Binary Workbooks (.xlsb). Values, formulas, names, styles, sizes, merges and VBA projects round-trip; Excel 16 opens the Sheets-written file without repair, matches its values and formulas, and Sheets reads back the copy Excel saves (`verify-workbook.sh --xlsb`, 2027-01-01). See [.xlsb support](#xlsb-support).
+- [x] Open and save Excel 97-2003 workbooks (.xls, BIFF8). Sheets reads and writes values, shared strings, formulas with their cached results (cell, area, 3D and name references, operators, arrays, the BIFF function table, newer functions as hidden function names and Analysis ToolPak functions as add-in names, as Excel writes them), legacy array formulas, number formats, fonts, fills, borders, alignment, column widths, row heights, hidden rows and columns, merges, defined names, hidden sheets and the 1904 date system. A VBA project is kept byte for byte and never runs on open. Password-protected and Excel 5.0/95 files are refused with a message. Charts, pictures, notes, conditional formats, validation, protection, pivot tables, chart sheets and Excel 4.0 macro sheets are not read or written; cells past row 65,536 or column IV are dropped on save. Checked with hand-built BIFF fixtures and an Excel-written file; Excel 16 opens the Sheets-written .xls without repair, matches every value, formula, format, merge and name, and Sheets reads back the copy Excel saves (`verify-workbook.sh --xls`, 2027-01-01).
 
 ### Working so far
 

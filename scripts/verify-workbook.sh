@@ -9,6 +9,7 @@ fi
 if [ -n "${SHEETS_KEEP_WORK:-}" ]; then work=$SHEETS_KEEP_WORK; mkdir -p "$work"; else work=$(mktemp -d); trap 'rm -rf "$work"' EXIT; fi
 export BLOOD_NO_VERDICT_CACHE=1
 unset SHEETS_PROBE_IN SHEETS_PROBE_OUT SHEETS_EDIT_OUT SHEETS_EDITED
+ext=xlsx
 case ${1:-} in
     "") probe='Excel workbook round trip'; runner=verify-workbook.ps1 ;;
     --pivots) probe='Excel pivot axes round trip'; runner=verify-pivots.ps1 ;;
@@ -84,18 +85,20 @@ case ${1:-} in
     --rule-imports) probe='Excel imported conditional formats round trip'; runner=verify-rule-imports.ps1 ;;
     --rule-edits) probe='Excel edited imported conditional formats round trip'; runner=verify-rule-edits.ps1 ;;
     --xlsb) probe='Excel binary workbook round trip'; runner=verify-xlsb.ps1 ;;
-    *) echo "Usage: $0 [--chartex|--stock-surface|--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--native-pivots|--rule-imports|--rule-edits|--names|--what-if|--print|--external-cache|--spans|--shared|--error-patterns|--outlines|--delete-chart|--duplicate-chart|--embedded-charts|--date-system|--watches|--error-checking|--chart-position|--general-entry|--trend-types|--chart-labels|--go-to-dependencies|--go-to-cells|--constant-cells|--chart-bounds|--text-cells|--trendlines|--number-masks|--series-style|--scoped-names|--go-to-special|--cut-names|--circles|--cut-rules|--bubble|--chart-3d|--chart-type|--cell-metadata|--paste-notes|--chart-source|--what-if-lines|--paste-validation|--note-lines|--filter-area-lines|--multi-lines|--links|--notes|--order|--line-defaults|--elements|--merge-lines|--ranking|--feature-lines|--comparisons|--implicit|--filter-lines|--range-filter|--trim|--table-lines|--lines|--sort|--moves|--chart-groups|--combo-chart|--xlsb]" >&2; exit 2 ;;
+    --xls) probe='Excel xls round trip'; runner=verify-xls.ps1; ext=xls ;;
+    *) echo "Usage: $0 [--chartex|--stock-surface|--pivots|--tabs|--charts|--slicers|--fonts|--date-groups|--native-pivots|--rule-imports|--rule-edits|--xls|--names|--what-if|--print|--external-cache|--spans|--shared|--error-patterns|--outlines|--delete-chart|--duplicate-chart|--embedded-charts|--date-system|--watches|--error-checking|--chart-position|--general-entry|--trend-types|--chart-labels|--go-to-dependencies|--go-to-cells|--constant-cells|--chart-bounds|--text-cells|--trendlines|--number-masks|--series-style|--scoped-names|--go-to-special|--cut-names|--circles|--cut-rules|--bubble|--chart-3d|--chart-type|--cell-metadata|--paste-notes|--chart-source|--what-if-lines|--paste-validation|--note-lines|--filter-area-lines|--multi-lines|--links|--notes|--order|--line-defaults|--elements|--merge-lines|--ranking|--feature-lines|--comparisons|--implicit|--filter-lines|--range-filter|--trim|--table-lines|--lines|--sort|--moves|--chart-groups|--combo-chart|--xlsb]" >&2; exit 2 ;;
 esac
-SHEETS_PROBE_OUT="$work/input.xlsx" blood test -k "$probe"
+SHEETS_PROBE_OUT="$work/input.$ext" blood test -k "$probe"
 verify_excel_package() {
-python3 - "$host" "$work" "$runner" "$1" <<'PY'
+python3 - "$host" "$work" "$runner" "$1" "$ext" <<'PY'
 import base64
 from pathlib import Path
 import subprocess
 import sys
 
 work = Path(sys.argv[2])
-payload = base64.b64encode((work / "input.xlsx").read_bytes()).decode()
+ext = sys.argv[5]
+payload = base64.b64encode((work / f"input.{ext}").read_bytes()).decode()
 lines = ["& {", "try {", f"$edited = {int(sys.argv[4])}", f"$payload = '{payload}'"]
 lines.extend((Path("scripts") / sys.argv[3]).read_text().splitlines())
 lines.extend(["} catch { Write-Output $_.Exception.Message; Write-Output $_.ScriptStackTrace; exit 1 }", "}", "", ""])
@@ -103,7 +106,7 @@ cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
        "-o", "ConnectTimeout=10", "--", sys.argv[1],
        "powershell.exe -NoLogo -NoProfile -NonInteractive -Command -"]
 result = subprocess.run(cmd, input="\n".join(lines).encode(), stdout=subprocess.PIPE, timeout=180)
-saved = work / "saved.xlsx"
+saved = work / f"saved.{ext}"
 saved.unlink(missing_ok=True)
 for line in result.stdout.decode(errors="replace").splitlines():
     if line.startswith("OUTPUT "):
@@ -116,8 +119,8 @@ PY
 }
 verify_excel_package 0
 if [ "$runner" = verify-links.ps1 ] || [ "$runner" = verify-delete-chart.ps1 ] || [ "$runner" = verify-duplicate-chart.ps1 ] || [ "$runner" = verify-embedded-charts.ps1 ] || [ "$runner" = verify-chart-position.ps1 ] || [ "$runner" = verify-trend-types.ps1 ] || [ "$runner" = verify-chart-labels.ps1 ] || [ "$runner" = verify-trendlines.ps1 ] || [ "$runner" = verify-chart-bounds.ps1 ] || [ "$runner" = verify-series-style.ps1 ] || [ "$runner" = verify-bubble.ps1 ] || [ "$runner" = verify-chart-3d.ps1 ] || [ "$runner" = verify-chart-type.ps1 ] || [ "$runner" = verify-chart-source.ps1 ] || [ "$runner" = verify-order.ps1 ] || [ "$runner" = verify-line-defaults.ps1 ] || [ "$runner" = verify-elements.ps1 ] || [ "$runner" = verify-range-filter.ps1 ] || [ "$runner" = verify-table-lines.ps1 ] || [ "$runner" = verify-charts.ps1 ] || [ "$runner" = verify-shared.ps1 ]; then
-    SHEETS_PROBE_IN="$work/saved.xlsx" SHEETS_EDIT_OUT="$work/input.xlsx" blood test -k "$probe"
+    SHEETS_PROBE_IN="$work/saved.$ext" SHEETS_EDIT_OUT="$work/input.$ext" blood test -k "$probe"
     verify_excel_package 1
     export SHEETS_EDITED=1
 fi
-SHEETS_PROBE_IN="$work/saved.xlsx" blood test -k "$probe"
+SHEETS_PROBE_IN="$work/saved.$ext" blood test -k "$probe"
