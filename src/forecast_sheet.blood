@@ -1,0 +1,513 @@
+namespace sheets
+
+// Data → Forecast → Forecast Sheet. The dialog takes a timeline and values
+// (from the selection), a forecast end, a confidence interval, seasonality,
+// data completion and aggregation. Create adds a sheet with Excel's table:
+// Timeline, Values, Forecast, Lower and Upper Confidence Bound columns with
+// FORECAST.ETS and FORECAST.ETS.CONFINT formulas, the optional statistics
+// table and a line chart. Undo removes the sheet in one step.
+
+priv struct ForecastDraft {
+    timeline: str = "",
+    values: str = "",
+    end: str = "",
+    confidence: str = "95%",
+    // Empty means Detect Automatically (written as 1).
+    seasonality: str = "",
+    manual_season: bool = false,
+    zeros: bool = false,
+    // Index into forecast_aggregations; the formula code is index+1.
+    aggregation: u64 = 0,
+    stats: bool = false,
+    status: str = "",
+}
+
+// A removed forecast sheet kept for Redo, with its tables.
+priv struct ForecastRedo { sheet: Page,tables: Vec<TableRef>,from: u64 }
+
+priv fn forecast_aggregations() -> Vec<str> { ["Average","Count","CountA","Max","Median","Min","Sum"] }
+
+priv fn forecast_stat_names() -> Vec<str> { ["Alpha","Beta","Gamma","MASE","SMAPE","MAE","RMSE"] }
+
+priv struct ForecastSeries {
+    tab: u64 = 0,
+    times: Vec<f64> = [],
+    values: Vec<f64> = [],
+    time_header: str = "Timeline",
+    value_header: str = "Values",
+    time_format: str = "",
+    value_format: str = "",
+    monthly: bool = false,
+    months: i64 = 0,
+    step: f64 = 0.0,
+}
+
+priv fn forecast_serial(d: std.time.Date) -> f64 { (std.time.days_from_civil(d)+25569).to_f64() }
+
+// The next timeline value k steps past the last: whole months when every
+// gap is a whole number of months on the same day (or month end).
+priv fn forecast_time(s: ForecastSeries,k: u64) -> f64 {
+    let last = s.times[s.times.len()-1]
+    if !s.monthly { return last+s.step*k.to_f64() }
+    let next = std.time.add_months(serial_date(last.to_i64()),s.months*k.to_i64())
+    forecast_serial(next)+(last-std.f64.floor(last))
+}
+
+priv fn forecast_months(times: Vec<f64>,dated: bool) -> i64 {
+    if !dated || times.len()<2 { return 0 }
+    let months: i64 = 0
+    for i in 1..times.len() {
+        let a = serial_date(times[i-1].to_i64())
+        let b = serial_date(times[i].to_i64())
+        let gap = (b.year-a.year).to_i64()*12+b.month.to_i64()-a.month.to_i64()
+        if gap<=0 || std.time.add_months(a,gap)!=b || times[i]-std.f64.floor(times[i])!=times[i-1]-std.f64.floor(times[i-1]) { return 0 }
+        if months==0 || gap<months { months = gap }
+    }
+    months
+}
+
+// Reads the two ranges. A text cell just above the timeline and values
+// gives the column headers, as Excel takes them from a header row.
+priv fn forecast_series(b: Book,d: ForecastDraft) -> Result<ForecastSeries,str> {
+    let .Some((tab,t)) = consolidate_source(b.pages,b.tab,d.timeline) else { return .Err("Check the timeline range") }
+    let .Some((vtab,v)) = consolidate_source(b.pages,b.tab,d.values) else { return .Err("Check the values range") }
+    if vtab!=tab { return .Err("Put the timeline and values on one sheet") }
+    if t.l!=t.r || v.l!=v.r { return .Err("The timeline and values must each be one column") }
+    if t.b-t.t!=v.b-v.t { return .Err("The timeline range needs to be the same size as the values range") }
+    if t.b-t.t+1<3 || t.b-t.t>9999 { return .Err("Use 3 to 10000 data points") }
+    let p = b.pages[tab]
+    let s = ForecastSeries { tab }
+    let pairs: Vec<(f64,f64)> = []
+    for y in t.t..=t.b {
+        let .Num(x) = value_at(p,y*16384+t.l) else { return .Err("The timeline must hold numbers or dates") }
+        let value = value_at(p,(v.t+y-t.t)*16384+v.l)
+        let n = if value is .Num(n) { n } else if value is .Blank { 0.0/0.0 } else { return .Err("The values must be numbers") }
+        pairs.push((x,n))
+    }
+    pairs.sort_by { a,c => if a.0<c.0 { .Less } else if a.0>c.0 { .Greater } else { .Equal } }
+    for (x,n) in pairs {
+        s.times.push(x)
+        s.values.push(n)
+    }
+    let step = s.times[s.times.len()-1]-s.times[0]
+    for i in 1..s.times.len() {
+        let gap = s.times[i]-s.times[i-1]
+        if gap>0.0 && gap<step { step = gap }
+    }
+    if step<=0.0 { return .Err("The timeline needs a constant step") }
+    s.step = step
+    if t.t>0 && value_at(p,(t.t-1)*16384+t.l) is .Text(h) && !h.trim().is_empty() { s.time_header = h.trim() }
+    if v.t>0 && value_at(p,(v.t-1)*16384+v.l) is .Text(h) && !h.trim().is_empty() { s.value_header = h.trim() }
+    s.time_format = p.formats.get(t.t*16384+t.l) ?? ""
+    s.value_format = p.formats.get(v.t*16384+v.l) ?? ""
+    let lower = std.text.ascii_lower_str(s.time_format)
+    s.months = forecast_months(s.times,lower.contains("y") || lower.contains("d") || lower.contains("m"))
+    s.monthly = s.months>0
+    .Ok(s)
+}
+
+// Excel's default forecast end: a third of the history past the last point.
+priv fn default_forecast_end(s: ForecastSeries) -> f64 {
+    forecast_time(s,std.num.max(1,(s.times.len()+2)/3))
+}
+
+// Dates show as m/d/yyyy, which the end field reads back.
+priv fn forecast_end_text(s: ForecastSeries,serial: f64) -> str {
+    if s.time_format.is_empty() || serial<1.0 { return as_text(.Num(serial)) }
+    let d = serial_date(serial.to_i64())
+    "${d.month.to_u64()}/${d.day.to_u64()}/${d.year}"
+}
+
+priv fn parse_forecast_end(p: Page,text: str) -> Option<f64> {
+    let t = text.trim()
+    if (try std.num.parse_f64(t)) is .Ok(n) { return .Some(n) }
+    if (try parse_date_text(t,date_system(p.data))) is .Ok(n) { return .Some(n.to_f64()) }
+    .None
+}
+
+priv fn parse_confidence(text: str) -> Option<f64> {
+    let t = text.trim()
+    let percent = t.ends_with("%")
+    let body = if percent { t[0..t.len()-1].trim() } else { t.clone() }
+    let .Ok(n) = try std.num.parse_f64(body) else { return .None }
+    let level = if percent || n>=1.0 { n/100.0 } else { n }
+    if level<=0.0 || level>=1.0 { return .None }
+    .Some(level)
+}
+
+priv fn forecast_options(d: ForecastDraft) -> Result<str,str> {
+    let season = if d.manual_season { d.seasonality.trim() } else { "1" }
+    let n = std.num.parse_u64(season) ?? std.u64.MAX
+    if n>8760 { return .Err("Seasonality must be a whole number from 0 to 8760") }
+    let fill = if d.zeros { "0" } else { "1" }
+    let agg = if d.aggregation==0 { "" } else { ",${d.aggregation+1}" }
+    .Ok("$n,$fill$agg")
+}
+
+priv fn forecast_sheet_name(pages: Vec<Page>) -> str {
+    let used = std.Set.new()
+    for p in pages { let _ = used.insert(std.text.upper(p.name)) }
+    let n = pages.len()+1
+    while used.contains(std.text.upper("Sheet$n")) { n += 1 }
+    "Sheet$n"
+}
+
+// The cells of the forecast table, keyed by cell id, as Excel writes them.
+priv fn forecast_cells(s: ForecastSeries,d: ForecastDraft,end: f64,level: f64,options: str) -> Result<Map<u64,str>,str> {
+    let cells: Map<u64,str> = Map.new()
+    let n = s.times.len()
+    let v = s.value_header
+    let headers = [s.time_header.clone(),v.clone(),"Forecast($v)","Lower Confidence Bound($v)","Upper Confidence Bound($v)"]
+    for x in 0..5 { cells.insert(x,headers[x].clone()) }
+    for i in 0..n {
+        let row = (i+1)*16384
+        cells.insert(row,as_text(.Num(s.times[i])))
+        if !s.values[i].is_nan() { cells.insert(row+1,as_text(.Num(s.values[i]))) }
+    }
+    // The last actual point starts the forecast lines, so the chart joins.
+    if !s.values[n-1].is_nan() {
+        let text = as_text(.Num(s.values[n-1]))
+        for x in 2..5 { cells.insert(n*16384+x,text.clone()) }
+    }
+    let values = "$$B$$2:$$B$$${n+1}"
+    let timeline = "$$A$$2:$$A$$${n+1}"
+    let confidence = as_text(.Num(level))
+    let k: u64 = 1
+    loop {
+        let t = forecast_time(s,k)
+        if t>end+1e-9 { break }
+        if k>10000 { return .Err("Choose a nearer forecast end") }
+        let y = n+k
+        let a = "A${y+1}"
+        let row = y*16384
+        cells.insert(row,as_text(.Num(t)))
+        cells.insert(row+2,"=FORECAST.ETS($a,$values,$timeline,$options)")
+        cells.insert(row+3,"=C${y+1}-FORECAST.ETS.CONFINT($a,$values,$timeline,$confidence,$options)")
+        cells.insert(row+4,"=C${y+1}+FORECAST.ETS.CONFINT($a,$values,$timeline,$confidence,$options)")
+        k += 1
+    }
+    if k==1 { return .Err("Choose a forecast end after the last timeline value") }
+    if d.stats {
+        cells.insert(6,"Statistic")
+        cells.insert(7,"Value")
+        let names = forecast_stat_names()
+        let stat_options = options.split(",")
+        let tail = stat_options[0].clone()
+        for j in 1..stat_options.len() { tail = "$tail,${stat_options[j]}" }
+        for j in 0..names.len() {
+            cells.insert((j+1)*16384+6,names[j].clone())
+            cells.insert((j+1)*16384+7,"=FORECAST.ETS.STAT($values,$timeline,${j+1},$tail)")
+        }
+    }
+    .Ok(cells)
+}
+
+priv fn forecast_chart(pages: Vec<Page>,tab: u64,last: u64,stats: bool) -> ChartDetails {
+    let name = pages[tab].name
+    let top: u64 = if stats { 9 } else { 1 }
+    let frame = ChartFrame { id: "embedded0",area: Rect { l: 6,t: top,r: 13,b: top+15 } }
+    let c = ChartDetails { embedded: true,frame,preview_mode: 1,can_source: true,reorder: chart_table_mode(1),can_change_type: chart_table_mode(1),
+        can_combo: true,extras: new_extras(1),bars: initial_bars(1),legend: "b",legend_changed: true }
+    for col in 1..5 {
+        let trace = ChartSeries { origin: col-1,changed: true,
+            categories: definition_target(name,Rect { l: 0,t: 1,r: 0,b: last }),
+            values: definition_target(name,Rect { l: col,t: 1,r: col,b: last }) }
+        let _ = set_series_name(mut trace,pages,tab,"=${label(col)}")
+        c.series.push(move trace)
+    }
+    c
+}
+
+priv fn make_forecast(mut b: Book) -> str {
+    let .Some(d) = b.forecast_dialog.clone() else { return "" }
+    if block_structure(mut b) { return b.info.clone() }
+    let s = match forecast_series(b,d) { .Ok(s) => s, .Err(e) => return e }
+    let source = b.pages[s.tab]
+    let .Some(end) = parse_forecast_end(source,d.end) else { return "Enter a forecast end date or number" }
+    let .Some(level) = parse_confidence(d.confidence) else { return "Enter a confidence interval between 0% and 100%" }
+    let options = match forecast_options(d) { .Ok(o) => o, .Err(e) => return e }
+    let cells = match forecast_cells(s,d,end,level,options) { .Ok(c) => c, .Err(e) => return e }
+    let name = forecast_sheet_name(b.pages)
+    let p = page(name)
+    p.data.date1904 = source.data.date1904
+    let last: u64 = 0
+    cells.for_each { k,text =>
+        put(mut p,k,text)
+        if k/16384>last { last = k/16384 }
+    }
+    for y in 1..=last {
+        if !s.time_format.is_empty() {
+            p.formats.insert(y*16384,s.time_format.clone())
+            let _ = p.format_edits.insert(y*16384)
+        }
+        if !s.value_format.is_empty() {
+            for x in 1..5 {
+                p.formats.insert(y*16384+x,s.value_format.clone())
+                let _ = p.format_edits.insert(y*16384+x)
+            }
+        }
+    }
+    p.widths.insert(0,std.num.max(109.0,(s.time_header.len()*8+16).to_f32()))
+    for x in 1..5 { p.widths.insert(x,std.num.max(109.0,(p.data.raw.get(x) ?? "").len().to_f32()*7.0+16.0)) }
+    if d.stats { p.widths.insert(6,109.0) }
+    for x in p.widths.keys_view() { let _ = p.resized_cols.insert(x) }
+    for x in 0..5 {
+        let _ = p.bold.insert(x)
+        let _ = p.bold_edits.insert(x)
+    }
+    p.forecast_from = .Some(b.tab)
+    let from = b.tab
+    b.pages.push(move p)
+    let tab = b.pages.len()-1
+    let table = std.text.upper(forecast_table_name(b.pages[0].data.tables))
+    let area = Rect { l: 0,t: 0,r: 4,b: last }
+    if (try table_columns(b.pages[tab],area)) is .Ok(columns) {
+        b.pages[0].data.tables.push(TableRef { name: table.clone(),title: forecast_table_name(b.pages[0].data.tables),area: table_bounds(tab,area),headers: 1,totals: 0,columns,edited: true })
+    }
+    let chart = forecast_chart(b.pages,tab,last,d.stats)
+    b.pages[tab].charts.push(move chart)
+    recalc(mut b.pages[tab])
+    recalc_links(mut b.pages,false)
+    b.tab = tab
+    b.forecast_redo = .None
+    b.dirty = true
+    let _ = from
+    "Forecast sheet $name created"
+}
+
+priv fn forecast_table_name(tables: Vec<TableRef>) -> str {
+    let used = std.Set.new()
+    for t in tables { let _ = used.insert(t.name.clone()) }
+    let n: u64 = 1
+    while used.contains("TABLE$n") { n += 1 }
+    "Table$n"
+}
+
+// Undo on a forecast sheet with no later edits removes the sheet.
+priv fn forecast_undo(mut b: Book) -> bool {
+    let tab = b.tab
+    let .Some(from) = b.pages[tab].forecast_from else { return false }
+    if !b.pages[tab].undo.is_empty() || tab!=b.pages.len()-1 || tab==0 || b.pages[tab].editing { return false }
+    let tables: Vec<TableRef> = []
+    let kept: Vec<TableRef> = []
+    for t in b.pages[0].data.tables {
+        if t.area.t/1048576==tab { tables.push(t.clone()) } else { kept.push(t.clone()) }
+    }
+    b.pages[0].data.tables = move kept
+    let .Ok(sheet) = try b.pages.pop() else { return false }
+    b.tab = std.num.min(from,b.pages.len()-1)
+    b.forecast_redo = .Some(ForecastRedo { sheet,tables,from })
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    b.clip_notice = true
+    b.info = "Undo Forecast Sheet"
+    true
+}
+
+priv fn forecast_redo(mut b: Book) -> bool {
+    let .Some(r) = b.forecast_redo.clone() else { return false }
+    if b.tab!=std.num.min(r.from,b.pages.len()-1) || !b.pages[b.tab].redo.is_empty() { return false }
+    b.forecast_redo = .None
+    let names = std.Set.new()
+    for p in b.pages { let _ = names.insert(std.text.upper(p.name)) }
+    if names.contains(std.text.upper(r.sheet.name)) { return false }
+    b.pages.push(r.sheet.clone())
+    let tab = b.pages.len()-1
+    for t in r.tables { b.pages[0].data.tables.push(TableRef { area: table_bounds(tab,local_area(t.area)),..t.clone() }) }
+    b.tab = tab
+    recalc(mut b.pages[tab])
+    recalc_links(mut b.pages,false)
+    b.dirty = true
+    b.clip_notice = true
+    b.info = "Redo Forecast Sheet"
+    true
+}
+
+priv fn open_forecast(mut b: Book) {
+    let p = b.pages[b.tab]
+    let r = selection(p)
+    let d = ForecastDraft {}
+    if r.r==r.l+1 {
+        let top = if value_at(p,r.t*16384+r.l) is .Num(_) { r.t } else { r.t+1 }
+        if top<=r.b {
+            let sheet = sheet_title(p.name)
+            d.timeline = "$sheet!$$${column(r.l)}$$${top+1}:$$${column(r.l)}$$${r.b+1}"
+            d.values = "$sheet!$$${column(r.r)}$$${top+1}:$$${column(r.r)}$$${r.b+1}"
+        }
+    }
+    if forecast_series(b,d) is .Ok(s) { d.end = forecast_end_text(s,default_forecast_end(s)) }
+    else if d.timeline.is_empty() { d.status = "Select a timeline column and a values column" }
+    b.forecast_dialog = .Some(d)
+}
+
+priv fn forecast_command(mut b: Book,op: str) -> bool {
+    if !op.starts_with("fc:") { return false }
+    if op=="fc:open" { open_forecast(mut b)
+        return true }
+    let .Some(d) = b.forecast_dialog.clone() else { return true }
+    if op=="fc:cancel" { b.forecast_dialog = .None }
+    else if op=="fc:zeros" { d.zeros = !d.zeros }
+    else if op=="fc:auto" { d.manual_season = false }
+    else if op=="fc:manual" {
+        d.manual_season = true
+        if d.seasonality.is_empty() { d.seasonality = "1" }
+    }
+    else if op=="fc:agg" { d.aggregation = (d.aggregation+1)%forecast_aggregations().len() }
+    else if op=="fc:stats" { d.stats = !d.stats }
+    else if op=="fc:create" {
+        let status = make_forecast(mut b)
+        if b.forecast_dialog.is_some() && !status.starts_with("Forecast sheet") {
+            d.status = status
+            b.forecast_dialog = .Some(d)
+            return true
+        }
+        b.forecast_dialog = .None
+        b.info = status
+        b.clip_notice = true
+        b.ribbon = "Data"
+        b.ribbon_page = 0
+        return true
+    }
+    if b.forecast_dialog.is_some() { b.forecast_dialog = .Some(d) }
+    true
+}
+
+priv fn forecast_setting(mut b: Book,key: str,text: str) -> bool {
+    if !key.starts_with("fc") { return false }
+    let .Some(d) = b.forecast_dialog.clone() else { return false }
+    match key {
+        "fcTimeline" => { d.timeline = text.clone() },
+        "fcValues" => { d.values = text.clone() },
+        "fcEnd" => { d.end = text.clone() },
+        "fcConfidence" => { d.confidence = text.clone() },
+        "fcSeason" => { d.seasonality = text.clone() },
+        _ => return false,
+    }
+    b.forecast_dialog = .Some(d)
+    true
+}
+
+priv fn forecast_dialog_view(d: ForecastDraft,mut v: ui.View<Msg>) {
+    let s = macro_styles(mut v)
+    let field = v.style(ui.Style { pad: ui.Insets.xy(8.0,4.0),color: color(0x18221e),bg: color(0xffffff),radius: 3.0,border: color(0x107c41),border_w: 1.0,font: ui.Font { size_pt: 14.0 } })
+    v.key(.Enter,ui.Mods {},.Run { op: "fc:create" })
+    v.key(.Escape,ui.Mods {},.Run { op: "fc:cancel" })
+    macro_frame(mut v,s,"forecast",520.0,520.0) { mut v =>
+        v.text_box("title","Create Forecast Worksheet",.Fill,.Fixed(30.0),s.title)
+        let rows: Vec<(str,str,str)> = [("fcEnd","Forecast End",d.end.clone()),("fcTimeline","Timeline Range",d.timeline.clone()),("fcValues","Values Range",d.values.clone()),("fcConfidence","Confidence Interval",d.confidence.clone())]
+        for (key,caption,value) in rows {
+            v.row("${key}Row",ui.Box { h: .Fixed(32.0),gap: 8.0 }) { mut v =>
+                v.text_box("label",caption,.Fixed(150.0),.Fill,s.muted)
+                v.field(key,"",value,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: key.clone(),text: t } }
+            }
+        }
+        v.row("season",ui.Box { h: .Fixed(32.0),gap: 8.0 }) { mut v =>
+            v.text_box("label","Seasonality",.Fixed(150.0),.Fill,s.muted)
+            v.button_box("auto","${if d.manual_season { "○" } else { "●" }} Detect Automatically",.Fixed(170.0),.Fill,s.plain,.Run { op: "fc:auto" })
+            v.button_box("manual","${if d.manual_season { "●" } else { "○" }} Set Manually",.Fixed(120.0),.Fill,s.plain,.Run { op: "fc:manual" })
+            if d.manual_season { v.field("fcSeason","",d.seasonality,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "fcSeason",text: t } } }
+        }
+        v.row("fill",ui.Box { h: .Fixed(32.0),gap: 8.0 }) { mut v =>
+            v.text_box("label","Fill Missing Points Using",.Fixed(150.0),.Fill,s.muted)
+            v.button_box("zeros",if d.zeros { "Zeros" } else { "Interpolation" },.Fixed(170.0),.Fill,s.plain,.Run { op: "fc:zeros" })
+        }
+        v.row("aggregate",ui.Box { h: .Fixed(32.0),gap: 8.0 }) { mut v =>
+            v.text_box("label","Aggregate Duplicates Using",.Fixed(150.0),.Fill,s.muted)
+            v.button_box("agg",forecast_aggregations()[d.aggregation],.Fixed(170.0),.Fill,s.plain,.Run { op: "fc:agg" })
+        }
+        v.button_box("stats","${if d.stats { "☑" } else { "☐" }} Include forecast statistics",.Fill,.Fixed(28.0),s.plain,.Run { op: "fc:stats" })
+        v.text_box("status",d.status,.Fill,.Fixed(22.0),s.muted)
+        v.spacer("gap",.Fill,.Fill)
+        v.row("buttons",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("create","Create",.Fixed(96.0),.Fill,s.primary,.Run { op: "fc:create" })
+            v.button_box("cancel","Cancel",.Fixed(96.0),.Fill,s.plain,.Run { op: "fc:cancel" })
+        }
+    }
+}
+
+priv fn forecast_sample() -> Book {
+    let p = page("Sales")
+    put(mut p,0,"Month")
+    put(mut p,1,"Sales")
+    let sales = ["120","135","150","128","160","171","158","190","205","188","214","230"]
+    for i in 0..12 {
+        let d = std.time.Date { year: 2024,month: std.time.Month((i+1).to_u8()),day: 1 }
+        put(mut p,(i+1)*16384,as_text(.Num(forecast_serial(d))))
+        p.formats.insert((i+1)*16384,"mmm-yy")
+        let _ = p.format_edits.insert((i+1)*16384)
+        put(mut p,(i+1)*16384+1,sales[i])
+    }
+    recalc(mut p)
+    p.selected = 0
+    p.anchor = .Some(12*16384+1)
+    Book { pages: [p] }
+}
+
+test "Forecast Sheet writes Excel's table, formulas, statistics and chart, and undoes in one step" {
+    let b = forecast_sample()
+    b.pages[0].anchor = .None
+    b.pages[0].selected = 12*16384+1
+    b.pages[0].anchor = .Some(0)
+    assert forecast_command(mut b,"fc:open")
+    let .Some(d) = b.forecast_dialog.clone() else { assert false
+        return }
+    assert d.timeline=="'Sales'!$$A$$2:$$A$$13" && d.values=="'Sales'!$$B$$2:$$B$$13" && d.confidence=="95%"
+    assert d.end=="4/1/2025"
+    assert forecast_setting(mut b,"fcEnd","5/15/2025")
+    assert forecast_command(mut b,"fc:stats") && forecast_command(mut b,"fc:create")
+    assert b.forecast_dialog.is_none() && b.pages.len()==2 && b.tab==1
+    let p = b.pages[1]
+    assert p.name=="Sheet2"
+    assert shown(p,0)=="Month" && shown(p,1)=="Sales" && shown(p,2)=="Forecast(Sales)" && shown(p,3)=="Lower Confidence Bound(Sales)" && shown(p,4)=="Upper Confidence Bound(Sales)"
+    assert (p.data.raw.get(12*16384+2) ?? "")=="230" && (p.data.raw.get(12*16384+4) ?? "")=="230"
+    assert (p.data.raw.get(13*16384+2) ?? "")=="=FORECAST.ETS(A14,$$B$$2:$$B$$13,$$A$$2:$$A$$13,1,1)"
+    assert (p.data.raw.get(13*16384+3) ?? "")=="=C14-FORECAST.ETS.CONFINT(A14,$$B$$2:$$B$$13,$$A$$2:$$A$$13,0.95,1,1)"
+    assert (p.data.raw.get(13*16384+4) ?? "")=="=C14+FORECAST.ETS.CONFINT(A14,$$B$$2:$$B$$13,$$A$$2:$$A$$13,0.95,1,1)"
+    assert formatted(p,13*16384)=="Jan-25" && formatted(p,17*16384)=="May-25" && (p.data.raw.get(18*16384) ?? "")==""
+    assert (p.data.raw.get(16384+7) ?? "")=="=FORECAST.ETS.STAT($$B$$2:$$B$$13,$$A$$2:$$A$$13,1,1,1)" && shown(p,7*16384+6)=="RMSE"
+    assert value_at(p,13*16384+2) is .Num(f) && f>200.0
+    assert value_at(p,13*16384+3) is .Num(lo) && value_at(p,13*16384+4) is .Num(hi) && lo<hi
+    assert p.charts.len()==1 && p.charts[0].series.len()==4 && p.charts[0].series[1].values=="'Sheet2'!$$C$$2:$$C$$18"
+    assert b.pages[0].data.tables.len()==1 && b.pages[0].data.tables[0].title=="Table1"
+    let cmds = ui.Cmds.new<Msg>()
+    assert forecast_undo(mut b) && b.pages.len()==1 && b.tab==0 && b.pages[0].data.tables.is_empty()
+    assert forecast_redo(mut b) && b.pages.len()==2 && b.pages[0].data.tables.len()==1
+    let _ = cmds
+}
+
+test "Forecast Sheet options change the formula arguments" {
+    let b = forecast_sample()
+    open_forecast(mut b)
+    assert forecast_setting(mut b,"fcConfidence","90%") && forecast_setting(mut b,"fcEnd","45778")
+    assert forecast_command(mut b,"fc:manual") && forecast_setting(mut b,"fcSeason","4")
+    assert forecast_command(mut b,"fc:zeros") && forecast_command(mut b,"fc:agg") && forecast_command(mut b,"fc:agg")
+    assert forecast_command(mut b,"fc:create")
+    let p = b.pages[1]
+    assert (p.data.raw.get(13*16384+2) ?? "")=="=FORECAST.ETS(A14,$$B$$2:$$B$$13,$$A$$2:$$A$$13,4,0,3)"
+    assert (p.data.raw.get(13*16384+3) ?? "")=="=C14-FORECAST.ETS.CONFINT(A14,$$B$$2:$$B$$13,$$A$$2:$$A$$13,0.9,4,0,3)"
+    assert (p.data.raw.get(18*16384) ?? "")=="" && p.charts[0].frame.area.t==1
+    let c = forecast_sample()
+    open_forecast(mut c)
+    assert forecast_setting(mut c,"fcEnd","1/1/2020") && forecast_command(mut c,"fc:create")
+    let .Some(d) = c.forecast_dialog else { assert false
+        return }
+    assert d.status=="Choose a forecast end after the last timeline value" && c.pages.len()==1
+    assert forecast_setting(mut c,"fcValues","Sales!B2:B9") && forecast_command(mut c,"fc:create")
+    let .Some(e) = c.forecast_dialog else { assert false
+        return }
+    assert e.status=="The timeline range needs to be the same size as the values range"
+}
+
+test "A forecast sheet saves and reopens with its formulas, table and chart" {
+    let b = forecast_sample()
+    open_forecast(mut b)
+    assert forecast_command(mut b,"fc:stats") && forecast_command(mut b,"fc:create")
+    let data = workbook_bytes(b)?
+    let pages = unpack(data)?
+    assert pages.len()==2 && pages[1].name=="Sheet2"
+    assert (pages[1].data.raw.get(13*16384+3) ?? "")=="=C14-FORECAST.ETS.CONFINT(A14,$$B$$2:$$B$$13,$$A$$2:$$A$$13,0.95,1,1)"
+    assert (pages[1].data.raw.get(16384+7) ?? "")=="=FORECAST.ETS.STAT($$B$$2:$$B$$13,$$A$$2:$$A$$13,1,1,1)"
+    assert pages[1].charts.len()==1 && formatted(pages[1],13*16384)=="Jan-25"
+    assert pages[0].data.tables.len()==1 && pages[0].data.tables[0].area.t/1048576==1
+}
