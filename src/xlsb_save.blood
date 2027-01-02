@@ -1,0 +1,934 @@
+namespace sheets
+
+// Saving an Excel Binary Workbook. The workbook is first saved as an XLSX
+// package as usual, then its workbook, worksheets, shared strings and
+// styles are written as BIFF12 parts. The theme and the VBA project are
+// copied as they are. Other XLSX parts (charts, comments, tables, pivot
+// tables, conditional formats and so on) have no BIFF12 writer here.
+
+priv fn xs_hex(s: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i).to_u64()
+        let d = if c>=48 && c<=57 { c-48 } else if c>=65 && c<=70 { c-55 } else if c>=97 && c<=102 { c-87 } else { 0 }
+        v = v*16+d
+    }
+    v
+}
+
+priv fn xs_flag(t: xml.Token, buf: [u8], name: str, default: bool) -> bool {
+    let v = attr(t,buf,name)
+    if v.is_empty() { return default }
+    v=="1" || v=="true" || v=="on"
+}
+
+priv fn xs_num(t: xml.Token, buf: [u8], name: str) -> u64 { std.num.parse_u64(attr(t,buf,name)) ?? 0 }
+
+// An XLSX color element as a BrtColor.
+priv fn xs_color(t: xml.Token, buf: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let tint = std.num.parse_f64(attr(t,buf,"tint")) ?? 0.0
+    let shade: i64 = if tint>0.0 { (tint*32767.0+0.5).to_i64() } else if tint<0.0 { (tint*32768.0-0.5).to_i64() } else { 0 }
+    let shade16 = if shade<0 { (shade+65536).to_u64() } else { shade.to_u64() }
+    let rgb = attr(t,buf,"rgb")
+    if !rgb.is_empty() {
+        let v = xs_hex(rgb)
+        out.push(5u8)
+        out.push(0u8)
+        out.push_u16_le(shade16.to_u16())
+        out.push(((v >> 16) & 255).to_u8())
+        out.push(((v >> 8) & 255).to_u8())
+        out.push((v & 255).to_u8())
+        out.push(255u8)
+        return out
+    }
+    let theme = attr(t,buf,"theme")
+    let indexed = attr(t,buf,"indexed")
+    if !theme.is_empty() || !indexed.is_empty() {
+        out.push(if theme.is_empty() { 2u8 } else { 6u8 })
+        out.push((std.num.parse_u64(if theme.is_empty() { indexed } else { theme }) ?? 0).to_u8())
+        out.push_u16_le(shade16.to_u16())
+        for _ in 0..4 { out.push(0u8) }
+        return out
+    }
+    Vec.filled(8,0u8)
+}
+
+priv fn xs_begin(mut out: std.bytes.Bytes, kind: u64, count: u64) {
+    let v: Vec<u8> = []
+    v.push_u32_le(count.to_u32())
+    bin_put(mut out,kind,v)
+}
+
+priv struct XsFont { height: u64 = 220, grbit: u64 = 0, bold: bool = false, sss: u64 = 0, uls: u64 = 0, family: u64 = 0, charset: u64 = 0, color: Vec<u8> = [], scheme: u64 = 0, name: str = "Calibri" }
+priv struct XsBorder { flags: u64 = 0, sides: Vec<Vec<u8>> = [], side: u64 = 5, style: u64 = 0, color: Vec<u8> = [] }
+
+priv fn xs_blxf(style: u64, color: Vec<u8>) -> Vec<u8> {
+    let v: Vec<u8> = [style.to_u8(),0u8]
+    if color.len()==8 { for b in color { v.push(b) } } else { for _ in 0..8 { v.push(0u8) } }
+    v
+}
+
+priv fn xs_border_style(s: str) -> u64 {
+    let styles = ["none","thin","medium","dashed","dotted","thick","double","hair","mediumDashed","dashDot","mediumDashDot","dashDotDot","mediumDashDotDot","slantDashDot"]
+    for i in 0..styles.len() { if styles[i]==s { return i } }
+    0
+}
+
+// XLSX styles.xml as a BIFF12 styles part.
+priv fn xs_styles(source: [u8]) -> Vec<u8> fails { Invalid } {
+    let formats = std.bytes.Bytes.new()
+    let nformats: u64 = 0
+    let fonts = std.bytes.Bytes.new()
+    let nfonts: u64 = 0
+    let fills = std.bytes.Bytes.new()
+    let nfills: u64 = 0
+    let borders = std.bytes.Bytes.new()
+    let nborders: u64 = 0
+    let style_xfs = std.bytes.Bytes.new()
+    let nstyle_xfs: u64 = 0
+    let cell_xfs = std.bytes.Bytes.new()
+    let ncell_xfs: u64 = 0
+    let cell_styles = std.bytes.Bytes.new()
+    let ncell_styles: u64 = 0
+    let section = ""
+    let font = XsFont {}
+    let fill_type: u64 = 0
+    let fore: Vec<u8> = Vec.filled(8,0u8)
+    let back: Vec<u8> = Vec.filled(8,0u8)
+    let border = XsBorder {}
+    let xf: Vec<u8> = []
+    let in_xf = false
+    let patterns = ["none","solid","mediumGray","darkGray","lightGray","darkHorizontal","darkVertical","darkDown","darkUp","darkGrid","darkTrellis","lightHorizontal","lightVertical","lightDown","lightUp","lightGrid","lightTrellis","gray125","gray0625"]
+    let sc = xml.Scanner.new()
+    sc.push(source)
+    sc.finish()
+    loop {
+        let .Ok(step) = try sc.next() else { fail .File }
+        let .Token { token: t } = step else { break }
+        let buf = sc.buffer()
+        if t.kind is .Text { continue }
+        let tag = std.text.from_utf8_slice(t.local(buf)) ?? ""
+        let start = t.kind is .StartTag | .EmptyTag
+        let end = t.kind is .EndTag | .EmptyTag
+        if start && (tag=="numFmts" || tag=="fonts" || tag=="fills" || tag=="borders" || tag=="cellStyleXfs" || tag=="cellXfs" || tag=="cellStyles" || tag=="dxfs" || tag=="extLst" || tag=="colors" || tag=="tableStyles") {
+            section = tag.clone()
+        }
+        if t.kind is .EndTag && (tag=="numFmts" || tag=="fonts" || tag=="fills" || tag=="borders" || tag=="cellStyleXfs" || tag=="cellXfs" || tag=="cellStyles" || tag=="dxfs" || tag=="extLst" || tag=="colors" || tag=="tableStyles") {
+            section = ""
+            continue
+        }
+        if section=="numFmts" && start && tag=="numFmt" {
+            let v: Vec<u8> = []
+            v.push_u16_le(xs_num(t,buf,"numFmtId").to_u16())
+            push_wide(mut v,attr(t,buf,"formatCode"))
+            bin_put(mut formats,44,v)
+            nformats += 1
+        } else if section=="fonts" {
+            if start && tag=="font" { font = XsFont {} }
+            let on = xs_flag(t,buf,"val",true)
+            if start && tag=="b" { font.bold = on }
+            if start && tag=="i" && on { font.grbit |= 2 }
+            if start && tag=="strike" && on { font.grbit |= 8 }
+            if start && tag=="outline" && on { font.grbit |= 16 }
+            if start && tag=="shadow" && on { font.grbit |= 32 }
+            if start && tag=="condense" && on { font.grbit |= 64 }
+            if start && tag=="extend" && on { font.grbit |= 128 }
+            if start && tag=="u" {
+                let u = attr(t,buf,"val")
+                font.uls = if u=="double" { 2 } else if u=="singleAccounting" { 33 } else if u=="doubleAccounting" { 34 } else if u=="none" { 0 } else { 1 }
+            }
+            if start && tag=="vertAlign" {
+                let v = attr(t,buf,"val")
+                font.sss = if v=="superscript" { 1 } else if v=="subscript" { 2 } else { 0 }
+            }
+            if start && tag=="sz" { font.height = ((std.num.parse_f64(attr(t,buf,"val")) ?? 11.0)*20.0+0.5).to_u64() }
+            if start && tag=="color" { font.color = xs_color(t,buf) }
+            if start && tag=="name" { font.name = attr(t,buf,"val") }
+            if start && tag=="family" { font.family = xs_num(t,buf,"val") }
+            if start && tag=="charset" { font.charset = xs_num(t,buf,"val") }
+            if start && tag=="scheme" {
+                let s = attr(t,buf,"val")
+                font.scheme = if s=="major" { 1 } else if s=="minor" { 2 } else { 0 }
+            }
+            if end && tag=="font" {
+                let v: Vec<u8> = []
+                v.push_u16_le(std.num.clamp(font.height,20,8191).to_u16())
+                v.push_u16_le(font.grbit.to_u16())
+                v.push_u16_le(if font.bold { 700u16 } else { 400u16 })
+                v.push_u16_le(font.sss.to_u16())
+                v.push(font.uls.to_u8())
+                v.push(font.family.to_u8())
+                v.push(font.charset.to_u8())
+                v.push(0u8)
+                if font.color.len()==8 { for b in font.color { v.push(b) } } else { for _ in 0..8 { v.push(0u8) } }
+                v.push(font.scheme.to_u8())
+                push_wide(mut v,if font.name.is_empty() { "Calibri" } else { font.name })
+                bin_put(mut fonts,43,v)
+                nfonts += 1
+            }
+        } else if section=="fills" {
+            if start && tag=="fill" {
+                fill_type = 0
+                fore = Vec.filled(8,0u8)
+                back = Vec.filled(8,0u8)
+            }
+            if start && tag=="patternFill" {
+                let kind = attr(t,buf,"patternType")
+                fill_type = 0
+                for i in 0..patterns.len() { if patterns[i]==kind { fill_type = i } }
+            }
+            if start && tag=="gradientFill" { fill_type = 0 }
+            if start && tag=="fgColor" { fore = xs_color(t,buf) }
+            if start && tag=="bgColor" { back = xs_color(t,buf) }
+            if end && tag=="fill" {
+                let v: Vec<u8> = []
+                v.push_u32_le(fill_type.to_u32())
+                for b in fore { v.push(b) }
+                for b in back { v.push(b) }
+                // No gradient: type, angle, four fill-to values and no stops.
+                v.push_u32_le(0u32)
+                for _ in 0..5 { push_f64(mut v,0.0) }
+                v.push_u32_le(0u32)
+                bin_put(mut fills,45,v)
+                nfills += 1
+            }
+        } else if section=="borders" {
+            if start && tag=="border" {
+                border = XsBorder { sides: [xs_blxf(0,[]),xs_blxf(0,[]),xs_blxf(0,[]),xs_blxf(0,[]),xs_blxf(0,[])] }
+                if xs_flag(t,buf,"diagonalDown",false) { border.flags |= 1 }
+                if xs_flag(t,buf,"diagonalUp",false) { border.flags |= 2 }
+            }
+            // BrtBorder order: top, bottom, left, right, diagonal.
+            let side: u64 = if tag=="top" { 0 } else if tag=="bottom" { 1 } else if tag=="left" || tag=="start" { 2 } else if tag=="right" || tag=="end" { 3 } else if tag=="diagonal" { 4 } else { 5 }
+            if start && side<5 {
+                border.side = side
+                border.style = xs_border_style(attr(t,buf,"style"))
+                border.color = []
+            }
+            if start && tag=="color" && border.side<5 { border.color = xs_color(t,buf) }
+            if end && side<5 && border.sides.len()==5 {
+                border.sides[side] = xs_blxf(border.style,border.color)
+                border.side = 5
+            }
+            if end && tag=="border" && border.sides.len()==5 {
+                let v: Vec<u8> = [border.flags.to_u8()]
+                for s in border.sides { for b in s { v.push(b) } }
+                bin_put(mut borders,46,v)
+                nborders += 1
+            }
+        } else if section=="cellStyleXfs" || section=="cellXfs" {
+            let style = section=="cellStyleXfs"
+            if start && tag=="xf" {
+                in_xf = true
+                xf = []
+                xf.push_u16_le(if style { 65535u16 } else { xs_num(t,buf,"xfId").to_u16() })
+                xf.push_u16_le(xs_num(t,buf,"numFmtId").to_u16())
+                xf.push_u16_le(xs_num(t,buf,"fontId").to_u16())
+                xf.push_u16_le(xs_num(t,buf,"fillId").to_u16())
+                xf.push_u16_le(xs_num(t,buf,"borderId").to_u16())
+                xf.push(0u8)
+                xf.push(0u8)
+                // Bottom aligned and locked unless the XF says otherwise.
+                xf.push_u16_le(4112u16)
+                let atr: u64 = 0
+                if !style {
+                    for (bit,name) in [(1u64,"applyNumberFormat"),(2u64,"applyFont"),(4u64,"applyAlignment"),(8u64,"applyBorder"),(16u64,"applyFill"),(32u64,"applyProtection")] {
+                        if xs_flag(t,buf,name,false) { atr |= bit }
+                    }
+                }
+                xf.push(atr.to_u8())
+                xf.push(0u8)
+            }
+            if in_xf && start && tag=="alignment" {
+                let h = attr(t,buf,"horizontal")
+                let halign = ["general","left","center","right","fill","justify","centerContinuous","distributed"]
+                let alc: u64 = 0
+                for i in 0..halign.len() { if halign[i]==h { alc = i } }
+                let vname = attr(t,buf,"vertical")
+                let alcv: u64 = if vname=="top" { 0 } else if vname=="center" { 1 } else if vname=="justify" { 3 } else if vname=="distributed" { 4 } else { 2 }
+                let flags = bin_u16(xf,12) & 61440
+                flags |= alc | alcv << 3
+                if xs_flag(t,buf,"wrapText",false) { flags |= 64 }
+                if xs_flag(t,buf,"justifyLastLine",false) { flags |= 128 }
+                if xs_flag(t,buf,"shrinkToFit",false) { flags |= 256 }
+                flags |= (xs_num(t,buf,"readingOrder") & 3) << 10
+                xf.put_u16_le(12,flags.to_u16())
+                xf.put_u16_le(10,(std.num.min(xs_num(t,buf,"textRotation"),255) | std.num.min(xs_num(t,buf,"indent"),255) << 8).to_u16())
+            }
+            if in_xf && start && tag=="protection" {
+                let flags = bin_u16(xf,12) & 53247
+                if xs_flag(t,buf,"locked",true) { flags |= 4096 } else { flags = flags & 61439 }
+                if xs_flag(t,buf,"hidden",false) { flags |= 8192 }
+                xf.put_u16_le(12,flags.to_u16())
+            }
+            if in_xf && end && tag=="xf" {
+                in_xf = false
+                if style {
+                    bin_put(mut style_xfs,47,xf)
+                    nstyle_xfs += 1
+                } else {
+                    bin_put(mut cell_xfs,47,xf)
+                    ncell_xfs += 1
+                }
+            }
+        } else if section=="cellStyles" && start && tag=="cellStyle" {
+            let v: Vec<u8> = []
+            v.push_u32_le(xs_num(t,buf,"xfId").to_u32())
+            let builtin = !attr(t,buf,"builtinId").is_empty()
+            let grbit: u64 = (if builtin { 1 } else { 0 }) | (if xs_flag(t,buf,"hidden",false) { 2 } else { 0 }) | (if xs_flag(t,buf,"customBuiltin",false) { 4 } else { 0 })
+            v.push_u16_le(grbit.to_u16())
+            v.push(if builtin { xs_num(t,buf,"builtinId").to_u8() } else { 255u8 })
+            v.push(if builtin { xs_num(t,buf,"iLevel").to_u8() } else { 255u8 })
+            push_wide(mut v,attr(t,buf,"name"))
+            bin_put(mut cell_styles,48,v)
+            ncell_styles += 1
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    bin_mark(mut out,278)
+    if nformats>0 {
+        xs_begin(mut out,615,nformats)
+        out.push_bytes(formats.view_of())
+        bin_mark(mut out,616)
+    }
+    if nfonts==0 { fail .File }
+    xs_begin(mut out,611,nfonts)
+    out.push_bytes(fonts.view_of())
+    bin_mark(mut out,612)
+    xs_begin(mut out,603,nfills)
+    out.push_bytes(fills.view_of())
+    bin_mark(mut out,604)
+    xs_begin(mut out,613,nborders)
+    out.push_bytes(borders.view_of())
+    bin_mark(mut out,614)
+    if nstyle_xfs==0 {
+        let v: Vec<u8> = []
+        for x in [65535u16,0u16,0u16,0u16,0u16,0u16,4112u16] { v.push_u16_le(x) }
+        v.push(0u8)
+        v.push(0u8)
+        bin_put(mut style_xfs,47,v)
+        nstyle_xfs = 1
+    }
+    xs_begin(mut out,626,nstyle_xfs)
+    out.push_bytes(style_xfs.view_of())
+    bin_mark(mut out,627)
+    if ncell_xfs==0 { fail .File }
+    xs_begin(mut out,617,ncell_xfs)
+    out.push_bytes(cell_xfs.view_of())
+    bin_mark(mut out,618)
+    if ncell_styles==0 {
+        let v: Vec<u8> = []
+        v.push_u32_le(0u32)
+        v.push_u16_le(1u16)
+        v.push(0u8)
+        v.push(0u8)
+        push_wide(mut v,"Normal")
+        bin_put(mut cell_styles,48,v)
+        ncell_styles = 1
+    }
+    xs_begin(mut out,619,ncell_styles)
+    out.push_bytes(cell_styles.view_of())
+    bin_mark(mut out,620)
+    xs_begin(mut out,505,0)
+    bin_mark(mut out,506)
+    let tables: Vec<u8> = []
+    tables.push_u32_le(0u32)
+    push_wide(mut tables,"TableStyleMedium9")
+    push_wide(mut tables,"PivotStyleLight16")
+    bin_put(mut out,508,tables)
+    bin_mark(mut out,509)
+    bin_mark(mut out,279)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// One XLSX cell on its way to a BIFF12 record.
+priv struct XsCell {
+    key: u64,
+    style: u64 = 0,
+    kind: str = "",
+    value: str = "",
+    formula: str = "",
+    form: str = "",
+    ref: str = "",
+    has_value: bool = false,
+    has_formula: bool = false,
+}
+
+priv struct XsRow { style: u64 = 0, height: u64 = 0, flags: u64 = 0 }
+
+priv struct XsSheet {
+    code: str = "",
+    tab: Vec<u8> = [],
+    cols: Vec<Vec<u8>> = [],
+    rows: Map<u64,XsRow> = Map.new(),
+    cells: Vec<XsCell> = [],
+    merges: Vec<(u64,u64,u64,u64)> = [],
+}
+
+priv fn xs_read_sheet(source: [u8], strings: Vec<str>) -> XsSheet fails { Invalid } {
+    let s = XsSheet {}
+    let cell = XsCell { key: 0 }
+    let in_cell = false
+    let field = ""
+    let phonetic = false
+    let sc = xml.Scanner.new()
+    sc.push(source)
+    sc.finish()
+    loop {
+        let .Ok(step) = try sc.next() else { fail .File }
+        let .Token { token: t } = step else { break }
+        let buf = sc.buffer()
+        if t.kind is .Text {
+            if !in_cell { continue }
+            if field=="f" { cell.formula.push(xml.decode(t.content(buf))) }
+            else if field=="v" { cell.value.push(xml.decode(t.content(buf))) }
+            else if field=="t" && !phonetic { cell.value.push(xml.decode(t.content(buf))) }
+            continue
+        }
+        let tag = std.text.from_utf8_slice(t.local(buf)) ?? ""
+        let start = t.kind is .StartTag | .EmptyTag
+        let end = t.kind is .EndTag | .EmptyTag
+        if start {
+            if tag=="sheetPr" { s.code = attr(t,buf,"codeName") }
+            else if tag=="tabColor" { s.tab = xs_color(t,buf) }
+            else if tag=="col" {
+                let first = xs_num(t,buf,"min")
+                let last = xs_num(t,buf,"max")
+                if first>0 && first<=last && last<=16384 {
+                    let v: Vec<u8> = []
+                    v.push_u32_le((first-1).to_u32())
+                    v.push_u32_le((last-1).to_u32())
+                    let width = std.num.parse_f64(attr(t,buf,"width")) ?? 8.43
+                    v.push_u32_le(std.num.clamp((width*256.0+0.5).to_u64(),0,65280).to_u32())
+                    v.push_u32_le(xs_num(t,buf,"style").to_u32())
+                    let flags: u64 = 0
+                    if xs_flag(t,buf,"hidden",false) { flags |= 1 }
+                    if xs_flag(t,buf,"customWidth",false) { flags |= 2 }
+                    if xs_flag(t,buf,"bestFit",false) { flags |= 4 }
+                    flags |= (xs_num(t,buf,"outlineLevel") & 7) << 8
+                    if xs_flag(t,buf,"collapsed",false) { flags |= 4096 }
+                    v.push_u16_le(flags.to_u16())
+                    s.cols.push(v)
+                }
+            } else if tag=="row" {
+                let r = xs_num(t,buf,"r")
+                if r>0 && r<=1048576 {
+                    let row = XsRow {}
+                    let custom = xs_flag(t,buf,"customHeight",false)
+                    let ht = std.num.parse_f64(attr(t,buf,"ht")) ?? 0.0
+                    if custom && ht>0.0 {
+                        row.height = std.num.min((ht*20.0+0.5).to_u64(),8192)
+                        row.flags |= 32
+                    }
+                    if xs_flag(t,buf,"hidden",false) { row.flags |= 16 }
+                    row.flags |= xs_num(t,buf,"outlineLevel") & 7
+                    if xs_flag(t,buf,"collapsed",false) { row.flags |= 8 }
+                    if xs_flag(t,buf,"customFormat",false) {
+                        row.flags |= 64
+                        row.style = xs_num(t,buf,"s")
+                    }
+                    s.rows.insert(r-1,row)
+                }
+            } else if tag=="c" {
+                let .Ok(k) = try address(attr(t,buf,"r")) else { fail .File }
+                cell = XsCell { key: k, style: xs_num(t,buf,"s"), kind: attr(t,buf,"t") }
+                in_cell = true
+            } else if in_cell && tag=="f" {
+                cell.has_formula = true
+                cell.form = attr(t,buf,"t")
+                cell.ref = attr(t,buf,"ref")
+            } else if in_cell && (tag=="v" || tag=="is") { cell.has_value = true }
+            else if tag=="rPh" { phonetic = true }
+            else if tag=="mergeCell" {
+                let a = attr(t,buf,"ref")
+                if (try simple_area(a)) is .Ok(r) {
+                    s.merges.push((r.t,r.b,r.l,r.r))
+                }
+            }
+            if in_cell { field = tag.clone() }
+        }
+        if end {
+            if tag=="rPh" { phonetic = false }
+            if in_cell && tag!="c" { field = "" }
+            if tag=="c" && in_cell {
+                in_cell = false
+                field = ""
+                if cell.kind=="s" && !cell.has_formula {
+                    let i = std.num.parse_u64(cell.value) ?? std.u64.MAX
+                    if i>=strings.len() { fail .File }
+                    cell.value = strings[i].clone()
+                }
+                s.cells.push(std.mem.replace(mut cell,XsCell { key: 0 }))
+            }
+        }
+    }
+    s.cells.sort_by { a,b => if a.key<b.key { .Less } else if a.key>b.key { .Greater } else { .Equal } }
+    s
+}
+
+priv fn xs_cell_head(col: u64, style: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_u32_le(col.to_u32())
+    v.push_u32_le((style & 16777215).to_u32())
+    v
+}
+
+priv fn xs_formula_body(rgce: Vec<u8>, rgcb: Vec<u8>) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_u32_le(rgce.len().to_u32())
+    for b in rgce { v.push(b) }
+    v.push_u32_le(rgcb.len().to_u32())
+    for b in rgcb { v.push(b) }
+    v
+}
+
+// A formula cell record with its cached value.
+priv fn xs_formula_record(mut out: std.bytes.Bytes, c: XsCell, col: u64, rgce: Vec<u8>, rgcb: Vec<u8>) {
+    let v = xs_cell_head(col,c.style)
+    let kind: u64 = 9
+    if c.kind=="str" || c.kind=="inlineStr" || c.kind=="s" {
+        kind = 8
+        push_wide(mut v,c.value)
+    } else if c.kind=="b" {
+        kind = 10
+        v.push(if c.value=="1" || std.text.upper(c.value)=="TRUE" { 1u8 } else { 0u8 })
+    } else if c.kind=="e" {
+        kind = 11
+        v.push((bin_error_code(c.value) ?? 42).to_u8())
+    } else { push_f64(mut v,std.num.parse_f64(c.value) ?? 0.0) }
+    v.push_u16_le(0u16)
+    for b in xs_formula_body(rgce,rgcb) { v.push(b) }
+    bin_put(mut out,kind,v)
+}
+
+priv fn xs_exp(row: u64) -> Vec<u8> {
+    let v: Vec<u8> = [1u8]
+    v.push_u32_le(row.to_u32())
+    v
+}
+
+priv fn xs_area(mut v: Vec<u8>, r1: u64, r2: u64, c1: u64, c2: u64) {
+    v.push_u32_le(r1.to_u32())
+    v.push_u32_le(r2.to_u32())
+    v.push_u32_le(c1.to_u32())
+    v.push_u32_le(c2.to_u32())
+}
+
+priv fn xs_sheet_bin(s: XsSheet, pages: Vec<Page>, tab: u64, selected: bool, mut names: XlsbNames, sst: Map<str,u64>, mut reason: str) -> Vec<u8> fails { Invalid } {
+    let out = std.bytes.Bytes.new()
+    bin_mark(mut out,129)
+    let prop: Vec<u8> = [193u8,4u8,0u8]
+    if s.tab.len()==8 { for b in s.tab { prop.push(b) } } else { for _ in 0..8 { prop.push(0u8) } }
+    prop.push_u32_le(4294967295u32)
+    prop.push_u32_le(4294967295u32)
+    push_wide(mut prop,s.code)
+    bin_put(mut out,147,prop)
+    // The used range: cells, merges and formatted rows.
+    let r1: u64 = std.u64.MAX
+    let r2: u64 = 0
+    let c1: u64 = std.u64.MAX
+    let c2: u64 = 0
+    for c in s.cells {
+        r1 = std.num.min(r1,c.key/16384)
+        r2 = std.num.max(r2,c.key/16384)
+        c1 = std.num.min(c1,c.key%16384)
+        c2 = std.num.max(c2,c.key%16384)
+    }
+    let dim: Vec<u8> = []
+    if r1==std.u64.MAX { xs_area(mut dim,0,0,0,0) } else { xs_area(mut dim,r1,r2,c1,c2) }
+    bin_put(mut out,148,dim)
+    bin_mark(mut out,133)
+    let view: Vec<u8> = []
+    view.push_u16_le((924u64 | (if selected { 64u64 } else { 0u64 })).to_u16())
+    for x in [0u32,0u32,0u32] { view.push_u32_le(x) }
+    view.push(64u8)
+    view.push(0u8)
+    view.push_u16_le(0u16)
+    view.push_u16_le(100u16)
+    view.push_u16_le(0u16)
+    view.push_u16_le(0u16)
+    view.push_u16_le(0u16)
+    view.push_u32_le(0u32)
+    bin_put(mut out,137,view)
+    bin_mark(mut out,138)
+    bin_mark(mut out,134)
+    let fmt: Vec<u8> = []
+    fmt.push_u32_le(4294967295u32)
+    fmt.push_u16_le(8u16)
+    fmt.push_u16_le(300u16)
+    fmt.push_u16_le(0u16)
+    fmt.push(0u8)
+    fmt.push(0u8)
+    bin_put(mut out,485,fmt)
+    if !s.cols.is_empty() {
+        bin_mark(mut out,390)
+        for c in s.cols { bin_put(mut out,60,c) }
+        bin_mark(mut out,391)
+    }
+    bin_mark(mut out,145)
+    // Array formulas: the anchor cell for every cell they cover.
+    let arrays: Map<u64,u64> = Map.new()
+    for c in s.cells {
+        if c.form!="array" || c.ref.is_empty() { continue }
+        let .Ok(a) = try simple_area(c.ref) else { continue }
+        if a.t==a.b && a.l==a.r { continue }
+        if (a.b-a.t+1)*(a.r-a.l+1)>65536 { fail .File }
+        for y in a.t..=a.b { for x in a.l..=a.r { arrays.insert(y*16384+x,c.key) } }
+    }
+    let rows: Vec<u64> = s.rows.keys_view().to_vec()
+    for c in s.cells { rows.push(c.key/16384) }
+    for k in arrays.keys_view() { rows.push(k/16384) }
+    rows.sort()
+    let i: u64 = 0
+    let last_row = std.u64.MAX
+    // Cells in array ranges that the XLSX left out still belong to the array.
+    let cells: Vec<XsCell> = s.cells.clone()
+    let present: std.Set<u64> = std.Set.new()
+    for c in s.cells { let _ = present.insert(c.key) }
+    for k in arrays.keys_view() {
+        if !present.contains(k) { cells.push(XsCell { key: k, kind: "str", has_value: true }) }
+    }
+    cells.sort_by { a,b => if a.key<b.key { .Less } else if a.key>b.key { .Greater } else { .Equal } }
+    for row in rows {
+        if row==last_row { continue }
+        last_row = row
+        let attrs = s.rows.lookup(row) ?? XsRow {}
+        let hdr: Vec<u8> = []
+        hdr.push_u32_le(row.to_u32())
+        hdr.push_u32_le(attrs.style.to_u32())
+        hdr.push_u16_le((if attrs.height>0 { attrs.height } else { 300 }).to_u16())
+        hdr.push(0u8)
+        hdr.push(attrs.flags.to_u8())
+        hdr.push(0u8)
+        // Column spans of 1024-column blocks holding this row's cells.
+        let span_first: Vec<u64> = []
+        let span_last: Vec<u64> = []
+        let j = i
+        while j<cells.len() && cells[j].key/16384==row {
+            let col = cells[j].key%16384
+            if !span_first.is_empty() && span_first[span_first.len()-1]/1024==col/1024 {
+                span_last[span_last.len()-1] = col
+            } else {
+                span_first.push(col)
+                span_last.push(col)
+            }
+            j += 1
+        }
+        hdr.push_u32_le(span_first.len().to_u32())
+        for q in 0..span_first.len() {
+            hdr.push_u32_le(span_first[q].to_u32())
+            hdr.push_u32_le(span_last[q].to_u32())
+        }
+        bin_put(mut out,0,hdr)
+        while i<cells.len() && cells[i].key/16384==row {
+            let c = cells[i]
+            i += 1
+            let col = c.key%16384
+            if arrays.lookup(c.key) is .Some(anchor) {
+                xs_formula_record(mut out,c,col,xs_exp(anchor/16384),[])
+                if anchor==c.key {
+                    let text = xs_cell_formula(c,pages,tab)
+                    let (rgce,rgcb) = xs_encode(text,mut names,tab,XLSB_ARRAY,mut reason)?
+                    let a = simple_area(c.ref)?
+                    let v: Vec<u8> = []
+                    xs_area(mut v,a.t,a.b,a.l,a.r)
+                    v.push(0u8)
+                    for b in xs_formula_body(rgce,rgcb) { v.push(b) }
+                    bin_put(mut out,426,v)
+                }
+                continue
+            }
+            if c.has_formula || xs_raw_formula(c,pages,tab) {
+                if c.form=="dataTable" {
+                    reason = "What-if data tables"
+                    fail .File
+                }
+                let text = xs_cell_formula(c,pages,tab)
+                if text.is_empty() {
+                    reason = "Shared formulas without source text"
+                    fail .File
+                }
+                let (rgce,rgcb) = xs_encode(text,mut names,tab,XLSB_VALUE,mut reason)?
+                xs_formula_record(mut out,c,col,rgce,rgcb)
+                continue
+            }
+            let v = xs_cell_head(col,c.style)
+            if !c.has_value { bin_put(mut out,1,v) }
+            else if c.kind=="b" {
+                v.push(if c.value=="1" || std.text.upper(c.value)=="TRUE" { 1u8 } else { 0u8 })
+                bin_put(mut out,4,v)
+            } else if c.kind=="e" {
+                v.push((bin_error_code(c.value) ?? 42).to_u8())
+                bin_put(mut out,3,v)
+            } else if c.kind=="s" || c.kind=="inlineStr" || c.kind=="str" || c.kind=="d" {
+                v.push_u32_le((sst.get(c.value) ?? 0).to_u32())
+                bin_put(mut out,7,v)
+            } else {
+                let .Ok(x) = try std.num.parse_f64(c.value.trim()) else { fail .File }
+                push_f64(mut v,x)
+                bin_put(mut out,5,v)
+            }
+        }
+    }
+    bin_mark(mut out,146)
+    if !s.merges.is_empty() {
+        xs_begin(mut out,177,s.merges.len())
+        for (t,b,l,r) in s.merges {
+            let v: Vec<u8> = []
+            xs_area(mut v,t,b,l,r)
+            bin_put(mut out,176,v)
+        }
+        bin_mark(mut out,178)
+    }
+    let margins: Vec<u8> = []
+    for m in [0.7f64,0.7f64,0.75f64,0.75f64,0.3f64,0.3f64] { push_f64(mut margins,m) }
+    bin_put(mut out,476,margins)
+    bin_mark(mut out,130)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// A cell holds a formula in Sheets even where the XLSX shares it.
+priv fn xs_raw_formula(c: XsCell, pages: Vec<Page>, i: u64) -> bool {
+    if i>=pages.len() { return false }
+    let .Some(raw) = pages[i].data.raw.get_view(c.key) else { return false }
+    raw.starts_with("=")
+}
+
+priv fn xs_cell_formula(c: XsCell, pages: Vec<Page>, i: u64) -> str {
+    if xs_raw_formula(c,pages,i) {
+        let raw = pages[i].data.raw.get(c.key) ?? ""
+        return scoped_formula(raw[1..raw.len()].clone(),true,pages[i].shadowed)
+    }
+    if c.form=="shared" && c.formula.is_empty() { return "" }
+    c.formula.clone()
+}
+
+priv fn xs_encode(text: str, mut names: XlsbNames, tab: u64, root: u64, mut reason: str) -> (Vec<u8>,Vec<u8>) fails { Invalid } {
+    let why = ""
+    let .Ok(pair) = try xlsb_encode(text,mut names,tab,root,mut why) else {
+        reason = "$why in =$text"
+        fail .File
+    }
+    pair
+}
+
+priv struct XsName { name: str, scope: u64, hidden: bool, text: str }
+
+// Saves XLSX bytes, as workbook_bytes produces them, as an .xlsb package.
+// `pages` supply formula text for cells the XLSX shares or spills.
+priv fn xlsb_from_xlsx(xlsx: [u8], pages: Vec<Page>, mut reason: str) -> Vec<u8> fails { Invalid } {
+    let .Ok(z) = try zip.Archive.from_bytes_with(xlsx,xlsx_limits()) else { fail .File }
+    let main = "xl/workbook.xml"
+    let links = xb_rels(z,main)?
+    let workbook = xml_part(z,main)?
+    let sheet_names: Vec<str> = []
+    let sheet_ids: Vec<str> = []
+    let states: Vec<u64> = []
+    let defined: Vec<XsName> = []
+    let date1904 = false
+    let code = "ThisWorkbook"
+    let active: u64 = 0
+    let first: u64 = 0
+    let sc = xml.Scanner.new()
+        sc.push(workbook)
+        sc.finish()
+        let current: Option<XsName> = .None
+        loop {
+            let .Ok(step) = try sc.next() else { fail .File }
+            let .Token { token: t } = step else { break }
+            let buf = sc.buffer()
+            if t.kind is .Text {
+                if current is .Some(n) {
+                    let more = n.clone()
+                    more.text.push(xml.decode(t.content(buf)))
+                    current = .Some(more)
+                }
+                continue
+            }
+            let tag = std.text.from_utf8_slice(t.local(buf)) ?? ""
+            if t.kind is .StartTag | .EmptyTag {
+                if tag=="workbookPr" {
+                    date1904 = xs_flag(t,buf,"date1904",false)
+                    let c = attr(t,buf,"codeName")
+                    if !c.is_empty() { code = c }
+                } else if tag=="workbookView" {
+                    active = xs_num(t,buf,"activeTab")
+                    first = xs_num(t,buf,"firstSheet")
+                } else if tag=="sheet" {
+                    sheet_names.push(attr(t,buf,"name"))
+                    sheet_ids.push(attr(t,buf,"id"))
+                    let st = attr(t,buf,"state")
+                    states.push(if st=="hidden" { 1 } else if st=="veryHidden" { 2 } else { 0 })
+                } else if tag=="definedName" && t.kind is .StartTag {
+                    let scope = attr(t,buf,"localSheetId")
+                    let macro = xs_flag(t,buf,"function",false) || xs_flag(t,buf,"vbProcedure",false) || xs_flag(t,buf,"xlm",false)
+                    if !macro {
+                        current = .Some(XsName { name: attr(t,buf,"name"), scope: if scope.is_empty() { std.u64.MAX } else { std.num.parse_u64(scope) ?? std.u64.MAX }, hidden: xs_flag(t,buf,"hidden",false), text: "" })
+                    }
+                }
+            }
+            if t.kind is .EndTag && tag=="definedName" {
+                if std.mem.take(mut current) is .Some(n) { defined.push(n) }
+            }
+    }
+    if sheet_names.is_empty() { fail .File }
+    let strings: Vec<str> = []
+    let temp = page("")
+    for id in links.keys_view() {
+        let (kind,path) = links.get(id) ?? ("","")
+        if kind=="sharedStrings" && z.find(path).is_some() { scan(part(z,path)?,mut temp,mut strings,"strings")? }
+    }
+    let names = XlsbNames { funcs: xlsb_funcs() }
+    for i in 0..sheet_names.len() { names.sheets.insert(std.text.upper(sheet_names[i]),i) }
+    for n in defined {
+        names.count += 1
+        let key = std.text.upper(n.name)
+        names.names.insert("${if n.scope==std.u64.MAX { "" } else { "${n.scope}" }}:$key",names.count)
+    }
+    let sheets: Vec<XsSheet> = []
+    let sst: Map<str,u64> = Map.new()
+    let sst_list: Vec<str> = []
+    let total: u64 = 0
+    for i in 0..sheet_names.len() {
+        let .Some((kind,path)) = links.lookup(sheet_ids[i]) else { fail .File }
+        if kind!="worksheet" {
+            reason = "Chart sheets and macro sheets"
+            fail .File
+        }
+        let s = xs_read_sheet(part(z,path)?,strings)?
+        for c in s.cells {
+            if c.has_formula || !c.has_value { continue }
+            if c.kind=="s" || c.kind=="inlineStr" || c.kind=="str" || c.kind=="d" {
+                total += 1
+                if !sst.contains(c.value) {
+                    sst.insert(c.value.clone(),sst_list.len())
+                    sst_list.push(c.value.clone())
+                }
+            }
+        }
+        sheets.push(move s)
+    }
+    let out = zip.Archive.new()
+    let ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    let start = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    let types = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"bin\" ContentType=\"application/vnd.ms-excel.sheet.binary.macroEnabled.main\"/><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+    types.push("<Override PartName=\"/xl/workbook.bin\" ContentType=\"application/vnd.ms-excel.sheet.binary.macroEnabled.main\"/><Override PartName=\"/xl/styles.bin\" ContentType=\"application/vnd.ms-excel.styles\"/>")
+    let rels = start.clone()
+    for i in 0..sheets.len() {
+        let n = i+1
+        let bin = xs_sheet_bin(sheets[i],pages,i,i==active,mut names,sst,mut reason)?
+        store_part(mut out,"xl/worksheets/sheet$n.bin",bin)?
+        rels.push("<Relationship Id=\"rId$n\" Type=\"$ns/worksheet\" Target=\"worksheets/sheet$n.bin\"/>")
+        types.push("<Override PartName=\"/xl/worksheets/sheet$n.bin\" ContentType=\"application/vnd.ms-excel.worksheet\"/>")
+    }
+    // Defined names, then hidden names for future functions formulas used.
+    let name_records: Vec<Vec<u8>> = []
+    for n in defined {
+        let v: Vec<u8> = []
+        let builtin = n.name.starts_with("_xlnm.")
+        let flags: u64 = (if n.hidden { 1 } else { 0 }) | (if builtin { 32 } else { 0 })
+        v.push_u32_le(flags.to_u32())
+        v.push(0u8)
+        v.push_u32_le((if n.scope==std.u64.MAX { 4294967295 } else { n.scope }).to_u32())
+        push_wide(mut v,if builtin { n.name[6..n.name.len()].clone() } else { n.name.clone() })
+        let (rgce,rgcb) = xs_encode(n.text,mut names,if n.scope==std.u64.MAX { 0 } else { n.scope },XLSB_REF,mut reason)?
+        for b in xs_formula_body(rgce,rgcb) { v.push(b) }
+        push_null_wide(mut v)
+        name_records.push(v)
+    }
+    for f in names.functions {
+        let v: Vec<u8> = []
+        v.push_u32_le((3u64+(if f.starts_with("_xlfn.") { 131072u64 } else { 0u64 })).to_u32())
+        v.push(0u8)
+        v.push_u32_le(4294967295u32)
+        push_wide(mut v,f)
+        for b in xs_formula_body([28u8,29u8],[]) { v.push(b) }
+        push_null_wide(mut v)
+        name_records.push(v)
+    }
+    let wb = std.bytes.Bytes.new()
+    bin_mark(mut wb,131)
+    let version: Vec<u8> = Vec.filled(16,0u8)
+    for s in ["xl","7","7","24430"] { push_wide(mut version,s) }
+    bin_put(mut wb,128,version)
+    let prop: Vec<u8> = []
+    prop.push_u32_le(if date1904 { 1u32 } else { 0u32 })
+    prop.push_u32_le(0u32)
+    push_wide(mut prop,code)
+    bin_put(mut wb,153,prop)
+    bin_mark(mut wb,135)
+    let bv: Vec<u8> = []
+    for x in [0u32,0u32,28800u32,17600u32,600u32] { bv.push_u32_le(x) }
+    bv.push_u32_le(std.num.min(first,sheets.len()-1).to_u32())
+    bv.push_u32_le(std.num.min(active,sheets.len()-1).to_u32())
+    bv.push(120u8)
+    bin_put(mut wb,158,bv)
+    bin_mark(mut wb,136)
+    bin_mark(mut wb,143)
+    for i in 0..sheets.len() {
+        let v: Vec<u8> = []
+        v.push_u32_le(states[i].to_u32())
+        v.push_u32_le((i+1).to_u32())
+        push_wide(mut v,"rId${i+1}")
+        push_wide(mut v,sheet_names[i])
+        bin_put(mut wb,156,v)
+    }
+    bin_mark(mut wb,144)
+    if !names.xti.is_empty() {
+        bin_mark(mut wb,353)
+        bin_mark(mut wb,357)
+        let v: Vec<u8> = []
+        v.push_u32_le(names.xti.len().to_u32())
+        for (a,b) in names.xti {
+            v.push_u32_le(0u32)
+            v.push_u32_le(a.to_u32())
+            v.push_u32_le(b.to_u32())
+        }
+        bin_put(mut wb,362,v)
+        bin_mark(mut wb,354)
+    }
+    for v in name_records { bin_put(mut wb,39,v) }
+    bin_mark(mut wb,132)
+    store_part(mut out,"xl/workbook.bin",wb.view_of())?
+    let sst_bin = std.bytes.Bytes.new()
+    let head: Vec<u8> = []
+    head.push_u32_le(total.to_u32())
+    head.push_u32_le(sst_list.len().to_u32())
+    bin_put(mut sst_bin,159,head)
+    for s in sst_list {
+        let v: Vec<u8> = [0u8]
+        push_wide(mut v,s)
+        bin_put(mut sst_bin,19,v)
+    }
+    bin_mark(mut sst_bin,160)
+    store_part(mut out,"xl/sharedStrings.bin",sst_bin.view_of())?
+    let n = sheets.len()
+    rels.push("<Relationship Id=\"rId${n+1}\" Type=\"$ns/styles\" Target=\"styles.bin\"/>")
+    rels.push("<Relationship Id=\"rId${n+2}\" Type=\"$ns/sharedStrings\" Target=\"sharedStrings.bin\"/>")
+    types.push("<Override PartName=\"/xl/sharedStrings.bin\" ContentType=\"application/vnd.ms-excel.sharedStrings\"/>")
+    let styled = false
+    for id in links.keys_view() {
+        let (kind,path) = links.get(id) ?? ("","")
+        if z.find(path).is_none() { continue }
+        if kind=="styles" {
+            store_part(mut out,"xl/styles.bin",xs_styles(part(z,path)?)?)?
+            styled = true
+        } else if kind=="theme" {
+            store_part(mut out,"xl/theme/theme1.xml",part(z,path)?)?
+            rels.push("<Relationship Id=\"rId${n+3}\" Type=\"$ns/theme\" Target=\"theme/theme1.xml\"/>")
+            types.push("<Override PartName=\"/xl/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>")
+        } else if kind=="vbaProject" {
+            store_part(mut out,"xl/vbaProject.bin",part(z,path)?)?
+            rels.push("<Relationship Id=\"rId${n+4}\" Type=\"http://schemas.microsoft.com/office/2006/relationships/vbaProject\" Target=\"vbaProject.bin\"/>")
+            types.push("<Override PartName=\"/xl/vbaProject.bin\" ContentType=\"application/vnd.ms-office.vbaProject\"/>")
+        }
+    }
+    if !styled { store_part(mut out,"xl/styles.bin",xs_styles(default_styles())?)? }
+    rels.push("</Relationships>")
+    types.push("</Types>")
+    store_part(mut out,"[Content_Types].xml",types)?
+    store_part(mut out,"_rels/.rels","$start<Relationship Id=\"rId1\" Type=\"$ns/officeDocument\" Target=\"xl/workbook.bin\"/></Relationships>")?
+    store_part(mut out,"xl/_rels/workbook.bin.rels",rels)?
+    out.to_bytes()
+}

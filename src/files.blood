@@ -26,10 +26,10 @@ priv fn delimited(data: [u8], tsv: bool) -> Page fails { Invalid } {
 
 priv fn load(mut b: Book, path: str) needs { std.sys.Fs } {
     let extension = std.text.ascii_lower_str(path)
-    // Macro-enabled packages open as workbooks. Developer > Visual Basic
-    // inspects their project. Binary workbooks remain inspector-only.
+    // Macro-enabled packages, binary workbooks included, open as workbooks.
+    // Developer > Visual Basic inspects their project.
     if extension.ends_with(".bas") || extension.ends_with(".vba") || extension.ends_with(".cls") ||
-        extension.ends_with(".frm") || extension.ends_with(".xlsb") || extension.ends_with("vbaproject.bin") {
+        extension.ends_with(".frm") || extension.ends_with("vbaproject.bin") {
         b.inspector = .Some(vba_inspector_open(path,vba_inspect_file(path)))
         return
     }
@@ -43,7 +43,15 @@ priv fn load_workbook(mut b: Book,path: str) -> bool needs { std.sys.Fs } {
     let pages: Vec<Page> = []
     let session = MacroSession {}
     let queries = WorkbookQueries {}
-    if workbook_package_path(lower) {
+    // A binary workbook opens as the XLSX package it translates to.
+    let lost: u64 = 0
+    if lower.ends_with(".xlsb") {
+        let .Ok(opened) = try xlsb_to_xlsx(data) else { b.info = "Invalid XLSB"
+            return false }
+        lost = opened.lost
+        data = opened.xlsx
+    }
+    if workbook_package_path(lower) || lower.ends_with(".xlsb") {
         let .Ok(sheets) = try unpack(data) else { b.info = "Invalid XLSX"
             return false }
         queries = read_queries(data,sheets)
@@ -78,6 +86,7 @@ priv fn load_workbook(mut b: Book,path: str) -> bool needs { std.sys.Fs } {
     b.print_options.index = 0
     b.info = std.path.file_name(path) ?? "Opened"
     if b.pages[0].data.external_count>0 { b.info = "External links use saved values only. Data may be out of date" }
+    if lost>0 { b.info = "$lost formulas in this .xlsb could not be read and keep their saved values" }
     remember_book(mut b.recent,path)
     macro_opened(mut b)
     true
@@ -93,7 +102,7 @@ priv fn backup_workbook(path: str) -> str needs { std.sys.Fs } fails { Invalid }
     let opts = std.sys.CopyOptions { overwrite: .FailIfExists }
     // Keep the original package type so a macro-enabled backup still opens.
     let lower = std.text.ascii_lower_str(path)
-    let kind = if workbook_package_path(lower) { lower[lower.len()-4..lower.len()].clone() } else { "xlsx" }
+    let kind = if workbook_package_path(lower) || lower.ends_with(".xlsb") { lower[lower.len()-4..lower.len()].clone() } else { "xlsx" }
     for i in 1..=10000 {
         let name = "$path.backup-$i.$kind"
         if (try std.sys.Fs.copy_file_with(path,name,opts)) is .Err(e) {
@@ -120,7 +129,7 @@ priv fn workbook_bytes(b: Book) -> Vec<u8> fails { Invalid } {
 priv fn files(mut b: Book, msg: Msg) needs { std.sys.Fs, ui.desktop.Host } {
     if msg is .Open {
         let path = if std.os.linux() { b.file_path.clone() } else {
-            let .Some(paths) = ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: ["xlsx","xlsm","xltx","xltm","xlam","csv","tsv"] }) ?? .None else { return }
+            let .Some(paths) = ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: ["xlsx","xlsm","xlsb","xltx","xltm","xlam","csv","tsv"] }) ?? .None else { return }
             if paths.is_empty() { return }
             paths[0].clone()
         }
@@ -129,6 +138,9 @@ priv fn files(mut b: Book, msg: Msg) needs { std.sys.Fs, ui.desktop.Host } {
     }
     let macro = !(msg is .Csv | .Tsv | .Pdf) && book_has_vba(b)
     let extensions = save_extensions(msg,macro)
+    // A binary workbook offers its own type first.
+    let binary = std.text.ascii_lower_str(b.path).ends_with(".xlsb") && !(msg is .Csv | .Tsv | .Pdf)
+    if binary { extensions = ["xlsb","xlsm","xlsx"] }
     let path = if msg is .Pdf && !b.pdf_probe.is_empty() {
         b.pdf_probe.clone()
     } else if msg is .Save && b.saved_here {
@@ -142,7 +154,10 @@ priv fn files(mut b: Book, msg: Msg) needs { std.sys.Fs, ui.desktop.Host } {
         b.file_path.clone()
     } else {
         let name = suggested_filename(b.path,msg)
-        if macro { name = macro_suggested_path(name) }
+        if binary {
+            let dot = std.text.rfind(name,".") ?? name.len()
+            name = "${name[0..dot]}.xlsb"
+        } else if macro { name = macro_suggested_path(name) }
         let .Some(path) = ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some(name), allowed_extensions: extensions }) ?? .None else { return }
         path.clone()
     }
@@ -158,7 +173,7 @@ priv fn workbook_package_path(lower: str) -> bool {
 // lists the macro-enabled type first so the default keeps its code.
 priv fn save_extensions(msg: Msg,macro: bool) -> Vec<str> {
     if msg is .Csv | .Tsv | .Pdf { return [export_extension(msg)] }
-    if macro { ["xlsm","xlsx"] } else { ["xlsx","xlsm"] }
+    if macro { ["xlsm","xlsx","xlsb"] } else { ["xlsx","xlsm","xlsb"] }
 }
 
 priv fn export_extension(msg: Msg) -> str {
@@ -197,7 +212,8 @@ priv fn save_to(mut b: Book, msg: Msg, path: str) needs { std.sys.Fs } {
 
 priv fn save_package(mut b: Book, msg: Msg, path: str) needs { std.sys.Fs } {
     let macro = macro_extension(path)
-    let ext = if msg is .Csv | .Tsv { export_extension(msg) } else if macro { "xlsm" } else { "xlsx" }
+    let binary = std.text.ascii_lower_str(path).ends_with(".xlsb")
+    let ext = if msg is .Csv | .Tsv { export_extension(msg) } else if binary { "xlsb" } else if macro { "xlsm" } else { "xlsx" }
     if msg is .SaveCopy && std.text.upper(path)==std.text.upper(b.path) {
         b.info = "Choose a different name for the copy"
         return
@@ -214,11 +230,15 @@ priv fn save_package(mut b: Book, msg: Msg, path: str) needs { std.sys.Fs } {
             b.info = "Excel 4.0 macro sheets need a macro-enabled workbook. Save as .xlsm"
             return
         }
+        if binary && package_has_macro_sheets(b.original_xlsx) {
+            b.info = "Excel 4.0 macro sheets cannot be saved as .xlsb yet. Save as .xlsm"
+            return
+        }
         let .Ok(bytes) = try workbook_bytes(b) else { b.info = "Cannot encode XLSX"
             return }
         let .Ok(typed) = try macro_package(bytes,macro) else { b.info = "Cannot encode XLSX"
             return }
-        if macro && b.macros.edited {
+        let package = if macro && b.macros.edited {
             // Write the edited project. A failure leaves the file unsaved.
             let .Ok(project) = try xlsm_write_project(typed,b.macros.sources,macro_project_seed(b.macros.sources,path)) else {
                 b.info = "Cannot save the VBA project. Check the module names and that code uses Windows-1252 characters."
@@ -226,6 +246,15 @@ priv fn save_package(mut b: Book, msg: Msg, path: str) needs { std.sys.Fs } {
             }
             project
         } else { typed }
+        // .xlsb writes the same workbook as binary parts.
+        if binary {
+            let reason = ""
+            let .Ok(bin) = try xlsb_from_xlsx(package,b.pages,mut reason) else {
+                b.info = if reason.is_empty() { "Cannot encode XLSB" } else { "Cannot save as .xlsb: $reason. Save as .xlsx instead" }
+                return
+            }
+            bin
+        } else { package }
     }
     let backup = if msg is .Save | .SaveAs | .SaveCopy {
         let .Ok(name) = try backup_workbook(path) else {

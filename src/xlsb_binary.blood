@@ -1,0 +1,163 @@
+namespace sheets
+
+// BIFF12, the record format of Excel Binary Workbook (.xlsb) parts. Each
+// record is a type (1 or 2 bytes) and a payload size (1 to 4 bytes), both
+// little-endian groups of 7 bits with the high bit set on all but the last
+// byte, followed by the payload. A record keeps offsets into its part.
+@derive(Copy)
+priv struct BinRecord { kind: u64, at: u64, len: u64 }
+
+priv fn bin_varint(data: [u8], mut at: u64, max: u64) -> u64 fails { Invalid } {
+    let value: u64 = 0
+    for i in 0..max {
+        if at>=data.len() { fail .File }
+        let b = data[at].to_u64()
+        at += 1
+        value |= (b & 127) << (7*i)
+        if b<128 { return value }
+    }
+    fail .File
+}
+
+priv fn bin_records(data: [u8]) -> Vec<BinRecord> fails { Invalid } {
+    let out: Vec<BinRecord> = []
+    let at: u64 = 0
+    while at<data.len() {
+        let kind = bin_varint(data,mut at,2)?
+        let len = bin_varint(data,mut at,4)?
+        if at+len>data.len() { fail .File }
+        out.push(BinRecord { kind, at, len })
+        at += len
+    }
+    out
+}
+
+// The payload of one record as a slice of its part.
+priv fn bin_body(data: [u8], r: BinRecord) -> [u8] { data[r.at..r.at+r.len] }
+
+priv fn bin_put(mut out: std.bytes.Bytes, kind: u64, body: [u8]) {
+    if kind<128 { out.push_byte(kind.to_u8()) }
+    else {
+        out.push_byte(((kind & 127) | 128).to_u8())
+        out.push_byte((kind >> 7).to_u8())
+    }
+    let n = body.len()
+    for _ in 0..4 {
+        let b = n & 127
+        n = n >> 7
+        if n>0 { out.push_byte((b | 128).to_u8()) }
+        else {
+            out.push_byte(b.to_u8())
+            break
+        }
+    }
+    out.push_bytes(body)
+}
+
+// A record without a payload, such as the begin and end markers.
+priv fn bin_mark(mut out: std.bytes.Bytes, kind: u64) { bin_put(mut out,kind,[]) }
+
+// Readers past the end of a payload see zero bytes, so optional trailing
+// fields written by other versions of Excel never trap.
+priv fn bin_u8(d: [u8], at: u64) -> u64 { if at<d.len() { d[at].to_u64() } else { 0 } }
+priv fn bin_u16(d: [u8], at: u64) -> u64 { bin_u8(d,at) | bin_u8(d,at+1) << 8 }
+priv fn bin_u32(d: [u8], at: u64) -> u64 { bin_u16(d,at) | bin_u16(d,at+2) << 16 }
+priv fn bin_i32(d: [u8], at: u64) -> i64 {
+    let v = bin_u32(d,at)
+    if v>=2147483648 { v.to_i64()-4294967296 } else { v.to_i64() }
+}
+priv fn bin_f64(d: [u8], at: u64) -> f64 { std.f64.from_bits(bin_u32(d,at) | bin_u32(d,at+4) << 32) }
+
+// XLWideString: a 32-bit count of UTF-16 code units, then the units. The
+// nullable form uses 0xFFFFFFFF for no string. `at` moves past it.
+priv fn bin_text(d: [u8], mut at: u64) -> str fails { Invalid } {
+    let n = bin_u32(d,at)
+    at += 4
+    if n==4294967295 { return "" }
+    if n>16777216 || at+2*n>d.len() { fail .File }
+    let units: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n { units.push((d[at+2*i].to_u64() | d[at+2*i+1].to_u64() << 8).to_u16()) }
+    at += 2*n
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+// A string of 16-bit count, as in PtgStr and array constants.
+priv fn bin_short_text(d: [u8], mut at: u64) -> str fails { Invalid } {
+    let n = bin_u16(d,at)
+    at += 2
+    if at+2*n>d.len() { fail .File }
+    let units: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n { units.push((d[at+2*i].to_u64() | d[at+2*i+1].to_u64() << 8).to_u16()) }
+    at += 2*n
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+priv fn push_wide(mut v: Vec<u8>, s: str) {
+    let units = std.utf16.utf8_to_utf16(s)
+    v.push_u32_le(units.len().to_u32())
+    for u in units { v.push_u16_le(u) }
+}
+
+priv fn push_null_wide(mut v: Vec<u8>) { v.push_u32_le(4294967295u32) }
+
+priv fn push_f64(mut v: Vec<u8>, x: f64) { v.push_u64_le(std.f64.to_bits(x)) }
+
+// RkNumber: bit 0 divides by 100, bit 1 marks a signed 30-bit integer,
+// otherwise the 30 high bits are the high bits of an IEEE double.
+priv fn bin_rk(x: u64) -> f64 {
+    let v: f64 = if x & 2 != 0 {
+        let n = x >> 2
+        if n >= 536870912 { (n.to_i64()-1073741824).to_f64() } else { n.to_f64() }
+    } else { std.f64.from_bits((x & 4294967292) << 32) }
+    if x & 1 != 0 { v/100.0 } else { v }
+}
+
+// Cell errors as BErr codes and the text Excel shows for them.
+priv fn bin_error_text(code: u64) -> str {
+    if code==0 { "#NULL!" } else if code==7 { "#DIV/0!" } else if code==15 { "#VALUE!" } else if code==23 { "#REF!" }
+    else if code==29 { "#NAME?" } else if code==36 { "#NUM!" } else if code==43 { "#GETTING_DATA" } else { "#N/A" }
+}
+
+priv fn bin_error_code(text: str) -> Option<u64> {
+    let u = std.text.upper(text)
+    if u=="#NULL!" { .Some(0) } else if u=="#DIV/0!" { .Some(7) } else if u=="#VALUE!" { .Some(15) } else if u=="#REF!" { .Some(23) }
+    else if u=="#NAME?" { .Some(29) } else if u=="#NUM!" { .Some(36) } else if u=="#N/A" { .Some(42) } else if u=="#GETTING_DATA" { .Some(43) } else { .None }
+}
+
+// Numbers in XML attributes, cached values and formula text: the shortest
+// round-trip digits, with Excel's exponent spelling.
+priv fn bin_number_text(x: f64) -> str {
+    if x==0.0 { return "0" }
+    let s = "$x"
+    if s.ends_with(".0") { s = s[0..s.len()-2].clone() }
+    if (try s.find("e")) is .Ok(i) {
+        let mantissa = s[0..i].clone()
+        if mantissa.ends_with(".0") { mantissa = mantissa[0..mantissa.len()-2].clone() }
+        let exp = s[i+1..s.len()].clone()
+        let sign = if exp.starts_with("-") { "" } else { "+" }
+        return "${mantissa}E$sign$exp"
+    }
+    s
+}
+
+test "BIFF12 record headers use 7-bit groups" {
+    let out = std.bytes.Bytes.new()
+    bin_put(mut out,278,[])
+    bin_put(mut out,5,[1u8,2u8])
+    let big: Vec<u8> = Vec.filled(200,7u8)
+    bin_put(mut out,1024,big)
+    let data = std.bytes.Bytes.into_vec(move out)
+    assert data[0]==150 && data[1]==2 && data[2]==0
+    let recs = bin_records(data)?
+    assert recs.len()==3 && recs[0].kind==278 && recs[1].kind==5 && recs[1].len==2 && recs[2].kind==1024 && recs[2].len==200
+    assert bin_rk(1072693248)==1.0 && bin_rk(2+(5 << 2))==5.0 && bin_rk(3+(1234 << 2))==12.34
+    assert bin_rk(((1073741823) << 2) | 2)==-1.0
+    assert bin_number_text(0.1)=="0.1" && bin_number_text(12.0)=="12" && bin_number_text(1e20)=="1E+20" && bin_number_text(2.5e-7)=="2.5E-7"
+}
+
+test "wide strings round trip through UTF-16" {
+    let v: Vec<u8> = []
+    push_wide(mut v,"Café 😀")
+    let at: u64 = 0
+    assert bin_text(v,mut at)?=="Café 😀" && at==v.len()
+}

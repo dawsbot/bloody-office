@@ -1,0 +1,977 @@
+namespace sheets
+
+// BIFF12 parsed formulas: Ptg tokens in reverse Polish order (rgce) and the
+// extra data of array constants (rgcb). Formula text is the XLSX form
+// workbook_formula reads and writes, without the leading equals sign.
+
+// Node kinds of a parsed formula.
+priv const FK_NUM: u64 = 1
+priv const FK_STR: u64 = 2
+priv const FK_BOOL: u64 = 3
+priv const FK_ERR: u64 = 4
+priv const FK_MISS: u64 = 5
+priv const FK_REF: u64 = 6
+priv const FK_AREA: u64 = 7
+priv const FK_REFERR: u64 = 8
+priv const FK_NAME: u64 = 9
+priv const FK_ARRAY: u64 = 10
+priv const FK_UNARY: u64 = 11
+priv const FK_BINARY: u64 = 12
+priv const FK_PAREN: u64 = 13
+priv const FK_CALL: u64 = 14
+
+// `op` holds the operator token, error code or boolean. References keep
+// rows and columns from zero with bit flags for relative parts: 1 first
+// row, 2 first column, 4 last row, 8 last column.
+priv struct FNode {
+    kind: u64,
+    op: u64 = 0,
+    num: f64 = 0.0,
+    text: str = "",
+    kids: Vec<u64> = [],
+    sheet: str = "",
+    sheet_last: str = "",
+    r1: u64 = 0, c1: u64 = 0, r2: u64 = 0, c2: u64 = 0,
+    rel: u64 = 0,
+    rows: u64 = 0, cols: u64 = 0,
+}
+
+priv struct FParse { s: str, at: u64 = 0, nodes: Vec<FNode> = [], reason: str = "" }
+
+priv fn fp_add(mut p: FParse, move n: FNode) -> u64 {
+    p.nodes.push(move n)
+    p.nodes.len()-1
+}
+
+priv fn fp_peek(p: FParse) -> u64 { if p.at<p.s.len() { p.s.byte(p.at).to_u64() } else { 0 } }
+
+priv fn fp_ws(mut p: FParse) -> bool {
+    let start = p.at
+    while p.at<p.s.len() && (p.s.byte(p.at)==32 || p.s.byte(p.at)==10 || p.s.byte(p.at)==13 || p.s.byte(p.at)==9) { p.at += 1 }
+    p.at>start
+}
+
+priv fn fp_fail(mut p: FParse, why: str) fails { Invalid } {
+    if p.reason.is_empty() { p.reason = why.clone() }
+    fail .File
+}
+
+priv fn fp_binary(mut p: FParse, op: u64, a: u64, b: u64) -> u64 {
+    fp_add(mut p,FNode { kind: FK_BINARY, op, kids: [a,b] })
+}
+
+priv fn fp_expr(mut p: FParse) -> u64 fails { Invalid } {
+    let left = fp_concat(mut p)?
+    loop {
+        let _ = fp_ws(mut p)
+        let c = fp_peek(p)
+        let n = if p.at+1<p.s.len() { p.s.byte(p.at+1).to_u64() } else { 0 }
+        let (op,width): (u64,u64) = if c==60 && n==61 { (10,2) } else if c==62 && n==61 { (12,2) } else if c==60 && n==62 { (14,2) }
+            else if c==60 { (9,1) } else if c==62 { (13,1) } else if c==61 { (11,1) } else { (0,0) }
+        if op==0 { return left }
+        p.at += width
+        let right = fp_concat(mut p)?
+        left = fp_binary(mut p,op,left,right)
+    }
+}
+
+priv fn fp_concat(mut p: FParse) -> u64 fails { Invalid } {
+    let left = fp_add_sub(mut p)?
+    loop {
+        let _ = fp_ws(mut p)
+        if fp_peek(p)!=38 { return left }
+        p.at += 1
+        let right = fp_add_sub(mut p)?
+        left = fp_binary(mut p,8,left,right)
+    }
+}
+
+priv fn fp_add_sub(mut p: FParse) -> u64 fails { Invalid } {
+    let left = fp_mul(mut p)?
+    loop {
+        let _ = fp_ws(mut p)
+        let c = fp_peek(p)
+        if c!=43 && c!=45 { return left }
+        p.at += 1
+        let right = fp_mul(mut p)?
+        left = fp_binary(mut p,if c==43 { 3 } else { 4 },left,right)
+    }
+}
+
+priv fn fp_mul(mut p: FParse) -> u64 fails { Invalid } {
+    let left = fp_pow(mut p)?
+    loop {
+        let _ = fp_ws(mut p)
+        let c = fp_peek(p)
+        if c!=42 && c!=47 { return left }
+        p.at += 1
+        let right = fp_pow(mut p)?
+        left = fp_binary(mut p,if c==42 { 5 } else { 6 },left,right)
+    }
+}
+
+// Excel evaluates ^ from left to right.
+priv fn fp_pow(mut p: FParse) -> u64 fails { Invalid } {
+    let left = fp_percent(mut p)?
+    loop {
+        let _ = fp_ws(mut p)
+        if fp_peek(p)!=94 { return left }
+        p.at += 1
+        let right = fp_percent(mut p)?
+        left = fp_binary(mut p,7,left,right)
+    }
+}
+
+priv fn fp_percent(mut p: FParse) -> u64 fails { Invalid } {
+    let x = fp_unary(mut p)?
+    loop {
+        let _ = fp_ws(mut p)
+        if fp_peek(p)!=37 { return x }
+        p.at += 1
+        x = fp_add(mut p,FNode { kind: FK_UNARY, op: 20, kids: [x] })
+    }
+}
+
+// Negation binds more tightly than ^ and %, so -2^2 is 4.
+priv fn fp_unary(mut p: FParse) -> u64 fails { Invalid } {
+    let _ = fp_ws(mut p)
+    let c = fp_peek(p)
+    if c==45 || c==43 {
+        p.at += 1
+        let x = fp_unary(mut p)?
+        return fp_add(mut p,FNode { kind: FK_UNARY, op: if c==45 { 19 } else { 18 }, kids: [x] })
+    }
+    fp_isect(mut p)?
+}
+
+// A space between two references intersects them.
+priv fn fp_isect(mut p: FParse) -> u64 fails { Invalid } {
+    let left = fp_range(mut p)?
+    loop {
+        let save = p.at
+        if !fp_ws(mut p) { return left }
+        let c = fp_peek(p)
+        let starts = c==36 || c==39 || c==40 || c==95 || c>=128 || (c>=65 && c<=90) || (c>=97 && c<=122)
+        if !starts || p.at>=p.s.len() {
+            p.at = save
+            return left
+        }
+        let right = fp_range(mut p)?
+        left = fp_binary(mut p,15,left,right)
+    }
+}
+
+priv fn fp_range(mut p: FParse) -> u64 fails { Invalid } {
+    let left = fp_primary(mut p)?
+    while fp_peek(p)==58 {
+        p.at += 1
+        let right = fp_primary(mut p)?
+        left = fp_binary(mut p,17,left,right)
+    }
+    left
+}
+
+priv fn fp_word_byte(c: u64) -> bool {
+    (c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==95 || c==46 || c==36 || c==92 || c==63 || c>=128
+}
+
+priv fn fp_word(mut p: FParse) -> str {
+    let start = p.at
+    while p.at<p.s.len() && fp_word_byte(p.s.byte(p.at).to_u64()) { p.at += 1 }
+    p.s[start..p.at].clone()
+}
+
+// A1 parts: optional $, letters, optional $, digits. `row` or `col` may be
+// absent for whole columns and rows. Returns (row, col, rel bits, parts)
+// where parts is 1 for a column, 2 for a row and 3 for a cell.
+priv fn fp_cell(w: str) -> Option<(u64,u64,u64,u64)> {
+    let i: u64 = 0
+    let rel: u64 = 0
+    let parts: u64 = 0
+    let col_abs = i<w.len() && w.byte(i)==36
+    if col_abs { i += 1 }
+    let col: u64 = 0
+    let letters: u64 = 0
+    while i<w.len() && std.text.is_ascii_alpha(w.byte(i)) {
+        col = col*26+(std.text.ascii_upper(w.byte(i))-64).to_u64()
+        letters += 1
+        i += 1
+        if letters>3 { return .None }
+    }
+    if letters>0 {
+        if col>16384 { return .None }
+        parts |= 1
+        if !col_abs { rel |= 2 }
+    } else if col_abs { return .None }
+    let row_abs = i<w.len() && w.byte(i)==36
+    if row_abs { i += 1 }
+    let row: u64 = 0
+    let digits: u64 = 0
+    while i<w.len() && std.text.is_ascii_digit(w.byte(i)) {
+        row = row*10+(w.byte(i)-48).to_u64()
+        digits += 1
+        i += 1
+        if digits>7 { return .None }
+    }
+    if digits>0 {
+        if row==0 || row>1048576 { return .None }
+        parts |= 2
+        if !row_abs { rel |= 1 }
+    } else if row_abs { return .None }
+    if i!=w.len() || parts==0 { return .None }
+    .Some((if row>0 { row-1 } else { 0 },if col>0 { col-1 } else { 0 },rel,parts))
+}
+
+// A reference after an optional sheet qualifier: a cell, an area, whole
+// columns or rows, #REF! or a name.
+priv fn fp_reference(mut p: FParse, sheet: str, last: str, qualified: bool) -> u64 fails { Invalid } {
+    if p.s[p.at..p.s.len()].starts_with("#REF!") {
+        p.at += 5
+        return fp_add(mut p,FNode { kind: FK_REFERR, sheet: sheet.clone(), sheet_last: last.clone() })
+    }
+    let start = p.at
+    let w = fp_word(mut p)
+    if w.is_empty() { fp_fail(mut p,"Unexpected character in a formula")? }
+    if fp_peek(p)==91 { fp_fail(mut p,"Structured table references")? }
+    if fp_peek(p)==40 {
+        if qualified { fp_fail(mut p,"Sheet-level names in formulas")? }
+        return fp_name(mut p,w,start)?
+    }
+    let first = fp_cell(w)
+    if first is .Some((r1,c1,rel1,parts1)) {
+        // An area: the same kind of part on both sides of the colon.
+        if fp_peek(p)==58 {
+            let save = p.at
+            p.at += 1
+            let w2 = fp_word(mut p)
+            if fp_cell(w2) is .Some((r2,c2,rel2,parts2)) && parts2==parts1 && fp_peek(p)!=33 {
+                let n = FNode { kind: FK_AREA, sheet: sheet.clone(), sheet_last: last.clone(), r1, c1, r2, c2, rel: rel1 | rel2 << 2 }
+                if parts1==1 {
+                    n.r1 = 0
+                    n.r2 = 1048575
+                    n.rel = n.rel & 10
+                } else if parts1==2 {
+                    n.c1 = 0
+                    n.c2 = 16383
+                    n.rel = n.rel & 5
+                }
+                return fp_add(mut p,move n)
+            }
+            p.at = save
+        }
+        if parts1==3 {
+            return fp_add(mut p,FNode { kind: FK_REF, sheet: sheet.clone(), sheet_last: last.clone(), r1, c1, rel: rel1 })
+        }
+    }
+    if qualified { fp_fail(mut p,"Sheet-level names in formulas")? }
+    let u = std.text.upper(w)
+    if (u=="TRUE" || u=="FALSE") && fp_peek(p)!=40 {
+        return fp_add(mut p,FNode { kind: FK_BOOL, op: if u=="TRUE" { 1 } else { 0 } })
+    }
+    fp_name(mut p,w,start)?
+}
+
+priv fn fp_name(mut p: FParse, w: str, start: u64) -> u64 fails { Invalid } {
+    let u = std.text.upper(w)
+    if fp_peek(p)==40 {
+        p.at += 1
+        let args: Vec<u64> = []
+        let _ = fp_ws(mut p)
+        if fp_peek(p)==41 { p.at += 1 }
+        else {
+            loop {
+                let _ = fp_ws(mut p)
+                let c = fp_peek(p)
+                if c==44 || c==41 { args.push(fp_add(mut p,FNode { kind: FK_MISS })) }
+                else { args.push(fp_expr(mut p)?) }
+                let _ = fp_ws(mut p)
+                let d = fp_peek(p)
+                p.at += 1
+                if d==41 { break }
+                if d!=44 { fp_fail(mut p,"Unbalanced parentheses")? }
+            }
+        }
+        return fp_add(mut p,FNode { kind: FK_CALL, text: u, kids: args })
+    }
+    if std.text.is_ascii_digit(w.byte(0)) {
+        p.at = start
+        return fp_number(mut p)?
+    }
+    fp_add(mut p,FNode { kind: FK_NAME, text: w.clone() })
+}
+
+priv fn fp_number(mut p: FParse) -> u64 fails { Invalid } {
+    let start = p.at
+    while p.at<p.s.len() && (std.text.is_ascii_digit(p.s.byte(p.at)) || p.s.byte(p.at)==46) { p.at += 1 }
+    if p.at<p.s.len() && (p.s.byte(p.at)==69 || p.s.byte(p.at)==101) {
+        let save = p.at
+        p.at += 1
+        if p.at<p.s.len() && (p.s.byte(p.at)==43 || p.s.byte(p.at)==45) { p.at += 1 }
+        let digits = p.at
+        while p.at<p.s.len() && std.text.is_ascii_digit(p.s.byte(p.at)) { p.at += 1 }
+        if p.at==digits { p.at = save }
+    }
+    let .Ok(x) = try std.num.parse_f64(p.s[start..p.at]) else { fp_fail(mut p,"Unreadable number")?
+        return 0 }
+    fp_add(mut p,FNode { kind: FK_NUM, num: x })
+}
+
+priv fn fp_string(mut p: FParse) -> str fails { Invalid } {
+    p.at += 1
+    let out = ""
+    let start = p.at
+    loop {
+        if p.at>=p.s.len() { fp_fail(mut p,"Unterminated text")? }
+        if p.s.byte(p.at)==34 {
+            out.push(p.s[start..p.at])
+            p.at += 1
+            if fp_peek(p)==34 {
+                out.push("\"")
+                start = p.at+1
+                p.at += 1
+                continue
+            }
+            return out
+        }
+        p.at += 1
+    }
+}
+
+priv fn fp_error(mut p: FParse) -> u64 fails { Invalid } {
+    for e in ["#NULL!","#DIV/0!","#VALUE!","#REF!","#NAME?","#NUM!","#N/A","#GETTING_DATA"] {
+        if std.text.upper(p.s[p.at..std.num.min(p.at+e.len(),p.s.len())])==e {
+            p.at += e.len()
+            return fp_add(mut p,FNode { kind: FK_ERR, op: bin_error_code(e) ?? 42 })
+        }
+    }
+    fp_fail(mut p,"Errors other than the classic eight")?
+    0
+}
+
+priv fn fp_constant(mut p: FParse) -> u64 fails { Invalid } {
+    let _ = fp_ws(mut p)
+    let c = fp_peek(p)
+    if c==34 {
+        let s = fp_string(mut p)?
+        return fp_add(mut p,FNode { kind: FK_STR, text: s })
+    }
+    if c==35 { return fp_error(mut p)? }
+    if c==45 || c==43 {
+        p.at += 1
+        let n = fp_number(mut p)?
+        if c==45 { p.nodes[n].num = -p.nodes[n].num }
+        return n
+    }
+    if std.text.is_ascii_digit(c.to_u8()) || c==46 { return fp_number(mut p)? }
+    let u = std.text.upper(fp_word(mut p))
+    if u=="TRUE" || u=="FALSE" { return fp_add(mut p,FNode { kind: FK_BOOL, op: if u=="TRUE" { 1 } else { 0 } }) }
+    fp_fail(mut p,"Unsupported array constant")?
+    0
+}
+
+priv fn fp_array(mut p: FParse) -> u64 fails { Invalid } {
+    p.at += 1
+    let items: Vec<u64> = []
+    let rows: u64 = 1
+    let cols: u64 = 0
+    let col: u64 = 0
+    loop {
+        items.push(fp_constant(mut p)?)
+        col += 1
+        let _ = fp_ws(mut p)
+        let d = fp_peek(p)
+        p.at += 1
+        if d==44 { continue }
+        if rows==1 { cols = col }
+        if col!=cols { fp_fail(mut p,"Ragged array constant")? }
+        col = 0
+        if d==59 {
+            rows += 1
+            continue
+        }
+        if d==125 { break }
+        fp_fail(mut p,"Unterminated array constant")?
+    }
+    fp_add(mut p,FNode { kind: FK_ARRAY, kids: items, rows, cols })
+}
+
+priv fn fp_quoted_sheet(mut p: FParse) -> str fails { Invalid } {
+    p.at += 1
+    let out = ""
+    let start = p.at
+    loop {
+        if p.at>=p.s.len() { fp_fail(mut p,"Unterminated sheet name")? }
+        if p.s.byte(p.at)==39 {
+            out.push(p.s[start..p.at])
+            p.at += 1
+            if fp_peek(p)==39 {
+                out.push("'")
+                start = p.at+1
+                p.at += 1
+                continue
+            }
+            return out
+        }
+        p.at += 1
+    }
+}
+
+priv fn fp_primary(mut p: FParse) -> u64 fails { Invalid } {
+    let _ = fp_ws(mut p)
+    let c = fp_peek(p)
+    if c==0 { fp_fail(mut p,"Incomplete formula")? }
+    if c==40 {
+        p.at += 1
+        let e = fp_expr(mut p)?
+        loop {
+            let _ = fp_ws(mut p)
+            if fp_peek(p)!=44 { break }
+            p.at += 1
+            let next = fp_expr(mut p)?
+            e = fp_binary(mut p,16,e,next)
+        }
+        let _ = fp_ws(mut p)
+        if fp_peek(p)!=41 { fp_fail(mut p,"Unbalanced parentheses")? }
+        p.at += 1
+        return fp_add(mut p,FNode { kind: FK_PAREN, kids: [e] })
+    }
+    if c==34 {
+        let s = fp_string(mut p)?
+        if std.utf16.utf8_to_utf16(s).len()>255 { fp_fail(mut p,"Text longer than 255 characters in a formula")? }
+        return fp_add(mut p,FNode { kind: FK_STR, text: s })
+    }
+    if c==123 { return fp_array(mut p)? }
+    if c==35 { return fp_error(mut p)? }
+    if c==91 { fp_fail(mut p,"External workbook references")? }
+    if c==39 {
+        let name = fp_quoted_sheet(mut p)?
+        let last = ""
+        if (try name.find(":")) is .Ok(i) {
+            last = name[i+1..name.len()].clone()
+            name = name[0..i].clone()
+        }
+        if fp_peek(p)!=33 { fp_fail(mut p,"Quoted names")? }
+        p.at += 1
+        return fp_reference(mut p,name,last,true)?
+    }
+    if c==46 || (std.text.is_ascii_digit(c.to_u8()) && !fp_row_range(p)) { return fp_number(mut p)? }
+    if !fp_word_byte(c) { fp_fail(mut p,"Unexpected character in a formula")? }
+    // A sheet qualifier, possibly a 3D span such as Sheet1:Sheet3!A1.
+    let start = p.at
+    let w = fp_word(mut p)
+    if fp_peek(p)==33 {
+        p.at += 1
+        return fp_reference(mut p,w,"",true)?
+    }
+    if fp_peek(p)==58 {
+        p.at += 1
+        let w2 = fp_word(mut p)
+        if fp_peek(p)==33 && !w2.is_empty() {
+            p.at += 1
+            return fp_reference(mut p,w,w2,true)?
+        }
+    }
+    p.at = start
+    fp_reference(mut p,"","",false)?
+}
+
+// Digits followed by a colon and a row start a row range such as 1:3.
+priv fn fp_row_range(p: FParse) -> bool {
+    let i = p.at
+    while i<p.s.len() && std.text.is_ascii_digit(p.s.byte(i)) { i += 1 }
+    if i>=p.s.len() || p.s.byte(i)!=58 { return false }
+    i += 1
+    if i<p.s.len() && p.s.byte(i)==36 { i += 1 }
+    i<p.s.len() && std.text.is_ascii_digit(p.s.byte(i))
+}
+
+priv fn fp_parse(text: str, mut reason: str) -> FParse fails { Invalid } {
+    let p = FParse { s: text.clone() }
+    if (try fp_top(mut p)).is_err() {
+        reason = if p.reason.is_empty() { "Unreadable formula" } else { p.reason.clone() }
+        fail .File
+    }
+    p
+}
+
+priv fn fp_top(mut p: FParse) fails { Invalid } {
+    let root = fp_expr(mut p)?
+    let _ = fp_ws(mut p)
+    if p.at!=p.s.len() { fp_fail(mut p,"Unexpected text after a formula")? }
+    // The root is the last node added.
+    if root!=p.nodes.len()-1 { fail .File }
+}
+
+// Encoding context shared by all formulas of one workbook. XTI entries are
+// added as 3D references need them; future functions become hidden names.
+priv struct XlsbNames {
+    sheets: Map<str,u64> = Map.new(),
+    xti: Vec<(u64,u64)> = [],
+    // "scope:NAME" in upper case to a 1-based index. Scope is empty for
+    // workbook names or the sheet index.
+    names: Map<str,u64> = Map.new(),
+    count: u64 = 0,
+    functions: Vec<str> = [],
+    funcs: XlsbFuncs = XlsbFuncs {},
+}
+
+priv struct FEnc { rgce: Vec<u8> = [], rgcb: Vec<u8> = [], tab: u64 = 0, volatile: bool = false, reason: str = "" }
+
+priv fn fe_fail(mut e: FEnc, why: str) fails { Invalid } {
+    if e.reason.is_empty() { e.reason = why.clone() }
+    fail .File
+}
+
+priv fn fe_class(current: u64, desired: u64, force: bool) -> u64 {
+    if desired==XLSB_VALUE { return if force { XLSB_ARRAY } else { XLSB_VALUE } }
+    if desired==XLSB_ARRAY { return XLSB_ARRAY }
+    if force { XLSB_REF } else { current }
+}
+
+priv fn fe_xti(mut n: XlsbNames, mut e: FEnc, first: str, last: str) -> u64 fails { Invalid } {
+    let .Some(a) = n.sheets.lookup(std.text.upper(first)) else { fe_fail(mut e,"References to other workbooks")?
+        return 0 }
+    let b = if last.is_empty() { a } else {
+        let .Some(z) = n.sheets.lookup(std.text.upper(last)) else { fe_fail(mut e,"References to other workbooks")?
+            return 0 }
+        z
+    }
+    for i in 0..n.xti.len() { if n.xti[i]==(a,b) { return i } }
+    n.xti.push((a,b))
+    n.xti.len()-1
+}
+
+// Column fields: 14 bits of column, bit 14 relative column, bit 15 relative row.
+priv fn fe_col(c: u64, row_rel: bool, col_rel: bool) -> u16 {
+    (c | (if col_rel { 16384 } else { 0 }) | (if row_rel { 32768 } else { 0 })).to_u16()
+}
+
+priv fn fe_node(mut e: FEnc, mut n: XlsbNames, p: FParse, id: u64, desired: u64, force: bool) fails { Invalid } {
+    let node = p.nodes[id]
+    let k = node.kind
+    if k==FK_NUM {
+        let x = node.num
+        if x>=0.0 && x<=65535.0 && x==x.to_u64().to_f64() {
+            e.rgce.push(30u8)
+            e.rgce.push_u16_le(x.to_u64().to_u16())
+        } else {
+            e.rgce.push(31u8)
+            push_f64(mut e.rgce,x)
+        }
+    } else if k==FK_STR {
+        let units = std.utf16.utf8_to_utf16(node.text)
+        e.rgce.push(23u8)
+        e.rgce.push_u16_le(units.len().to_u16())
+        for u in units { e.rgce.push_u16_le(u) }
+    } else if k==FK_BOOL {
+        e.rgce.push(29u8)
+        e.rgce.push(node.op.to_u8())
+    } else if k==FK_ERR {
+        e.rgce.push(28u8)
+        e.rgce.push(node.op.to_u8())
+    } else if k==FK_MISS {
+        e.rgce.push(22u8)
+    } else if k==FK_REF || k==FK_AREA || k==FK_REFERR {
+        let cls = fe_class(XLSB_REF,desired,force) << 5
+        let three = !node.sheet.is_empty()
+        let base: u64 = if k==FK_REF { if three { 26 } else { 4 } } else if k==FK_AREA { if three { 27 } else { 5 } } else { if three { 28 } else { 10 } }
+        e.rgce.push((base | cls).to_u8())
+        if three { e.rgce.push_u16_le(fe_xti(mut n,mut e,node.sheet,node.sheet_last)?.to_u16()) }
+        if k==FK_REFERR {
+            for _ in 0..6 { e.rgce.push(0u8) }
+        } else if k==FK_REF {
+            e.rgce.push_u32_le(node.r1.to_u32())
+            e.rgce.push_u16_le(fe_col(node.c1,node.rel & 1!=0,node.rel & 2!=0))
+        } else {
+            e.rgce.push_u32_le(node.r1.to_u32())
+            e.rgce.push_u32_le(node.r2.to_u32())
+            e.rgce.push_u16_le(fe_col(node.c1,node.rel & 1!=0,node.rel & 2!=0))
+            e.rgce.push_u16_le(fe_col(node.c2,node.rel & 4!=0,node.rel & 8!=0))
+        }
+    } else if k==FK_NAME {
+        let key = std.text.upper(node.text)
+        let index = n.names.lookup("${e.tab}:$key") ?? (n.names.lookup(":$key") ?? 0)
+        if index==0 { fe_fail(mut e,"Undefined names such as ${node.text}")? }
+        e.rgce.push((3 | fe_class(XLSB_REF,desired,force) << 5).to_u8())
+        e.rgce.push_u32_le(index.to_u32())
+    } else if k==FK_ARRAY {
+        e.rgce.push((fe_class(XLSB_ARRAY,desired,force) << 5).to_u8())
+        for _ in 0..14 { e.rgce.push(0u8) }
+        e.rgcb.push_u32_le(node.rows.to_u32())
+        e.rgcb.push_u32_le(node.cols.to_u32())
+        for item in node.kids {
+            let c = p.nodes[item]
+            if c.kind==FK_NUM {
+                e.rgcb.push(0u8)
+                push_f64(mut e.rgcb,c.num)
+            } else if c.kind==FK_STR {
+                let units = std.utf16.utf8_to_utf16(c.text)
+                e.rgcb.push(1u8)
+                e.rgcb.push_u16_le(units.len().to_u16())
+                for u in units { e.rgcb.push_u16_le(u) }
+            } else if c.kind==FK_BOOL {
+                e.rgcb.push(2u8)
+                e.rgcb.push(c.op.to_u8())
+            } else {
+                e.rgcb.push(4u8)
+                e.rgcb.push(c.op.to_u8())
+                for _ in 0..3 { e.rgcb.push(0u8) }
+            }
+        }
+    } else if k==FK_UNARY || k==FK_PAREN {
+        // Operators pass the caller's class through; a reference wanted
+        // by the caller becomes a value for the operand.
+        let local = if k==FK_PAREN { desired } else if desired==XLSB_REF { XLSB_VALUE } else { desired }
+        fe_node(mut e,mut n,p,node.kids[0],local,force)?
+        e.rgce.push((if k==FK_PAREN { 21 } else { node.op }).to_u8())
+    } else if k==FK_BINARY {
+        if node.op==15 || node.op==16 || node.op==17 {
+            // Reference operators combine references.
+            fe_node(mut e,mut n,p,node.kids[0],XLSB_REF,false)?
+            fe_node(mut e,mut n,p,node.kids[1],XLSB_REF,false)?
+        } else {
+            let local = if desired==XLSB_REF { XLSB_VALUE } else { desired }
+            fe_node(mut e,mut n,p,node.kids[0],local,force)?
+            fe_node(mut e,mut n,p,node.kids[1],local,force)?
+        }
+        e.rgce.push(node.op.to_u8())
+    } else if k==FK_CALL {
+        fe_call(mut e,mut n,p,id,desired,force)?
+    } else { fe_fail(mut e,"Unsupported formula")? }
+}
+
+priv fn fe_call(mut e: FEnc, mut n: XlsbNames, p: FParse, id: u64, desired: u64, force: bool) fails { Invalid } {
+    let node = p.nodes[id]
+    let name = node.text.clone()
+    let argc = node.kids.len()
+    // Implicit intersection is how BIFF12 formulas already evaluate.
+    if name=="_XLFN.SINGLE" && argc==1 {
+        fe_node(mut e,mut n,p,node.kids[0],desired,force)?
+        return
+    }
+    if xlsb_volatile(name) { e.volatile = true }
+    let .Some(index) = n.funcs.by_name.lookup(name) else {
+        // A future or user-defined function: its hidden name comes first,
+        // arguments are references where possible, and function 255 calls it.
+        let spelled = fe_original_name(p,id)
+        let key = std.text.upper(spelled)
+        let found = n.names.lookup(":$key") ?? 0
+        if found==0 {
+            n.count += 1
+            found = n.count
+            n.names.insert(":$key",found)
+            n.functions.push(spelled.clone())
+        }
+        e.rgce.push(35u8)
+        e.rgce.push_u32_le(found.to_u32())
+        for kid in node.kids { fe_node(mut e,mut n,p,kid,XLSB_REF,false)? }
+        if argc+1>255 { fe_fail(mut e,"Too many arguments")? }
+        e.rgce.push((2 | fe_class(XLSB_VALUE,desired,force) << 5).to_u8())
+        e.rgce.push((argc+1).to_u8())
+        e.rgce.push_u16_le(255u16)
+        return
+    }
+    let f = n.funcs.list[index].clone()
+    if argc<f.min || argc>f.max { fe_fail(mut e,"Wrong number of arguments for ${f.name}")? }
+    // Token classes follow Excel's rules as Apache POI documents them.
+    let simple = f.ret==XLSB_VALUE && (f.params.is_empty() || fe_all_values(f))
+    let cls: u64 = XLSB_VALUE
+    let local = false
+    if simple {
+        local = desired==XLSB_ARRAY
+        cls = if force || desired==XLSB_ARRAY { XLSB_ARRAY } else { XLSB_VALUE }
+    } else if force {
+        if f.ret==XLSB_REF { cls = if desired==XLSB_REF { XLSB_REF } else { XLSB_ARRAY } }
+        else if f.ret==XLSB_ARRAY { cls = XLSB_ARRAY }
+        else {
+            cls = XLSB_ARRAY
+            local = true
+        }
+    } else if f.ret==desired { cls = f.ret }
+    else if desired==XLSB_VALUE { cls = XLSB_VALUE }
+    else if desired==XLSB_ARRAY {
+        cls = if f.ret==XLSB_REF { XLSB_REF } else { XLSB_ARRAY }
+        local = f.ret==XLSB_VALUE
+    } else { cls = f.ret }
+    if f.id==1 {
+        // IF jumps: PtgAttrIf skips the true branch, PtgAttrGoto skips to
+        // the end of the PtgFuncVar that follows.
+        fe_node(mut e,mut n,p,node.kids[0],if simple { desired } else { xlsb_param_class(f,0) },local)?
+        let at_if = e.rgce.len()
+        for b in [25u8,2u8,0u8,0u8] { e.rgce.push(b) }
+        fe_node(mut e,mut n,p,node.kids[1],xlsb_param_class(f,1),local)?
+        let at_goto = e.rgce.len()
+        for b in [25u8,8u8,0u8,0u8] { e.rgce.push(b) }
+        e.rgce.put_u16_le(at_if+2,(at_goto+4-(at_if+4)).to_u16())
+        if argc==3 {
+            fe_node(mut e,mut n,p,node.kids[2],xlsb_param_class(f,2),local)?
+            let at_end = e.rgce.len()
+            for b in [25u8,8u8,0u8,0u8] { e.rgce.push(b) }
+            e.rgce.put_u16_le(at_goto+2,(at_end+4+4-(at_goto+4)-1).to_u16())
+            e.rgce.put_u16_le(at_end+2,3u16)
+        } else { e.rgce.put_u16_le(at_goto+2,3u16) }
+    } else {
+        for i in 0..argc { fe_node(mut e,mut n,p,node.kids[i],if simple { desired } else { xlsb_param_class(f,i) },local)? }
+    }
+    if f.min==f.max && f.id<380 {
+        e.rgce.push((1 | cls << 5).to_u8())
+        e.rgce.push_u16_le(f.id.to_u16())
+    } else {
+        e.rgce.push((2 | cls << 5).to_u8())
+        e.rgce.push(argc.to_u8())
+        e.rgce.push_u16_le(f.id.to_u16())
+    }
+}
+
+priv fn fe_all_values(f: XlsbFunc) -> bool {
+    for i in 0..f.params.len() { if f.params.byte(i)!=86 { return false } }
+    true
+}
+
+// The function name as written, so hidden names keep their _xlfn. case.
+priv fn fe_original_name(p: FParse, id: u64) -> str {
+    let upper = p.nodes[id].text
+    let s = p.s
+    let u = std.text.upper(s)
+    let at = u.find("$upper(") ?? std.u64.MAX
+    if at==std.u64.MAX { return upper.clone() }
+    s[at..at+upper.len()].clone()
+}
+
+// Encodes one formula. Cell formulas evaluate to values (XLSB_VALUE),
+// array formulas to arrays and defined names keep references (XLSB_REF).
+// Returns (rgce, rgcb).
+priv fn xlsb_encode(text: str, mut n: XlsbNames, tab: u64, root: u64, mut reason: str) -> (Vec<u8>,Vec<u8>) fails { Invalid } {
+    let p = fp_parse(text,mut reason)?
+    let e = FEnc { tab }
+    if (try fe_node(mut e,mut n,p,p.nodes.len()-1,root,false)).is_err() {
+        reason = if e.reason.is_empty() { "Unsupported formula" } else { e.reason.clone() }
+        fail .File
+    }
+    if e.volatile {
+        let lead: Vec<u8> = [25u8,1u8,0u8,0u8]
+        for b in e.rgce { lead.push(b) }
+        return (lead,e.rgcb.clone())
+    }
+    (e.rgce.clone(),e.rgcb.clone())
+}
+
+// Decoding context: sheet names, XTI entries as (is this workbook, first,
+// last) and the workbook's defined names in BrtName order.
+priv struct XlsbRefs {
+    sheets: Vec<str> = [],
+    xti: Vec<(bool,i64,i64)> = [],
+    names: Vec<str> = [],
+    funcs: XlsbFuncs = XlsbFuncs {},
+}
+
+priv fn fd_col_name(c: u64) -> str { column(c) }
+
+priv fn fd_cell(r: u64, c: u64, row_rel: bool, col_rel: bool) -> str {
+    "${if col_rel { "" } else { "$" }}${column(c)}${if row_rel { "" } else { "$" }}${r+1}"
+}
+
+priv fn fd_area(r1: u64, r2: u64, c1: u64, c2: u64, f1: u64, f2: u64) -> str {
+    let rr1 = f1 & 32768!=0
+    let cr1 = f1 & 16384!=0
+    let rr2 = f2 & 32768!=0
+    let cr2 = f2 & 16384!=0
+    if r1==0 && r2==1048575 {
+        return "${if cr1 { "" } else { "$" }}${column(c1)}:${if cr2 { "" } else { "$" }}${column(c2)}"
+    }
+    if c1==0 && c2==16383 {
+        return "${if rr1 { "" } else { "$" }}${r1+1}:${if rr2 { "" } else { "$" }}${r2+1}"
+    }
+    "${fd_cell(r1,c1,rr1,cr1)}:${fd_cell(r2,c2,rr2,cr2)}"
+}
+
+priv fn fd_sheet(refs: XlsbRefs, ixti: u64) -> str fails { Invalid } {
+    if ixti>=refs.xti.len() { fail .File }
+    let (own,first,last) = refs.xti[ixti]
+    if !own { fail .File }
+    if first<0 || first.to_u64()>=refs.sheets.len() { return "#REF" }
+    let a = refs.sheets[first.to_u64()]
+    if last==first || last<0 || last.to_u64()>=refs.sheets.len() { return sheet_qualifier(a) }
+    sheet_qualifier("$a:${refs.sheets[last.to_u64()]}")
+}
+
+// Relative references of shared formulas are signed offsets from the cell.
+priv fn fd_rel_row(v: u64, rel: bool, base: u64) -> u64 {
+    if !rel { return v }
+    let off: i64 = if v>=2147483648 { v.to_i64()-4294967296 } else { v.to_i64() }
+    ((base.to_i64()+off+1048576)%1048576).to_u64()
+}
+
+priv fn fd_rel_col(v: u64, rel: bool, base: u64) -> u64 {
+    if !rel { return v }
+    let off: i64 = if v>=8192 { v.to_i64()-16384 } else { v.to_i64() }
+    ((base.to_i64()+off+16384)%16384).to_u64()
+}
+
+priv fn fd_text_literal(s: str) -> str { "\"${s.replace("\"","\"\"")}\"" }
+
+priv fn fd_pop(mut stack: Vec<str>) -> str fails { Invalid } {
+    let .Ok(x) = try stack.pop() else { fail .File }
+    x
+}
+
+// Decodes rgce into formula text. `row` and `col` locate the cell for
+// shared formulas. Fails on tokens this reader does not know.
+priv fn xlsb_decode(rgce: [u8], rgcb: [u8], refs: XlsbRefs, row: u64, col: u64) -> str fails { Invalid } {
+    let stack: Vec<str> = []
+    let at: u64 = 0
+    let extra: u64 = 0
+    while at<rgce.len() {
+        let t = rgce[at].to_u64()
+        at += 1
+        if t>=3 && t<=17 {
+            let b = fd_pop(mut stack)?
+            let a = fd_pop(mut stack)?
+            let ops = ["","","","+","-","*","/","^","&","<","<=","=",">=",">","<>"," ",",",":"]
+            stack.push("$a${ops[t]}$b")
+        } else if t==18 { stack.push("+${fd_pop(mut stack)?}") }
+        else if t==19 { stack.push("-${fd_pop(mut stack)?}") }
+        else if t==20 { stack.push("${fd_pop(mut stack)?}%") }
+        else if t==21 { stack.push("(${fd_pop(mut stack)?})") }
+        else if t==22 { stack.push("") }
+        else if t==23 {
+            let s = bin_short_text(rgce,mut at)?
+            stack.push(fd_text_literal(s))
+        } else if t==25 {
+            let kind = bin_u8(rgce,at)
+            let w = bin_u16(rgce,at+1)
+            at += 3
+            if kind & 4!=0 { at += 2*(w+1) }
+            if kind & 16!=0 { stack.push("SUM(${fd_pop(mut stack)?})") }
+        } else if t==28 {
+            stack.push(bin_error_text(bin_u8(rgce,at)))
+            at += 1
+        } else if t==29 {
+            stack.push(if bin_u8(rgce,at)!=0 { "TRUE" } else { "FALSE" })
+            at += 1
+        } else if t==30 {
+            stack.push("${bin_u16(rgce,at)}")
+            at += 2
+        } else if t==31 {
+            stack.push(bin_number_text(bin_f64(rgce,at)))
+            at += 8
+        } else if t>=32 && t<128 {
+            let base = t & 31
+            if base==0 {
+                at += 14
+                let rows = bin_u32(rgcb,extra)
+                let cols = bin_u32(rgcb,extra+4)
+                extra += 8
+                if rows==0 || cols==0 || rows*cols>1048576 { fail .File }
+                let text = "{"
+                for r in 0..rows {
+                    if r>0 { text.push(";") }
+                    for c in 0..cols {
+                        if c>0 { text.push(",") }
+                        let kind = bin_u8(rgcb,extra)
+                        extra += 1
+                        if kind==0 {
+                            text.push(bin_number_text(bin_f64(rgcb,extra)))
+                            extra += 8
+                        } else if kind==1 { text.push(fd_text_literal(bin_short_text(rgcb,mut extra)?)) }
+                        else if kind==2 {
+                            text.push(if bin_u8(rgcb,extra)!=0 { "TRUE" } else { "FALSE" })
+                            extra += 1
+                        } else if kind==4 {
+                            text.push(bin_error_text(bin_u8(rgcb,extra)))
+                            extra += 4
+                        } else { fail .File }
+                    }
+                }
+                text.push("}")
+                stack.push(text)
+            } else if base==1 || base==2 {
+                let argc: u64 = if base==2 { bin_u8(rgce,at) & 127 } else { 0 }
+                if base==2 { at += 1 }
+                let tab = bin_u16(rgce,at)
+                at += 2
+                if tab & 32768!=0 { fail .File }
+                let name = ""
+                if base==1 {
+                    let .Some(i) = refs.funcs.by_id.lookup(tab) else { fail .File }
+                    argc = refs.funcs.list[i].min
+                    name = refs.funcs.list[i].name.clone()
+                } else if tab!=255 {
+                    let .Some(i) = refs.funcs.by_id.lookup(tab) else { fail .File }
+                    name = refs.funcs.list[i].name.clone()
+                }
+                if argc>stack.len() { fail .File }
+                let args = stack.view_of()[stack.len()-argc..stack.len()].to_vec()
+                stack.truncate(stack.len()-argc)
+                if tab==255 {
+                    if args.is_empty() { fail .File }
+                    name = args[0].clone()
+                    args = args.view_of()[1..args.len()].to_vec()
+                }
+                stack.push("$name(${std.text.join(args,",")})")
+            } else if base==3 {
+                let index = bin_u32(rgce,at)
+                at += 4
+                if index==0 || index>refs.names.len() { fail .File }
+                stack.push(refs.names[index-1].clone())
+            } else if base==4 || base==12 {
+                let r = bin_u32(rgce,at)
+                let f = bin_u16(rgce,at+4)
+                at += 6
+                let rr = f & 32768!=0
+                let cr = f & 16384!=0
+                let rv = if base==12 { fd_rel_row(r,rr,row) } else { r }
+                let cv = if base==12 { fd_rel_col(f & 16383,cr,col) } else { f & 16383 }
+                if rv>1048575 { fail .File }
+                stack.push(fd_cell(rv,cv,rr,cr))
+            } else if base==5 || base==13 {
+                let r1 = bin_u32(rgce,at)
+                let r2 = bin_u32(rgce,at+4)
+                let f1 = bin_u16(rgce,at+8)
+                let f2 = bin_u16(rgce,at+10)
+                at += 12
+                let n = base==13
+                let a1 = if n { fd_rel_row(r1,f1 & 32768!=0,row) } else { r1 }
+                let a2 = if n { fd_rel_row(r2,f2 & 32768!=0,row) } else { r2 }
+                let b1 = if n { fd_rel_col(f1 & 16383,f1 & 16384!=0,col) } else { f1 & 16383 }
+                let b2 = if n { fd_rel_col(f2 & 16383,f2 & 16384!=0,col) } else { f2 & 16383 }
+                if a1>1048575 || a2>1048575 { fail .File }
+                stack.push(fd_area(a1,a2,b1,b2,f1,f2))
+            } else if base==6 {
+                at += 4
+                at += 2
+                let count = bin_u32(rgcb,extra)
+                extra += 4+16*count
+            } else if base==7 || base==8 || base==9 {
+                at += if base==9 { 2 } else { 6 }
+            } else if base==10 { at += 6
+                stack.push("#REF!") }
+            else if base==11 { at += 12
+                stack.push("#REF!") }
+            else if base==26 {
+                let s = fd_sheet(refs,bin_u16(rgce,at))?
+                let r = bin_u32(rgce,at+2)
+                let f = bin_u16(rgce,at+6)
+                at += 8
+                if r>1048575 { fail .File }
+                stack.push(if s=="#REF" { "#REF!" } else { "$s!${fd_cell(r,f & 16383,f & 32768!=0,f & 16384!=0)}" })
+            } else if base==27 {
+                let s = fd_sheet(refs,bin_u16(rgce,at))?
+                let r1 = bin_u32(rgce,at+2)
+                let r2 = bin_u32(rgce,at+6)
+                let f1 = bin_u16(rgce,at+10)
+                let f2 = bin_u16(rgce,at+12)
+                at += 14
+                if r1>1048575 || r2>1048575 { fail .File }
+                stack.push(if s=="#REF" { "#REF!" } else { "$s!${fd_area(r1,r2,f1 & 16383,f2 & 16383,f1,f2)}" })
+            } else if base==28 || base==29 {
+                let s = fd_sheet(refs,bin_u16(rgce,at))?
+                at += if base==28 { 8 } else { 14 }
+                stack.push(if s=="#REF" { "#REF!" } else { "$s!#REF!" })
+            } else { fail .File }
+        } else { fail .File }
+        if at>rgce.len() { fail .File }
+    }
+    if stack.len()!=1 { fail .File }
+    fd_pop(mut stack)?
+}

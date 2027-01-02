@@ -216,6 +216,8 @@ Run `./scripts/verify-workbook.sh --spans` to verify the 199 3D reference cases 
 
 Run `./scripts/verify-workbook.sh --shared` to test shared-formula import and local changes. The first Excel pass creates shared groups. Sheets translates each member and saves its changes. Excel verifies 16 results and formula types again before Sheets checks the second saved package.
 
+Run `./scripts/verify-workbook.sh --xlsb` to check Excel Binary Workbooks. Sheets writes a two-sheet .xlsb with 26 formulas, a workbook name, styles and a merge. Excel opens it without repair, checks 17 values before and after a full recalculation and six formulas, then saves it as .xlsb (FileFormat 50). Sheets reads Excel's file and compares every formula and result. `blood test -k xlsb` also opens [Fixture.xlsb](xlsb/Fixture.xlsb), which [make_fixture.py](xlsb/make_fixture.py) builds record by record with RK numbers, rich text, shared formulas, a hidden sheet and a built-in name. Regenerate it with `python3 tests/xlsb/make_fixture.py`.
+
 The 40 arithmetic Paste Special examples are from Range.PasteSpecial in desktop Excel for Windows. The fixture covers addition, subtraction, multiplication and division with numeric, blank, text and formula inputs.
 
 Run `./scripts/verify-workbook.sh --chart-groups` to check six chart types and 16 series in desktop Excel before and after a save. The probe also edits the linked cells and checks that the plots update. Use `--moves` to check worksheet ordering, 3D references and sheet identity against the [move cases](sheet-moves.txt).
