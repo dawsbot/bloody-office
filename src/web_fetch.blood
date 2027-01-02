@@ -1,0 +1,173 @@
+namespace sheets
+
+// The only code in Sheets that reaches the network (Data → From Web and
+// refreshing a Web.Contents query). Every request needs the user's
+// permission for its scheme and host first (web_allowed). A request is one
+// GET with no credentials, cookies or request body, at most 10 MB, with a
+// 30 second limit, and redirects are followed only to the same scheme and
+// host. Blood's own TLS is unaudited, so the request runs the operating
+// system's curl (macOS /usr/bin/curl, Windows System32\curl.exe), which
+// uses the system TLS stack. Tests and --verify-ribbon set `fake` and never
+// start a process.
+
+priv const WEB_LIMIT: u64 = 10485760
+priv const WEB_SECONDS: u64 = 30
+priv const WEB_REDIRECTS: u64 = 5
+
+priv struct WebResponse { status: u64 = 200, content_type: str = "", body: Vec<u8> = [], location: str = "", error: str = "" }
+
+// Session state for web access. Permissions for "Always allow" live in
+// Sheets' preferences (web-hosts-v1.txt), never in a workbook.
+@derive(std.Default)
+priv struct WebAccess {
+    // Origins such as https://example.org allowed for the current action.
+    once: std.Set<str> = std.Set.new(),
+    always: std.Set<str> = std.Set.new(),
+    loaded: bool = false,
+    // Responses fetched for the current action, by URL.
+    fetched: Map<str,Vec<u8>> = Map.new(),
+    // A fake network for tests and --verify-ribbon: responses by URL and a log of requests.
+    fake: bool = false,
+    responses: Map<str,WebResponse> = Map.new(),
+    calls: Vec<str> = [],
+}
+
+// "https://host:port" for a URL, or "" when it is not a plain http(s) URL.
+priv fn web_origin(url: str) -> str {
+    let scheme = if url.starts_with("https://") { "https://" } else if url.starts_with("http://") { "http://" } else { return "" }
+    let rest = url[scheme.len()..url.len()].clone()
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c==47 || c==63 || c==35 { end = i
+            break }
+    }
+    let authority = std.text.ascii_lower_str(rest[0..end].clone())
+    if authority.is_empty() || authority.contains("@") { return "" }
+    "$scheme$authority"
+}
+
+priv fn web_host(origin: str) -> str {
+    let at = origin.find("://") ?? 0
+    if at==0 { return origin.clone() }
+    origin[at+3..origin.len()].clone()
+}
+
+// Why Sheets will not request a URL, or "".
+priv fn web_url_problem(url: str) -> str {
+    if url.is_empty() { return "Enter a URL" }
+    if url.len()>2048 { return "The URL is too long" }
+    for i in 0..url.len() { if url.byte(i)<=32 || url.byte(i)==127 { return "The URL cannot contain spaces or control characters" } }
+    if !url.starts_with("https://") && !url.starts_with("http://") { return "Enter a URL that starts with https://" }
+    let origin = web_origin(url)
+    if origin.is_empty() { return if url.contains("@") { "Sheets does not send user names or passwords in URLs" } else { "Enter a URL with a host name" } }
+    ""
+}
+
+priv fn web_allowed(a: WebAccess, origin: str) -> bool { a.once.contains(origin) || a.always.contains(origin) }
+
+priv fn web_hosts_path(store: str) -> str {
+    let recent = sources_path(store)
+    if recent.is_empty() { return "" }
+    let .Ok(dir) = try std.path.parent(recent) else { return "" }
+    std.path.join(dir,"web-hosts-v1.txt")
+}
+
+priv fn load_web_hosts(mut a: WebAccess, store: str) needs { std.sys.Fs } {
+    if a.loaded { return }
+    a.loaded = true
+    let path = web_hosts_path(store)
+    if path.is_empty() { return }
+    let .Ok(meta) = try std.sys.Fs.lstat(path) else { return }
+    if !(meta.kind is .File) || meta.len>100000 { return }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(data) = text else { return }
+    for row in data.split("\n") {
+        let origin = row.trim()
+        if origin.starts_with("https://") && web_origin(origin)==origin { let _ = a.always.insert(origin) }
+    }
+}
+
+// Always allow for this host: HTTPS origins only, kept in Sheets' preferences.
+priv fn always_allow_host(mut a: WebAccess, store: str, origin: str) -> bool needs { std.sys.Fs } {
+    if !origin.starts_with("https://") { return false }
+    let _ = a.always.insert(origin.clone())
+    let path = web_hosts_path(store)
+    if path.is_empty() { return true }
+    let data = ""
+    for o in a.always.items_view() { data.push("$o\n") }
+    let .Ok(dir) = try std.path.parent(path) else { return false }
+    (try std.sys.Fs.make_dir_all(dir)).is_ok() && (try std.sys.Fs.write_atomic(path,data)).is_ok()
+}
+
+// Resolve a redirect target against the URL that returned it.
+priv fn web_resolve(base: str, location: str) -> str {
+    if location.starts_with("https://") || location.starts_with("http://") { return location.clone() }
+    let origin = web_origin(base)
+    if location.starts_with("//") { return "${if base.starts_with("https") { "https:" } else { "http:" }}$location" }
+    if location.starts_with("/") { return "$origin$location" }
+    let cut = std.text.rfind(base,"/") ?? base.len()
+    if cut<origin.len() { return "$origin/$location" }
+    "${base[0..cut+1]}$location"
+}
+
+// GET a URL whose origin the user allowed. Same-origin redirects are
+// followed; a redirect elsewhere stops with its target in `location`.
+priv fn web_get(mut a: WebAccess, url: str) -> WebResponse needs { std.sys.Process, std.sys.Env } {
+    let here = url.clone()
+    for _ in 0..WEB_REDIRECTS+1 {
+        let origin = web_origin(here)
+        if origin.is_empty() || !web_allowed(a,origin) { return WebResponse { status: 0, error: "Sheets has no permission to connect to ${web_host(origin)}." } }
+        a.calls.push(here.clone())
+        let r = if a.fake { a.responses.get(here) ?? WebResponse { status: 0, error: "Could not connect to ${web_host(origin)}." } } else { web_request(here) }
+        if !r.error.is_empty() { return r }
+        if r.status>=300 && r.status<400 && !r.location.is_empty() {
+            let next = web_resolve(here,r.location)
+            if web_origin(next)!=origin {
+                return WebResponse { status: r.status, location: next.clone(), error: "The site redirected to $next. Sheets does not follow a redirect to another host without asking." }
+            }
+            here = next
+            continue
+        }
+        if r.status<200 || r.status>=300 { return WebResponse { status: r.status, error: "The site answered HTTP ${r.status}." } }
+        if r.body.len()>WEB_LIMIT { return WebResponse { status: r.status, error: "The response is larger than 10 MB." } }
+        return r
+    }
+    WebResponse { status: 0, error: "The site redirected too many times." }
+}
+
+priv fn curl_program() -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        return "$root\\System32\\curl.exe"
+    }
+    "/usr/bin/curl"
+}
+
+// One GET through the system curl: -q skips any .curlrc, no redirects, no
+// netrc, no cookies, only the URL's own protocol, size and time limits.
+priv fn web_request(url: str) -> WebResponse needs { std.sys.Process, std.sys.Env } {
+    let proto = if url.starts_with("https://") { "=https" } else { "=http" }
+    let program = curl_program()
+    let args: Vec<str> = [program, "-q", "--silent", "--show-error", "--proto", proto, "--max-redirs", "0",
+        "--connect-timeout", "10", "--max-time", "$WEB_SECONDS", "--max-filesize", "$WEB_LIMIT",
+        "--user-agent", "Sheets", "--header", "Accept: text/html, text/csv, application/json;q=0.9, */*;q=0.5",
+        "--write-out", "%{stderr}\nSHEETS-RESPONSE\t%{http_code}\t%{content_type}\t%{redirect_url}\n", "--", url.clone()]
+    let cmd = std.sys.argv_command(args)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = (WEB_SECONDS+5)*1000000000
+    let .Ok(out) = try std.sys.run_bytes(cmd,WEB_LIMIT+1) else { return WebResponse { status: 0, error: "Sheets could not start curl to download the page." } }
+    if out.timed_out { return WebResponse { status: 0, error: "The site did not answer within $WEB_SECONDS seconds." } }
+    if out.truncated || out.stdout.len()>WEB_LIMIT { return WebResponse { status: 0, error: "The response is larger than 10 MB." } }
+    let err = std.text.from_utf8_lossy(out.stderr)
+    let at = std.text.rfind(err,"SHEETS-RESPONSE\t") ?? err.len()
+    if at>=err.len() { return WebResponse { status: 0, error: "Could not download the page: ${err.trim()}" } }
+    let fields = err[at+16..err.len()].trim().split("\t")
+    let status = std.num.parse_u64(if fields.is_empty() { "0" } else { fields[0] }) ?? 0
+    if status==0 {
+        let reason = err[0..at].trim()
+        return WebResponse { status: 0, error: if reason.is_empty() { "Could not connect to ${web_host(web_origin(url))}." } else { "Could not download the page: $reason" } }
+    }
+    WebResponse { status, content_type: if fields.len()>1 { fields[1].clone() } else { "" }, location: if fields.len()>2 { fields[2].clone() } else { "" }, body: out.stdout.clone() }
+}

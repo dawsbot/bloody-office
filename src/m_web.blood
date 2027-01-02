@@ -1,0 +1,145 @@
+namespace sheets
+
+// Web.Page and Json.Document for queries made with Data → From Web. Both
+// read bytes the host already fetched (Web.Contents); neither touches the
+// network or runs anything on the page.
+
+priv fn m_source_text(v: MValue, what: str) -> str fails { MFault } {
+    match v {
+        .Binary(b) => std.text.from_utf8_lossy(b),
+        .Text(t) => t.clone(),
+        .Error(e) => fail m_err(e),
+        _ => fail m_err("$what needs a binary or text source."),
+    }
+}
+
+// One row per <table>: Caption, Source, ClassName, Id and Data.
+priv fn m_web_page(v: MValue) -> MValue fails { MFault } {
+    let page = m_source_text(v,"Web.Page")?
+    let out = MTable { columns: ["Caption","Source","ClassName","Id","Data"] }
+    for t in html_tables(page) {
+        out.rows.push([m_text_or_null(t.caption),.Text("Table"),m_text_or_null(t.class_name),m_text_or_null(t.id),.Table(html_mtable(t))])
+    }
+    .Table(out)
+}
+
+priv fn m_text_or_null(s: str) -> MValue { if s.is_empty() { .Null } else { .Text(s.clone()) } }
+
+priv fn m_json_document(v: MValue) -> MValue fails { MFault } {
+    let text = m_source_text(v,"Json.Document")?
+    let at: u64 = 0
+    if text.starts_with("\u{feff}") { at = 3 }
+    let value = m_json_value(text,mut at,0)?
+    m_json_space(text,mut at)
+    if at<text.len() { fail m_err("We found extra characters at the end of the JSON input.") }
+    value
+}
+
+priv fn m_json_space(s: str, mut at: u64) {
+    while at<s.len() && (s.byte(at)==32 || s.byte(at)==9 || s.byte(at)==10 || s.byte(at)==13) { at += 1 }
+}
+
+priv fn m_json_value(s: str, mut at: u64, depth: u64) -> MValue fails { MFault } {
+    if depth>200 { fail m_err("The JSON input is nested too deeply.") }
+    m_json_space(s,mut at)
+    if at>=s.len() { fail m_err("The JSON input ended early.") }
+    let c = s.byte(at)
+    if c==123 {
+        at += 1
+        let r = MRecord {}
+        m_json_space(s,mut at)
+        if at<s.len() && s.byte(at)==125 { at += 1
+            return .Record(r) }
+        loop {
+            m_json_space(s,mut at)
+            let .Text(key) = m_json_value(s,mut at,depth+1)? else { fail m_err("A JSON field name must be text.") }
+            m_json_space(s,mut at)
+            if at>=s.len() || s.byte(at)!=58 { fail m_err("Expected ':' in the JSON input.") }
+            at += 1
+            let value = m_json_value(s,mut at,depth+1)?
+            if m_find(r.names,key) is .Some(i) { r.values[i] = value } else {
+                r.names.push(key.clone())
+                r.values.push(value)
+            }
+            m_json_space(s,mut at)
+            if at<s.len() && s.byte(at)==44 { at += 1
+                continue }
+            if at<s.len() && s.byte(at)==125 { at += 1
+                return .Record(r) }
+            fail m_err("Expected ',' or '}' in the JSON input.")
+        }
+    }
+    if c==91 {
+        at += 1
+        let items: Vec<MValue> = []
+        m_json_space(s,mut at)
+        if at<s.len() && s.byte(at)==93 { at += 1
+            return .List(items) }
+        loop {
+            items.push(m_json_value(s,mut at,depth+1)?)
+            m_json_space(s,mut at)
+            if at<s.len() && s.byte(at)==44 { at += 1
+                continue }
+            if at<s.len() && s.byte(at)==93 { at += 1
+                return .List(items) }
+            fail m_err("Expected ',' or ']' in the JSON input.")
+        }
+    }
+    if c==34 { return .Text(m_json_string(s,mut at)?) }
+    for (word,value) in [("true",MValue.Logical(true)),("false",MValue.Logical(false)),("null",MValue.Null)] {
+        if at+word.len()<=s.len() && s[at..at+word.len()]==word { at += word.len()
+            return value.clone() }
+    }
+    let start = at
+    while at<s.len() && (std.text.is_ascii_digit(s.byte(at)) || s.byte(at)==45 || s.byte(at)==43 || s.byte(at)==46 || s.byte(at)==101 || s.byte(at)==69) { at += 1 }
+    if at==start { fail m_err("Unexpected character in the JSON input.") }
+    let .Ok(n) = try std.num.parse_f64(s[start..at].clone()) else { fail m_err("A JSON number is not valid.") }
+    .Number(n)
+}
+
+priv fn m_json_hex(s: str, at: u64) -> u32 fails { MFault } {
+    if at+4>s.len() { fail m_err("A JSON escape is not valid.") }
+    let n: u32 = 0
+    for i in at..at+4 {
+        let d = hex_digit(s.byte(i))
+        if d>=16 { fail m_err("A JSON escape is not valid.") }
+        n = n*16+d.to_u32()
+    }
+    n
+}
+
+priv fn m_json_string(s: str, mut at: u64) -> str fails { MFault } {
+    at += 1
+    let out = ""
+    loop {
+        if at>=s.len() { fail m_err("A JSON string is not closed.") }
+        let c = s.byte(at)
+        if c==34 { at += 1
+            return out }
+        if c!=92 {
+            let next = at+1
+            while next<s.len() && s.byte(next)!=34 && s.byte(next)!=92 { next += 1 }
+            out.push(s[at..next])
+            at = next
+            continue
+        }
+        if at+1>=s.len() { fail m_err("A JSON string is not closed.") }
+        let e = s.byte(at+1)
+        at += 2
+        if e==110 { out.push("\n") } else if e==116 { out.push("\t") } else if e==114 { out.push("\r") }
+        else if e==98 { out.push("\u{8}") } else if e==102 { out.push("\u{c}") }
+        else if e==117 {
+            let unit = m_json_hex(s,at)?
+            at += 4
+            if unit>=55296 && unit<=56319 && at+6<=s.len() && s.byte(at)==92 && s.byte(at+1)==117 {
+                let low = m_json_hex(s,at+2)?
+                if low>=56320 && low<=57343 {
+                    at += 6
+                    out.push(std.text.from_scalar((unit-55296)*1024+(low-56320)+65536))
+                    continue
+                }
+            }
+            out.push(if unit>=55296 && unit<=57343 { "\u{fffd}" } else { std.text.from_scalar(unit) })
+        } else { out.push(std.text.from_scalar(e.to_u32())) }
+    }
+}

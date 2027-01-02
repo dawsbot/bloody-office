@@ -1,6 +1,6 @@
 # External data and registered routines
 
-Sheets never authorizes a network request or opens a local path named in a formula. Set the following options only for workbooks you trust. Any workbook open in that process can reference data in configured sources. Cached formula results can be saved with the workbook.
+Sheets never authorizes a network request or opens a local path named in a formula. The only requests Sheets makes are the ones you allow for [From Web](#from-web) and its Power Query refreshes. Set the following options only for workbooks you trust. Any workbook open in that process can reference data in configured sources. Cached formula results can be saved with the workbook.
 
 ## HTTPS responses and images
 
@@ -49,21 +49,60 @@ Sheets opens workbooks that contain Power Query queries. It shows their cached t
 The evaluator cannot reach files or the network on its own. Sheets reads only the files you allowed, and it reads them before the evaluator runs.
 
 - `File.Contents(path)` stops the refresh and asks **Allow file …** or **Deny** in the Queries & Connections ribbon. Choosing a file in **From Text/CSV** allows that one path. Permissions last for the current session only and are never saved in the workbook.
-- `Web.Contents` needs your approval for its HTTPS origin. After you approve it, the response still comes only from the offline [web cache](#https-responses-and-images). Sheets never makes the request.
-- `OData.Feed`, `Sql.Database`, `Odbc.*`, `SharePoint.*`, `Json.Document` and other network sources are denied by default. After you approve one, it fails with "Sheets cannot connect to … sources yet". `Folder.Files` and `Excel.Workbook` are not supported.
+- `Web.Contents` needs your approval for its origin (scheme and host), as described in [From Web](#from-web). A URL in the offline [web cache](#https-responses-and-images) is read from the cache. Any other URL is downloaded only after you allow its host, never by the evaluator itself.
+- `OData.Feed`, `Sql.Database`, `Odbc.*`, `SharePoint.*`, `Web.BrowserContents` and other network sources are denied by default. After you approve one, it fails with "Sheets cannot connect to … sources yet". `Folder.Files` and `Excel.Workbook` are not supported.
 
 ### Supported M
 
 The evaluator handles `let … in`, records, lists and `{a..b}` ranges, functions with optional parameters, `each` and `_`, `[Field]` and `{index}` access with `?`, row lookup `{[Key=…]}`, `try … otherwise`, `error`, `if`, `??`, `meta`, `is` and `as`. It also covers the arithmetic, comparison, `&`, `and`, `or` and `not` operators. Errors in individual cells stay in their cells, as in Power Query. Sheets loads those cells as blanks and reports how many it found.
 
-Library: `#table`, `Excel.CurrentWorkbook`, `File.Contents`, `Csv.Document` (delimiter, columns, UTF-8 or Windows-1252), `Text.FromBinary`, `Web.Contents`. The Table functions are PromoteHeaders, TransformColumnTypes, SelectRows, SelectColumns, RemoveColumns, RenameColumns, ReorderColumns, AddColumn, AddIndexColumn, TransformColumns, ReplaceValue, FillDown, Sort, Group, NestedJoin (all six join kinds), ExpandTableColumn, RowCount, ColumnNames, FirstN, Skip, RemoveFirstN, Distinct, FromRecords, FromRows, FromList, ToRecords, Column and Combine. The List functions are Sum, Count, Average, Min, Max, Distinct, Select, Transform, First, Last, Contains, Sort, Combine and RemoveNulls. `Record.Field` and `Record.FieldNames` are supported. Text basics include Upper, Lower, Proper, Trim, Length, Start, End, Middle, Range, Contains, StartsWith, EndsWith, Replace, From, Combine, Split, PadStart, PadEnd, BeforeDelimiter and AfterDelimiter. Number basics include From, Round (banker's rounding by default), RoundUp, RoundDown, Abs, Mod, IntegerDivide, Power, Sqrt and ToText. `Int64.From` and `Logical.From` are supported too.
+Library: `#table`, `Excel.CurrentWorkbook`, `File.Contents`, `Csv.Document` (delimiter, columns, UTF-8 or Windows-1252), `Text.FromBinary`, `Web.Contents`, `Web.Page` (HTML tables only) and `Json.Document`. The Table functions are PromoteHeaders, TransformColumnTypes, SelectRows, SelectColumns, RemoveColumns, RenameColumns, ReorderColumns, AddColumn, AddIndexColumn, TransformColumns, ReplaceValue, FillDown, Sort, Group, NestedJoin (all six join kinds), ExpandTableColumn, RowCount, ColumnNames, FirstN, Skip, RemoveFirstN, Distinct, FromRecords, FromRows, FromList, ToRecords, Column and Combine. The List functions are Sum, Count, Average, Min, Max, Distinct, Select, Transform, First, Last, Contains, Sort, Combine and RemoveNulls. `Record.Field` and `Record.FieldNames` are supported. Text basics include Upper, Lower, Proper, Trim, Length, Start, End, Middle, Range, Contains, StartsWith, EndsWith, Replace, From, Combine, Split, PadStart, PadEnd, BeforeDelimiter and AfterDelimiter. Number basics include From, Round (banker's rounding by default), RoundUp, RoundDown, Abs, Mod, IntegerDivide, Power, Sqrt and ToText. `Int64.From` and `Logical.From` are supported too.
 
 ### Creating queries
 
 - **From Text/CSV** builds the query Excel would generate: `Csv.Document(File.Contents(…))`, promoted headers and a Changed Type step that detects whole numbers, numbers and text. The result loads to a table on a new sheet.
 - **From Table/Range** queries the selected table through `Excel.CurrentWorkbook()`. If the selection is not in a table, Sheets first turns the current region into one.
 
-Queries created in Sheets last only for the session. Saving keeps their loaded values as an ordinary table. They are not yet written to the DataMashup part, so Excel does not see them as queries.
+Queries created with From Text/CSV, From Table/Range or Existing Connections last only for the session. Saving keeps their loaded values as an ordinary table. They are not yet written to the DataMashup part, so Excel does not see them as queries. From Web queries are saved as queries (below).
+
+### From Web
+
+**Data → From Web** works like Excel's Basic mode. Enter a URL and choose **OK**. The **Navigator** lists what the address returns, with a preview of each:
+
+- an HTML page: each top-level `<table>`, named by its caption or Table 0, Table 1 and so on. Sheets reads thead, tbody, tfoot, th and td cells, colspan and rowspan (the text is repeated in each covered cell) and character references. A first row in thead or made of th cells becomes the column names. Scripts, styles, comments and tables nested in a cell are skipped. Nothing on the page runs: Sheets scans the text and never loads scripts, images or other resources.
+- a CSV file (a `text/csv` response or a `.csv` path): one document.
+- JSON (an `application/json` response or a body that starts with `[` or `{`): a list of records, or one record.
+
+**Load** adds the query Excel writes and loads it to a table on a new sheet:
+
+```
+let
+    Source = Web.Page(Web.Contents("https://example.org/page")),
+    Data0 = Source{0}[Data],
+    #"Changed Type" = Table.TransformColumnTypes(Data0,{{"City", type text}, {"Rain", type text}})
+in
+    #"Changed Type"
+```
+
+CSV sources use `Csv.Document(Web.Contents(…),[Delimiter=",", Columns=N, Encoding=65001, QuoteStyle=QuoteStyle.None])` and Promoted Headers. JSON sources use `Json.Document(Web.Contents(…))` and `Table.FromRecords`. Each ends with a Changed Type step for whole numbers, numbers and text. Excel's JSON query uses Table.FromList and expands the records instead; Sheets' version gives the same table.
+
+Saving writes these queries as Excel does: a DataMashup custom XML part with `Formulas/Section1.m` and load metadata, a Power Query connection in `xl/connections.xml`, a query table and its fields, `tableType="queryTable"` on the table, and an `ExternalData_N` name. Sheets reopens them as Power Query queries. A workbook that already has a DataMashup part keeps it byte for byte, so a From Web query added to it is saved as values only. The permission bindings in the part are left empty (Excel protects them with Windows DPAPI), so Excel may ask about privacy levels on the first refresh.
+
+**Network permission.** The first connection to a host asks "Allow Sheets to connect to *host*?":
+
+- **Allow once** allows that host for the current import or refresh only.
+- **Always allow for this host** is kept in Sheets' preferences (`web-hosts-v1.txt` beside the Recent list), never in the workbook. It is offered for HTTPS only.
+- **Cancel** makes no request.
+
+The same question appears in the Queries & Connections ribbon when **Refresh**, **Refresh All** or a periodic refresh reaches a `Web.Contents` URL whose host you have not allowed, including queries in workbooks made elsewhere. Sheets never refreshes on open, even when **Refresh data when opening the file** is set. Permission is per scheme and host, so allowing `https://example.org` does not allow `http://example.org`. An http:// address asks its own question and warns that the data is not encrypted.
+
+Each request is a single GET. Sheets sends no credentials, cookies or request body, refuses URLs with a user name or password, and downloads at most 10 MB within 30 seconds. It follows a redirect only to the same scheme and host, at most five times. A redirect to another host stops with a **Go to …** button, which asks before connecting to the new host.
+
+**Security note.** Blood's own TLS packages (`tls`, `http.tls`) are unaudited and not for production, so Sheets does not use them. The request runs the operating system's curl (`/usr/bin/curl` on macOS, `System32\curl.exe` on Windows) with the system TLS library, `-q` so no `.curlrc` is read, `--proto` limited to the URL's own scheme, `--max-redirs 0`, `--max-filesize` and `--max-time`. All network code is in `src/web_fetch.blood`. Tests and `--verify-ribbon` use a fake network and never start curl.
+
+Advanced mode (URL parts, HTTP headers), authentication, the Web View and `Web.BrowserContents` are not supported.
+
+**Data → From Picture** needs Excel's online text recognition service. Sheets works offline, so it only says that it does not support it.
 
 ### Connections
 
@@ -89,4 +128,4 @@ Dates, times, durations and date types are not supported. `type date` conversion
 
 ### Verification status
 
-The fixture [tests/power_query/sales.xlsx](../tests/power_query/sales.xlsx) is generated by `scripts/power-query-fixtures.py` in the layout Excel writes. Its cached results were computed in Python and match Sheets' own refresh. Desktop Excel has not yet opened, refreshed or re-saved the fixture or a workbook saved by Sheets, because the lab machine was unavailable. So byte preservation is tested, but Excel's acceptance of refreshed query tables and the numeric results are unverified. Text.From number formatting and the default join kinds are also unverified.
+The fixture [tests/power_query/sales.xlsx](../tests/power_query/sales.xlsx) is generated by `scripts/power-query-fixtures.py` in the layout Excel writes. Its cached results were computed in Python and match Sheets' own refresh. Desktop Excel has not yet opened, refreshed or re-saved the fixture or a workbook saved by Sheets, because the lab machine was unavailable. So byte preservation is tested, but Excel's acceptance of refreshed query tables and the numeric results are unverified. Workbooks with From Web queries saved by Sheets have not been opened in Excel either. There is no lab check for them, because Power Query on the lab machine cannot use Windows DPAPI (see [tests/README.md](../tests/README.md)). Text.From number formatting and the default join kinds are also unverified.

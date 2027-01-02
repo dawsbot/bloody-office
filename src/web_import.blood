@@ -1,0 +1,265 @@
+namespace sheets
+
+// Data → Get & Transform → From Web (Basic) and From Picture. The dialog
+// takes a URL, asks before the first connection to a host, then shows a
+// Navigator with the page's HTML tables, or the CSV or JSON document the
+// URL returns, each with a preview. Loading the choice creates the Power
+// Query query Excel writes and loads it to a table on a new sheet. Network
+// access happens only in web_pump (web_fetch.blood), after the user allowed
+// the host.
+
+priv struct WebChoice { title: str, detail: str, formula: str, preview: MTable = MTable {} }
+
+priv const WEB_PREVIEW_ROWS: u64 = 8
+priv const WEB_PREVIEW_COLUMNS: u64 = 6
+
+priv fn web_prompt(origin: str) -> str {
+    let host = web_host(origin)
+    if origin.starts_with("http://") { return "Allow Sheets to connect to $host? This address uses http://, so the data is not encrypted." }
+    "Allow Sheets to connect to $host?"
+}
+
+priv fn web_name_from_url(url: str) -> str {
+    let origin = web_origin(url)
+    let path = url[origin.len()..url.len()].clone()
+    let cut = path.find("?") ?? path.len()
+    let clean = path[0..cut].clone()
+    let file = std.text.rfind(clean,"/") ?? clean.len()
+    let last = if file<clean.len() { clean[file+1..clean.len()].clone() } else { "" }
+    let dot = last.rfind(".") ?? 0
+    if dot>0 { return percent_decode(last[0..dot].clone()) }
+    if !last.is_empty() { return percent_decode(last) }
+    web_host(origin)
+}
+
+// M for a table Excel's From Web generates, with its Changed Type step.
+priv fn web_formula(steps: Vec<(str,str)>, t: MTable) -> str {
+    let out = "let"
+    for i in 0..steps.len() {
+        out.push("\r\n    ${steps[i].0} = ${steps[i].1}")
+        if i+1<steps.len() { out.push(",") }
+    }
+    let last = steps[steps.len()-1].0.clone()
+    let types = detected_types(t)
+    if !types.is_empty() && !t.columns.is_empty() {
+        out.push(",\r\n    #\"Changed Type\" = Table.TransformColumnTypes($last,{$types})\r\nin\r\n    #\"Changed Type\"")
+    } else { out.push("\r\nin\r\n    $last") }
+    out
+}
+
+priv fn web_is_csv(url: str, content_type: str) -> bool {
+    let ct = std.text.ascii_lower_str(content_type)
+    let path = std.text.ascii_lower_str(url[0..url.find("?") ?? url.len()].clone())
+    ct.contains("text/csv") || ct.contains("comma-separated") || (path.ends_with(".csv") && !ct.contains("html"))
+}
+
+priv fn web_is_json(content_type: str, body: [u8]) -> bool {
+    let ct = std.text.ascii_lower_str(content_type)
+    if ct.contains("json") { return true }
+    if ct.contains("html") { return false }
+    let text = std.text.from_utf8_lossy(body).trim()
+    text.starts_with("[") || text.starts_with("{")
+}
+
+// What the Navigator offers for a response.
+priv fn web_choices(url: str, r: WebResponse) -> Vec<WebChoice> {
+    let out: Vec<WebChoice> = []
+    let source = "Web.Contents(${m_quote(url)})"
+    if web_is_csv(url,r.content_type) {
+        let .Ok(raw) = try m_csv(r.body,",",0) else { return out }
+        let preview = MTable {}
+        if !raw.rows.is_empty() {
+            for i in 0..raw.columns.len() { preview.columns.push(m_unique(preview.columns,m_to_text(raw.rows[0][i]) ?? "Column${i+1}")) }
+            for i in 1..raw.rows.len() { preview.rows.push(raw.rows[i].clone()) }
+        }
+        let steps: Vec<(str,str)> = [("Source","Csv.Document($source,[Delimiter=\",\", Columns=${raw.columns.len()}, Encoding=65001, QuoteStyle=QuoteStyle.None])"),
+            ("#\"Promoted Headers\"","Table.PromoteHeaders(Source, [PromoteAllScalars=true])")]
+        out.push(WebChoice { title: web_name_from_url(url), detail: "CSV document", formula: web_formula(steps,preview), preview })
+        return out
+    }
+    if web_is_json(r.content_type,r.body) {
+        let .Ok(value) = try m_json_document(.Binary(r.body.clone())) else { return out }
+        let records: Vec<MValue> = []
+        let wrap = false
+        if value is .List(items) { for v in items { if v is .Record(_) { records.push(v.clone()) } } }
+        else if value is .Record(_) { records.push(value.clone())
+            wrap = true }
+        if records.is_empty() { return out }
+        let .Ok(preview) = try m_records_table(records) else { return out }
+        let steps: Vec<(str,str)> = [("Source","Json.Document($source)"),("#\"Converted to Table\"",if wrap { "Table.FromRecords({Source})" } else { "Table.FromRecords(Source)" })]
+        out.push(WebChoice { title: web_name_from_url(url), detail: "JSON document", formula: web_formula(steps,preview), preview })
+        return out
+    }
+    let tables = html_tables(std.text.from_utf8_lossy(r.body))
+    for i in 0..tables.len() {
+        let t = html_mtable(tables[i])
+        let title = if tables[i].caption.is_empty() { "Table $i" } else { tables[i].caption.clone() }
+        let steps: Vec<(str,str)> = [("Source","Web.Page($source)"),("Data$i","Source{$i}[Data]")]
+        out.push(WebChoice { title, detail: "HTML table, ${t.rows.len()} rows", formula: web_formula(steps,t), preview: t })
+    }
+    out
+}
+
+priv fn m_records_table(records: Vec<MValue>) -> MTable fails { MFault } {
+    let out = MTable {}
+    for r in records {
+        let .Record(rec) = r else { continue }
+        for n in rec.names { if m_find(out.columns,n).is_none() { out.columns.push(n.clone()) } }
+    }
+    for r in records {
+        let .Record(rec) = r else { continue }
+        let row: Vec<MValue> = []
+        for c in out.columns { row.push(if m_find(rec.names,c) is .Some(i) { rec.values[i].clone() } else { .Null }) }
+        out.rows.push(move row)
+    }
+    out
+}
+
+// Fetch requests the Power Query refresh and the From Web dialog left.
+// This is the only caller of web_get.
+priv fn web_pump(mut b: Book) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    for _ in 0..32 {
+        if !b.queries.access.pending.starts_with("fetch:") { break }
+        let url = b.queries.access.pending[6..b.queries.access.pending.len()].clone()
+        b.queries.access.pending = ""
+        let r = web_get(mut b.queries.access.net,url)
+        if !r.error.is_empty() {
+            let i = std.num.min(b.queries.selected,b.queries.items.len()-1)
+            b.queries.items[i].status = r.error.clone()
+            b.queries.access.net.once.clear()
+            b.queries.access.net.fetched = Map.new()
+            b.info = "1 query failed. See Queries & Connections"
+            break
+        }
+        b.queries.access.net.fetched.insert(url,r.body.clone())
+        b.info = refresh_queries(mut b,b.queries.retry.clone())
+        b.clip_notice = true
+    }
+    let .Some(d) = b.conn_dialog.clone() else { return }
+    if d.mode!="web" || d.stage!="fetching" { return }
+    let r = web_get(mut b.queries.access.net,d.url)
+    d.stage = "url"
+    if !r.error.is_empty() {
+        d.message = r.error.clone()
+        d.redirect = r.location.clone()
+    } else {
+        d.choices = web_choices(d.url,r)
+        d.pick = 0
+        if d.choices.is_empty() { d.message = "Sheets found no tables, CSV or JSON data at this address." }
+        else {
+            b.queries.access.net.fetched.insert(d.url.clone(),r.body.clone())
+            d.stage = "navigator"
+        }
+    }
+    b.conn_dialog = .Some(d)
+}
+
+// Start fetching the dialog's URL, or ask for permission first.
+priv fn web_connect(mut b: Book, mut d: ConnDialog) needs { std.sys.Fs } {
+    let url = d.url.trim()
+    d.url = url.clone()
+    d.redirect = ""
+    let problem = web_url_problem(url)
+    if !problem.is_empty() { d.message = problem
+        return }
+    load_web_hosts(mut b.queries.access.net,b.recent.store)
+    let origin = web_origin(url)
+    d.message = ""
+    d.stage = if web_allowed(b.queries.access.net,origin) { "fetching" } else { "permission" }
+}
+
+priv fn web_command(mut b: Book, start: ConnDialog, rest: str) -> bool needs { std.sys.Fs } {
+    let d = start.clone()
+    let origin = web_origin(d.url)
+    if rest=="webOk" { web_connect(mut b,mut d) }
+    else if rest=="webFollow" && !d.redirect.is_empty() {
+        d.url = d.redirect.clone()
+        web_connect(mut b,mut d)
+    } else if rest=="webOnce" && d.stage=="permission" {
+        let _ = b.queries.access.net.once.insert(origin)
+        d.stage = "fetching"
+    } else if rest=="webAlways" && d.stage=="permission" {
+        if !always_allow_host(mut b.queries.access.net,b.recent.store,origin) { let _ = b.queries.access.net.once.insert(origin) }
+        d.stage = "fetching"
+    } else if rest=="webDeny" {
+        d.stage = "url"
+        d.message = "Sheets did not connect to ${web_host(origin)}"
+    } else if rest=="webBack" {
+        d.stage = "url"
+        d.choices = []
+    } else if rest.starts_with("webPick:") { d.pick = std.num.parse_u64(rest[8..rest.len()]) ?? 0 }
+    else if rest=="webLoad" && d.stage=="navigator" && d.pick<d.choices.len() {
+        let c = d.choices[d.pick].clone()
+        b.conn_dialog = .None
+        query_open(mut b)
+        b.info = add_query(mut b,WorkbookQuery { name: unique_query_name(b,c.title), formula: c.formula.clone(), load: "Table", created: true, web: true })
+        b.clip_notice = true
+        return true
+    }
+    b.conn_dialog = .Some(d)
+    true
+}
+
+priv fn web_close(mut b: Book) {
+    b.queries.access.net.once.clear()
+    b.queries.access.net.fetched = Map.new()
+}
+
+priv fn web_dialog_view(d: ConnDialog, s: MacroStyles, field: ui.StyleId, warning: ui.StyleId, mut v: ui.View<Msg>) {
+    macro_frame(mut v,s,"fromWeb",720.0,if d.stage=="navigator" { 520.0 } else { 300.0 }) { mut v =>
+        v.text_box("title",if d.stage=="navigator" { "Navigator" } else { "From Web" },.Fill,.Fixed(28.0),s.title)
+        if d.stage=="navigator" {
+            v.row("body",ui.Box { h: .Fixed(380.0),gap: 8.0 }) { mut v =>
+                v.col("tables",ui.Box { w: .Fixed(220.0),style: s.list }) { mut v =>
+                    v.text_box("source",web_host(web_origin(d.url)),.Fill,.Fixed(24.0),s.strong)
+                    for i in 0..std.num.min(d.choices.len(),14) {
+                        v.button_box("table$i",d.choices[i].title,.Fill,.Fixed(24.0),if i==d.pick { s.chosen } else { s.row },.Run { op: "conn:webPick:$i" })
+                    }
+                }
+                v.col("preview",ui.Box { style: s.list }) { mut v =>
+                    if d.pick<d.choices.len() {
+                        let c = d.choices[d.pick]
+                        v.text_box("about","${c.title}: ${c.detail}",.Fill,.Fixed(24.0),s.strong)
+                        let cols = std.num.min(c.preview.columns.len(),WEB_PREVIEW_COLUMNS)
+                        v.row("head",ui.Box { h: .Fixed(22.0) }) { mut v =>
+                            for j in 0..cols { v.text_box("c$j",c.preview.columns[j],.Fill,.Fill,s.strong) }
+                        }
+                        for i in 0..std.num.min(c.preview.rows.len(),WEB_PREVIEW_ROWS) {
+                            v.row("r$i",ui.Box { h: .Fixed(22.0) }) { mut v =>
+                                for j in 0..cols { v.text_box("c$j",m_to_text(c.preview.rows[i][j]) ?? "",.Fill,.Fill,s.text) }
+                            }
+                        }
+                    }
+                }
+            }
+            v.row("actions",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+                v.button_box("back","Back",.Fixed(90.0),.Fill,s.plain,.Run { op: "conn:webBack" })
+                v.spacer("gap",.Fill,.Fill)
+                v.button_box("load","Load",.Fixed(90.0),.Fill,s.primary,.Run { op: "conn:webLoad" })
+                v.button_box("close","Cancel",.Fixed(90.0),.Fill,s.plain,.Run { op: "conn:close" })
+            }
+            return
+        }
+        v.text_box("label","URL",.Fill,.Fixed(22.0),s.text)
+        v.field("webUrl","https://",d.url,ui.FieldSpec { style: field,h: .Fixed(30.0) }) { move t => .Setting { key: "webUrl",text: t } }
+        v.text_box("note","Sheets reads the page's tables. Nothing on the page runs, and Sheets never sends a password.",.Fill,.Fixed(22.0),s.muted)
+        if d.stage=="permission" {
+            let origin = web_origin(d.url)
+            v.text_box("ask",web_prompt(origin),.Fill,.Fixed(26.0),warning)
+            v.row("permission",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+                v.button_box("once","Allow once",.Fixed(120.0),.Fill,s.primary,.Run { op: "conn:webOnce" })
+                if origin.starts_with("https://") { v.button_box("always","Always allow for this host",.Fixed(230.0),.Fill,s.plain,.Run { op: "conn:webAlways" }) }
+                v.button_box("cancel","Cancel",.Fixed(90.0),.Fill,s.plain,.Run { op: "conn:webDeny" })
+            }
+        } else {
+            v.text_box("message",d.message,.Fill,.Fixed(22.0),s.muted)
+            if !d.redirect.is_empty() { v.button_box("follow","Go to ${d.redirect}",.Fill,.Fixed(28.0),s.plain,.Run { op: "conn:webFollow" }) }
+        }
+        v.spacer("room",.Fill,.Fill)
+        v.row("actions",ui.Box { h: .Fixed(34.0),gap: 8.0 }) { mut v =>
+            v.spacer("gap",.Fill,.Fill)
+            v.button_box("ok","OK",.Fixed(90.0),.Fill,if d.stage=="url" { s.primary } else { s.disabled },.Run { op: "conn:webOk" })
+            v.button_box("close","Cancel",.Fixed(90.0),.Fill,s.plain,.Run { op: "conn:close" })
+        }
+    }
+}

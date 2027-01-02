@@ -21,13 +21,17 @@ Review menus.
 
 | Area | Yes | Partial | Missing |
 |---|---:|---:|---:|
-| Ribbon commands (below) | 94 | 67 | 6 |
+| Ribbon commands (below) | 94 | 69 | 5 |
 | Windows shortcuts | 137 | 4 | 9 |
 | Mac shortcuts | 96 | 8 | 3 |
 
+Data → Get & Transform gained From Web and From Picture. The row was
+split into two partial rows. Before it the ribbon counts were 94 / 67 / 6.
+
 Insert → Maps gained Filled Map, so the Maps row moved from missing to
 partial. Before it the ribbon counts were 94 / 66 / 7.
-A later change: Insert gained Icons, SmartArt and Screenshot. The Illustrations row was
+
+Insert gained Icons, SmartArt and Screenshot. The Illustrations row was
 split into three partial rows. Before it the ribbon counts were
 94 / 63 / 8.
 
@@ -284,7 +288,8 @@ differ. Before it the ribbon counts were 87 / 46 / 23.
 | Group | Command | Status | Notes |
 |---|---|---|---|
 | Get & Transform | From Text/CSV, From Table/Range | partial | See [Get & Transform](EXTERNAL_DATA.md#get--transform-power-query) |
-| Get & Transform | From Web, From Picture | missing | |
+| Get & Transform | From Web | partial | New. Basic mode only: enter a URL, then the Navigator lists the page's HTML tables (thead, tbody, th, td, colspan, rowspan and entities; nested tables are skipped and nothing on the page runs), or the CSV or JSON document the URL returns, each with a preview. **Load** adds the query Excel writes (`Web.Page(Web.Contents(…))` with `Data0 = Source{0}[Data]`, `Csv.Document(Web.Contents(…))` or `Json.Document(Web.Contents(…))`, then Changed Type) on a new sheet, and saving writes it to the DataMashup part with its connection and query table. The first connection to a host asks **Allow once**, **Always allow for this host** (HTTPS only, kept in Sheets' preferences, never in the workbook) or **Cancel**; http:// asks separately. Requests are GET only, with no credentials, 10 MB and 30 seconds at most, and no redirects to another host. They run through the system curl because Blood's TLS is unaudited. Advanced mode, authentication and the Web View are missing. Not yet checked in Excel: the lab's Power Query is blocked by DPAPI (tests/README.md). See [From Web](EXTERNAL_DATA.md#from-web) |
+| Get & Transform | From Picture | partial | New. The button says Sheets does not support it: Excel reads the picture with an online text recognition service, and Sheets works offline |
 | Get & Transform | Recent Sources, Existing Connections | partial | New. **Existing Connections** lists the workbook's connections (from xl/connections.xml) and tables with name and description. **Table** loads the choice at a cell you enter (Existing worksheet) or on a new sheet; **Only Create Connection** adds a connection-only query for a table. Inserting runs the Power Query refresh, so a text file, database or web source asks **Allow** or **Deny** first; database sources still cannot connect. The loaded table is saved as values, like other queries made in Sheets. PivotTable Report is missing. **Recent Sources** lists the text files and workbooks you imported from, kept in Sheets' preferences (kind and local path only, never in the workbook). A text source starts the From Text/CSV import; a workbook asks before it opens. See [Connections](EXTERNAL_DATA.md#connections) |
 | Queries & Connections | Refresh All, Queries & Connections | partial | |
 | Queries & Connections | Edit Links | partial | New. **Data → Queries & Connections → Edit Links** lists the workbook's links to other workbooks with Source, Type (Worksheet, DDE or OLE), Update (M: Sheets uses the values saved with the workbook) and Status, and the location of the selected source. **Change Source** points the link at another path, saved as the link part's externalLinkPath target; the saved values stay until the file is refreshed in Excel. **Break Link** asks first, then turns every formula that uses the link, on every sheet and including spilled results, into its saved value in one undo step; once nothing uses the link it leaves the list and is removed from the file on save. **Open Source** opens the linked workbook in place of this one (after the save prompt). **Check Status** shows OK or Error: Source not found. Sheets reads no other file, and does not look whether one exists, until you allow that file, as Power Query asks; the permission lasts for the session. Update Values, Startup Prompt and changing a DDE or OLE link are missing. A broken link with other links after it stays in the file unused, because removing it would renumber the others; defined names that use a link are kept as they are |
