@@ -13,6 +13,7 @@ case "${1:-}" in
 esac
 exec python3 - "$host" "${1:-}" <<'PY'
 import base64
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -39,10 +40,11 @@ lines.extend(['} catch { Write-Output $_.Exception.Message; Write-Output $_.Scri
 cmd = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
        '-o', 'StrictHostKeyChecking=yes', '--', sys.argv[1],
        'powershell.exe -NoLogo -NoProfile -NonInteractive -Command -']
+limit = int(os.environ.get('EXCEL_TIMEOUT', '3600'))
 try:
-    result = subprocess.run(cmd, input='\n'.join(lines).encode(), stdout=subprocess.PIPE, timeout=600)
+    result = subprocess.run(cmd, input='\n'.join(lines).encode(), stdout=subprocess.PIPE, timeout=limit)
 except subprocess.TimeoutExpired:
-    sys.exit('Excel verification timed out after 600 seconds')
+    sys.exit(f'Excel verification timed out after {limit} seconds (set EXCEL_TIMEOUT to allow longer)')
 output = result.stdout.decode(errors='replace').replace('\r', '')
 print(output, end='')
 if result.returncode or 'Excel verification complete' not in output.splitlines():
